@@ -22,8 +22,8 @@ use crate::author::host_tensor::HostTensor;
 use crate::author::net::{AuthorError, AuthorResult, WeightMeta, WeightResolver, WeightSlot};
 use crate::author::pipeline::{decode_f32_slice, encode_f32_into, encode_f32_slice};
 use crate::exec::adapter_cache::{
-    BakedWeightCache, BakedWeightKey, NVFP4_BLOCK, WeightAdapters, bake_fp8_rowwise_weight_bytes,
-    bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes, compute_adapter_stack_digest,
+    BakedWeightCache, BakedWeightKey, DenseWeightSpec, NVFP4_BLOCK, WeightAdapters, bake_fp8_rowwise_weight_bytes,
+    bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes, bake_weight_bytes, compute_adapter_stack_digest,
     next_source_instance_id,
 };
 use crate::exec::cuda_backend::{WeightByteSource, WeightSpan};
@@ -406,6 +406,9 @@ pub fn apply_adapter_overlay_bytes(
         return bake_nvfp4_weight_bytes(loras, module_key, base_bytes, out_f, in_f)
             .map_err(AuthorError::Exec);
     }
+    if encoding == WeightEncoding::W4a8 {
+        return bake_weight_bytes(loras, module_key, base_bytes, DenseWeightSpec::new(encoding, out_f, in_f)).map_err(AuthorError::Exec);
+    }
     if !is_dense_encoding(encoding) {
         return Err(AuthorError::InvalidOp {
             op: format!("adapter_overlay({module_key})"),
@@ -456,9 +459,9 @@ fn is_lora_bakeable_encoding(
         return false;
     }
     match encoding {
-        WeightEncoding::Int8 => {
+        WeightEncoding::Int8 | WeightEncoding::W4a8 => {
             k.is_multiple_of(INT8_ROTATION as usize)
-                && WeightEncoding::Int8
+                && encoding
                     .quant_layout(&[n, k])
                     .is_some_and(|layout| layout.bytes == bytes)
         }
@@ -2902,7 +2905,7 @@ fn build_checkpoint_entry(
                 return Ok(Some((main, Vec::new())));
             }
             let (w_enc, allowed): (_, &[&str]) = match layout {
-                ExecLayout::Int8ConvRot => {
+                ExecLayout::Int8ConvRot | ExecLayout::W4a8ConvRot => {
                     if encoding
                         .params
                         .get("rotation_size")
@@ -2910,10 +2913,13 @@ fn build_checkpoint_entry(
                         != Some(INT8_ROTATION)
                     {
                         return Err(refuse(format!(
-                            "int8.convrot requires rotation_size={INT8_ROTATION}"
+                            "{} requires rotation_size={INT8_ROTATION}", encoding.scheme
                         )));
                     }
-                    (WeightEncoding::Int8, &["weight", "scale"])
+                    match layout {
+                        ExecLayout::W4a8ConvRot => (WeightEncoding::W4a8, &["weight", "group_scale", "scale", "codebook"]),
+                        _ => (WeightEncoding::Int8, &["weight", "scale"]),
+                    }
                 }
                 ExecLayout::Fp8Rowwise => {
                     if t.part("weight")
@@ -2995,7 +3001,7 @@ fn plan_packed_parts(
             .ok_or_else(|| refuse(format!("missing encoded part '{}'", part.role)))?;
         let widen_to_f32 = matches!(
             (w_enc, part.role),
-            (WeightEncoding::Int8 | WeightEncoding::Fp8, "scale")
+            (WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::W4a8, "scale")
                 | (WeightEncoding::NvFp4, "scale_2")
         );
         out.push(PackedPartPlan {
@@ -3362,6 +3368,7 @@ pub fn derive_manifest_from_graphs(
             WeightEncoding::Int8 => (DType::Bf16, QuantLane::Int8ConvRot),
             WeightEncoding::Fp8 => (DType::Bf16, QuantLane::Fp8Rowwise),
             WeightEncoding::NvFp4 => (DType::Bf16, QuantLane::Nvfp4),
+            WeightEncoding::W4a8 => (DType::Bf16, QuantLane::W4A8ConvRot),
             _ => (DType::Bf16, QuantLane::Bf16),
         };
         let logical_bytes = shape_v
@@ -3892,8 +3899,8 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_mount_accepts_canonical_packed_encodings_and_refuses_w4a8_svdq_plain_quant() {
-        // #5367 parity: accept int8.convrot, fp8.rowwise, nvfp4; refuse w4a8.convrot, svdq.nvfp4,
+    fn checkpoint_mount_accepts_canonical_packed_encodings_and_refuses_svdq_plain_quant() {
+        // #5367 parity: accept int8.convrot, fp8.rowwise, nvfp4, w4a8.convrot; refuse svdq.nvfp4,
         // and unencoded plain F8_E4M3 / I8 tensors.
         use tensorfs::format::{
             ALIGN, Body as TBody, Component, ComponentV2, Encoding, GROUP_PINNED_SHARED,
@@ -3999,21 +4006,28 @@ mod tests {
             WeightEncoding::NvFp4
         );
 
-        // 2. Refused: w4a8.convrot, svdq.nvfp4, plain Body::Data F8_E4M3, plain Body::Data I8.
-        let w4a8_ck = mk_ck(vec![TTensor {
-            key: "bad.weight".into(),
+        let w4a8_ck = |with_levels: bool| mk_ck(vec![TTensor {
+            key: "d.weight".into(),
             dtype: CozyDtype::BF16,
             shape: vec![4, 256],
             body: TBody::Encoded {
                 encoding: Encoding::w4a8_convrot(256),
-                parts: vec![
+                parts: [
                     mk_part("weight", CozyDtype::I8, &[4, 128], 0),
                     mk_part("group_scale", CozyDtype::F8_E4M3, &[4, 16], ALIGN),
                     mk_part("scale", CozyDtype::F32, &[4], 2 * ALIGN),
-                ],
+                    mk_part("codebook", CozyDtype::F32, &[16], 3 * ALIGN),
+                ][..if with_levels { 4 } else { 3 }]
+                    .to_vec(),
             },
         }]);
-        assert!(CheckpointWeightStore::from_checkpoint("model", w4a8_ck, "model").is_err());
+        let mounted = CheckpointWeightStore::from_checkpoint("model", w4a8_ck(true), "model").unwrap();
+        let meta = mounted.resolve("model", "d.weight").unwrap();
+        assert_eq!((meta.encoding, meta.bytes), (WeightEncoding::W4a8, 512 + 256 + 256 + 256));
+        let refused = CheckpointWeightStore::from_checkpoint("model", w4a8_ck(false), "model").err().unwrap().to_string();
+        assert!(refused.contains("codebook"), "{refused}");
+
+        // 2. Refused: svdq.nvfp4, plain Body::Data F8_E4M3, plain Body::Data I8.
 
         let svdq_ck = mk_ck(vec![TTensor {
             key: "bad.weight".into(),

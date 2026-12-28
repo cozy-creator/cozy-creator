@@ -126,6 +126,11 @@ impl SupportedPolicies {
                 allowed_layer_override_lanes: &[QuantLane::Fp8Rowwise, QuantLane::Bf16],
                 ..base
             },
+            QuantLane::W4A8ConvRot => Self {
+                allowed_quant_preferences: &[QuantPreference::ForceW4A8],
+                allowed_layer_override_lanes: &[QuantLane::W4A8ConvRot, QuantLane::Int8ConvRot, QuantLane::Bf16],
+                ..base
+            },
             QuantLane::Nvfp4 => Self {
                 allowed_quant_preferences: &[QuantPreference::ForceNvfp4],
                 allowed_layer_override_lanes: &[QuantLane::Nvfp4, QuantLane::Int8ConvRot, QuantLane::Bf16],
@@ -330,6 +335,7 @@ pub fn resolve_dit_attention_policy(
             QuantLane::Int8ConvRot => (&[QuantPreference::ForceInt8], &[QuantLane::Int8ConvRot]),
             QuantLane::Fp8Rowwise => (&[QuantPreference::ForceFp8], &[QuantLane::Fp8Rowwise]),
             QuantLane::Nvfp4 => (&[QuantPreference::ForceNvfp4], &[QuantLane::Nvfp4]),
+            QuantLane::W4A8ConvRot => (&[QuantPreference::ForceW4A8], &[QuantLane::W4A8ConvRot]),
             QuantLane::Fp16 => (&[QuantPreference::ForceFp16], &[QuantLane::Fp16]),
             _ => (&[QuantPreference::ForceBf16], &[QuantLane::Bf16]),
         };

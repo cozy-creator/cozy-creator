@@ -388,6 +388,8 @@ fn load_weight_for_dma_ref(
     } else if let Some(src) = weight_source {
         let adapters = src.adapters_for_ref(weight)?;
         let merged = match &adapters {
+            // No kernel merges into 4-bit codes yet.
+            Some(_) if weight.encoding == WeightEncoding::W4a8 => Some(Arc::new(src.load_weight_bytes_for_ref(weight)?) as Arc<dyn AsRef<[u8]> + Send + Sync>),
             Some(a) => a
                 .ram_copy()
                 .map(|b| b as Arc<dyn AsRef<[u8]> + Send + Sync>),
@@ -457,6 +459,10 @@ fn keep_merged_copies(
                 continue;
             }
             if let Some(adapters) = source.adapters_for_ref(w)? {
+                if w.encoding == WeightEncoding::W4a8 {
+                    held.push(Arc::new(source.load_weight_bytes_for_ref(w)?));
+                    continue;
+                }
                 match adapters.ram_copy() {
                     Some(copy) => held.push(copy),
                     None => missing.push((w, adapters)),
@@ -1236,6 +1242,8 @@ struct CudaExecState {
     /// allocated in `prepare()` under `FullResident` so `CachedQuantAct`, `CachedGgmlQ81`, and
     /// fused prologues never suffer arena output overlap misses.
     quant_act_scratch: Option<DeviceBuf>,
+    /// The W4A8 weight that the running step has unpacked, and where: as [`WeightEncoding::Int8`].
+    unpacked: Option<(WeightKey, CuDevicePtr)>,
     /// Intra-schedule reusable quantized INT8/FP8 activation cache (e.g., shared `normed` across
     /// `to_q`/`to_k`/`to_v`/`ff.linear_in`), invalidated on any overlapping write.
     cached_quant_act: Option<CachedQuantAct>,
@@ -1369,6 +1377,7 @@ impl CudaExecState {
             direct_device_input_ptrs: DirectInputs::default(),
             trace: None,
             quant_act_scratch: None,
+            unpacked: None,
             cached_quant_act: None,
             kv_meta_scratch: None,
             cached_kv_max: std::sync::Mutex::new(None),
@@ -8310,6 +8319,38 @@ impl LiveExecBackend {
         .map_err(|e| map_strassen_err(&node.name, 0, e))
     }
 
+    /// Unpacks a W4A8 weight of `node` into the end of its workspace, and gives the rest of that back. Everything after this reads
+    /// the weight as INT8's.
+    #[cfg(feature = "cuda")]
+    fn unpack_weight(&mut self, node: &OpNode, workspace: Option<&ArenaSlice>, weight_slot: Option<SlotRef>) -> Result<Option<ArenaSlice>, ExecError> {
+        let Some((weight, [n, k], bytes)) = node.op.unpacks() else { return Ok(workspace.copied()) };
+        let fail = |detail: &str| ExecError::Backend { context: node.name.clone(), detail: format!("unpacking '{}': {detail}", weight.key) };
+        let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let state = self.cuda_state.as_mut().ok_or_else(|| fail("no CUDA state"))?;
+        let workspace = workspace.filter(|ws| ws.len >= bytes).ok_or_else(|| fail("the workspace is too small"))?;
+        let own = ArenaSlice { len: workspace.len - bytes, ..*workspace };
+        let arena = state.arena.as_ref().ok_or_else(|| fail("no arena"))?;
+        let to = arena.ptr_at((workspace.offset + own.len) as usize).map_err(|e| map_strassen_err(&node.name, bytes, e))?;
+        let from = stored_weight_ptr(state, weight, weight_slot)?;
+        let (stored, plain) = (WeightEncoding::W4a8.quant_layout(&[n, k]), WeightEncoding::Int8.quant_layout(&[n, k]));
+        let part = |layout: &Option<crate::exec::graph::QuantLayout>, role| layout.as_ref().and_then(|l| l.offset(role)).ok_or_else(|| fail("no such part"));
+        let dim = |v: usize| i32::try_from(v).map_err(|_| fail("too large"));
+        let (ops, stream) = (cuda.ops(), cuda.compute_stream());
+        ops.w4a8_unpack(
+            from + part(&stored, "weight")?, from + part(&stored, "group_scale")?, from + part(&stored, "codebook")?,
+            to + part(&plain, "weight")?, dim(n)?, dim(k)?, self.engine.sm_count(), stream,
+        )
+        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        cuda.dtod_async(to + part(&plain, "scale")?, from + part(&stored, "scale")?, n * 4).map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        // A quantized input kept from an earlier step may have lain there.
+        state.cached_quant_act = state.cached_quant_act.filter(|c| !ranges_overlap(c.ws_ptr, c.ws_need, to, bytes));
+        if let Ok(mut last) = state.last_act_quant.lock() {
+            *last = last.filter(|c| !cuda_ranges_overlap(c.q_ptr, c.ws_end, to, to + bytes));
+        }
+        state.unpacked = Some((weight.scoped_cache_key(), to));
+        Ok((own.len > 0).then_some(own))
+    }
+
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
     fn exec_split_int8_linear_in(
@@ -8325,6 +8366,8 @@ impl LiveExecBackend {
         let OpKind::Linear { in_features, out_features, weight, .. } = &node.op else {
             unreachable!();
         };
+        let trimmed = self.unpack_weight(node, workspace_slice, weight_slot)?;
+        let workspace_slice = trimmed.as_ref();
         let cuda = self
             .engine
             .cuda_inner()
@@ -8357,6 +8400,7 @@ impl LiveExecBackend {
         let w_base = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
         let layout = weight
             .encoding
+            .computed()
             .quant_layout(&[*out_features, *in_features])
             .ok_or_else(|| ExecError::Backend {
                 context: node.name.clone(),
@@ -8448,6 +8492,8 @@ impl LiveExecBackend {
         let OpKind::Linear { out_features, weight, bias, .. } = &node.op else {
             unreachable!();
         };
+        let trimmed = self.unpack_weight(node, workspace_slice, weight_slot)?;
+        let workspace_slice = trimmed.as_ref();
         let cuda = self
             .engine
             .cuda_inner()
@@ -8475,6 +8521,7 @@ impl LiveExecBackend {
         };
         let layout = weight
             .encoding
+            .computed()
             .quant_layout(&[*out_features, ff])
             .ok_or_else(|| ExecError::Backend {
                 context: node.name.clone(),
@@ -9502,6 +9549,23 @@ fn resolve_cuda_weight_ptr(
     weight_slot: Option<SlotRef>,
 ) -> Result<CuDevicePtr, ExecError> {
     let key = weight.scoped_cache_key();
+    if weight.encoding == WeightEncoding::W4a8 {
+        return match &state.unpacked {
+            Some((unpacked, at)) if *unpacked == key => Ok(*at),
+            _ => Err(ExecError::Backend { context: format!("weight '{}'", weight.key), detail: "read before it was unpacked".to_owned() }),
+        };
+    }
+    stored_weight_ptr(state, weight, weight_slot)
+}
+
+/// Where a weight lies as it is stored.
+#[cfg(feature = "cuda")]
+fn stored_weight_ptr(
+    state: &CudaExecState,
+    weight: &WeightRef,
+    weight_slot: Option<SlotRef>,
+) -> Result<CuDevicePtr, ExecError> {
+    let key = weight.scoped_cache_key();
     // `dispatch_cuda_quant_linear` finds the rows of a weight with scales, and those.
     let rows_at = weight.first_byte().unwrap_or(0);
     if let Some(slot_ref) = weight_slot {
@@ -9575,7 +9639,7 @@ impl ExecBackend for LiveExecBackend {
         let check = |w: &WeightRef| -> Result<(), PlanError> {
             if (matches!(
                 w.encoding,
-                WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
+                WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4 | WeightEncoding::W4a8
             ) || w.encoding.is_ggml())
                 && !self
                     .host_weights
@@ -9724,7 +9788,7 @@ impl ExecBackend for LiveExecBackend {
             }
             if (matches!(
                 w.encoding,
-                WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
+                WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4 | WeightEncoding::W4a8
             ) || w.encoding.is_ggml())
                 && (w.adapter_subset.is_some() || !self.host_weights.contains_key(&raw_key))
                 && let Some(src) = self.weight_source.as_deref()
@@ -13116,6 +13180,7 @@ impl LiveExecBackend {
                 continue;
             };
             let built = match kernel_id.as_str() {
+                _ if graph.node(*node_id).is_some_and(|node| node.op.unpacks().is_some()) => cuda.ops().has_w4a8_unpack(),
                 "gemm_int8_mma" => cuda.ops().has_int8_convrot(),
                 "gemm_fp8_tma" => cuda.ops().has_fp8_gemm(),
                 "cublaslt_matmul_fp8" => {
@@ -14301,6 +14366,8 @@ impl LiveExecBackend {
         workspace_slice: Option<&ArenaSlice>,
         weight_slot: Option<SlotRef>,
     ) -> Result<(), ExecError> {
+        let trimmed = self.unpack_weight(node, workspace_slice, weight_slot)?;
+        let workspace_slice = trimmed.as_ref();
         let cuda = self
             .engine
             .cuda_inner()
@@ -15224,6 +15291,7 @@ impl LiveExecBackend {
                     );
                     let layout = weight
                         .encoding
+                        .computed()
                         .quant_layout(&[*out_features, *in_features])
                         .ok_or_else(|| ExecError::Backend {
                             context: node.name.clone(),
@@ -24193,12 +24261,12 @@ fn dispatch_cuda_quant_linear(
 ) -> Result<(), Error> {
     let fail = |detail: String| Error::Config(format!("{kernel_id} '{}': {detail}", weight.key));
     let in_all = weight.rows_in_all(n);
-    let layout = weight
-        .encoding
+    let encoding = weight.encoding.computed();
+    let layout = encoding
         .quant_layout(&[in_all, k])
         .ok_or_else(|| fail(format!("{} has no [{in_all}, {k}] layout", weight.encoding)))?;
     let first = weight.rows.map_or(0, |rows| rows.start);
-    if first > 0 && !matches!(weight.encoding, WeightEncoding::Int8 | WeightEncoding::Fp8) {
+    if first > 0 && !matches!(encoding, WeightEncoding::Int8 | WeightEncoding::Fp8) {
         return Err(fail(format!("{} can't be read from row {first}", weight.encoding)));
     }
     let part = |role: &str| {

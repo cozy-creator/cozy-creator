@@ -5736,6 +5736,32 @@ impl StrassenKernelOps {
         self.sidecar.has_w4a8()
     }
 
+    /// Whether the loaded sidecar unpacks W4A8 weights for INT8's product.
+    #[inline]
+    pub fn has_w4a8_unpack(&self) -> bool {
+        self.sidecar.has_w4a8_unpack() && self.has_int8_convrot()
+    }
+
+    /// Unpacks the 4-bit codes of a `w4a8.convrot` weight `[n, k]` into the INT8 values its product reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4a8_unpack(
+        &self,
+        codes: CuDevicePtr,
+        group_scales: CuDevicePtr,
+        codebook: CuDevicePtr,
+        out: CuDevicePtr,
+        n: i32,
+        k: i32,
+        sms: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().w4a8_unpack.ok_or_else(|| Error::Kernel("loaded sidecar does not export w4a8_unpack".into()))?;
+        // SAFETY: Caller supplies device pointers matching `(n, k)` on `stream`.
+        check_cu("w4a8_unpack", unsafe {
+            func(codes as *const u8, group_scales as *const u8, codebook as *const f32, out as *mut i8, n, k, sms, stream.raw())
+        })
+    }
+
     /// Whether the loaded sidecar exports plain block-scaled NVFP4 GEMM (`gemm_nvfp4`).
     #[inline]
     pub fn has_nvfp4(&self) -> bool {

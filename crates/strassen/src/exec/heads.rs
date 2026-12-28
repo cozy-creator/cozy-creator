@@ -257,7 +257,7 @@ fn merged_norms(graph: &OpGraph) -> BTreeSet<ValId> {
         let Some(&last) = readers.get(&read).and_then(|readers| readers.last()) else { continue };
         let between = &graph.nodes[at + 1..=last];
         let goes_to_8_bits = readers[&read].iter().all(|&reader| {
-            in_8_bits(reader) && matches!(&graph.nodes[reader].op, OpKind::Linear { in_features, weight, .. } if *in_features == width && weight.encoding == WeightEncoding::Int8)
+            in_8_bits(reader) && matches!(&graph.nodes[reader].op, OpKind::Linear { in_features, weight, .. } if *in_features == width && weight.encoding.computed() == WeightEncoding::Int8)
         });
         if goes_to_8_bits
             && !values.iter().any(|value| graph.outputs.contains(value))
@@ -436,7 +436,7 @@ impl<'g> Old<'g> {
                 let Some(&made) = self.makers.get(&node.inputs[0]) else { return };
                 let projection = &self.graph.nodes[made];
                 let OpKind::Linear { out_features, weight, .. } = &projection.op else { return };
-                let takes_part = matches!(weight.encoding, WeightEncoding::Int8 | WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32);
+                let takes_part = matches!(weight.encoding.computed(), WeightEncoding::Int8 | WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32);
                 if *out_features == heads * width && takes_part && weight.rows.is_none() && projection.block == attention.block {
                     parts.insert(at, Part::Split);
                     parts.insert(made, Part::Outputs);

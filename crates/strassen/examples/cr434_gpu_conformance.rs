@@ -848,7 +848,7 @@ fn conv2d_f64_ref(
 }
 
 // ============================================================================
-// Case 1: `lanes` (FIRST! Live SM detection + bf16/int8/fp8/nvfp4/w4a8/svdq)
+// Case 1: `lanes` (FIRST! Live SM detection + bf16/int8/w4a8/fp8/nvfp4/svdq)
 // ============================================================================
 
 #[derive(Debug, Serialize)]
@@ -883,40 +883,6 @@ fn verify_unsupported_encoded_checkpoint_refused(
         .map_err(|e| format!("put chunk ({scheme}): {e}"))?;
 
     let tensor = match scheme {
-        "w4a8.convrot" => CozyTensor {
-            key: "blocks.0.ff.gate.weight".into(),
-            dtype: CozyDtype::BF16,
-            shape: vec![64, 256],
-            body: Body::Encoded {
-                encoding: Encoding::w4a8_convrot(256),
-                parts: vec![
-                    Part {
-                        role: "weight".into(),
-                        dtype: CozyDtype::I8,
-                        shape: vec![64, 128],
-                        chunk: 0,
-                        offset: 0,
-                        length: 8192,
-                    },
-                    Part {
-                        role: "group_scale".into(),
-                        dtype: CozyDtype::F8_E4M3,
-                        shape: vec![64, 16],
-                        chunk: 0,
-                        offset: 8192,
-                        length: 1024,
-                    },
-                    Part {
-                        role: "scale".into(),
-                        dtype: CozyDtype::F32,
-                        shape: vec![64],
-                        chunk: 0,
-                        offset: 12288,
-                        length: 256,
-                    },
-                ],
-            },
-        },
         "svdq.nvfp4" => {
             let mut enc = Encoding::nvfp4(
                 GlobalScale::Multiply,
@@ -1038,6 +1004,36 @@ fn verify_unsupported_encoded_checkpoint_refused(
             Ok((true, msg))
         }
     }
+}
+
+/// A `w4a8.convrot` weight `[n, k]` of arbitrary codes, and the `int8.convrot` one with the same values, both packed.
+fn w4a8_and_int8(n: usize, k: usize) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let layouts = [WeightEncoding::W4a8, WeightEncoding::Int8].map(|e| e.quant_layout(&[n, k]));
+    let [Some(four), Some(eight)] = layouts else { return Err("no layout".to_owned()) };
+    let at = |layout: &strassen::exec::graph::QuantLayout, role| layout.offset(role).map(|at| at as usize).ok_or("no such part");
+    let (mut stored, mut plain) = (vec![0u8; four.bytes as usize], vec![0u8; eight.bytes as usize]);
+    // Neither symmetric nor even: a code taken for another one shows.
+    let levels: [f32; 16] = std::array::from_fn(|q| -0.97 + 0.12 * q as f32 + 0.0009 * (q * q) as f32);
+    for (q, level) in levels.iter().enumerate() {
+        stored[at(&four, "codebook")? + q * 4..][..4].copy_from_slice(&level.to_le_bytes());
+    }
+    for row in 0..n {
+        let scale = (0.001 + row as f32 * 1e-5).to_le_bytes();
+        stored[at(&four, "scale")? + row * 4..][..4].copy_from_slice(&scale);
+        plain[at(&eight, "scale")? + row * 4..][..4].copy_from_slice(&scale);
+        for group in 0..k / 16 {
+            // E4M3 from 8 to 128: exponent bits 0x50 to 0x78.
+            let code = 0x50 + ((row * 7 + group * 3) % 0x21) as u8;
+            stored[at(&four, "group_scale")? + row * (k / 16) + group] = code;
+            let group_scale = (1.0 + f32::from(code & 7) / 8.0) * 2f32.powi(i32::from(code >> 3) - 7);
+            for i in 0..16 {
+                let (q, place) = ((row * 5 + group * 11 + i * 9) % 16, row * k + group * 16 + i);
+                stored[at(&four, "weight")? + place / 2] |= (q as u8) << (4 * (place % 2));
+                plain[at(&eight, "weight")? + place] = (levels[q] * group_scale).round_ties_even().clamp(-127.0, 127.0) as i8 as u8;
+            }
+        }
+    }
+    Ok((stored, plain))
 }
 
 fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String> {
@@ -1448,6 +1444,66 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
                 detail: "CUDA GPU required to execute gemm_int8_mma".to_owned(),
             });
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // 1b'. `w4a8.convrot`: the same bits as INT8 with the values its codes stand for, also where two weights in a row read one input
+    // ------------------------------------------------------------------------
+    if is_cuda && SmMask::INT8_MMA.contains(actual_target) {
+        let (stored, plain) = w4a8_and_int8(n, k)?;
+        let run = |encoding: WeightEncoding, weights: &[u8]| -> Result<(Vec<Vec<u8>>, u64), String> {
+            let store = Arc::new(CheckpointWeightStore::new());
+            for name in ["a.weight", "b.weight"] {
+                store.insert_bytes("model", name, [n, k], encoding, weights.to_vec()).map_err(|e| e.to_string())?;
+            }
+            // Both read `x`, so its quantized form is kept from the first to the second, over the unpacking between them.
+            let graph = Ops::record(&[("x", TensorDesc::contiguous(vec![m, k], DType::Bf16))], store.as_ref(), |ops, xs| {
+                let (a, b) = (ops.linear("a", xs[0], n)?, ops.linear("b", xs[0], n)?);
+                ops.add(a, b)
+            })
+            .map_err(|e| e.to_string())?;
+            let config = LiveBackendConfig { enable_cuda_graphs: true, ..Default::default() };
+            let mut backend = LiveExecBackend::with_config_cuda(Arc::clone(engine), config).map_err(|e| e.to_string())?;
+            backend.bind_weight_source(store);
+            let plan = compile_plan_for(&graph, &backend, &default_budget(256 << 20)).map_err(|e| format!("{encoding} plan: {e}"))?;
+            let plan = plan.primary().map_err(|e| e.to_string())?.clone();
+            bind_cuda_plan(&graph, &plan).map_err(|e| format!("{encoding} bind: {e}"))?;
+            let mut outs = Vec::new();
+            for x in [&x_cap_bytes, &x_rep_bytes] {
+                let out = backend
+                    .execute_plan_with_graph_capture(&graph, &plan, &BTreeMap::from([(graph.inputs[0], x.clone())]))
+                    .map_err(|e| format!("{encoding}: {e}"))?;
+                outs.push(out.outputs[&graph.outputs[0]].to_vec());
+            }
+            Ok((outs, backend.resident_pinned_bytes()))
+        };
+        let (got, resident) = run(WeightEncoding::W4a8, &stored)?;
+        let (want, _) = run(WeightEncoding::Int8, &plain)?;
+        if got != want || got[0].iter().all(|&b| b == 0) {
+            return Err("w4a8.convrot differs from INT8 over the same values".to_owned());
+        }
+        if resident != 2 * stored.len() as u64 {
+            return Err(format!("w4a8.convrot: {resident} B on the card for 2 x {} B stored", stored.len()));
+        }
+        lane_rows.push(LaneEntry {
+            lane: "w4a8.convrot",
+            target: actual_target.as_str().to_owned(),
+            kernel_id: Some("gemm_int8_mma".to_owned()),
+            state: "replayed",
+            bound: true,
+            executed: true,
+            replayed: true,
+            refused: false,
+            skipped: false,
+            captures: 0,
+            replays: 0,
+            allocations_since_ready: 0,
+            resident_bytes: Some(resident),
+            expected_packed_bytes: Some(2 * stored.len() as u64),
+            max_abs_diff: Some(0.0),
+            rel_l2_error: None,
+            detail: "the bytes of INT8 over the same values".to_owned(),
+        });
     }
 
     // ------------------------------------------------------------------------
@@ -1990,9 +2046,10 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
     }
 
     // ------------------------------------------------------------------------
-    // 1e. `w4a8` and `svdq`: explicit pre-Ready refusal everywhere!
+    // 1e. `svdq`: explicit pre-Ready refusal everywhere!
     // ------------------------------------------------------------------------
-    for (lane_name, scheme) in [("w4a8", "w4a8.convrot"), ("svdq", "svdq.nvfp4")] {
+    {
+        let (lane_name, scheme) = ("svdq", "svdq.nvfp4");
         let (_, msg) = verify_unsupported_encoded_checkpoint_refused(scheme)?;
         lane_rows.push(LaneEntry {
             lane: lane_name,
