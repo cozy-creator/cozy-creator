@@ -25,8 +25,8 @@ def held(): return {m["repository"]: round(m["total_bytes"] / 1e9, 1) for m in l
 def box(name, tool, prompt): run("apply", "-f", "-", stdin=json.dumps({name: {"kind": "image", "rewriter": "off", tool: {"prompt": prompt}}}))
 def runs(): return (json.loads(run("run", "ls", "--all", "--limit", "0", "--json") or "{}")).get("runs") or []
 def side(which):
-    """A home, a Calcifer, a store and a project of its own for each of the two."""
-    global cozy, proj, HOME; HOME = f"/home/person/{which}"; env["HOME"] = HOME; Path(HOME, ".cozy").mkdir(parents=True, exist_ok=True); Path(HOME, ".cozy/config.toml").write_text('[machine]\nvisible_devices = "0"\n'); cozy = f"/srv/way/cozy-{which}"; proj = out / f"harbour-{which}"
+    """A home, a Calcifer and a project of its own for each of the two; the models are the same ones (they come once: a rental's traffic costs)."""
+    global cozy, proj, HOME; HOME = f"/home/person/{which}"; env["HOME"] = HOME; Path(HOME, ".cozy").mkdir(parents=True, exist_ok=True); Path(HOME, ".cozy/config.toml").write_text('[machine]\nvisible_devices = "0"\nstore = "/home/person/store"\n'); cozy = f"/srv/way/cozy-{which}"; proj = out / f"harbour-{which}"
     run("new", proj, "--unencrypted", "--no-open", "--json", cwd=None); run("machine", "use", "local"); say(f"== A. {which}:", run("--version").strip(), "| what runs:", os.readlink(f"/proc/{holder()['pid']}/exe"), f"| {free():.1f} GB free")
     if which == "mine": run("config", "set", "machine.models_budget", "500GB")
     t = time.time(); k = calcifer("sidecars/provision", {}); say("  kernels:", k.get("status"), f"{time.time() - t:.0f} s"); box("sea", TOOL, "a wooden sailing boat leaves the harbour at dawn, gulls over its mast"); box("wide", WIDE, "a wide view of the harbour at dawn")
@@ -38,7 +38,7 @@ def stop():
         except ProcessLookupError: return
     os.kill(pid, signal.SIGKILL)
 
-def taken(): return sum(f.stat().st_blocks for f in Path(HOME).rglob("*") if f.is_file() and ("/blobs/" in str(f) or "/tmp/partial-" in str(f))) * 512 / 1e9
+def taken(): return sum(f.stat().st_blocks for f in Path("/home/person/store").rglob("*") if f.is_file() and ("/blobs/" in str(f) or "/tmp/partial-" in str(f))) * 512 / 1e9
 def card(): return subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
 def render(name, seed):
     t = time.time(); p = subprocess.Popen([cozy, "render", name, "--seed", str(seed), "--on", "local"], cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
@@ -60,7 +60,7 @@ for name, other in (("sea", "wide"), ("wide", "sea")):
     before = held(); say(f"  {name} needs what {other} takes; loaded now: {card()}"); o, took, digest = render(name, 5); after = held(); say("   ", words(o)); say("    gone by themselves:", sorted(set(before) - set(after)), "| here:", after, f"| {taken():.1f} GB, within {budget}:", "PASS" if taken() <= budget + .5 else "FAIL", "| made:", "PASS" if digest != "-" else "FAIL", "| went:", "PASS" if set(before) - set(after) else "FAIL")
     say("    said:", [(a.get("kind"), a.get("display_label") or a.get("subject")) for a in local().get("finished") or []][:6])
 run("config", "set", "machine.models_budget", "5GB"); time.sleep(4)
-p = subprocess.Popen([cozy, "render", "sea", "--seed", "7", "--on", "local"], cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT); time.sleep(15); p.kill(); text = re.sub(r"\s+", " ", p.communicate()[0]); say("  with 5 GB:", text[-900:]); say("    says what's missing:", "PASS" if "more than the 5 GB that Cozy's models may use here" in text else "FAIL")
+p = subprocess.Popen([cozy, "render", "sea", "--seed", "7", "--on", "local"], cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT); time.sleep(15); p.kill(); text = re.sub(r"\s+", " ", p.communicate()[0]); say("  with 5 GB:", text[-900:]); say("    says what's missing:", "PASS" if "Cozy's models may use 5 GB here" in text else "FAIL")
 for log in Path(HOME, ".cozy").rglob("*.log*"):
     for line in log.read_text(errors="replace").splitlines():
         if any(w in line for w in ("let go of", "a download may take", "room check", "panicked")): say("LOG", line[:260])
