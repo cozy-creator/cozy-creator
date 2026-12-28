@@ -32,7 +32,7 @@ import {
   type TimelineClip,
   type VideoPlanV2,
 } from "./videoPlan"
-import { namesOf, shotButton } from "./renderButtons"
+import { shotButton } from "./renderButtons"
 
 export interface ShotInspectorProps {
   readonly plan: VideoPlanV2
@@ -249,12 +249,10 @@ export function ShotInspector({
   const continueSourceShot = !leadingSeam && shot.continue_from ? shotById(plan, shot.continue_from.shot_id) : undefined
 
   const blast = useMemo(() => downstreamShots(graph, shot.id), [graph, shot.id])
-  const blastList = useMemo(() => namesOf(plan, [...blast.direct, ...blast.transitive]), [blast, plan])
-
   const shotFilms = useMemo(() => filmsForShot(films, shot.id), [films, shot.id])
   const playingFilm = useMemo(() => playingFilmForShot(films, shot.id), [films, shot.id])
 
-  const render = shotButton(plan, shot.id, willMake, Boolean(playingFilm), blastList)
+  const render = shotButton(plan, shot.id, willMake, films, [...blast.direct, ...blast.transitive])
   const renders = canRender && !render.refused
 
   const extraOptions = useMemo<ExtraMentionOption[]>(() => {

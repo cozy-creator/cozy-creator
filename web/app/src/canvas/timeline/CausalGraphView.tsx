@@ -23,7 +23,7 @@ import {
   type ShotBuildStatus,
   type VideoPlanV2,
 } from "./videoPlan"
-import { namesOf, shotButton } from "./renderButtons"
+import { shotButton } from "./renderButtons"
 
 export interface CausalGraphViewProps {
   readonly plan: VideoPlanV2
@@ -545,7 +545,7 @@ export function CausalGraphView({
             const durationText = formatDurationClean(shot.frames / fps)
             const playingFilm = playingFilmForShot(films, shot.id)
             const down = downstreamShots(graph, shot.id)
-            const render = shotButton(plan, shot.id, willMake, Boolean(playingFilm), namesOf(plan, [...down.direct, ...down.transitive]))
+            const render = shotButton(plan, shot.id, willMake, films, [...down.direct, ...down.transitive])
             const editLocked = isEditShot(plan, shot.id)
             const canContinue = shot.frames >= 22 && !editLocked
             const continueTitle = editLocked

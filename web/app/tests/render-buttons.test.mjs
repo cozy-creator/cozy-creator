@@ -53,6 +53,7 @@ const plan = {
   shots: [shot("seg1", "Harbour"), shot("seg2", "Street"), shot("seg3", "Window")],
   clips: ["seg1", "seg2", "seg3"].map((id, n) => ({ id: `c${n}`, shot_id: id, track: "V1", at: 120 * n, in: 0, out: 120 })),
 }
+const film = (shot) => ({ id: `f-${shot}`, shot, number: 1, plays: true, suits: true, offset: 0, holds: 120, frames: 120, main: { path: "files/a.mp4", sha256: "sha256:aa", field: "video" } })
 const gap = "Nothing is shown from 0:05 to 0:07."
 
 describe("What a render makes, said before it's paid (cl-1847)", () => {
@@ -67,12 +68,12 @@ describe("What a render makes, said before it's paid (cl-1847)", () => {
 
   it("says for one shot which others go first, and which films are of earlier words then", () => {
     const will = { video: { shots: [], refused: gap }, shots: { seg1: { shots: ["seg1"] }, seg2: { shots: ["seg1", "seg3", "seg2"] }, seg3: { shots: [], refused: "Window has no script yet." } } }
-    const alone = shotButton(plan, "seg1", will, true, ["Street"])
+    const alone = shotButton(plan, "seg1", will, [film("seg1"), film("seg2")], ["seg2", "seg3"])
     assert.deepEqual(alone, { label: "Regenerate shot", title: "Renders Harbour only. Street keeps its film, marked as made for earlier words.", makes: ["seg1"] }, "a gap elsewhere refuses nothing here")
-    const three = shotButton(plan, "seg2", will, false, [])
+    const three = shotButton(plan, "seg2", will, [], ["seg3"])
     assert.deepEqual(three, { label: "Render 3 shots", title: "Street needs a picture of Harbour and Window, so those are rendered first.", makes: ["seg1", "seg3", "seg2"] })
-    assert.equal(shotButton(plan, "seg3", will, false, []).refused, "Window has no script yet.")
-    assert.ok(shotButton(plan, "seg9", will, false, []).refused, "one that Calcifer hasn't got yet isn't rendered on a guess")
+    assert.equal(shotButton(plan, "seg3", will, [], []).refused, "Window has no script yet.")
+    assert.ok(shotButton(plan, "seg9", will, [], []).refused, "one that Calcifer hasn't got yet isn't rendered on a guess")
   })
 
   it("names no number where the video goes the ordinary way", () => {
