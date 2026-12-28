@@ -8013,19 +8013,7 @@ impl Walk {
                     || take_rewriter.is_some();
                 divide = long;
                 if eligible && !long {
-                    let pickup_adds_inferable = pickup.is_some()
-                        && callable.request.fields.iter().any(|f| {
-                            f.is_inferable()
-                                && f.when().is_some_and(|w| w.field == "pickup")
-                                && !::api::param_inference::is_param_locked(
-                                    &callable,
-                                    &f.name,
-                                    &explicit_fields,
-                                )
-                        });
-                    let cached_ep = if pickup_adds_inferable {
-                        None
-                    } else if is_auto {
+                    let cached_ep = if is_auto {
                         asset
                             .enhanced
                             .get(&model_key)
@@ -8065,8 +8053,6 @@ impl Walk {
                         };
                         if let Ok(Some(canonical)) = crate::enhance::compile_project_prompt(&raw_call) {
                             let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
-                            let prompt_inputs =
-                                crate::enhance::prompt_inputs_with_pickup(&fields, pickup.is_some());
                             let prompt = || crate::enhance::PromptFor {
                                 package: &package.name,
                                 entrypoint: &maker.function,
@@ -8075,7 +8061,7 @@ impl Walk {
                                 interface: Some(&iface),
                                 made: enhance_made.as_ref().unwrap_or(&asset.made),
                                 canonical: &canonical,
-                                explicit_inputs: prompt_inputs.as_ref(),
+                                explicit_inputs: &fields,
                                 explicit_fields: Some(&explicit_fields),
                                 mode: enhancer_mode.clone(),
                             };
@@ -8104,15 +8090,13 @@ impl Walk {
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
-                                    if !pickup_adds_inferable {
-                                        let _ = vlm_routes::persist_enhanced_prompt(
-                                            self.folder(),
-                                            &name,
-                                            &model_key,
-                                            standing.basis.as_deref(),
-                                            ep.clone(),
-                                        );
-                                    }
+                                    let _ = vlm_routes::persist_enhanced_prompt(
+                                        self.folder(),
+                                        &name,
+                                        &model_key,
+                                        standing.basis.as_deref(),
+                                        ep.clone(),
+                                    );
                                     active_enhanced = Some(ep);
                                 }
                                 // No room for its rewriter: it waits for that as for its own model's, not sent as it was typed.
