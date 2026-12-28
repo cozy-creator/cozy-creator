@@ -252,7 +252,25 @@ pub(super) fn build_sync_block(
     }
 
     let (prev_tl, _) = canonical_timeline(cursor.last_seen_timeline.as_ref());
-    let semantic = timeline_diff::diff(prev_tl.as_ref(), curr_tl.as_ref());
+    let mut semantic = timeline_diff::diff(prev_tl.as_ref(), curr_tl.as_ref());
+    // When the previous turn observed an empty timeline (e.g., right after Undo) and the user both
+    // Redid an earlier timeline and manually edited it before this turn, diff against the earliest
+    // manual edit's `before` snapshot so Qwen-4 sees the exact post-Redo manual changes instead of
+    // only "Timeline initialized".
+    if prev_tl.is_none()
+        && !redone_ai_edits.is_empty()
+        && let Some(before_val) = manual_user_edits
+            .iter()
+            .find_map(|e| e.video_timeline_before.as_ref())
+    {
+        let (manual_before_tl, _) = canonical_timeline(Some(before_val));
+        if manual_before_tl.is_some() {
+            let post_redo = timeline_diff::diff(manual_before_tl.as_ref(), curr_tl.as_ref());
+            if !post_redo.is_empty() {
+                semantic = post_redo;
+            }
+        }
+    }
     let etag_changed = current_etag != cursor.last_seen_etag;
 
     if !etag_changed

@@ -528,6 +528,8 @@ pub(super) struct NodeHistoryEntry {
     pub edits: Vec<String>,
     pub undone: Option<Undone>,
     pub touched_fields: Vec<String>,
+    /// Previous `video_timeline` JSON value before this entry (when `Change::Fields` touched it).
+    pub video_timeline_before: Option<Value>,
 }
 
 /// Returns all history entries affecting the content of node `(box_id, current_name)` oldest-first,
@@ -547,12 +549,16 @@ pub(super) fn node_entries(folder: &Folder, box_id: &str, current_name: &str) ->
             continue;
         }
         let mut touched_fields = Vec::new();
+        let mut video_timeline_before = None;
         let mut hits_node = false;
         for change in &entry.changes {
             match change {
                 Change::Card { .. } | Change::Renamed { .. } => {}
                 Change::Fields { name, fields } if name_key(name) == name_key(&tracked_name) => {
                     hits_node = true;
+                    if let Some((before, _)) = fields.get(super::format::VIDEO_TIMELINE) {
+                        video_timeline_before = Some(before.clone());
+                    }
                     for key in fields.keys() {
                         if !touched_fields.contains(key) {
                             touched_fields.push(key.clone());
@@ -591,6 +597,7 @@ pub(super) fn node_entries(folder: &Folder, box_id: &str, current_name: &str) ->
                 edits: entry.edits.clone(),
                 undone: entry.undone.clone(),
                 touched_fields,
+                video_timeline_before,
             });
         }
     }
@@ -1936,7 +1943,8 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             let rest_scope = scope_of(&rest, &written);
             stands = Some(Entry { uid: super::new_key(), words: said_of(&entry.by, &rest, None), edits: vec![], changes: rest, undone: entry.undone.clone(), scope: rest_scope, ..entry.clone() });
         }
-        if entry.is_chats() && way == Way::Forth {
+        let is_director = marked.edits.iter().any(|tag| tag.starts_with("director_chat:"));
+        if entry.is_chats() && way == Way::Forth && (!is_director || stands.is_some()) {
             marked.words = said_of(&marked.by, &marked.changes, None);
         }
         // Where a box stood is where the step the other way puts it back: an edit passed over (`Book::refused`) can have moved it since.

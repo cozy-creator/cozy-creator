@@ -221,7 +221,11 @@ fn validator_collects_multiple_h3_duration_continuation_keyframe_ref_and_grammar
             ("VoiceRef", "audio"),
             ("Notes", "text"),
         ] {
-            let body = json!({ "name": name, "exact": true, "kind": kind });
+            let body = if kind == "text" {
+                json!({ "name": name, "exact": true, "kind": kind, "fields": { "text": "Scene notes." } })
+            } else {
+                json!({ "name": name, "exact": true, "kind": kind })
+            };
             assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(body.to_string())))
                 .await
                 .unwrap();
@@ -829,6 +833,11 @@ fn director_sync_detects_in_place_undo_manual_edits_unchanged_fast_path_and_node
             .await
             .unwrap();
         let t4_user = m4.requests()[0].messages.last().unwrap()["text"].as_str().unwrap().to_owned();
+        assert!(t4_user.contains("USER REDO"), "expected USER REDO: {t4_user}");
+        assert!(
+            t4_user.contains("Planned 3-shot fight sequence (24s)"),
+            "expected preserved summary in USER REDO: {t4_user}"
+        );
         assert!(t4_user.contains("MANUAL USER EDIT"), "expected MANUAL USER EDIT: {t4_user}");
         assert!(t4_user.contains("prompt manually edited"), "expected prompt diff: {t4_user}");
         assert!(t4_user.contains("Hard Cut"), "expected boundary diff to Hard Cut: {t4_user}");

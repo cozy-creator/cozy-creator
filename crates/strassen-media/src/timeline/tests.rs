@@ -793,6 +793,7 @@ fn assembly_plan_double_audio_suppression_matches_h3_generate_and_edit_defaults(
             gain_db: 0.0,
             muted: false,
         }],
+        continuity: None,
     };
     let plan = tl.compile_assembly(&H3_DEFAULT_GOES).unwrap();
     let sources: Vec<AudioPieceSource> = plan.bed_audio.iter().map(|p| p.source.clone()).collect();
