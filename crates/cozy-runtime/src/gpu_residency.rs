@@ -563,10 +563,13 @@ impl GpuDeviceResidency {
         #[cfg(feature = "cuda")]
         if let Some(mgr) = varena::GpuMemoryManager::get(self.gpu_id) {
             let cap_usize = normalized.and_then(|c| usize::try_from(c).ok());
+            let nvml_used = || -> u64 {
+                varena::nvml_process_used_bytes(self.gpu_id, std::process::id()).unwrap_or(0)
+            };
             match mgr.apply_vram_cap_and_reclaim(cap_usize) {
                 Ok(report) => {
                     return (
-                        report.actual_vram_bytes as u64,
+                        (report.actual_vram_bytes as u64).max(nvml_used()),
                         report.reclaimed_bytes as u64,
                     );
                 }
@@ -577,7 +580,7 @@ impl GpuDeviceResidency {
                         error = %err,
                         "varena apply_vram_cap_and_reclaim failed"
                     );
-                    return (mgr.total_accounted_bytes() as u64, 0);
+                    return ((mgr.total_accounted_bytes() as u64).max(nvml_used()), 0);
                 }
             }
         }

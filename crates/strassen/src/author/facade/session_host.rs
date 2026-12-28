@@ -1015,6 +1015,21 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.forget_llm_prefix_scope(project)
     }
 
+    fn set_vram_cap_controller(
+        &mut self,
+        controller: Option<Arc<crate::yield_gate::LiveVramCapController>>,
+    ) {
+        self.session.set_vram_cap_controller(controller);
+    }
+
+    fn apply_pending_live_vram_cap(&mut self) -> bool {
+        self.session.apply_pending_live_vram_cap()
+    }
+
+    fn apply_live_vram_cap(&mut self, cap_bytes: Option<u64>) -> (u64, u64) {
+        self.session.apply_live_vram_cap(cap_bytes)
+    }
+
     fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64) {
         let stats = self.session.stats();
         let resident = self.session.backend().resident_pinned_bytes();

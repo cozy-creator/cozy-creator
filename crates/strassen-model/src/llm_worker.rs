@@ -1120,6 +1120,16 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                                 let dropped = pool.forget_llm_prefix_scope(&project);
                                 let _ = reply_tx.send(dropped);
                             }
+                            WorkerCmd::SetVramCapController { controller } => {
+                                pool.set_vram_cap_controller(controller);
+                            }
+                            WorkerCmd::ApplyLiveVramCap {
+                                cap_bytes,
+                                reply_tx,
+                            } => {
+                                let out = pool.apply_live_vram_cap(cap_bytes);
+                                let _ = reply_tx.send(out);
+                            }
                             WorkerCmd::TryReclaimIdle { reply_tx, .. } => {
                                 gate_ref.finish_reclaim();
                                 let _ = reply_tx.send(WorkerReclaimReport::default());
@@ -1127,6 +1137,9 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                             other => deferred_cmds.push_back(other),
                         }
                     }
+                    // Apply any out-of-band `Command::SetVramCap` cleanly between token steps
+                    // while this worker thread exclusively holds `sess_guard` (`cr-721` Phase 3).
+                    pool.apply_pending_live_vram_cap();
                     active_counter.store(active.len() + 1, Ordering::Release);
 
                     // Instant cancellation check BEFORE polling this lane.
@@ -1229,6 +1242,9 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                         }
                     }
                 }
+                // Drain any live `SetVramCap` that arrived during the final token of the last task
+                // before leaving the active pool so it is never orphaned (`cr-721` Phase 3).
+                pool.apply_pending_live_vram_cap();
             });
             drop(host);
 

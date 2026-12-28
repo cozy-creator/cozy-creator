@@ -1189,6 +1189,16 @@ impl ExecutorSession {
             .expect("plugin_host_mut called while concurrent LLM invoke holds Arc")
     }
 
+    /// True when at least one `ConcurrencyMode::Multiplexed` LLM invoke thread is active.
+    fn has_active_concurrent_llm(&self) -> bool {
+        *self
+            .active_llm_tasks
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            > 0
+    }
+
     /// Block until all concurrently spawned multiplexed invoke threads have finished and released
     /// their handles (used before `Release`, `Map`, exclusive `Invoke`, or session shutdown).
     pub(crate) fn wait_for_active_concurrent_llm(&self) {
@@ -1860,17 +1870,31 @@ impl ExecutorSession {
     }
 
     /// Update the session's cached VRAM cap policy from `cmd`, and if the pending cap was NOT
-    /// already claimed & applied at an active `Invoke` step boundary, apply it now while idle
-    /// (invalidating idle warm runners' CUDA graphs, reclaiming over-cap weights & `varena` slabs,
-    /// and emitting `Event::VramCapApplied` + `Event::ResidencyReport`).
+    /// already claimed & applied at an active `Invoke` step boundary (and no multiplexed LLM task
+    /// is actively running on its worker thread), apply it now while idle (invalidating idle warm
+    /// runners' CUDA graphs, reclaiming over-cap weights & `varena` slabs, and emitting
+    /// `Event::VramCapApplied` + `Event::ResidencyReport`).
     fn on_drain_vram_cap<W: Write + Send>(
         &mut self,
         cmd: executor_api::SetVramCap,
         writer: &mut W,
     ) -> io::Result<()> {
         let cap = (cmd.gpu_memory_limit > 0).then_some(cmd.gpu_memory_limit);
-        self.start_gpu_memory_limit = cap;
-        self.refresh_live_vram_policy();
+        let latest_seq = self
+            .vram_cap_controller
+            .highest_requested_seq()
+            .max(self.vram_cap_controller.last_applied_seq());
+        if cmd.cap_seq == 0 || cmd.cap_seq >= latest_seq {
+            self.start_gpu_memory_limit = cap;
+            self.refresh_live_vram_policy();
+        }
+
+        // Never claim `take_pending()` or block/mutate `varena` from the command loop while a
+        // `ConcurrencyMode::Multiplexed` LLM worker is actively executing token steps; the worker
+        // thread applies the pending cap cleanly between token steps (and on final task exit).
+        if self.has_active_concurrent_llm() {
+            return Ok(());
+        }
 
         let Some(pending) = self.vram_cap_controller.take_pending() else {
             return Ok(());
@@ -1889,14 +1913,27 @@ impl ExecutorSession {
             effective_devs
         };
         let single_dev = target_devs.len() == 1;
-        let mut actual_vram_bytes = max_runner_actual;
+        let mut dev_actual_max = 0u64;
         for &dev in &target_devs {
             let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
             let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
             record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, single_dev);
             let (dev_actual, _) = ctx.apply_software_vram_cap_and_reclaim(pending.cap_bytes);
-            actual_vram_bytes = actual_vram_bytes.max(dev_actual);
+            dev_actual_max = dev_actual_max.max(dev_actual);
         }
+        #[cfg(feature = "cuda")]
+        let has_live_device_accounting = target_devs
+            .iter()
+            .any(|&dev| varena::GpuMemoryManager::get(dev).is_some());
+        #[cfg(not(feature = "cuda"))]
+        let has_live_device_accounting = false;
+        // Report strictly post-reclaim device usage when `varena`/NVML is active rather than
+        // taking `max(pre_reclaim_runner_actual, post_reclaim_dev_actual)` (P0-1).
+        let actual_vram_bytes = if has_live_device_accounting {
+            dev_actual_max
+        } else {
+            dev_actual_max.max(max_runner_actual)
+        };
 
         let notified_via_sink = self.vram_cap_controller.mark_applied(
             pending.cap_bytes,
@@ -2486,7 +2523,16 @@ impl ExecutorSession {
                 "package declares uses_custom_gpu_kernels=true and must execute inside an isolated cozy __cozy_wasm_gpu_worker child process",
             );
         }
-        self.start_gpu_memory_limit = start.gpu_memory_limit.filter(|&n| n > 0);
+        let requested_limit = start.gpu_memory_limit.filter(|&n| n > 0);
+        // Never let an in-flight `Command::Start` built prior to an out-of-band `SetVramCap`
+        // clobber a tighter live arbiter cap back upward (P0-3).
+        self.start_gpu_memory_limit = match self.vram_cap_controller.live_cap_override() {
+            Some(Some(live_cap)) => Some(match requested_limit {
+                Some(s) => s.min(live_cap),
+                None => live_cap,
+            }),
+            Some(None) | None => requested_limit,
+        };
         self.start_display_limit = start.display_limit;
         self.stage_memo_settings = start.memo;
         self.worker_state.stage_memo_cache().configure(start.memo);
@@ -6442,6 +6488,7 @@ impl ExecutorSession {
             cancelled_ids: Arc::clone(&self.cancelled_ids),
             active_fetcher: Arc::clone(&self.active_fetcher),
             worker_state: Arc::clone(&self.worker_state),
+            vram_cap_controller: Arc::clone(&self.vram_cap_controller),
             authority_scope,
             policies,
             quant_policy,
@@ -6499,6 +6546,10 @@ impl ExecutorSession {
                 let worker_state = Arc::clone(&self.worker_state);
                 let cancelled_ids = Arc::clone(&self.cancelled_ids);
                 let serving = self.active_fetcher.serving(&req_id, None);
+                let vram_cap_controller = Arc::clone(&self.vram_cap_controller);
+                let vram_authority = Arc::clone(&self.vram_authority);
+                let warm_runner_for_drain = Arc::clone(&exec.warm_runner);
+                let drain_devs = exec.target_devs.clone();
                 let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
                     let held = (gang_vram_guard, active_model_leases, invoke_lease_guard, serving);
                     let _cancel_flag_guard =
@@ -6522,6 +6573,41 @@ impl ExecutorSession {
                     // Whoever waits for the last answer to end finds its memory free to take, and nothing is asked for in an answered call's name.
                     drop(held);
                     active_guard.finish(|last| {
+                        // If a live `SetVramCap` arrived while multiplexed tasks were winding down
+                        // and was not yet claimed by `WorkerLlmHost`, drain it now on the last task
+                        // before decrementing `active_llm_tasks` to 0 so it is never orphaned.
+                        if last && let Some(pending) = vram_cap_controller.take_pending() {
+                            let (runner_actual, _) =
+                                warm_runner_for_drain.apply_live_vram_cap(pending.cap_bytes);
+                            let mut dev_actual_max = 0u64;
+                            let target_devs = if drain_devs.is_empty() {
+                                vec![report_dev]
+                            } else {
+                                drain_devs.clone()
+                            };
+                            for &dev in &target_devs {
+                                let ctx = vram_authority.get_or_create_device(dev, 0);
+                                let (dev_actual, _) =
+                                    ctx.apply_software_vram_cap_and_reclaim(pending.cap_bytes);
+                                dev_actual_max = dev_actual_max.max(dev_actual);
+                            }
+                            #[cfg(feature = "cuda")]
+                            let has_live_accounting = target_devs
+                                .iter()
+                                .any(|&dev| varena::GpuMemoryManager::get(dev).is_some());
+                            #[cfg(not(feature = "cuda"))]
+                            let has_live_accounting = false;
+                            let actual = if has_live_accounting {
+                                dev_actual_max
+                            } else {
+                                dev_actual_max.max(runner_actual)
+                            };
+                            vram_cap_controller.mark_applied(
+                                pending.cap_bytes,
+                                actual,
+                                pending.cap_seq,
+                            );
+                        }
                         // A poisoned worker's reply says so itself.
                         if frame.poisoned.is_empty() {
                             ActiveYieldRegistry::emit_residency_to_sink(
@@ -6786,6 +6872,7 @@ struct PreparedPluginExecution {
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     active_fetcher: Arc<SwappableObjectFetcher>,
     worker_state: Arc<WorkerState>,
+    vram_cap_controller: Arc<strassen::LiveVramCapController>,
     authority_scope: Option<String>,
     policies: RunPolicies,
     quant_policy: strassen::adapter::QuantPolicy,
@@ -6830,6 +6917,7 @@ fn run_prepared_plugin_invoke(
         cancelled_ids,
         active_fetcher,
         worker_state,
+        vram_cap_controller,
         authority_scope,
         policies,
         quant_policy,
@@ -6865,6 +6953,7 @@ fn run_prepared_plugin_invoke(
         vram_cap_bytes,
         sidecar_path: &sidecar_path,
         quant_policy,
+        vram_cap_controller: Some(vram_cap_controller),
     };
     let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
     struct NcclInvokeGuard {
@@ -10908,6 +10997,42 @@ impl TellsVramCapApplied {
         })));
         Self(controller)
     }
+    fn through_reply_fn(
+        controller: Arc<strassen::LiveVramCapController>,
+        emit_frame: Arc<dyn Fn(Frame) + Send + Sync>,
+        worker_state: Arc<WorkerState>,
+        vram_authority: Arc<GpuMemoryAuthority>,
+        device: i32,
+        places: Places,
+    ) -> Self {
+        controller.set_on_applied(Some(Arc::new(move |cap_bytes, actual_vram_bytes, cap_seq| {
+            let ctx = vram_authority.get_or_create_device(device, 0);
+            ctx.set_software_vram_cap(cap_bytes);
+            let frame = Frame {
+                event: Some(Event::VramCapApplied),
+                ok: true,
+                vram_cap_bytes: cap_bytes.unwrap_or(0),
+                actual_vram_bytes,
+                cap_seq,
+                hello: executor_api::Hello {
+                    gpu_uuid: worker_state.gpu_uuid().0,
+                    worker_incarnation: worker_state.worker_incarnation(),
+                    ..executor_api::Hello::default()
+                },
+                ..Frame::default()
+            };
+            emit_frame(frame);
+            let idle = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            let res_frame = build_residency_report_frame(
+                &worker_state,
+                device,
+                places.resident(&worker_state.vram_authority(), &[device]),
+                idle,
+            );
+            emit_frame(res_frame);
+        })));
+        Self(controller)
+    }
 }
 
 impl Drop for TellsVramCapApplied {
@@ -10951,16 +11076,29 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let (places, device) = (session.places.clone(), first_device_ordinal(&session.devices).unwrap_or(0));
     let _tells = yield_sink.clone().map(TellsSlower::through);
     let _copies = yield_sink.clone().map(|sink| TellsCopies::through(sink, session.worker_state(), device, places.clone()));
-    let _vram_cap_applied = yield_sink.clone().map(|sink| {
-        TellsVramCapApplied::through(
+    let _vram_cap_applied = match yield_sink.clone() {
+        Some(sink) => TellsVramCapApplied::through(
             session.vram_cap_controller(),
             sink,
             session.worker_state(),
             session.vram_authority(),
             device,
             places.clone(),
-        )
-    });
+        ),
+        None => {
+            let reply_tx = tx.clone();
+            TellsVramCapApplied::through_reply_fn(
+                session.vram_cap_controller(),
+                Arc::new(move |frame| {
+                    let _ = reply_tx.send(ReaderMsg::Reply(frame));
+                }),
+                session.worker_state(),
+                session.vram_authority(),
+                device,
+                places.clone(),
+            )
+        }
+    };
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
         .spawn(move || {
@@ -11231,6 +11369,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
         }
     }
     session.wait_for_active_concurrent_llm();
+    drop(_vram_cap_applied);
     demux.close();
     drop(rx);
     if result.is_ok() && !session.is_cuda_poisoned() {
@@ -19891,5 +20030,81 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         );
         ctrl.set_on_applied(None);
         session.yield_registry().unregister("req-live-shrink");
+
+        // 3. P0-2 / P0-3 / P1-4: Multiplexed LLM concurrency + Start cap clobber + stale-seq guard:
+        //    - While a multiplexed LLM task is active (`active_llm_tasks > 0`), `on_drain_vram_cap`
+        //      MUST NOT block or claim `take_pending()`; it leaves the cap for the LLM worker thread
+        //      to apply between token steps and emit `VramCapApplied` via `on_applied`.
+        //    - A stale out-of-order `DrainVramCap` (`cap_seq < latest_seq`) MUST NOT roll back
+        //      `start_gpu_memory_limit`.
+        //    - An in-flight `Command::Start` built with a wider pre-shrink limit (`94 GiB`) MUST
+        //      NOT clobber the tighter live `SetVramCap` (`32 GiB`) back upward.
+        {
+            let applied_mux: Arc<Mutex<Vec<(Option<u64>, u64, u64)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            {
+                let log = Arc::clone(&applied_mux);
+                ctrl.set_on_applied(Some(Arc::new(move |cap, actual, seq| {
+                    log.lock().unwrap().push((cap, actual, seq));
+                })));
+            }
+            let _mux_guard = ActiveLlmTaskGuard::enter(Arc::clone(&session.active_llm_tasks));
+            ctrl.request_cap(Some(32 * GIB), 3);
+            let mut mux_buf = Vec::new();
+            session
+                .on_drain_vram_cap(
+                    executor_api::SetVramCap {
+                        gpu_memory_limit: 32 * GIB,
+                        cap_seq: 3,
+                    },
+                    &mut mux_buf,
+                )
+                .unwrap();
+            assert!(
+                ctrl.has_pending(),
+                "on_drain_vram_cap must leave pending cap for active multiplexed LLM worker thread"
+            );
+            assert!(mux_buf.is_empty());
+            assert_eq!(session.vram_cap_bytes(), Some(32 * GIB));
+
+            // Stale older seq=1 must NOT roll back `start_gpu_memory_limit`.
+            session
+                .on_drain_vram_cap(
+                    executor_api::SetVramCap {
+                        gpu_memory_limit: 94 * GIB,
+                        cap_seq: 1,
+                    },
+                    &mut mux_buf,
+                )
+                .unwrap();
+            assert_eq!(session.vram_cap_bytes(), Some(32 * GIB));
+
+            // Simulated LLM worker thread claims and applies between token steps -> emits callback.
+            let pending = ctrl.take_pending().expect("LLM worker claims pending cap");
+            assert_eq!((pending.cap_bytes, pending.cap_seq), (Some(32 * GIB), 3));
+            assert!(ctrl.mark_applied(pending.cap_bytes, 24 * GIB, pending.cap_seq));
+            assert_eq!(
+                *applied_mux.lock().unwrap(),
+                vec![(Some(32 * GIB), 24 * GIB, 3)]
+            );
+            drop(_mux_guard);
+            ctrl.set_on_applied(None);
+
+            // In-flight `Command::Start` with wider pre-shrink limit (`94 GiB`) MUST clamp to `32 GiB`.
+            let start_clamped = session
+                .handle_command(Command::Start(executor_api::Start {
+                    devices: "cuda:0".into(),
+                    application: "flux_3_klein:app".into(),
+                    gpu_memory_limit: Some(94 * GIB),
+                    ..Default::default()
+                }))
+                .expect("Start reply");
+            assert!(start_clamped.ok);
+            assert_eq!(
+                session.vram_cap_bytes(),
+                Some(32 * GIB),
+                "in-flight Command::Start must not clobber tighter live SetVramCap"
+            );
+        }
     }
 }

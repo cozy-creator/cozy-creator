@@ -1059,6 +1059,10 @@ impl AuthorSession {
     /// Apply any pending live VRAM cap request from `self.vram_cap_controller` at a safe step
     /// boundary without pausing or aborting the active session (`cr-721` Phase 3).
     pub fn apply_pending_live_vram_cap(&mut self) -> bool {
+        // Standalone / steady-state fast path: 2 read-only Acquire atomic loads, zero Arc clones.
+        if !self.has_pending_live_vram_cap() {
+            return false;
+        }
         let Some(ctrl) = self.vram_cap_controller.as_ref().cloned() else {
             return false;
         };
@@ -1078,15 +1082,16 @@ impl AuthorSession {
     }
 
     /// Apply a live VRAM cap change (`cr-721` Phase 3) at a safe step boundary:
-    /// - Updates `self.spec.hw_budget.vram_cap_bytes` so subsequent plans & streaming thresholds
-    ///   immediately reflect the tighter or wider budget.
+    /// - Updates `self.spec.hw_budget.vram_cap_bytes` AND `usable_vram_bytes` so subsequent plans
+    ///   & streaming thresholds reflect both shrinking and widening (`ExpandVram`).
     /// - Clears cached compiled plans/fits/ways when the cap changes so stale full-resident or
     ///   tight-streaming plans are never reused across regime changes.
-    /// - Invalidates captured CUDA Graphs and evicts excess pinned weights/scratch via
-    ///   [`LiveExecBackend::apply_live_vram_cap`].
-    /// - Demotes cached saved chats / idle tensors if still over cap.
-    /// - Under `cuda`, calls `varena::GpuMemoryManager::apply_vram_cap_and_reclaim` so VMM weight
-    ///   & persistent slabs drop `<= cap_bytes` and active `LoopPlan` prefixes re-partition cleanly.
+    /// - Drains DMA ring, invalidates captured CUDA Graphs, and calls `cuDeviceGraphMemTrim` via
+    ///   [`LiveExecBackend::apply_live_vram_cap_with_evict`].
+    /// - Evicts idle saved chats FIRST before evicting active pinned weights, measuring shrink
+    ///   shortfall against real `varena` accounted + NVML process VRAM usage and looping direct
+    ///   `reclaim_idle_storage` + fence/trim flushes so active locks (`session.try_lock()`) never
+    ///   leave excess weights un-evicted.
     ///
     /// Returns `(actual_vram_bytes, invalidated_graphs)`.
     pub fn apply_live_vram_cap(&mut self, cap_bytes: Option<u64>) -> (u64, u64) {
@@ -1101,51 +1106,115 @@ impl AuthorSession {
             self.miscounted.clear();
         }
 
-        let (invalidated_graphs, _) = self.backend.apply_live_vram_cap(normalized);
+        // Invalidate graphs, drain DMA ring, trim graph mempool, and update engine/backend limits
+        // BEFORE evicting so saved idle chats are demoted ahead of active pinned weights.
+        let (invalidated_graphs, _) = self.backend.apply_live_vram_cap_with_evict(normalized, false);
 
-        if let Some(cap) = normalized {
-            let held = self
+        #[cfg(feature = "cuda")]
+        let cuda_mgr = if self.backend.engine().is_cuda() {
+            let dev = self.backend.engine().device_ordinal();
+            if dev >= 0 {
+                varena::GpuMemoryManager::get(dev).map(|mgr| (dev, mgr))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let measure_live_used = |sess: &AuthorSession| -> u64 {
+            let local_held = sess
                 .backend
                 .resident_pinned_bytes()
-                .saturating_add(self.backend.idle_scratch_bytes() as u64)
-                .saturating_add(self.tensor_store().resident_tensor_bytes());
-            if held > cap {
-                let excess = held.saturating_sub(cap);
+                .saturating_add(sess.backend.idle_scratch_bytes() as u64)
+                .saturating_add(sess.tensor_store().resident_tensor_bytes());
+            #[cfg(feature = "cuda")]
+            if let Some((dev, ref mgr)) = cuda_mgr {
+                let accounted = mgr.total_accounted_bytes() as u64;
+                let nvml = varena::nvml_process_used_bytes(dev, std::process::id()).unwrap_or(0);
+                return local_held.max(accounted).max(nvml);
+            }
+            local_held
+        };
+
+        // Update `usable_vram_bytes` so `ExpandVram` genuinely widens `effective_cap_bytes()` when
+        // a job started under a tighter cap (P1-1).
+        let eng_budget = self.backend.engine().vram_budget_bytes();
+        if eng_budget > 0 {
+            self.spec.hw_budget.usable_vram_bytes = eng_budget;
+        }
+
+        if let Some(cap) = normalized {
+            // 1. Demote idle saved chats FIRST before touching active pinned weights (P2-2).
+            let excess = measure_live_used(self).saturating_sub(cap);
+            if excess > 0 {
                 self.leave_saved_chats(excess);
-                let after_chats = self
-                    .backend
-                    .resident_pinned_bytes()
-                    .saturating_add(self.backend.idle_scratch_bytes() as u64)
-                    .saturating_add(self.tensor_store().resident_tensor_bytes());
-                if after_chats > cap {
-                    let rem = usize::try_from(after_chats.saturating_sub(cap)).unwrap_or(usize::MAX);
-                    self.reclaim_idle_storage(rem);
+            }
+            // 2. Directly evict pinned weights / idle scratch in bounded passes while holding
+            //    `&mut AuthorSession` (avoiding `reclaim_idle_session`'s `try_lock()` self-lock),
+            //    flushing pending persistent fences + graph mempool between rounds (P0-1).
+            for _ in 0..3 {
+                let before = measure_live_used(self);
+                let rem_excess = before.saturating_sub(cap);
+                if rem_excess == 0 {
+                    break;
+                }
+                let target = usize::try_from(rem_excess).unwrap_or(usize::MAX);
+                self.reclaim_idle_storage(target);
+                #[cfg(feature = "cuda")]
+                if let Some((_, ref mgr)) = cuda_mgr {
+                    let _ = self.backend.engine().trim_device_graph_mempool();
+                    let _ = mgr.sync_pending_persistent_fences();
+                    let _ = mgr.trim_fast();
+                }
+                let after = measure_live_used(self);
+                if after <= cap
+                    || (after >= before
+                        && self.backend.resident_pinned_bytes() == 0
+                        && self.backend.idle_scratch_bytes() == 0)
+                {
+                    break;
                 }
             }
         }
 
         #[cfg(feature = "cuda")]
-        if self.backend.engine().is_cuda() {
-            let dev = self.backend.engine().device_ordinal();
-            if dev >= 0
-                && let Some(mgr) = varena::GpuMemoryManager::get(dev)
-            {
-                let cap_usize = normalized.and_then(|c| usize::try_from(c).ok());
-                match mgr.apply_vram_cap_and_reclaim(cap_usize) {
-                    Ok(report) => {
-                        return (report.actual_vram_bytes as u64, invalidated_graphs);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            device = dev,
-                            cap_mib = normalized.map(|c| c >> 20),
-                            error = %err,
-                            "varena live apply_vram_cap_and_reclaim failed"
-                        );
-                        return (mgr.total_accounted_bytes() as u64, invalidated_graphs);
-                    }
+        if let Some((dev, mgr)) = cuda_mgr {
+            let cap_usize = normalized.and_then(|c| usize::try_from(c).ok());
+            if let Err(err) = mgr.apply_vram_cap_and_reclaim(cap_usize) {
+                tracing::warn!(
+                    device = dev,
+                    cap_mib = normalized.map(|c| c >> 20),
+                    error = %err,
+                    "varena live apply_vram_cap_and_reclaim failed"
+                );
+            }
+            let _ = self.backend.engine().trim_device_graph_mempool();
+            let _ = mgr.sync_pending_persistent_fences();
+            let _ = mgr.trim_fast();
+
+            let fresh_usable = mgr.usable_capacity_bytes() as u64;
+            if fresh_usable > 0 {
+                self.spec.hw_budget.usable_vram_bytes = fresh_usable;
+            }
+            if let Some(cap) = normalized {
+                let accounted = mgr.total_accounted_bytes() as u64;
+                let nvml = varena::nvml_process_used_bytes(dev, std::process::id()).unwrap_or(0);
+                let still_over = accounted.max(nvml).saturating_sub(cap);
+                if still_over > 0
+                    && (self.backend.resident_pinned_bytes() > 0
+                        || self.backend.idle_scratch_bytes() > 0)
+                {
+                    let target = usize::try_from(still_over).unwrap_or(usize::MAX);
+                    self.reclaim_idle_storage(target);
+                    let _ = self.backend.engine().trim_device_graph_mempool();
+                    let _ = mgr.sync_pending_persistent_fences();
+                    let _ = mgr.trim_fast();
                 }
             }
+            let actual = (mgr.total_accounted_bytes() as u64)
+                .max(varena::nvml_process_used_bytes(dev, std::process::id()).unwrap_or(0));
+            return (actual, invalidated_graphs);
         }
 
         let actual = self
@@ -4622,13 +4691,24 @@ mod tests {
         let (out_shrunk, _) = session.execute_graph(&g, &inputs).unwrap();
         assert_eq!(out_shrunk.outputs[&g.outputs[0]].len(), DIM * 4);
 
-        // Session stays alive and can immediately expand back to 64 MiB and keep computing!
+        // Session stays alive and can immediately expand back to 64 MiB: verify BOTH `vram_cap_bytes`
+        // AND `usable_vram_bytes` / `effective_cap_bytes()` widen cleanly (P1-1) so a job that started
+        // or shrunk under 8 MiB actually exits streaming and re-pins all 16 MiB on the next step!
+        assert_eq!(session.spec.hw_budget.usable_vram_bytes, 8 * MIB);
+        assert_eq!(session.spec.hw_budget.effective_cap_bytes(), 8 * MIB);
         controller.request_cap(Some(64 * MIB), 8);
         assert!(session.apply_pending_live_vram_cap());
         assert_eq!(session.spec.hw_budget.vram_cap_bytes, Some(64 * MIB));
+        assert_eq!(session.spec.hw_budget.usable_vram_bytes, 64 * MIB);
+        assert_eq!(session.spec.hw_budget.effective_cap_bytes(), 64 * MIB);
         assert_eq!(engine.vram_budget_bytes(), 64 * MIB);
         assert_eq!(session.backend().stats().cuda_graph_invalidations, 2);
         let (out, _) = session.execute_graph(&g, &inputs).unwrap();
         assert_eq!(out.outputs[&g.outputs[0]].len(), DIM * 4);
+        assert_eq!(
+            session.backend().resident_pinned_bytes(),
+            TOTAL_WEIGHT_BYTES,
+            "widening back to 64 MiB must exit streaming and re-pin all 16 blocks"
+        );
     }
 }

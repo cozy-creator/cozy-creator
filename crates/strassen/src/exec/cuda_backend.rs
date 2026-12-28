@@ -11675,15 +11675,25 @@ impl LiveExecBackend {
     }
 
     /// Apply a live VRAM cap change at a safe step boundary (`cr-721` Phase 3):
-    /// 1. Invalidates ALL captured CUDA Graphs (`retire_graphs(..., true)`) and clears fast-path
-    ///    caches and `declined_captures` so subsequent steps never replay a graph bound to an
-    ///    old resident weight prefix.
+    /// 1. Drains in-flight pinned DMA ring copies (`dma_ring`), synchronizes streams, invalidates
+    ///    ALL captured CUDA Graphs (`retire_graphs(..., true)`), trims the CUDA driver graph
+    ///    mempool (`cuDeviceGraphMemTrim`), and clears `declined_captures` so subsequent steps
+    ///    never replay a graph bound to an old resident weight prefix.
     /// 2. Updates `self.config.oom_limit_bytes` and `self.engine.set_vram_budget_bytes(...)`.
-    /// 3. When shrinking below currently resident pinned weights + scratch, retires idle scratch
-    ///    and evicts excess pinned weights so resident allocation drops `<= cap_bytes`.
+    /// 3. When `evict_excess` is true and shrinking below currently resident pinned weights +
+    ///    scratch, retires idle scratch and evicts excess pinned weights so resident allocation
+    ///    drops `<= cap_bytes`.
     ///
     /// Returns `(invalidated_graph_count, evicted_bytes)`.
     pub fn apply_live_vram_cap(&mut self, cap_bytes: Option<u64>) -> (u64, u64) {
+        self.apply_live_vram_cap_with_evict(cap_bytes, true)
+    }
+
+    pub(crate) fn apply_live_vram_cap_with_evict(
+        &mut self,
+        cap_bytes: Option<u64>,
+        evict_excess: bool,
+    ) -> (u64, u64) {
         let normalized = cap_bytes.filter(|&c| c > 0);
         let before_pinned = self.resident_pinned_bytes();
         let before_scratch = self.idle_scratch_bytes() as u64;
@@ -11697,9 +11707,13 @@ impl LiveExecBackend {
             if let Ok(cuda) = self.engine.cuda_inner() {
                 let _ = cuda.bind_thread_context();
             }
+            if let Some(ring) = state.dma_ring.as_mut() {
+                let _ = ring.drain();
+            }
             let _ = self.engine.sync_compute();
             let _ = self.engine.sync_copy();
             retire_graphs(&self.engine, state, true);
+            let _ = self.engine.trim_device_graph_mempool();
             state.prepared_exec_generation = state.prepared_exec_generation.wrapping_add(1).max(1);
             state.last_residency_mode = None;
         }
@@ -11709,7 +11723,7 @@ impl LiveExecBackend {
         self.config.oom_limit_bytes = normalized;
         self.engine.set_vram_budget_bytes(normalized);
 
-        if let Some(cap) = normalized {
+        if evict_excess && let Some(cap) = normalized {
             let live_held = self
                 .resident_pinned_bytes()
                 .saturating_add(self.idle_scratch_bytes() as u64)

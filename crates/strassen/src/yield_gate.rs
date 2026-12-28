@@ -33,7 +33,9 @@ pub type VramCapAppliedCallback = Arc<dyn Fn(Option<u64>, u64, u64) + Send + Syn
 struct LiveVramCapState {
     pending: Option<PendingVramCap>,
     current_cap: Option<u64>,
+    highest_requested_seq: u64,
     last_applied_seq: u64,
+    has_requested: bool,
     on_applied: Option<VramCapAppliedCallback>,
 }
 
@@ -71,7 +73,9 @@ impl LiveVramCapController {
             state: Mutex::new(LiveVramCapState {
                 pending: None,
                 current_cap: None,
+                highest_requested_seq: 0,
                 last_applied_seq: 0,
+                has_requested: false,
                 on_applied: None,
             }),
         }
@@ -92,9 +96,13 @@ impl LiveVramCapController {
     pub fn request_cap(&self, cap_bytes: Option<u64>, cap_seq: u64) {
         let normalized = cap_bytes.filter(|&c| c > 0);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if cap_seq > 0 && st.pending.is_some_and(|p| p.cap_seq > cap_seq) {
+        if cap_seq > 0 && st.highest_requested_seq > cap_seq {
             return;
         }
+        if cap_seq > st.highest_requested_seq {
+            st.highest_requested_seq = cap_seq;
+        }
+        st.has_requested = true;
         st.pending = Some(PendingVramCap {
             cap_bytes: normalized,
             cap_seq,
@@ -144,6 +152,36 @@ impl LiveVramCapController {
     /// Most recently committed software VRAM cap (bytes), if any.
     pub fn current_cap(&self) -> Option<u64> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).current_cap
+    }
+
+    /// Highest `cap_seq` requested via [`Self::request_cap`].
+    pub fn highest_requested_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .highest_requested_seq
+    }
+
+    /// Highest `cap_seq` committed via [`Self::mark_applied`].
+    pub fn last_applied_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_applied_seq
+    }
+
+    /// Returns the authoritative live cap (`Some(cap)` = capped, `Some(None)` = explicitly cleared)
+    /// once at least one [`Self::request_cap`] has arrived, or `None` if no live override was ever
+    /// delivered on this controller.
+    pub fn live_cap_override(&self) -> Option<Option<u64>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.has_requested {
+            return None;
+        }
+        Some(match st.pending {
+            Some(p) => p.cap_bytes,
+            None => st.current_cap,
+        })
     }
 }
 

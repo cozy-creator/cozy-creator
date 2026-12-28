@@ -1243,52 +1243,89 @@ impl GpuMemoryManager {
 
         self.set_vram_cap(normalized);
 
+        let active_phase = if cap_changed {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_plan.as_ref().and_then(|ap| {
+                ap.plan
+                    .upgrade()
+                    .and_then(|plan| plan.phase_group_and_regions(ap.phase_idx))
+            })
+        } else {
+            None
+        };
+        let auto_eligible = active_phase
+            .as_ref()
+            .is_some_and(|(_, regions)| {
+                regions.len() > 1 && !regions.iter().any(|r| r.is_pin_class_explicit())
+            });
+
         let mut repinned_active_loop = false;
-        if cap_changed {
-            let active_phase = {
-                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.active_plan.as_ref().and_then(|ap| {
-                    ap.plan
-                        .upgrade()
-                        .and_then(|plan| plan.phase_group_and_regions(ap.phase_idx))
-                })
-            };
-            if let Some((group_id, regions)) = active_phase
-                && regions.len() > 1
-                && !regions.iter().any(|r| r.is_pin_class_explicit())
-            {
-                let budget = self.auto_prefix_weight_budget_for(&regions);
-                let _ = self.apply_loop_prefix_auto(
-                    group_id,
-                    &regions,
-                    budget,
-                    crate::weights::AHEAD_DEPTH + 1,
-                );
-                repinned_active_loop = true;
-            }
+        // On shrink, reclassify excess LoopPrefix regions into StreamTail BEFORE reclaim so
+        // `reclaim()` is permitted to evict them immediately.
+        if shrunk
+            && auto_eligible
+            && let Some((group_id, regions)) = active_phase.as_ref()
+        {
+            let budget = self.auto_prefix_weight_budget_for(regions);
+            let _ = self.apply_loop_prefix_auto(
+                *group_id,
+                regions,
+                budget,
+                crate::weights::AHEAD_DEPTH + 1,
+            );
+            repinned_active_loop = true;
         }
+
+        let nvml_used_bytes = || -> usize {
+            self.backend
+                .nvml_process_used_bytes(std::process::id())
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0)
+        };
 
         let mut reclaimed_bytes = 0usize;
         if let Some(cap) = normalized {
             let excess = self
                 .tracked_resident_bytes()
                 .saturating_sub(self.usable_capacity_bytes())
-                .max(self.total_accounted_bytes().saturating_sub(cap));
+                .max(self.total_accounted_bytes().saturating_sub(cap))
+                .max(nvml_used_bytes().saturating_sub(cap));
             if excess > 0 {
                 let report = self.reclaim(excess)?;
                 reclaimed_bytes = reclaimed_bytes.saturating_add(report.reclaimed_bytes);
-                let still_over = self.tracked_resident_bytes() > self.usable_capacity_bytes()
-                    || self.total_accounted_bytes() > cap;
-                if still_over && self.persistent_stats().pending_fence_bytes > 0 {
+            }
+            let still_over = shrunk
+                || self.tracked_resident_bytes() > self.usable_capacity_bytes()
+                || self.total_accounted_bytes() > cap
+                || nvml_used_bytes() > cap;
+            if still_over {
+                if self.persistent_stats().pending_fence_bytes > 0 {
                     reclaimed_bytes =
                         reclaimed_bytes.saturating_add(self.sync_pending_persistent_fences()?);
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(self.trim_fast()?);
                 }
+                reclaimed_bytes = reclaimed_bytes.saturating_add(self.trim_fast()?);
             }
         }
 
+        // Recompute the active LoopPlan prefix AFTER `reclaim()` + fence/trim drain so stale
+        // scratch/pending slabs do not cause shrink to underestimate available prefix budget
+        // (and expand immediately widens back to full residency).
+        if cap_changed
+            && auto_eligible
+            && let Some((group_id, regions)) = active_phase.as_ref()
+        {
+            let budget = self.auto_prefix_weight_budget_for(regions);
+            let _ = self.apply_loop_prefix_auto(
+                *group_id,
+                regions,
+                budget,
+                crate::weights::AHEAD_DEPTH + 1,
+            );
+            repinned_active_loop = true;
+        }
+
         let resident_bytes = self.tracked_resident_bytes();
-        let actual_vram_bytes = self.total_accounted_bytes();
+        let actual_vram_bytes = self.total_accounted_bytes().max(nvml_used_bytes());
         Ok(VramCapApplyReport {
             vram_cap_bytes: normalized,
             resident_bytes,

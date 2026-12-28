@@ -2068,9 +2068,10 @@ impl PluginHost {
                         Ok(Arc::new(host))
                     },
                 )?;
-                if let Some(ctrl) = crate::server::active_yield_gate(run_ctx.request_id())
-                    .and_then(|g| g.vram_cap_controller())
-                {
+                if let Some(ctrl) = load_ctx.vram_cap_controller.clone().or_else(|| {
+                    crate::server::active_yield_gate(run_ctx.request_id())
+                        .and_then(|g| g.vram_cap_controller())
+                }) {
                     worker.set_vram_cap_controller(Some(ctrl));
                 }
 
@@ -2236,11 +2237,18 @@ impl PluginHost {
                         load_ctx.vram_cap_bytes,
                     )?;
                     let store = Arc::new(CheckpointWeightStore::new());
-                    HostAuthorSession::open_for_session(engine, &load_weights, store)
-                        .map(WarmEntrypointSession::new)
-                        .map_err(model_error_to_strassen)
+                    let mut host =
+                        HostAuthorSession::open_for_session(engine, &load_weights, store)
+                            .map_err(model_error_to_strassen)?;
+                    if let Some(ctrl) = load_ctx.vram_cap_controller.clone() {
+                        host.set_vram_cap_controller(Some(ctrl));
+                    }
+                    Ok(WarmEntrypointSession::new(host))
                 },
             )?;
+            if let Some(ctrl) = load_ctx.vram_cap_controller.clone() {
+                lease.host_mut().set_vram_cap_controller(Some(ctrl));
+            }
             if let Err(err) = lease.host.mount_plan(&load_weights, &mount_plan) {
                 lease.discard();
                 return Err(model_error_to_strassen(err));
