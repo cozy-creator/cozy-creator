@@ -489,6 +489,99 @@ pub(super) fn takes(project: &Project, edit: &str, name: &str, arguments: &Value
     Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string() }))
 }
 
+/// What a call of `edit_video_timeline` on `box_name` would take from a person: deleting existing
+/// shots (unless created for this same message with no rendered takes) or overwriting non-empty
+/// shot prompts not authored during this same message.
+pub(super) fn timeline_takes(
+    box_name: &str,
+    current: Option<&strassen_media::timeline::Timeline>,
+    ops: &[super::timeline_edit::TimelineOp],
+    own_created_shots: &BTreeSet<String>,
+    own_authored_prompts: &BTreeMap<String, String>,
+) -> Option<Takes> {
+    use super::timeline_edit::TimelineOp;
+
+    let current = current.filter(|tl| !tl.shots.is_empty())?;
+    let existing: BTreeMap<String, &strassen_media::timeline::Shot> = current
+        .shots
+        .iter()
+        .map(|shot| (name_key(&shot.id), shot))
+        .collect();
+
+    let mut deleted: Vec<String> = Vec::new();
+    let mut overwritten: Vec<String> = Vec::new();
+    let mut record_delete = |shot: &strassen_media::timeline::Shot| {
+        let key = name_key(&shot.id);
+        let has_take = shot.take.is_some() || !shot.take_history.is_empty();
+        if (!own_created_shots.contains(&key) || has_take) && !deleted.contains(&shot.id) {
+            deleted.push(shot.id.clone());
+        }
+    };
+    let mut record_overwrite = |shot: &strassen_media::timeline::Shot, new_prompt: &str| {
+        if shot.prompt.trim().is_empty() || shot.prompt == new_prompt {
+            return;
+        }
+        let key = name_key(&shot.id);
+        let written_this_message = own_authored_prompts
+            .get(&key)
+            .is_some_and(|authored| authored == &shot.prompt);
+        if !written_this_message && !overwritten.contains(&shot.id) {
+            overwritten.push(shot.id.clone());
+        }
+    };
+
+    for op in ops {
+        match op {
+            TimelineOp::DeleteShot { id, .. } => {
+                if let Some(shot) = existing.get(&name_key(id)) {
+                    record_delete(shot);
+                }
+            }
+            TimelineOp::UpsertShot { id, prompt: Some(new_prompt), .. } => {
+                if let Some(shot) = existing.get(&name_key(id)) {
+                    record_overwrite(shot, new_prompt);
+                }
+            }
+            TimelineOp::ReplacePlan { shots, .. } => {
+                let kept: BTreeSet<String> = shots.iter().map(|s| name_key(&s.id)).collect();
+                for shot in &current.shots {
+                    if !kept.contains(&name_key(&shot.id)) {
+                        record_delete(shot);
+                    }
+                }
+                for spec in shots {
+                    if let Some(shot) = existing.get(&name_key(&spec.id)) {
+                        record_overwrite(shot, &spec.prompt);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if deleted.is_empty() && overwritten.is_empty() {
+        return None;
+    }
+
+    let del_refs: Vec<&str> = deleted.iter().map(String::as_str).collect();
+    let ow_refs: Vec<&str> = overwritten.iter().map(String::as_str).collect();
+    let does = match (del_refs.is_empty(), ow_refs.is_empty()) {
+        (false, false) => format!(
+            "delete {} and write over the prompt of {} in",
+            history::listing(&del_refs),
+            history::listing(&ow_refs),
+        ),
+        (false, true) => format!("delete {} from", history::listing(&del_refs)),
+        (true, false) => format!("write over the prompt of {} in", history::listing(&ow_refs)),
+        (true, true) => unreachable!(),
+    };
+    Some(Takes {
+        does,
+        name: box_name.to_owned(),
+        kind: "video".to_owned(),
+    })
+}
+
 /// What a call was `given`, its box `from`, as its `name` or `names` say it, called `to` now.
 pub(super) fn renamed(given: &mut Value, from: &str, to: &str) {
     let names = |given: &mut Value| if given.as_str().is_some_and(|named| name_key(plainly(named)) == name_key(from)) { *given = to.into() };

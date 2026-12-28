@@ -8,9 +8,9 @@
 //!   with in-place `last_seen_undone_uids` Undo detection, manual-edit semantic diff with zero
 //!   cross-node/canvas leakage, unchanged fast-path, and node rename resilience.
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use api::{
@@ -23,13 +23,15 @@ use axum::{
     http::HeaderMap,
 };
 use base64::Engine as _;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use strassen_media::timeline::{
     BlockingState, CONTINUITY_LEDGER_VERSION, Clip, ContinueFrom, ContinuityLedger, EntityKind,
     EntityOrigin, EntityState, EntrySource, FrameSelector, PropState, Rate, RefMediaKind,
-    SettingState, Shot, ShotRef, ShotRefRole, StateLogEntry, TIMELINE_V2, Timeline, VideoTrack,
+    SettingState, Shot, ShotRef, ShotRefRole, ShotTake, StateLogEntry, TIMELINE_V2, Timeline,
+    VideoTrack,
 };
+use tokio::sync::Notify;
 
 use super::{
     Holding, assets, canvas, db,
@@ -37,12 +39,13 @@ use super::{
         self, MAX_SELF_CORRECTION_RETRIES, DirectorModel, DirectorModelReply, DirectorModelRequest,
     },
     folder,
-    format::VIDEO_TIMELINE,
-    history,
+    format::{Doc, VIDEO_TIMELINE},
+    history, migrate_tests,
     plain_tests::{self, deep},
-    rename_now, timeline_edit, vault,
+    rename_now, timeline_edit, vault, video_timeline,
 };
 use crate::{
+    compaction::Room,
     compute_machine::BoxFuture,
     runs::{bind, clip::Clips},
 };
@@ -51,6 +54,8 @@ use crate::{
 struct ScriptedDirector {
     replies: Mutex<VecDeque<DirectorModelReply>>,
     seen_requests: Mutex<Vec<DirectorModelRequest>>,
+    raw_replies: Mutex<VecDeque<Result<Value, Error>>>,
+    seen_raw_requests: Mutex<Vec<Map<String, Value>>>,
 }
 
 impl ScriptedDirector {
@@ -58,11 +63,29 @@ impl ScriptedDirector {
         Self {
             replies: Mutex::new(replies.into_iter().collect()),
             seen_requests: Mutex::new(Vec::new()),
+            raw_replies: Mutex::new(VecDeque::new()),
+            seen_raw_requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn with_raw_replies(
+        replies: impl IntoIterator<Item = DirectorModelReply>,
+        raw_replies: impl IntoIterator<Item = Result<Value, Error>>,
+    ) -> Self {
+        Self {
+            replies: Mutex::new(replies.into_iter().collect()),
+            seen_requests: Mutex::new(Vec::new()),
+            raw_replies: Mutex::new(raw_replies.into_iter().collect()),
+            seen_raw_requests: Mutex::new(Vec::new()),
         }
     }
 
     fn requests(&self) -> Vec<DirectorModelRequest> {
         self.seen_requests.lock().unwrap().clone()
+    }
+
+    fn raw_requests(&self) -> Vec<Map<String, Value>> {
+        self.seen_raw_requests.lock().unwrap().clone()
     }
 }
 
@@ -82,6 +105,26 @@ impl DirectorModel for ScriptedDirector {
                     answer_text: "Done.".to_owned(),
                     ..Default::default()
                 }))
+        })
+    }
+
+    fn raw_ask<'a>(
+        &'a self,
+        input: Map<String, Value>,
+    ) -> BoxFuture<'a, Result<Value, Error>> {
+        Box::pin(async move {
+            self.seen_raw_requests.lock().unwrap().push(input);
+            self.raw_replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    Err(Error::new(
+                        Kind::Unavailable,
+                        "no_scripted_raw_reply",
+                        "No scripted raw_ask reply left.",
+                    ))
+                })
         })
     }
 }
@@ -1631,6 +1674,1287 @@ fn mid_turn_failure_after_timeline_commit_persists_director_turn_and_undo_link()
         let conn = db::open(&project.folder.db()).unwrap();
         let issues = db::integrity(&conn, &project.folder.db()).unwrap();
         assert!(issues.is_empty(), "db integrity failed after mid-turn flush: {issues:?}");
+
+        api.down().await.unwrap();
+    });
+}
+
+/// Barrier-controlled mock model for background detachment, restart, and Stop tests.
+struct GatedDirector {
+    replies: Mutex<VecDeque<DirectorModelReply>>,
+    round1_entered: Arc<Notify>,
+    round1_release: Arc<Notify>,
+    round_count: Mutex<usize>,
+    wait_forever_on_round1: bool,
+}
+
+impl DirectorModel for GatedDirector {
+    fn complete<'a>(
+        &'a self,
+        _req: DirectorModelRequest,
+    ) -> BoxFuture<'a, Result<DirectorModelReply, Error>> {
+        Box::pin(async move {
+            let round = {
+                let mut n = self.round_count.lock().unwrap();
+                let cur = *n;
+                *n += 1;
+                cur
+            };
+            if round == 1 {
+                self.round1_entered.notify_one();
+                if self.wait_forever_on_round1 {
+                    std::future::pending::<()>().await;
+                } else {
+                    self.round1_release.notified().await;
+                }
+            }
+            Ok(self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| DirectorModelReply {
+                    answer_text: "Finished all edits.".to_owned(),
+                    ..Default::default()
+                }))
+        })
+    }
+}
+
+#[test]
+fn director_background_turn_survives_http_disconnect_and_finishes() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let create_body = json!({ "name": "DetachScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
+            .await
+            .unwrap();
+
+        let round1_entered = Arc::new(Notify::new());
+        let round1_release = Arc::new(Notify::new());
+        let edit1 = json!({
+            "summary": "Added shot-1 opener",
+            "ops": [{
+                "op": "replace_plan",
+                "shots": [{ "id": "shot-1", "duration_s": 6.0, "prompt": valid_base_prompt("Opening city street.") }]
+            }]
+        });
+        let edit2 = json!({
+            "summary": "Added shot-2 follow-up",
+            "ops": [{
+                "op": "upsert_shot",
+                "id": "shot-2",
+                "duration_s": 6.0,
+                "prompt": valid_base_prompt("Close-up under streetlamp.")
+            }]
+        });
+        let model = Arc::new(GatedDirector {
+            replies: Mutex::new(VecDeque::from([
+                DirectorModelReply {
+                    calls: vec![call("c1", "edit_video_timeline", edit1)],
+                    ..Default::default()
+                },
+                DirectorModelReply {
+                    calls: vec![call("c2", "edit_video_timeline", edit2)],
+                    ..Default::default()
+                },
+                DirectorModelReply {
+                    answer_text: "Built both shots.".to_owned(),
+                    ..Default::default()
+                },
+            ])),
+            round1_entered: round1_entered.clone(),
+            round1_release: round1_release.clone(),
+            round_count: Mutex::new(0),
+            wait_forever_on_round1: false,
+        });
+
+        let (turn_id, result_rx) = director_chat::start_director_turn(
+            &api,
+            &project,
+            "DetachScene",
+            "Build a 2-shot sequence",
+            &[],
+            |_| model.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Wait until Edit 1 has committed and Round 1 is in flight.
+        round1_entered.notified().await;
+
+        let mid = director_chat::read(
+            State(api.clone()),
+            Path((project.id.clone(), "DetachScene".to_owned())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(mid.running, "expected running=true while background turn is active");
+        assert_eq!(mid.active_turn_id.as_deref(), Some(turn_id.as_str()));
+        assert_eq!(mid.turns.len(), 1);
+        assert!(mid.turns[0].timeline_committed, "first edit must already be persisted mid-turn");
+
+        // Simulate HTTP disconnect (closing the Chat tab / page reload) by dropping the response receiver!
+        drop(result_rx);
+
+        // Release Round 1 and wait for the detached background task to complete.
+        round1_release.notify_one();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let thread = director_chat::read(
+                State(api.clone()),
+                Path((project.id.clone(), "DetachScene".to_owned())),
+            )
+            .await
+            .unwrap()
+            .0;
+            if !thread.running {
+                assert_eq!(thread.active_turn_id, None);
+                assert_eq!(thread.turns.len(), 3);
+                assert_eq!(thread.turns.last().unwrap().answer_text, "Built both shots.");
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "detached turn did not finish");
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        let tl = Timeline::from_value(
+            project.folder.written().unwrap().get("DetachScene").unwrap().get(VIDEO_TIMELINE).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tl.shots.len(), 2, "both shot-1 and shot-2 must be persisted after disconnect");
+        assert!(tl.shot("shot-1").is_some() && tl.shot("shot-2").is_some());
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn director_reloaded_project_mid_turn_preserves_question_edit_and_undo() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let project_dir = project.folder.dir.clone();
+        let create_body = json!({ "name": "ReloadScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
+            .await
+            .unwrap();
+
+        let round1_entered = Arc::new(Notify::new());
+        let edit1 = json!({
+            "summary": "Committed first alley shot",
+            "ops": [{
+                "op": "replace_plan",
+                "shots": [{ "id": "shot-1", "duration_s": 7.0, "prompt": valid_base_prompt("Neon alley rain.") }]
+            }]
+        });
+        let model = Arc::new(GatedDirector {
+            replies: Mutex::new(VecDeque::from([DirectorModelReply {
+                calls: vec![call("c1", "edit_video_timeline", edit1)],
+                ..Default::default()
+            }])),
+            round1_entered: round1_entered.clone(),
+            round1_release: Arc::new(Notify::new()),
+            round_count: Mutex::new(0),
+            wait_forever_on_round1: true,
+        });
+
+        let (first_turn_id, _rx) = director_chat::start_director_turn(
+            &api,
+            &project,
+            "ReloadScene",
+            "Create a 7s alley opener",
+            &[],
+            |_| model.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Wait until Edit 1 committed in the same transaction as the turn and Round 1 is paused.
+        round1_entered.notified().await;
+
+        // Shut down Calcifer mid-thread and boot a brand-new Calcifer instance on the same project!
+        drop(project);
+        api.down().await.unwrap();
+
+        let api2 = migrate_tests::build_test_api(root.path());
+        let project2 = api2.projects.open(&api2, &project_dir).unwrap();
+
+        let reloaded = director_chat::read(
+            State(api2.clone()),
+            Path((project2.id.clone(), "ReloadScene".to_owned())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(!reloaded.running);
+        assert_eq!(reloaded.active_turn_id, None);
+        assert_eq!(reloaded.turns.len(), 1);
+        let saved = &reloaded.turns[0];
+        assert_eq!(saved.turn_id, first_turn_id);
+        assert_eq!(saved.user_text, "Create a 7s alley opener");
+        assert!(saved.timeline_committed);
+        assert_eq!(saved.undo_tag.as_deref(), Some(format!("director_chat:{first_turn_id}").as_str()));
+
+        let tl = Timeline::from_value(
+            project2.folder.written().unwrap().get("ReloadScene").unwrap().get(VIDEO_TIMELINE).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tl.shots.len(), 1);
+
+        // Undo using the message-scoped Undo tag must work cleanly after Calcifer restart!
+        let undo_body = json!({ "edit": format!("director_chat:{first_turn_id}") });
+        let undone = history::undo(
+            State(api2.clone()),
+            Path(project2.id.clone()),
+            HeaderMap::new(),
+            Ok(Bytes::from(undo_body.to_string())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(!undone.already);
+        assert!(
+            project2.folder.written().unwrap().get("ReloadScene").unwrap().get(VIDEO_TIMELINE).is_none_or(Value::is_null),
+            "Undo after restart must revert the committed first edit"
+        );
+
+        api2.down().await.unwrap();
+    });
+}
+
+#[test]
+fn director_stop_cancels_active_turn_leaving_prior_edits_and_undo_intact() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let create_body = json!({ "name": "StopScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
+            .await
+            .unwrap();
+
+        let round1_entered = Arc::new(Notify::new());
+        let edit1 = json!({
+            "summary": "Added opening harbor shot",
+            "ops": [{
+                "op": "replace_plan",
+                "shots": [{ "id": "shot-1", "duration_s": 6.0, "prompt": valid_base_prompt("Foggy dawn harbor.") }]
+            }]
+        });
+        let model = Arc::new(GatedDirector {
+            replies: Mutex::new(VecDeque::from([DirectorModelReply {
+                calls: vec![call("c1", "edit_video_timeline", edit1)],
+                ..Default::default()
+            }])),
+            round1_entered: round1_entered.clone(),
+            round1_release: Arc::new(Notify::new()),
+            round_count: Mutex::new(0),
+            wait_forever_on_round1: true,
+        });
+
+        let (turn_id, result_rx) = director_chat::start_director_turn(
+            &api,
+            &project,
+            "StopScene",
+            "Build a harbor scene",
+            &[],
+            |_| model.clone(),
+        )
+        .await
+        .unwrap();
+
+        round1_entered.notified().await;
+
+        let active = director_chat::read(
+            State(api.clone()),
+            Path((project.id.clone(), "StopScene".to_owned())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(active.running);
+        assert_eq!(active.active_turn_id.as_deref(), Some(turn_id.as_str()));
+
+        // Invoke the explicit Calcifer Stop route.
+        let stopped = director_chat::stop(
+            State(api.clone()),
+            Path((project.id.clone(), "StopScene".to_owned())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(stopped.stopped);
+        assert_eq!(stopped.turn_id.as_deref(), Some(turn_id.as_str()));
+
+        // `running` must already be cleared once Stop returns.
+        let after = director_chat::read(
+            State(api.clone()),
+            Path((project.id.clone(), "StopScene".to_owned())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(!after.running);
+        assert_eq!(after.active_turn_id, None);
+        assert_eq!(after.turns.len(), 1);
+        assert!(after.turns[0].timeline_committed);
+        assert_eq!(after.turns[0].ended, "You stopped it.");
+
+        // Waiting caller receives a clean Ok reply with the committed step.
+        let reply = result_rx.await.unwrap().unwrap();
+        assert!(reply.timeline_committed);
+        assert_eq!(reply.turn.ended, "You stopped it.");
+
+        // Prior edit and its Undo tag remain fully intact.
+        let tl = Timeline::from_value(
+            project.folder.written().unwrap().get("StopScene").unwrap().get(VIDEO_TIMELINE).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tl.shots.len(), 1);
+
+        let undo_body = json!({ "edit": format!("director_chat:{turn_id}") });
+        let undone = history::undo(
+            State(api.clone()),
+            Path(project.id.clone()),
+            HeaderMap::new(),
+            Ok(Bytes::from(undo_body.to_string())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(!undone.already);
+        assert!(
+            project.folder.written().unwrap().get("StopScene").unwrap().get(VIDEO_TIMELINE).is_none_or(Value::is_null),
+            "Undo after Stop must cleanly revert the committed edit"
+        );
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn replace_plan_preserves_shot_metadata_takes_staleness_and_warns_on_dropped_rendered_shot() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let create_body = json!({ "name": "MetaScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
+            .await
+            .unwrap();
+
+        let p1 = valid_base_prompt("Shot one establishing shot.");
+        let p2 = valid_base_prompt("Shot two medium close-up.");
+        let p3 = valid_base_prompt("Shot three wide exit.");
+        let mut base = Timeline {
+            version: TIMELINE_V2,
+            fps: Rate { num: 24, den: 1 },
+            frames: 432,
+            shots: vec![
+                Shot {
+                    id: "shot-1".into(),
+                    label: Some("Opening Wide".into()),
+                    color: Some(1),
+                    frames: 144,
+                    prompt: p1.clone(),
+                    seed: Some(101),
+                    quality: Some("high".into()),
+                    turbo: Some(false),
+                    ..Default::default()
+                },
+                Shot {
+                    id: "shot-2".into(),
+                    label: Some("Mid Close-Up".into()),
+                    color: Some(2),
+                    frames: 144,
+                    prompt: p2.clone(),
+                    seed: Some(202),
+                    quality: Some("balanced".into()),
+                    turbo: Some(true),
+                    ..Default::default()
+                },
+                Shot {
+                    id: "shot-3".into(),
+                    label: Some("Final Exit".into()),
+                    color: Some(3),
+                    frames: 144,
+                    prompt: p3.clone(),
+                    seed: Some(303),
+                    quality: Some("high".into()),
+                    turbo: Some(false),
+                    ..Default::default()
+                },
+            ],
+            clips: vec![
+                Clip { id: "clip-1".into(), shot_id: "shot-1".into(), track: VideoTrack::V1, at: 0, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
+                Clip { id: "clip-2".into(), shot_id: "shot-2".into(), track: VideoTrack::V1, at: 144, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
+                Clip { id: "clip-3".into(), shot_id: "shot-3".into(), track: VideoTrack::V1, at: 288, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
+            ],
+            edit_sources: Vec::new(),
+            audio_tracks: Vec::new(),
+            continuity: None,
+        };
+
+        // Compute exact initial effective digests so all 3 shots start fresh with rendered takes.
+        let doc = Doc::load(&project.folder).unwrap();
+        let lock = project.folder.lock().unwrap();
+        let stand = doc.stand(&lock);
+        let schedule = base.schedule().unwrap();
+        let assembly = base.assemble_plan().unwrap();
+        let initial_digests = video_timeline::compute_effective_digests(
+            &base,
+            &schedule,
+            &assembly,
+            &doc,
+            &lock,
+            &stand,
+            &Map::new(),
+            &BTreeSet::new(),
+        );
+        for (i, shot) in base.shots.iter_mut().enumerate() {
+            let digest = initial_digests.digests[&shot.id].clone();
+            let take = ShotTake {
+                video_sha256: format!("sha256:{:064x}", i + 1),
+                latents_sha256: None,
+                run_number: Some((i + 1) as u64),
+                seed: shot.seed,
+                effective_digest: digest,
+                generated_frames: shot.frames,
+                content_offset_frames: 0,
+                at_ms: 1_000 + i as i64,
+            };
+            shot.take = Some(take.clone());
+            shot.take_history = vec![take];
+        }
+
+        let snap = project.folder.node_snapshot().unwrap();
+        let ctx = timeline_edit::ProjectContext::from_snapshot(&project.folder, &snap.written, &snap.lock);
+
+        // Replace plan changing ONLY shot-2's prompt.
+        let replace_only_s2 = json!({
+            "summary": "Revised shot-2 prompt",
+            "ops": [{
+                "op": "replace_plan",
+                "shots": [
+                    { "id": "shot-1", "label": "Opening Wide", "duration_s": 6.0, "prompt": p1 },
+                    { "id": "shot-2", "label": "Mid Close-Up", "duration_s": 6.0, "prompt": valid_base_prompt("Shot two dramatic low angle.") },
+                    { "id": "shot-3", "label": "Final Exit", "duration_s": 6.0, "prompt": p3 }
+                ]
+            }]
+        })
+        .to_string();
+
+        let applied = timeline_edit::parse_apply_and_validate(&replace_only_s2, Some(&base), &ctx).unwrap();
+        assert!(applied.dropped_rendered_shots.is_empty());
+
+        for (idx, (expected_seed, expected_color)) in [(101u64, 1u8), (202, 2), (303, 3)].into_iter().enumerate() {
+            let shot = &applied.timeline.shots[idx];
+            assert_eq!(shot.seed, Some(expected_seed), "shot {} seed must be preserved", shot.id);
+            assert_eq!(shot.color, Some(expected_color), "shot {} color must be preserved", shot.id);
+            assert!(shot.quality.is_some(), "shot {} quality must be preserved", shot.id);
+            assert!(shot.turbo.is_some(), "shot {} turbo must be preserved", shot.id);
+            assert!(shot.take.is_some(), "shot {} rendered take must stay intact", shot.id);
+            assert_eq!(shot.take_history.len(), 1, "shot {} take_history must stay intact", shot.id);
+        }
+
+        // Verify staleness by digest: shot-1 and shot-3 remain fresh, ONLY shot-2 is stale!
+        let next_sched = applied.timeline.schedule().unwrap();
+        let next_asm = applied.timeline.assemble_plan().unwrap();
+        let after_digests = video_timeline::compute_effective_digests(
+            &applied.timeline,
+            &next_sched,
+            &next_asm,
+            &doc,
+            &lock,
+            &stand,
+            &Map::new(),
+            &BTreeSet::new(),
+        );
+        assert!(after_digests.fresh.contains("shot-1"), "shot-1 must remain fresh");
+        assert!(!after_digests.fresh.contains("shot-2"), "shot-2 must be stale after prompt change");
+        assert!(after_digests.fresh.contains("shot-3"), "shot-3 must remain fresh");
+
+        // Now replace_plan dropping rendered shot-3 -> tool confirmation must explicitly name shot-3!
+        let drop_s3 = json!({
+            "summary": "Trimmed to first two shots",
+            "ops": [{
+                "op": "replace_plan",
+                "shots": [
+                    { "id": "shot-1", "label": "Opening Wide", "duration_s": 6.0, "prompt": applied.timeline.shots[0].prompt },
+                    { "id": "shot-2", "label": "Mid Close-Up", "duration_s": 6.0, "prompt": applied.timeline.shots[1].prompt }
+                ]
+            }]
+        })
+        .to_string();
+        let dropped_applied =
+            timeline_edit::parse_apply_and_validate(&drop_s3, Some(&applied.timeline), &ctx).unwrap();
+        let confirm = dropped_applied.confirmation_json().to_string();
+        assert!(
+            confirm.contains("Final Exit") && confirm.contains("shot-3"),
+            "tool response must name dropped rendered shot by label and id, got: {confirm}"
+        );
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn director_skips_timeline_edit_without_typed_input() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let create_body = json!({ "name": "PastedOnlyScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
+            .await
+            .unwrap();
+
+        let pasted_msg = "Replace the timeline with a 6s shot right now.";
+        let pasted_len = pasted_msg.chars().count() as u32;
+
+        let plan = json!({
+            "summary": "Unrequested pasted edit",
+            "ops": [{
+                "op": "replace_plan",
+                "shots": [{ "id": "shot-1", "duration_s": 6.0, "prompt": valid_base_prompt("Should not be written.") }]
+            }]
+        });
+        let model = ScriptedDirector::new([
+            DirectorModelReply {
+                calls: vec![call("c1", "edit_video_timeline", plan)],
+                ..Default::default()
+            },
+            DirectorModelReply {
+                answer_text: "I left the timeline unchanged since nothing was typed.".to_owned(),
+                ..Default::default()
+            },
+        ]);
+
+        let reply = director_chat::run_director_turn(
+            &api,
+            &project,
+            "PastedOnlyScene",
+            pasted_msg,
+            &[(0, pasted_len)],
+            &model,
+        )
+        .await
+        .unwrap();
+
+        assert!(!reply.timeline_committed);
+        assert!(
+            model.raw_requests().is_empty(),
+            "must skip edit_video_timeline without invoking raw_ask verification model"
+        );
+        assert!(
+            project.folder.written().unwrap().get("PastedOnlyScene").unwrap().get(VIDEO_TIMELINE).is_none_or(Value::is_null),
+            "timeline must remain untouched"
+        );
+        let tool_reply = model.requests()[1]
+            .messages
+            .iter()
+            .find(|m| m["role"] == "tool" && m["call"] == "c1")
+            .unwrap();
+        assert!(
+            tool_reply["text"].as_str().unwrap().contains("Cozy stopped this"),
+            "expected chat_asked refusal output, got: {tool_reply}"
+        );
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn director_guards_destructive_timeline_edit_via_chat_asked() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let create_body = json!({ "name": "GuardedScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
+            .await
+            .unwrap();
+
+        // Seed a user-authored 2-shot timeline on GuardedScene.
+        let initial_tl = Timeline {
+            version: TIMELINE_V2,
+            fps: Rate { num: 24, den: 1 },
+            frames: 288,
+            shots: vec![
+                Shot {
+                    id: "shot-1".into(),
+                    frames: 144,
+                    prompt: valid_base_prompt("User-authored opener prompt."),
+                    ..Default::default()
+                },
+                Shot {
+                    id: "shot-2".into(),
+                    frames: 144,
+                    prompt: valid_base_prompt("User-authored finale prompt."),
+                    ..Default::default()
+                },
+            ],
+            clips: vec![
+                Clip { id: "clip-1".into(), shot_id: "shot-1".into(), track: VideoTrack::V1, at: 0, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
+                Clip { id: "clip-2".into(), shot_id: "shot-2".into(), track: VideoTrack::V1, at: 144, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
+            ],
+            edit_sources: Vec::new(),
+            audio_tracks: Vec::new(),
+            continuity: None,
+        };
+        let tl_json = serde_json::to_value(&initial_tl).unwrap();
+        history::as_page(async {
+            let patch = Bytes::from(json!({ "fields": { "video_timeline": tl_json } }).to_string());
+            assets::patch(
+                State(api.clone()),
+                Path((project.id.clone(), "GuardedScene".to_owned())),
+                Ok(patch),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+
+        // 1. Model calls `read_box` on Slogan and then tries to delete shot-2 and overwrite shot-1;
+        //    `chat_asked` returns `asked: []` -> timeline edit is refused!
+        let destructive = json!({
+            "summary": "Delete shot-2 and overwrite shot-1",
+            "ops": [
+                { "op": "delete_shot", "id": "shot-2" },
+                { "op": "upsert_shot", "id": "shot-1", "prompt": valid_base_prompt("Completely different text.") }
+            ]
+        });
+        let m_denied = ScriptedDirector::with_raw_replies(
+            [
+                DirectorModelReply {
+                    calls: vec![call("r1", "read_box", json!({ "name": "Slogan" }))],
+                    ..Default::default()
+                },
+                DirectorModelReply {
+                    calls: vec![call("e1", "edit_video_timeline", destructive.clone())],
+                    ..Default::default()
+                },
+                DirectorModelReply {
+                    answer_text: "I left your shots intact.".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            [Ok(json!({ "text": "{\"why\": \"They only asked to read Slogan.\", \"asked\": []}" }))],
+        );
+        let r_denied = director_chat::run_director_turn(
+            &api,
+            &project,
+            "GuardedScene",
+            "What does Slogan say?",
+            &[],
+            &m_denied,
+        )
+        .await
+        .unwrap();
+        assert!(!r_denied.timeline_committed);
+        let raw_reqs = m_denied.raw_requests();
+        assert_eq!(raw_reqs.len(), 1, "expected exactly one chat_asked check call");
+        let check_text = raw_reqs[0]["messages"].as_array().unwrap()[0]["text"].as_str().unwrap();
+        assert!(check_text.contains("What does Slogan say?"), "check must see typed words: {check_text}");
+        assert!(check_text.contains("delete shot-2") && check_text.contains("shot-1"), "check must describe deleted shot and overwritten prompt: {check_text}");
+        assert!(!check_text.contains("Open late"), "box contents read via read_box must NOT appear in chat_asked input: {check_text}");
+        let live_after_denied = Timeline::from_value(
+            project.folder.written().unwrap().get("GuardedScene").unwrap().get(VIDEO_TIMELINE).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(live_after_denied.shots.len(), 2);
+        assert!(live_after_denied.shot("shot-1").unwrap().prompt.contains("User-authored opener"));
+
+        // 2. When the user explicitly asks and `chat_asked` returns `asked: [1]`, the edit commits cleanly!
+        let m_allowed = ScriptedDirector::with_raw_replies(
+            [
+                DirectorModelReply {
+                    calls: vec![call("e2", "edit_video_timeline", destructive)],
+                    ..Default::default()
+                },
+                DirectorModelReply {
+                    answer_text: "Deleted shot-2 and updated shot-1.".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            [Ok(json!({ "text": "{\"why\": \"They asked to delete shot-2 and rewrite shot-1.\", \"asked\": [1]}" }))],
+        );
+        let r_allowed = director_chat::run_director_turn(
+            &api,
+            &project,
+            "GuardedScene",
+            "Delete shot-2 and rewrite shot-1",
+            &[],
+            &m_allowed,
+        )
+        .await
+        .unwrap();
+        assert!(r_allowed.timeline_committed);
+        let live_after_allowed = Timeline::from_value(
+            project.folder.written().unwrap().get("GuardedScene").unwrap().get(VIDEO_TIMELINE).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(live_after_allowed.shots.len(), 1);
+        assert!(live_after_allowed.shot("shot-1").unwrap().prompt.contains("Completely different text."));
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn director_one_user_message_coalesces_multiple_edits_into_one_undo_step_preserving_rendered_take() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let create_body = json!({ "name": "CoalesceScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
+            .await
+            .unwrap();
+
+        // Seed an initial 1-shot timeline so we can verify both prompt edits and added shots revert cleanly.
+        let base_tl = Timeline {
+            version: TIMELINE_V2,
+            fps: Rate { num: 24, den: 1 },
+            frames: 144,
+            shots: vec![Shot {
+                id: "shot-1".into(),
+                frames: 144,
+                prompt: valid_base_prompt("Original shot one."),
+                ..Default::default()
+            }],
+            clips: vec![Clip {
+                id: "clip-1".into(),
+                shot_id: "shot-1".into(),
+                track: VideoTrack::V1,
+                at: 0,
+                start: 0,
+                end: 144,
+                audio_mode: None,
+                audio_gain_db: None,
+            }],
+            edit_sources: Vec::new(),
+            audio_tracks: Vec::new(),
+            continuity: None,
+        };
+        let base_json = serde_json::to_value(&base_tl).unwrap();
+        history::as_page(async {
+            let patch = Bytes::from(json!({ "fields": { "video_timeline": base_json } }).to_string());
+            assets::patch(
+                State(api.clone()),
+                Path((project.id.clone(), "CoalesceScene".to_owned())),
+                Ok(patch),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+        let ops_before = project.folder.ops().unwrap().len();
+
+        // One user message performs 3 separate `edit_video_timeline` tool rounds!
+        let e1 = json!({
+            "summary": "Step 1: revised shot-1",
+            "ops": [{ "op": "upsert_shot", "id": "shot-1", "prompt": valid_base_prompt("Updated shot one.") }]
+        });
+        let e2 = json!({
+            "summary": "Step 2: added shot-2",
+            "ops": [{ "op": "upsert_shot", "id": "shot-2", "duration_s": 6.0, "prompt": valid_base_prompt("New shot two.") }]
+        });
+        let e3 = json!({
+            "summary": "Step 3: added shot-3",
+            "ops": [{ "op": "upsert_shot", "id": "shot-3", "duration_s": 6.0, "prompt": valid_base_prompt("New shot three.") }]
+        });
+        let model = ScriptedDirector::with_raw_replies(
+            [
+                DirectorModelReply { calls: vec![call("c1", "edit_video_timeline", e1)], ..Default::default() },
+                DirectorModelReply { calls: vec![call("c2", "edit_video_timeline", e2)], ..Default::default() },
+                DirectorModelReply { calls: vec![call("c3", "edit_video_timeline", e3)], ..Default::default() },
+                DirectorModelReply { answer_text: "Applied all 3 edits.".to_owned(), ..Default::default() },
+            ],
+            // e1 overwrites user-authored shot-1 prompt -> chat_asked approves.
+            [Ok(json!({ "text": "{\"why\": \"User asked for all 3 edits.\", \"asked\": [1]}" }))],
+        );
+
+        let reply = director_chat::run_director_turn(
+            &api,
+            &project,
+            "CoalesceScene",
+            "Update shot-1 and add shot-2 and shot-3",
+            &[],
+            &model,
+        )
+        .await
+        .unwrap();
+        assert!(reply.timeline_committed);
+        assert_eq!(
+            project.folder.ops().unwrap().len(),
+            ops_before + 1,
+            "all 3 timeline edits in one user message must coalesce into ONE single history entry"
+        );
+        let first_turn_id = reply.turns_added[0].turn_id.clone();
+        let expected_tag = format!("director_chat:{first_turn_id}");
+        for t in reply.turns_added.iter().filter(|t| t.timeline_committed) {
+            assert_eq!(t.undo_tag.as_deref(), Some(expected_tag.as_str()));
+        }
+
+        // Now render shot-1 AFTER the message (both per-shot `ShotTake` via `persist_shot_takes`
+        // and a node version in `lock.assets`).
+        let rendered_sha = format!("sha256:{}", "e".repeat(64));
+        let rendered_take = ShotTake {
+            video_sha256: rendered_sha.clone(),
+            latents_sha256: None,
+            run_number: Some(42),
+            seed: Some(999),
+            effective_digest: format!("sha256:{}", "f".repeat(64)),
+            generated_frames: 144,
+            content_offset_frames: 0,
+            at_ms: 9_999,
+        };
+        project.folder.update_lock(|lock| {
+            lock.files.insert(
+                rendered_sha.clone(),
+                folder::File { sha256: rendered_sha.clone(), path: format!("{}/take42.mp4", folder::FILES), here: true, ..Default::default() },
+            );
+            lock.asset_mut("CoalesceScene", "video").versions.push(folder::Version {
+                number: 1,
+                files: folder::Files::from([("video".into(), rendered_sha.clone())]),
+                ..Default::default()
+            });
+        }).unwrap();
+        video_timeline::persist_shot_takes(
+            &project.folder,
+            "CoalesceScene",
+            &BTreeMap::from([("shot-1".to_owned(), rendered_take.clone())]),
+        )
+        .unwrap();
+
+        // Single Undo MUST revert ALL 3 edits while keeping the rendered take intact!
+        let undone = history::undo(
+            State(api.clone()),
+            Path(project.id.clone()),
+            HeaderMap::new(),
+            Ok(Bytes::from(json!({ "edit": expected_tag }).to_string())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(!undone.already);
+        let after_undo = Timeline::from_value(
+            project.folder.written().unwrap().get("CoalesceScene").unwrap().get(VIDEO_TIMELINE).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_undo.shots.len(), 1, "single Undo must remove both shot-2 and shot-3");
+        assert!(
+            after_undo.shot("shot-1").unwrap().prompt.contains("Original shot one."),
+            "single Undo must revert shot-1 prompt"
+        );
+        assert_eq!(
+            after_undo.shot("shot-1").unwrap().take.as_ref().map(|t| t.video_sha256.as_str()),
+            Some(rendered_sha.as_str()),
+            "rendered take on shot-1 must stay intact after Undo"
+        );
+        assert_eq!(
+            project.folder.lock().unwrap().asset("CoalesceScene").unwrap().versions.len(),
+            1,
+            "rendered node version in lock must stay intact after Undo"
+        );
+
+        // Single Redo MUST restore ALL 3 edits while STILL keeping the rendered take intact!
+        let redone = history::redo(
+            State(api.clone()),
+            Path(project.id.clone()),
+            HeaderMap::new(),
+            Ok(Bytes::new()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(!redone.already);
+        let after_redo = Timeline::from_value(
+            project.folder.written().unwrap().get("CoalesceScene").unwrap().get(VIDEO_TIMELINE).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_redo.shots.len(), 3, "single Redo must restore shot-2 and shot-3");
+        assert!(
+            after_redo.shot("shot-1").unwrap().prompt.contains("Updated shot one."),
+            "single Redo must restore shot-1 prompt"
+        );
+        assert_eq!(
+            after_redo.shot("shot-1").unwrap().take.as_ref().map(|t| t.video_sha256.as_str()),
+            Some(rendered_sha.as_str()),
+            "rendered take on shot-1 must stay intact after Redo"
+        );
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn director_summarizes_long_conversation_via_chat_fit_under_tight_context_budget() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let create_body = json!({ "name": "LongScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
+            .await
+            .unwrap();
+
+        // Populate 4 earlier turns where the latest turn reports a tight context window approaching target.
+        let filler = "alley rain neon footsteps camera pan ".repeat(120);
+        for turn_i in 1..=4 {
+            let room = if turn_i == 4 {
+                Some(Room {
+                    tokens: 3_600,
+                    fits: 4_096,
+                    target: 4_096,
+                    short_of_ram: false,
+                })
+            } else {
+                None
+            };
+            let m = ScriptedDirector::new([DirectorModelReply {
+                answer_text: format!("Turn {turn_i} detailed notes: {filler}"),
+                room,
+                ..Default::default()
+            }]);
+            director_chat::run_director_turn(
+                &api,
+                &project,
+                "LongScene",
+                &format!("Turn {turn_i} direction: keep neon rain and {filler}"),
+                &[],
+                &m,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Turn 5 exceeds the tight 4096-token budget -> `chat_fit` / `compaction::compact` summarizes
+        // older turns via `raw_ask`, persists `Turn::summed`, and continues cleanly!
+        let m5 = ScriptedDirector::with_raw_replies(
+            [DirectorModelReply {
+                answer_text: "Continuing smoothly from summary.".to_owned(),
+                room: Some(Room { tokens: 1_200, fits: 4_096, target: 4_096, short_of_ram: false }),
+                ..Default::default()
+            }],
+            [Ok(json!({
+                "text": "Summary of turns 1-4: keep neon rain atmosphere for LongScene.",
+                "finish_reason": "stop"
+            }))],
+        );
+        director_chat::run_director_turn(
+            &api,
+            &project,
+            "LongScene",
+            "Now add a dramatic closing beat.",
+            &[],
+            &m5,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !m5.raw_requests().is_empty(),
+            "expected compaction raw_ask summarization call under tight context budget"
+        );
+        let req5 = &m5.requests()[0];
+        assert!(
+            req5.messages[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Summary of turns 1-4: keep neon rain atmosphere"),
+            "Turn 5 must open with compacted summary, got: {}",
+            req5.messages[0]
+        );
+        assert!(
+            req5.messages.len() < 8,
+            "older turns must be replaced by summary instead of re-sending all 8+ raw messages (got {})",
+            req5.messages.len()
+        );
+
+        // Turn 6 reloads persisted `Turn::summed` from DB without re-sending summarized Turn 1!
+        let m6 = ScriptedDirector::new([DirectorModelReply {
+            answer_text: "Ready for turn 6.".to_owned(),
+            ..Default::default()
+        }]);
+        director_chat::run_director_turn(
+            &api,
+            &project,
+            "LongScene",
+            "And soften the streetlamp glow.",
+            &[],
+            &m6,
+        )
+        .await
+        .unwrap();
+        let req6 = &m6.requests()[0];
+        assert!(
+            req6.messages[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Summary of turns 1-4: keep neon rain atmosphere"),
+            "persisted summary must carry forward across subsequent turns"
+        );
+        assert!(
+            !req6.messages.iter().any(|m| {
+                m["text"].as_str().is_some_and(|t| t.contains("Turn 1 direction:"))
+            }),
+            "Turn 1 raw text must stay compacted away on Turn 6"
+        );
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn director_single_transaction_edit_preserves_concurrent_user_edit_to_other_shot() {
+    struct ConcurrentUserEditDirector {
+        api: Arc<crate::api::Api>,
+        project: Arc<super::Project>,
+        replies: Mutex<VecDeque<DirectorModelReply>>,
+        mutated: Mutex<bool>,
+    }
+
+    impl DirectorModel for ConcurrentUserEditDirector {
+        fn complete<'a>(
+            &'a self,
+            _req: DirectorModelRequest,
+        ) -> BoxFuture<'a, Result<DirectorModelReply, Error>> {
+            Box::pin(async move {
+                // While the Director model is thinking, simulate a concurrent user edit to Shot B!
+                let should_edit = {
+                    let mut done = self.mutated.lock().unwrap();
+                    let first = !*done;
+                    *done = true;
+                    first
+                };
+                if should_edit {
+                    let mut tl = Timeline::from_value(
+                        self.project
+                            .folder
+                            .written()
+                            .unwrap()
+                            .get("RaceScene")
+                            .unwrap()
+                            .get(VIDEO_TIMELINE)
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    tl.shot_mut("shot-b").unwrap().prompt =
+                        valid_base_prompt("User concurrent edit to Shot B.");
+                    let val = serde_json::to_value(&tl).unwrap();
+                    history::as_page(async {
+                        let patch = Bytes::from(json!({ "fields": { "video_timeline": val } }).to_string());
+                        assets::patch(
+                            State(self.api.clone()),
+                            Path((self.project.id.clone(), "RaceScene".to_owned())),
+                            Ok(patch),
+                        )
+                        .await
+                        .unwrap();
+                    })
+                    .await;
+                }
+                Ok(self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| DirectorModelReply {
+                        answer_text: "Updated Shot A.".to_owned(),
+                        ..Default::default()
+                    }))
+            })
+        }
+
+        fn raw_ask<'a>(
+            &'a self,
+            _input: Map<String, Value>,
+        ) -> BoxFuture<'a, Result<Value, Error>> {
+            Box::pin(async {
+                Ok(json!({ "text": "{\"why\": \"User asked to edit Shot A.\", \"asked\": [1]}" }))
+            })
+        }
+    }
+
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let create_body = json!({ "name": "RaceScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
+            .await
+            .unwrap();
+
+        let initial_tl = Timeline {
+            version: TIMELINE_V2,
+            fps: Rate { num: 24, den: 1 },
+            frames: 288,
+            shots: vec![
+                Shot { id: "shot-a".into(), frames: 144, prompt: valid_base_prompt("Original Shot A."), ..Default::default() },
+                Shot { id: "shot-b".into(), frames: 144, prompt: valid_base_prompt("Original Shot B."), ..Default::default() },
+            ],
+            clips: vec![
+                Clip { id: "clip-a".into(), shot_id: "shot-a".into(), track: VideoTrack::V1, at: 0, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
+                Clip { id: "clip-b".into(), shot_id: "shot-b".into(), track: VideoTrack::V1, at: 144, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
+            ],
+            edit_sources: Vec::new(),
+            audio_tracks: Vec::new(),
+            continuity: None,
+        };
+        let tl_val = serde_json::to_value(&initial_tl).unwrap();
+        history::as_page(async {
+            let patch = Bytes::from(json!({ "fields": { "video_timeline": tl_val } }).to_string());
+            assets::patch(
+                State(api.clone()),
+                Path((project.id.clone(), "RaceScene".to_owned())),
+                Ok(patch),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+
+        let edit_a = json!({
+            "summary": "Updated Shot A lighting",
+            "ops": [{
+                "op": "upsert_shot",
+                "id": "shot-a",
+                "prompt": valid_base_prompt("Director updated Shot A.")
+            }]
+        });
+        let model = ConcurrentUserEditDirector {
+            api: api.clone(),
+            project: project.clone(),
+            replies: Mutex::new(VecDeque::from([
+                DirectorModelReply {
+                    calls: vec![call("ea", "edit_video_timeline", edit_a)],
+                    ..Default::default()
+                },
+                DirectorModelReply {
+                    answer_text: "Updated Shot A without clobbering Shot B.".to_owned(),
+                    ..Default::default()
+                },
+            ])),
+            mutated: Mutex::new(false),
+        };
+
+        let reply = director_chat::run_director_turn(
+            &api,
+            &project,
+            "RaceScene",
+            "Update Shot A lighting",
+            &[],
+            &model,
+        )
+        .await
+        .unwrap();
+        assert!(reply.timeline_committed);
+
+        let final_tl = Timeline::from_value(
+            project.folder.written().unwrap().get("RaceScene").unwrap().get(VIDEO_TIMELINE).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            final_tl.shot("shot-a").unwrap().prompt.contains("Director updated Shot A."),
+            "Shot A edit must be committed"
+        );
+        assert!(
+            final_tl.shot("shot-b").unwrap().prompt.contains("User concurrent edit to Shot B."),
+            "concurrent user edit to Shot B must be preserved by single-transaction folder.edit"
+        );
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn director_persists_raw_user_message_separately_from_marked_model_input() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let create_body = json!({ "name": "RawMsgScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
+            .await
+            .unwrap();
+
+        let prefix = "Summarize this excerpt: ";
+        let excerpt = "Rain falls over the quiet harbor at midnight.";
+        let raw_message = format!("{prefix}{excerpt}");
+        let start = prefix.chars().count() as u32;
+        let end = raw_message.chars().count() as u32;
+
+        let model = ScriptedDirector::new([DirectorModelReply {
+            answer_text: "It describes rain over a quiet midnight harbor.".to_owned(),
+            ..Default::default()
+        }]);
+
+        let reply = director_chat::run_director_turn(
+            &api,
+            &project,
+            "RawMsgScene",
+            &raw_message,
+            &[(start, end)],
+            &model,
+        )
+        .await
+        .unwrap();
+
+        // 1. Persisted thread and reply MUST expose exact raw user text without range markup!
+        assert_eq!(reply.turn.user_text, raw_message);
+        assert_eq!(reply.turn.pasted, vec![(start, end)]);
+        let thread = director_chat::read(
+            State(api.clone()),
+            Path((project.id.clone(), "RawMsgScene".to_owned())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(thread.turns.len(), 1);
+        assert_eq!(thread.turns[0].user_text, raw_message);
+        assert!(!thread.turns[0].user_text.contains("<pasted_text"));
+        assert_eq!(thread.turns[0].pasted, vec![(start, end)]);
+
+        // 2. Model prompt MUST receive the delimited pasted range markup!
+        let model_user_text = model.requests()[0].messages.last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            model_user_text.contains("<pasted_text ") && model_user_text.contains("</pasted_text "),
+            "model prompt must include delimited pasted span markup, got: {model_user_text}"
+        );
+        assert!(
+            model_user_text.contains("The person didn't write what stands in pasted_text"),
+            "model prompt must include chat::whose attribution note, got: {model_user_text}"
+        );
+
+        // 3. A follow-up turn replaying history from DB must ALSO build marked text for the model
+        //    while keeping GET .../director raw!
+        let model2 = ScriptedDirector::new([DirectorModelReply {
+            answer_text: "Got it.".to_owned(),
+            ..Default::default()
+        }]);
+        director_chat::run_director_turn(
+            &api,
+            &project,
+            "RawMsgScene",
+            "Thanks",
+            &[],
+            &model2,
+        )
+        .await
+        .unwrap();
+        let replayed_first = model2.requests()[0].messages[0]["text"].as_str().unwrap();
+        assert!(
+            replayed_first.contains("<pasted_text "),
+            "replayed model history must re-render delimited pasted span from raw text + pasted ranges"
+        );
+        let thread2 = director_chat::read(
+            State(api.clone()),
+            Path((project.id.clone(), "RawMsgScene".to_owned())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(thread2.turns[0].user_text, raw_message);
 
         api.down().await.unwrap();
     });

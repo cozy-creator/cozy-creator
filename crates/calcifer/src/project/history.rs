@@ -1609,16 +1609,25 @@ pub(super) async fn as_page<R>(edit: impl Future<Output = R>) -> R {
 /// `edit` done by node-scoped Director Chat for `box_name`, using `summary` as its Undo label (`cl-1846`).
 pub(super) async fn as_director<R>(
     box_name: &str,
-    tag: String,
+    tags: Vec<String>,
     summary: Option<String>,
     edit: impl Future<Output = R>,
 ) -> R {
     let by = By { via: CHAT.to_owned(), client: Some(box_name.to_owned()) };
-    let words = summary
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .map(|s| s.chars().take(120).collect::<String>())
-        .filter(|s| !s.is_empty());
-    EDITING.scope(RefCell::new(Editing { by, edits: vec![tag], words, quiet: false }), edit).await
+    let words = summary.and_then(|s| normalize_director_words(&s));
+    EDITING.scope(RefCell::new(Editing { by, edits: tags, words, quiet: false }), edit).await
+}
+
+/// Update the active `as_director` scope's Undo label after computing an edit inside `folder.edit`.
+pub(super) fn set_director_words(summary: &str) {
+    let words = normalize_director_words(summary);
+    let _ = EDITING.try_with(|editing| editing.borrow_mut().words = words);
+}
+
+fn normalize_director_words(summary: &str) -> Option<String> {
+    let joined = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = joined.chars().take(120).collect();
+    (!clipped.is_empty()).then_some(clipped)
 }
 
 /// Rows this request's write set: each as it was and is now.

@@ -378,13 +378,14 @@ pub(super) struct AppliedTimelineEdit {
     pub timeline: Timeline,
     pub generation_order: Vec<String>,
     pub warnings: Vec<String>,
+    pub dropped_rendered_shots: Vec<String>,
 }
 
 impl AppliedTimelineEdit {
     pub(super) fn confirmation_json(&self) -> Value {
         let total_duration_s =
             (f64::from(self.timeline.frames) / self.timeline.fps.as_f64() * 100.0).round() / 100.0;
-        json!({
+        let mut out = json!({
             "ok": true,
             "committed": true,
             "summary": self.summary,
@@ -393,7 +394,11 @@ impl AppliedTimelineEdit {
             "total_duration_s": total_duration_s,
             "generation_order": self.generation_order,
             "warnings": self.warnings,
-        })
+        });
+        if !self.dropped_rendered_shots.is_empty() {
+            out["dropped_rendered_shots"] = json!(self.dropped_rendered_shots);
+        }
+        out
     }
 }
 
@@ -556,13 +561,10 @@ struct WorkingShot {
     authored_refs: Option<Vec<RefSpec>>,
 }
 
-/// Parse raw JSON text or `Value`, apply all `ops` atomically against `base` (cloned in memory),
-/// and run the complete multi-error validator. Returns `Ok(AppliedTimelineEdit)` or ALL errors.
-pub(super) fn parse_apply_and_validate(
+/// Parse raw JSON text into typed `EditVideoTimelineArgs` with detailed schema diagnostics.
+pub(super) fn parse_args(
     raw_arguments: &str,
-    base: Option<&Timeline>,
-    ctx: &ProjectContext,
-) -> Result<AppliedTimelineEdit, Vec<TimelineValidationError>> {
+) -> Result<EditVideoTimelineArgs, Vec<TimelineValidationError>> {
     let raw_val: Value = match serde_json::from_str(raw_arguments) {
         Ok(v) => v,
         Err(err) => {
@@ -584,7 +586,17 @@ pub(super) fn parse_apply_and_validate(
         }
     };
 
-    let args = parse_args_detailed(&raw_val)?;
+    parse_args_detailed(&raw_val)
+}
+
+/// Parse raw JSON text or `Value`, apply all `ops` atomically against `base` (cloned in memory),
+/// and run the complete multi-error validator. Returns `Ok(AppliedTimelineEdit)` or ALL errors.
+pub(super) fn parse_apply_and_validate(
+    raw_arguments: &str,
+    base: Option<&Timeline>,
+    ctx: &ProjectContext,
+) -> Result<AppliedTimelineEdit, Vec<TimelineValidationError>> {
+    let args = parse_args(raw_arguments)?;
     apply_and_validate(&args, base, ctx)
 }
 
@@ -1641,6 +1653,7 @@ pub(super) fn apply_and_validate(
     };
 
     let mut pruned_shots = false;
+    let mut dropped_rendered_shots: Vec<String> = Vec::new();
 
     // Execute every op in sequence.
     for (oi, op) in args.ops.iter().enumerate() {
@@ -1654,7 +1667,12 @@ pub(super) fn apply_and_validate(
                 continuity_ledger,
             } => {
                 pruned_shots = true;
-                shots.clear();
+                let prior_shots_ordered: Vec<Shot> =
+                    std::mem::take(&mut shots).into_iter().map(|ws| ws.shot).collect();
+                let prior_by_key: BTreeMap<String, &Shot> = prior_shots_ordered
+                    .iter()
+                    .map(|s| (name_key(&s.id), s))
+                    .collect();
                 clips.clear();
                 clip_intents.clear();
                 edit_sources.clear();
@@ -1692,11 +1710,12 @@ pub(super) fn apply_and_validate(
                             }
                         },
                     };
+                    let prev = prior_by_key.get(&name_key(&spec.id)).copied();
                     shots.push(WorkingShot {
                         shot: Shot {
                             id: spec.id.clone(),
                             label: spec.label.clone(),
-                            color: None,
+                            color: prev.and_then(|s| s.color),
                             frames: sec_to_frames(spec.duration_s, fps),
                             prompt: spec.prompt.clone(),
                             continue_from: None,
@@ -1712,11 +1731,11 @@ pub(super) fn apply_and_validate(
                             edit_mode,
                             hear_source_audio: spec.hear_source_audio,
                             generate_audio: spec.generate_audio,
-                            seed: None,
-                            quality: None,
-                            turbo: None,
-                            take: None,
-                            take_history: Vec::new(),
+                            seed: prev.and_then(|s| s.seed),
+                            quality: prev.and_then(|s| s.quality.clone()),
+                            turbo: prev.and_then(|s| s.turbo),
+                            take: prev.and_then(|s| s.take.clone()),
+                            take_history: prev.map(|s| s.take_history.clone()).unwrap_or_default(),
                         },
                         duration_s: spec.duration_s,
                         edit_source_id: spec.edit_source_id.clone(),
@@ -1724,6 +1743,32 @@ pub(super) fn apply_and_validate(
                         shorthand_carried: spec.carried_frames,
                         authored_refs: Some(spec.refs.clone()),
                     });
+                }
+
+                let kept_keys: BTreeSet<String> =
+                    shots.iter().map(|ws| name_key(&ws.shot.id)).collect();
+                let mut dropped_now: Vec<String> = Vec::new();
+                for old_shot in &prior_shots_ordered {
+                    if !kept_keys.contains(&name_key(&old_shot.id))
+                        && (old_shot.take.is_some() || !old_shot.take_history.is_empty())
+                    {
+                        let display = match old_shot.label.as_deref().map(str::trim) {
+                            Some(lbl) if !lbl.is_empty() && !lbl.eq_ignore_ascii_case(&old_shot.id) => {
+                                format!("{lbl} ({})", old_shot.id)
+                            }
+                            _ => old_shot.id.clone(),
+                        };
+                        if !dropped_rendered_shots.contains(&display) {
+                            dropped_rendered_shots.push(display.clone());
+                        }
+                        dropped_now.push(display);
+                    }
+                }
+                if !dropped_now.is_empty() {
+                    warnings.push(format!(
+                        "replace_plan dropped rendered shot(s) with existing takes: {}. Tell the user these rendered shots were removed (Undo restores them).",
+                        dropped_now.join(", ")
+                    ));
                 }
 
                 match clip_specs {
@@ -3375,6 +3420,7 @@ pub(super) fn apply_and_validate(
         timeline,
         generation_order,
         warnings,
+        dropped_rendered_shots,
     })
 }
 

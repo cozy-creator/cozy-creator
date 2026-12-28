@@ -23,6 +23,7 @@ import type {
   DirectorCleared,
   DirectorSend,
   DirectorSendReply,
+  DirectorStopped,
   DirectorThread,
   Draft,
   Drafts,
@@ -742,6 +743,11 @@ export class Client {
   /** Sends one user message to the focused video node's Qwen-4 Director Chat (cl-1846). */
   sendDirectorMessage(id: string, name: string, body: DirectorSend, write: Write = {}): Promise<DirectorSendReply> {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director`, body, undefined, write)
+  }
+
+  /** Stops any active Qwen-4 Director Chat turn on the focused video node (cl-1846). */
+  stopDirector(id: string, name: string, write: Write = {}): Promise<DirectorStopped> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/stop`, {}, undefined, write)
   }
 
   /** Clears the focused video node's Director Chat thread (cl-1846). */

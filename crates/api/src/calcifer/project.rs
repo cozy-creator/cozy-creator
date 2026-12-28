@@ -2628,6 +2628,8 @@ pub struct DirectorTurnView {
     pub at_ms: i64,
     #[serde(default)]
     pub user_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     #[serde(default)]
     pub answer_text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2636,6 +2638,8 @@ pub struct DirectorTurnView {
     pub ended: String,
     #[serde(default)]
     pub timeline_committed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_tag: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2649,6 +2653,8 @@ pub struct DirectorThread {
     pub sync_cursor: Option<TimelineSyncCursor>,
     #[serde(default)]
     pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<String>,
     #[serde(default)]
     pub timeline_etag: String,
 }
@@ -2659,9 +2665,9 @@ pub struct DirectorSend {
     pub message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pasted: Vec<(u32, u32)>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on: Vec<On>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hub: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreed: Option<crate::calcifer::Agreed>,
@@ -2689,4 +2695,13 @@ pub struct DirectorSendReply {
 pub struct DirectorCleared {
     pub box_id: String,
     pub cleared: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorStopped {
+    pub box_id: String,
+    pub stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }

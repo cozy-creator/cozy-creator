@@ -91,6 +91,7 @@ fn main() {
     v.visit::<project::DirectorSend>();
     v.visit::<project::DirectorSendReply>();
     v.visit::<project::DirectorCleared>();
+    v.visit::<project::DirectorStopped>();
     v.visit::<project::Fit>();
     v.visit::<project::AssetVersions>();
     v.visit::<project::ReadAssets>();

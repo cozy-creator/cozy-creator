@@ -906,13 +906,15 @@ export type Digest = string;
 
 export type DirectorCleared = { box_id: string, cleared: number, };
 
-export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on: Array<On>, hub: string, agreed?: Agreed | null, };
+export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on?: Array<On>, hub?: string, agreed?: Agreed | null, };
 
 export type DirectorSendReply = { box_id: string, box_name: string, turn: DirectorTurnView, turns_added: Array<DirectorTurnView>, timeline_committed: boolean, retry_exhausted: boolean, timeline_etag: string, sync_cursor: TimelineSyncCursor, };
 
-export type DirectorThread = { box_id: string, box_name: string, turns: Array<DirectorTurnView>, sync_cursor?: TimelineSyncCursor | null, running: boolean, timeline_etag: string, };
+export type DirectorStopped = { box_id: string, stopped: boolean, turn_id?: string | null, };
 
-export type DirectorTurnView = { turn_id: string, ord: number, after_id?: string | null, at_ms: number, user_text: string, answer_text: string, calls?: Array<Called>, ended?: string, timeline_committed: boolean, };
+export type DirectorThread = { box_id: string, box_name: string, turns: Array<DirectorTurnView>, sync_cursor?: TimelineSyncCursor | null, running: boolean, active_turn_id?: string | null, timeline_etag: string, };
+
+export type DirectorTurnView = { turn_id: string, ord: number, after_id?: string | null, at_ms: number, user_text: string, pasted?: Array<[number, number]>, answer_text: string, calls?: Array<Called>, ended?: string, timeline_committed: boolean, undo_tag?: string | null, };
 
 /**
  * This computer's disk with too little room for its machine to start: what a person reads, and the models they can remove

@@ -294,13 +294,19 @@ pub(crate) fn pieces(written: &str, pasted: &[(u32, u32)]) -> Vec<(bool, String)
 /// In place of what they pasted, where only a person's own words are told.
 pub(crate) const PASTED: &str = "[pasted]";
 
+/// What the person wrote themselves of `written`, on one line, with [`PASTED`] for `pasted` spans.
+pub(crate) fn own_words_of(written: &str, pasted: &[(u32, u32)]) -> String {
+    let own = |(theirs, words): (bool, String)| if theirs { words } else { format!(" {PASTED} ") };
+    let words: String = pieces(written, pasted).into_iter().map(own).collect();
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// What the person wrote themselves of the question `version` answers, on one line, with [`PASTED`] for the rest: all of it if its box doesn't
 /// say what they wrote, as what was sent has the rest in it. None: nobody asked it.
 pub(crate) fn own_words(version: &folder::Version) -> Option<String> {
     let turn = version.turn.as_ref().filter(|turn| turn.asks())?;
-    let own = |(theirs, words): (bool, String)| if theirs { words } else { format!(" {PASTED} ") };
-    let words: String = written(version).map_or_else(|| PASTED.to_owned(), |written| pieces(written, &turn.pasted).into_iter().map(own).collect());
-    Some(words.split_whitespace().collect::<Vec<_>>().join(" "))
+    let words = written(version).map_or_else(|| PASTED.to_owned(), |written| own_words_of(written, &turn.pasted));
+    Some(words)
 }
 
 /// The summary `version`'s question goes on from in place of its conversation's older messages, as a person reads it.
@@ -499,6 +505,11 @@ pub(crate) struct View {
 }
 
 impl View {
+    /// Build a `View` from explicit `messages` and per-message turn ids (`of`).
+    pub(crate) fn from_parts(messages: Vec<Value>, of: Vec<String>) -> Self {
+        Self { messages, of, cut: false }
+    }
+
     /// How many of its messages the last answer's run read or wrote: all but what its calls returned.
     pub(crate) fn answered(&self) -> usize {
         self.messages.iter().rposition(|message| message["role"] == "assistant").map_or(0, |at| at + 1)
