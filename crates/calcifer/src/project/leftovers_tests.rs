@@ -183,6 +183,40 @@ async fn the_films_of_a_deleted_box_go_only_once_it_is_gone_for_good() {
     }
 }
 
+/// Cut had the first film, got the second, and was deleted. An older Cozy cut the history, so nothing there names them any more: both are the deleted
+/// box's still, and no leftovers, until its time is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_boxs_films_are_no_leftovers_though_no_edit_names_them() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let folder = &project.folder;
+    let ((first, _), (second, _)) = (film(&project, "the first film"), film(&project, "the second film"));
+    let mut made = made_by_a_run(&first, "the first film");
+    made.extend(made_by_a_run(&second, "the second film"));
+    let left = || found(&project, &made).unwrap().unwrap().len();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
+    let routes = super::super::routes(&api).with_state(api.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let shows = |film: &str| json!({"fields": {"video_timeline": {"version": 1, "fps": {"num": 24, "den": 1}, "frames": 48, "source": {"at": 0, "in": 0, "out": 48, "take_id": null, "sha256": film}, "generate": []}}});
+    for (method, path, body) in [
+        ("POST", "assets", json!({"name": "Cut", "exact": true, "kind": "video", "fields": {}})),
+        ("PATCH", "assets/Cut", shows(&first)),
+        ("PATCH", "assets/Cut", shows(&second)),
+        ("DELETE", "assets/Cut", Value::Null),
+    ] {
+        let answer = reqwest::Client::new().request(method.parse().unwrap(), format!("{base}/{path}")).json(&body).send().await.unwrap();
+        assert!(answer.status().is_success(), "{method} {path}: {}", answer.text().await.unwrap());
+    }
+    server.abort();
+    let cut = folder.ops().unwrap().into_iter().map(|row| (row.uid, row.id)).collect();
+    folder.act(|| folder.write_ops(vec![], cut)).unwrap();
+    assert!(!history::named(folder).unwrap().unwrap().has(&second));
+    assert_eq!(left(), 0);
+    purge::purge(folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
+    assert_eq!((left(), folder.lock().unwrap().files.contains_key(&first)), (0, false));
+}
+
 /// A lock that comes while the films are read waits for that, and ends it: nothing is deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lock_ends_a_deletion_that_still_reads() {
