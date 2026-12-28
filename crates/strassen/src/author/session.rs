@@ -2160,10 +2160,14 @@ impl AuthorSession {
         Ok(whole.primary()?.peak_total_vram_bytes.saturating_add(ends))
     }
 
-    /// Whether the smallest plan of all of `graph` has room beside the run's tensors.
+    /// Whether the smallest plan of all of `graph` has room beside the run's tensors, by the count and by what other programs
+    /// leave just now. A step of it can go finer if they take more later, but the run keeps to this answer.
     pub(crate) fn fits_whole(&self, graph: &OpGraph) -> AuthorResult<bool> {
         match compile_plan_for_with_policy(graph, &self.backend, &self.spec.hw_budget, self.spec.plan_search_policy_for(graph)) {
-            Ok(plans) => Ok(plans.least_bytes()? <= self.room_beside(graph, 0)),
+            Ok(plans) => {
+                let now = self.backend.room_for_model().unwrap_or(u64::MAX).saturating_sub(self.kept_beside(graph, 0));
+                Ok(plans.least_bytes()? <= self.room_beside(graph, 0).min(now))
+            }
             Err(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }) => Ok(false),
             Err(err) => Err(err.into()),
         }
@@ -2243,11 +2247,15 @@ impl AuthorSession {
         }
     }
 
-    /// What a step of `graph` may take: beside it the card holds the run's tensors, but for the `planned` bytes that its plans
-    /// have themselves, and what the step gives out.
+    /// What the card holds beside a step of `graph`: the run's tensors, but for the `planned` bytes that its plans have
+    /// themselves, and what the step gives out.
+    fn kept_beside(&self, graph: &OpGraph, planned: u64) -> u64 {
+        self.backend.tensor_store().resident_tensor_bytes().saturating_sub(planned) + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs())
+    }
+
+    /// What a step of `graph` may take beside what is [kept](Self::kept_beside).
     fn room_beside(&self, graph: &OpGraph, planned: u64) -> u64 {
-        let kept = self.backend.tensor_store().resident_tensor_bytes().saturating_sub(planned) + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs());
-        let counted = self.backend.limit_for_model().unwrap_or(u64::MAX).min(self.spec.hw_budget.effective_cap_bytes()).saturating_sub(kept);
+        let counted = self.backend.limit_for_model().unwrap_or(u64::MAX).min(self.spec.hw_budget.effective_cap_bytes()).saturating_sub(self.kept_beside(graph, planned));
         counted.saturating_sub(self.miscounted.get(&graph.fingerprint).copied().unwrap_or(0))
     }
 
