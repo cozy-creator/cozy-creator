@@ -35,7 +35,7 @@ using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 }
 #define CAT2(a, b) a##b
 #define CAT(a, b) CAT2(a, b)
-int CAT(info_, NAME)() { return Main::DispatchPolicy::PipelineStages; }
+int CAT(info_, NAME)() { return Main::DispatchPolicy::Stages; }
 // x: m rows of input, w: n rows of weight; out[m, n] row by row.
 int CAT(gemm_, NAME)(const void* x, const void* xs, const void* w, const void* ws, void* out, int m, int n, int k, float alpha, int swizzle, int sms, void* work, cudaStream_t s) {
 #ifdef SWAP

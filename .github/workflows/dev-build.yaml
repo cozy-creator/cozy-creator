@@ -331,7 +331,7 @@ jobs:
           one c128 -DTM=128 -DTN=128 -DTK=128 & one m256 -DTM=256 -DTN=128 -DTK=128 & wait
           one n256 -DTM=128 -DTN=256 -DTK=128 & one k256 -DTM=128 -DTN=128 -DTK=256 & wait
           one swap -DSWAP -DTM=128 -DTN=128 -DTK=128 & one ping -DSCHEDULE=$P -DTM=128 -DTN=128 -DTK=128 & wait
-          nvcc ../obj/*.o -o ../dist/bench769 -lcublasLt -ldl -lpthread -Xlinker -static-libstdc++ -Xlinker -static-libgcc && ls -la ../dist
+          g++ ../obj/*.o -o ../dist/bench769 -static-libstdc++ -static-libgcc -L/usr/local/cuda/lib64 -lcublasLt -lcudart_static -lrt -ldl -lpthread && ls -la ../dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
