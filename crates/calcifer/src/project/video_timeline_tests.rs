@@ -1457,3 +1457,115 @@ fn continue_from_falls_back_to_video_pickup_when_latents_rental_ends() {
         api.down().await.unwrap();
     });
 }
+
+/// Legacy v1 divided video timelines stored in a project are always served as canonical v2 across
+/// both project/box reads (`Doc::flat_fields`) and `GET /nodes` (`nodes_of`) without losing any
+/// `same` or per-segment authored fields (`cl-1845`).
+#[test]
+fn calcifer_serves_legacy_v1_divided_timeline_as_lossless_v2() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let v1 = json!({
+            "version": 1,
+            "fps": {"num": 24, "den": 1},
+            "frames": 480,
+            "generate": [
+                {
+                    "id": "long_shot",
+                    "start": 0,
+                    "end": 480,
+                    "cut": true,
+                    "prompt": "Rough summary",
+                    "same": {
+                        "look": "35mm Kodak Portra film grain",
+                        "people": [
+                            "Maya: tall woman in a red trench coat",
+                            "Koji: silver-haired violinist"
+                        ],
+                        "place": "Rain-slicked Kyoto alleyway at dusk",
+                        "light": "Warm sodium streetlamps reflecting off wet cobblestones",
+                        "camera": "Handheld 50mm anamorphic tracking shot",
+                        "sound": "Steady rain and distant tram bells",
+                        "music": "Solo cello arpeggio in D minor"
+                    },
+                    "segments": [
+                        {
+                            "start": 0,
+                            "end": 240,
+                            "prompt": "Maya opens her umbrella and glances over her shoulder.",
+                            "ends": "Maya pauses beneath the lantern archway.",
+                            "in_picture": ["Maya"],
+                            "place_in_picture": true
+                        },
+                        {
+                            "start": 240,
+                            "end": 480,
+                            "prompt": "Koji steps out from the doorway holding a violin case.",
+                            "ends": "Both stand face to face as rain pours down.",
+                            "in_picture": ["Maya", "Koji"],
+                            "place_in_picture": false
+                        }
+                    ]
+                }
+            ]
+        });
+        let applied = apply::apply(
+            State(api.clone()),
+            Path(project.id.clone()),
+            Ok(Bytes::from(
+                json!({"nodes": {"Scene": {"kind": "video", "video_timeline": v1}}}).to_string(),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+
+        let doc = super::format::Doc::load(&project.folder).unwrap();
+        let idx = doc.find("Scene").expect("Scene exists");
+        let flat = doc.flat_fields(idx);
+        let served_flat = flat.get(super::format::VIDEO_TIMELINE).expect("flat_fields has video_timeline");
+
+        let nodes_resp = super::nodes::nodes_of(
+            &api,
+            &project,
+            &["Scene".to_owned()],
+            super::nodes::Shown::Some,
+        )
+        .await
+        .unwrap();
+        let served_node = nodes_resp
+            .nodes
+            .get("Scene")
+            .and_then(|v| v.get(super::format::VIDEO_TIMELINE))
+            .expect("nodes_of has video_timeline");
+
+        for (label, served) in [("flat_fields", served_flat), ("nodes_of", served_node)] {
+            assert_eq!(served.get("version").and_then(Value::as_u64), Some(2), "{label}: {served}");
+            let parsed = super::video_timeline::parse(served).unwrap().unwrap();
+            assert_eq!(parsed.shots.len(), 2, "{label}");
+            let combined = format!("{}\n---\n{}", parsed.shots[0].prompt, parsed.shots[1].prompt);
+            for expected in [
+                "35mm Kodak Portra film grain",
+                "Maya: tall woman in a red trench coat",
+                "Koji: silver-haired violinist",
+                "Rain-slicked Kyoto alleyway at dusk",
+                "Warm sodium streetlamps reflecting off wet cobblestones",
+                "Handheld 50mm anamorphic tracking shot",
+                "Steady rain and distant tram bells",
+                "Solo cello arpeggio in D minor",
+                "Maya opens her umbrella and glances over her shoulder.",
+                "Maya pauses beneath the lantern archway.",
+                "Koji steps out from the doorway holding a violin case.",
+                "Both stand face to face as rain pours down.",
+                "In frame at end: Maya; place in picture.",
+                "In frame at end: Maya, Koji; place out of picture.",
+            ] {
+                assert!(combined.contains(expected), "{label} missing `{expected}` in:\n{combined}");
+            }
+        }
+
+        api.down().await.unwrap();
+    });
+}

@@ -50,6 +50,27 @@ pub(super) fn parse(value: &Value) -> Result<Option<Timeline>, Error> {
     Ok(Some(draft))
 }
 
+/// Upgrade a stored v1 `video_timeline` into canonical v2 JSON for API responses so Calcifer has
+/// ONE single lossless v1 -> v2 upgrade path (`TimelineV1::into_v2`) and the web frontend never
+/// needs a second client-side upgrader (`cl-1845`). Already-v2, `null`, and malformed values pass
+/// through unchanged so validation / invalid-draft banners remain accurate.
+pub(super) fn served(value: &Value) -> Value {
+    if value.get("version").and_then(Value::as_u64) != Some(u64::from(TIMELINE_V1)) {
+        return value.clone();
+    }
+    match Timeline::from_value(value) {
+        Ok(upgraded) => serde_json::to_value(&upgraded).unwrap_or_else(|_| value.clone()),
+        Err(_) => value.clone(),
+    }
+}
+
+/// In-place `served()` upgrade for a serialized field map (e.g. take `Version.fields` or `Draft.fields`).
+pub(super) fn upgrade_fields_map(fields: &mut Map<String, Value>) {
+    if let Some(tl) = fields.get_mut(VIDEO_TIMELINE) {
+        *tl = served(tl);
+    }
+}
+
 /// Parse and return ALL structured field-level validation issues (for `apply.rs` / Qwen-4 self-correction).
 pub(super) fn validate_issues(value: &Value) -> Vec<TimelineIssue> {
     if value.is_null() {

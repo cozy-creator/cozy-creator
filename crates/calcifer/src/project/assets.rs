@@ -451,7 +451,10 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                 warnings: version.warnings.clone(),
                 pickup: version.pickup.clone(),
                 text: lock.asset(&asset.name).and_then(|held| held.text_of(version.number)).map(str::to_owned),
-                fields: version.fields.clone().or_else(|| recovered.get(&version.inputs).cloned()),
+                fields: version.fields.clone().or_else(|| recovered.get(&version.inputs).cloned()).map(|mut fields| {
+                    super::video_timeline::upgrade_fields_map(&mut fields);
+                    fields
+                }),
                 execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                 routed: version.routed.clone(),
                 inferred_params: version.inferred_params.clone(),

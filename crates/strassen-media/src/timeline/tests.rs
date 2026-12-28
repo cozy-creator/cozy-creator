@@ -131,6 +131,95 @@ fn v1_to_v2_upgrade_covers_source_multi_span_segments_and_long_splits() {
 }
 
 #[test]
+fn v1_to_v2_upgrade_preserves_all_same_and_divided_segment_fields() {
+    let v1 = json!({
+        "version": 1,
+        "fps": { "num": 24, "den": 1 },
+        "frames": 480,
+        "generate": [
+            {
+                "id": "long_shot",
+                "start": 0,
+                "end": 480,
+                "cut": true,
+                "prompt": "Original rough summary",
+                "same": {
+                    "look": "35mm Kodak Portra film grain",
+                    "people": [
+                        "Maya: tall woman in a red trench coat",
+                        "Koji: silver-haired violinist",
+                        "stray cat: ginger tabby with notched ear"
+                    ],
+                    "place": "Rain-slicked Kyoto alleyway at dusk",
+                    "light": "Warm sodium streetlamps reflecting off wet cobblestones",
+                    "camera": "Handheld 50mm anamorphic tracking shot",
+                    "sound": "Steady rain, distant tram bells, footsteps on stone",
+                    "music": "Solo cello arpeggio in D minor"
+                },
+                "segments": [
+                    {
+                        "start": 0,
+                        "end": 240,
+                        "prompt": "Maya opens her umbrella and glances over her shoulder.",
+                        "ends": "Maya pauses beneath the lantern archway.",
+                        "in_picture": ["Maya"],
+                        "place_in_picture": true
+                    },
+                    {
+                        "start": 240,
+                        "end": 480,
+                        "prompt": "Koji steps out from the doorway holding a violin case.",
+                        "ends": "Both stand face to face as rain pours down.",
+                        "in_picture": ["Maya", "Koji"],
+                        "place_in_picture": false
+                    }
+                ]
+            }
+        ]
+    });
+
+    let v2 = Timeline::from_value(&v1).expect("v1 divided shot upgrades losslessly");
+    assert_eq!(v2.version, TIMELINE_V2);
+    assert_eq!(v2.shots.len(), 2);
+    v2.validate().expect("upgraded v2 validates cleanly");
+
+    let s0 = &v2.shots[0].prompt;
+    let s1 = &v2.shots[1].prompt;
+    let all = format!("{s0}\n---\n{s1}");
+
+    // Every `same` field must be preserved in the upgraded v2 plan.
+    for expected in [
+        "35mm Kodak Portra film grain",
+        "Maya: tall woman in a red trench coat",
+        "Koji: silver-haired violinist",
+        "stray cat: ginger tabby with notched ear",
+        "Rain-slicked Kyoto alleyway at dusk",
+        "Warm sodium streetlamps reflecting off wet cobblestones",
+        "Handheld 50mm anamorphic tracking shot",
+        "overall_soundscape: Steady rain, distant tram bells, footsteps on stone.",
+        "non_diegetic_music: Solo cello arpeggio in D minor.",
+    ] {
+        assert!(all.contains(expected), "missing `{expected}` in upgraded v2 prompts:\n{all}");
+    }
+
+    // Segment 1 prompt, ends, in_picture, and place_in_picture=true.
+    assert!(s0.contains("Maya opens her umbrella and glances over her shoulder."), "{s0}");
+    assert!(s0.contains("Maya pauses beneath the lantern archway."), "{s0}");
+    assert!(s0.contains("In frame at end: Maya; place in picture."), "{s0}");
+
+    // Segment 2 continuation lead-in from segment 1's `ends`, plus its own prompt, ends,
+    // in_picture, and place_in_picture=false.
+    assert!(
+        s1.contains("The same take goes on without a cut. Maya pauses beneath the lantern archway."),
+        "{s1}"
+    );
+    assert!(s1.contains("Koji steps out from the doorway holding a violin case."), "{s1}");
+    assert!(s1.contains("Both stand face to face as rain pours down."), "{s1}");
+    assert!(s1.contains("In frame at end: Maya, Koji; place out of picture."), "{s1}");
+    assert!(s1.contains("Koji: silver-haired violinist"), "{s1}");
+}
+
+#[test]
 fn validation_catches_all_structural_invariants_with_exact_codes() {
     let mut tl = Timeline {
         version: 2,

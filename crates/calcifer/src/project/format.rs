@@ -1194,7 +1194,7 @@ impl Doc {
         flat.extend(asset.made.iter().map(|(field, value)| (field.clone(), value.clone())));
         flat.extend(asset.text.iter().map(|text| (TEXT.to_owned(), json!(text))));
         if let Some(kind) = &asset.node_kind { flat.insert(NODE_KIND.to_owned(), json!(kind)); }
-        if let Some(timeline) = &asset.video_timeline { flat.insert(VIDEO_TIMELINE.to_owned(), timeline.clone()); }
+        if let Some(timeline) = &asset.video_timeline { flat.insert(VIDEO_TIMELINE.to_owned(), super::video_timeline::served(timeline)); }
         if let Some(asset_type) = &asset.asset_type { flat.insert(ASSET_TYPE.to_owned(), json!(asset_type)); }
         if !asset.description.is_empty() {
             flat.insert("description".to_owned(), json!(asset.description));

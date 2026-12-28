@@ -553,6 +553,186 @@ struct TimelineV1 {
     generate: Vec<SpanV1>,
 }
 
+fn v1_sentence(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let stop = if text.ends_with(['.', '!', '?', '"', '”', '…', '。']) {
+        ""
+    } else {
+        "."
+    };
+    format!("{text}{stop}")
+}
+
+fn v1_person_name(entry: &str) -> &str {
+    const SIGNS: [char; 6] = [':', '(', ',', ';', '—', '–'];
+    entry.split_at(entry.find(SIGNS).unwrap_or(entry.len())).0.trim()
+}
+
+fn v1_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn v1_telling(text: &str) -> Vec<String> {
+    const ARTICLES: [&str; 26] = [
+        "the", "der", "die", "das", "den", "dem", "des", "ein", "eine", "einer", "einem", "einen",
+        "une", "les", "los", "las", "una", "uno", "unos", "unas", "gli", "uma", "het", "een",
+        "and", "und",
+    ];
+    v1_words(text)
+        .into_iter()
+        .filter(|w| w.len() > 2 && !ARTICLES.contains(&w.as_str()))
+        .collect()
+}
+
+fn v1_speaks_of(texts: &[&str], entry: &str) -> bool {
+    let telling = v1_telling(v1_person_name(entry));
+    let has = |text: &str| {
+        telling.iter().any(|word| {
+            v1_words(text).iter().any(|other| other.starts_with(word))
+                || (!word.is_ascii() && text.contains(word.as_str()))
+        })
+    };
+    telling.is_empty() || texts.iter().any(|text| has(&text.to_lowercase()))
+}
+
+fn v1_segment_texts(seg: &Segment) -> Vec<&str> {
+    let mut out = vec![seg.prompt.as_str(), seg.ends.as_str()];
+    if let Some(in_pic) = &seg.in_picture {
+        out.extend(in_pic.iter().map(String::as_str));
+    }
+    out
+}
+
+/// Format a legacy v1 span or divided segment into a canonical v2 shot prompt without losing any
+/// authored text from `same` (`look`, `people`, `place`, `light`, `camera`, `sound`, `music`) or
+/// per-segment fields (`prompt`, `ends`, `in_picture`, `place_in_picture`), matching the ordering
+/// and audio section labels used by `api::calcifer::goes` and MiniMax-H3 (`cl-1845`).
+fn format_v1_prompt(
+    same: Option<&Same>,
+    all_parts: &[Segment],
+    part_idx: Option<usize>,
+    raw_prompt: &str,
+) -> String {
+    let has_same = same.is_some_and(|s| {
+        !s.look.trim().is_empty()
+            || s.people.iter().any(|p| !p.trim().is_empty())
+            || !s.place.trim().is_empty()
+            || !s.light.trim().is_empty()
+            || !s.camera.trim().is_empty()
+            || !s.sound.trim().is_empty()
+            || !s.music.trim().is_empty()
+    });
+    let prev_ends = part_idx
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| all_parts.get(i))
+        .map(|p| p.ends.trim())
+        .filter(|s| !s.is_empty());
+    let cur_part = part_idx.and_then(|i| all_parts.get(i));
+    let cur_ends = cur_part.map(|p| p.ends.trim()).filter(|s| !s.is_empty());
+    let cur_in_picture: Option<Vec<&str>> = cur_part.and_then(|p| {
+        p.in_picture.as_ref().map(|list| {
+            list.iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+    });
+    let cur_place_in_picture = cur_part.and_then(|p| p.place_in_picture);
+
+    if !has_same
+        && prev_ends.is_none()
+        && cur_ends.is_none()
+        && cur_in_picture.as_ref().is_none_or(Vec::is_empty)
+        && cur_place_in_picture.is_none()
+    {
+        return raw_prompt.to_owned();
+    }
+
+    let mut body: Vec<String> = Vec::new();
+    if let Some(prev) = prev_ends {
+        body.push(format!("The same take goes on without a cut. {}", v1_sentence(prev)));
+    }
+    if let Some(s) = same {
+        if !s.look.trim().is_empty() {
+            body.push(v1_sentence(&s.look));
+        }
+        if !s.camera.trim().is_empty() {
+            body.push(v1_sentence(&s.camera));
+        }
+        let cur_texts = cur_part.map(v1_segment_texts).unwrap_or_default();
+        for (n, who) in s.people.iter().enumerate() {
+            if who.trim().is_empty() {
+                continue;
+            }
+            let include = match cur_part {
+                None => true,
+                Some(_) => {
+                    n == 0
+                        || v1_speaks_of(&cur_texts, who)
+                        || !all_parts.iter().any(|p| v1_speaks_of(&v1_segment_texts(p), who))
+                }
+            };
+            if include {
+                body.push(v1_sentence(who));
+            }
+        }
+        if !s.light.trim().is_empty() {
+            body.push(v1_sentence(&s.light));
+        }
+        if !s.place.trim().is_empty() {
+            body.push(v1_sentence(&s.place));
+        }
+    }
+    if !raw_prompt.trim().is_empty() {
+        body.push(v1_sentence(raw_prompt));
+    }
+    if let Some(ends) = cur_ends {
+        body.push(v1_sentence(ends));
+    }
+    let framing = match (cur_in_picture.as_deref(), cur_place_in_picture) {
+        (Some(names), Some(true)) if !names.is_empty() => {
+            Some(format!("In frame at end: {}; place in picture.", names.join(", ")))
+        }
+        (Some(names), Some(false)) if !names.is_empty() => {
+            Some(format!("In frame at end: {}; place out of picture.", names.join(", ")))
+        }
+        (Some(names), None) if !names.is_empty() => {
+            Some(format!("In frame at end: {}.", names.join(", ")))
+        }
+        (Some([]), Some(true)) | (None, Some(true)) => Some("Place in picture at end.".to_owned()),
+        (Some([]), Some(false)) | (None, Some(false)) => {
+            Some("Place out of picture at end.".to_owned())
+        }
+        _ => None,
+    };
+    if let Some(note) = framing {
+        body.push(note);
+    }
+
+    let mut out = body.join(" ");
+    if let Some(s) = same {
+        if !s.sound.trim().is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("overall_soundscape: {}", v1_sentence(&s.sound)));
+        }
+        if !s.music.trim().is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("non_diegetic_music: {}", v1_sentence(&s.music)));
+        }
+    }
+    out
+}
+
 impl TimelineV1 {
     fn validate(&self) -> Result<Vec<&SpanV1>> {
         let invalid = |why: &str| MediaError::Config(why.to_owned());
@@ -682,12 +862,17 @@ impl TimelineV1 {
                     } else {
                         None
                     };
+                    let seg_prompt = if part.prompt.trim().is_empty() {
+                        &span.prompt
+                    } else {
+                        &part.prompt
+                    };
                     shots.push(Shot {
                         id: shot_id.clone(),
                         label: None,
                         color: None,
                         frames: len,
-                        prompt: part.prompt.clone(),
+                        prompt: format_v1_prompt(span.same.as_ref(), parts, Some(idx), seg_prompt),
                         continue_from,
                         refs: Vec::new(),
                         keyframes: Vec::new(),
@@ -740,7 +925,7 @@ impl TimelineV1 {
                     label: None,
                     color: None,
                     frames: span_len,
-                    prompt: span.prompt.clone(),
+                    prompt: format_v1_prompt(span.same.as_ref(), &[], None, &span.prompt),
                     continue_from,
                     refs: Vec::new(),
                     keyframes: Vec::new(),
@@ -781,7 +966,7 @@ impl TimelineV1 {
                         label: None,
                         color: None,
                         frames: len,
-                        prompt: span.prompt.clone(),
+                        prompt: format_v1_prompt(span.same.as_ref(), &[], None, &span.prompt),
                         continue_from: None,
                         refs: Vec::new(),
                         keyframes: Vec::new(),
@@ -830,7 +1015,7 @@ impl TimelineV1 {
                         label: None,
                         color: None,
                         frames: len,
-                        prompt: span.prompt.clone(),
+                        prompt: format_v1_prompt(span.same.as_ref(), &[], None, &span.prompt),
                         continue_from,
                         refs: Vec::new(),
                         keyframes: Vec::new(),
