@@ -45,7 +45,7 @@ use strassen_media::video_composite::{
     VideoCompositeReport, VideoSourceAlignment, recommended_source_alignment,
 };
 use strassen_model::tiled_vae::{
-    DistributedMp4Sink, TiledVaeOomPolicy, TiledVaePlan, decode_tiled_distributed,
+    DistributedMp4Sink, FramesOfClip, TiledVaeOomPolicy, TiledVaePlan, decode_tiled_distributed,
     decode_tiled_distributed_to_mp4,
 };
 use strassen_model::{
@@ -696,7 +696,7 @@ pub(super) async fn encode_visual_condition_on_request(
     req: &mut Request<'_>,
     enc_cfg: &H3VaeEncoderConfig,
     enc_dtype: DType,
-    ncthw: &[f32],
+    frames: &mut FramesOfClip<'_>,
     num_frames: usize,
     height: u32,
     width: u32,
@@ -707,7 +707,7 @@ pub(super) async fn encode_visual_condition_on_request(
         req,
         VAE_ENCODER_SLOT,
         enc_cfg,
-        ncthw,
+        frames,
         shape,
         enc_dtype,
         true,
@@ -720,8 +720,7 @@ pub(super) async fn encode_visual_condition_on_request(
 }
 
 /// Content-addressed memoized visual condition encode: hashes pixels outside the lock and runs
-/// `normalize_rgb8_frames_to_ncthw` + GPU VAE encode unlocked via [`HostLatentMemo::get_or_encode`]
-/// so at most ONE `ncthw` buffer is ever alive at once.
+/// `normalize_rgb8_frames_to_ncthw` + GPU VAE encode unlocked via [`HostLatentMemo::get_or_encode`], a clip at a time.
 pub(super) async fn encode_visual_condition_memoized(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
@@ -742,18 +741,15 @@ pub(super) async fn encode_visual_condition_memoized(
         v_channels,
     );
     HostLatentMemo::get_or_encode(&meta.reference_memo, key, async || {
-        let ncthw = normalize_rgb8_frames_to_ncthw(
-            rgb_frames,
-            num_frames,
-            height as usize,
-            width as usize,
-        )
-        .map_err(|e| invalid_op("normalize_rgb8_frames_to_ncthw", e))?;
+        let frame = height as usize * width as usize * 3;
         encode_visual_condition_on_request(
             req,
             &meta.video_enc_cfg,
             meta.video_enc_dtype,
-            &ncthw,
+            &mut |start, count| {
+                let frames = rgb_frames.get(start * frame..(start + count) * frame).unwrap_or_default();
+                normalize_rgb8_frames_to_ncthw(frames, count, height as usize, width as usize).map_err(|e| e.into_author_error("frames of the reference"))
+            },
             num_frames,
             height,
             width,

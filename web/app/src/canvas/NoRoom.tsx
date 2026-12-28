@@ -8,7 +8,7 @@ import { Failure } from "../panels/common"
 import { ago, shown } from "../panels/format"
 import { Order } from "../panels/machines/Rent"
 import { order, place } from "../panels/machines/order"
-import { stableName } from "../panels/machines/words"
+import { called, cards, stableName } from "../panels/machines/words"
 import type { Project } from "../types"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
@@ -27,7 +27,8 @@ export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
   const { client } = useConnection()
   const store = useCanvasStore()
   const [all, setAll] = useState(false)
-  const [renting, setRenting] = useState(false)
+  const { missed } = held
+  const [renting, setRenting] = useState(Boolean(missed))
   const [removing, setRemoving] = useState<string | null>(null)
   const [gone, setGone] = useState<string[]>([])
   const [error, setError] = useState<unknown>(null)
@@ -51,8 +52,9 @@ export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
     return (
       <div className="status no-room canvas-control" role="group" aria-label="Render on a new rental">
         <div>
+          {missed && <p role="alert">{missed.line}</p>}
           <p>{held.why}</p>
-          <RentFor name={name} onRented={() => setRenting(false)} />
+          <RentFor name={name} again={missed?.sku ? { on: `new:${missed.sku}`, gpus: missed.gpus ?? undefined } : undefined} onRented={() => setRenting(false)} />
           <button type="button" className="act canvas-control" onClick={() => setRenting(false)}>
             Back
           </button>
@@ -63,6 +65,7 @@ export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
   return (
     <div className="status no-room canvas-control" role="group" aria-label="Waiting for disk space">
       <div>
+        {missed && <p role="alert">{missed.line}</p>}
         <p>{held.why}</p>
         <p className="muted">{held.detail}</p>
         <p className="muted">
@@ -113,8 +116,9 @@ export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
   )
 }
 
-/** A machine rented for render `name`, which waits and goes there once it's up: the card picked, its price for this render, and one click. */
-function RentFor({ name, onRented }: { name: string; onRented: () => void }) {
+/** A machine rented for render `name`, which waits and goes there once it's up: the card picked, its price for this render, and one click.
+ *  `again`: the card of the one that never came, whose price is here at once. */
+function RentFor({ name, again, onRented }: { name: string; again?: Card; onRented: () => void }) {
   const { client, stream } = useConnection()
   const store = useCanvasStore()
   const queries = useQueryClient()
@@ -122,25 +126,27 @@ function RentFor({ name, onRented }: { name: string; onRented: () => void }) {
   const id = store.projectId ?? ""
   const { data: only } = useQuery({ ...projectQuery(client, stream, id), enabled: Boolean(id), select: pinned })
   const quote = useCallback((card: Card) => store.renderQuote(name, card), [store, name])
-  const rented = async ({ machine }: Rented) => {
+  const rented = async ({ machine }: Rented, sku?: string) => {
     const rental = stableName(machine)
+    const card = sku ? `the new ${cards(sku)}` : "the new rental"
     void queries.invalidateQueries({ queryKey: ["machines"] })
     onRented()
     try {
       // A project that renders on chosen machines alone renders on this one too.
       if (only?.length) await client.setMachines(id, [...only, rental])
-      say(`${name} renders on ${rental} once it's up.`)
+      say(`${name} renders on ${card} once it's up. If none is to be had, the box says so within a few minutes.`)
     } catch (error) {
-      say(`${rental} is rented, but this project doesn't render on it yet`, error)
+      say(`${called(machine)} is rented, but this project doesn't render on it yet`, error)
     }
   }
   if (now.state !== "idle") return <Order onRented={(machine) => void rented(machine)} />
   return (
     <NewRental
       quote={quote}
+      first={again}
       onAgree={(card, _, quote) => {
         order.set({ state: "quoted", order: { sku: card.on.slice("new:".length), gpus: card.gpus }, quote, key: `rent-${crypto.randomUUID()}` })
-        void place(client).then((machine) => machine && rented(machine))
+        void place(client).then((machine) => machine && rented(machine, card.on.slice("new:".length)))
       }}
     />
   )

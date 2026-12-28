@@ -353,7 +353,7 @@ impl BakedWeightCache {
         let grown = inner.stats.max_bytes.saturating_add(grow);
         if grow == 0
             || inner.dynamic_host_ceiling.is_none_or(|c| grown > c)
-            || !varena::live_host_admission_allows(grow)
+            || !varena::global_pinned_host_budget().may_return(grow)
         {
             return room;
         }
@@ -365,7 +365,20 @@ impl BakedWeightCache {
     #[cfg(feature = "cuda")]
     pub(crate) fn admits(&self, bytes: usize) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.dynamic_host_ceiling.is_none() || varena::live_host_admission_allows(bytes)
+        inner.dynamic_host_ceiling.is_none() || varena::global_pinned_host_budget().may_return(bytes)
+    }
+
+    /// Drops entries that nobody reads, the longest unread first, until `bytes` are free. They can be made again. Returns how many went.
+    pub fn give_ram(&self, bytes: u64) -> u64 {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let before = inner.stats.current_bytes;
+        let gone = |inner: &CacheInner| (before - inner.stats.current_bytes) as u64;
+        while gone(&inner) < bytes {
+            let Some(oldest) = inner.oldest_unborrowed() else { break };
+            inner.remove_key(&oldest);
+            inner.stats.evictions = inner.stats.evictions.saturating_add(1);
+        }
+        gone(&inner)
     }
 
     pub fn get(&self, key: &BakedWeightKey) -> Option<Arc<Vec<u8>>> {
@@ -1729,6 +1742,20 @@ mod tests {
         assert!(!cache.make_room_in_ram(|| false));
         assert!(cache.entries.keys().eq([&key(1)]));
         assert_eq!((cache.stats.current_bytes, cache.stats.evictions), (8, 1));
+    }
+
+    #[test]
+    fn a_need_for_ram_takes_what_is_longest_unread_and_nobody_holds() {
+        let key = |n| BakedWeightKey::new(n, 1, "model", "proj", 0, [0; 32], WeightEncoding::Int8, 0);
+        let cache = BakedWeightCache::new(64);
+        let held = Arc::new(vec![0; 8]);
+        cache.insert(key(1), Arc::clone(&held));
+        (2..5).for_each(|n| cache.insert(key(n), Arc::new(vec![0; 8])));
+        assert!(cache.get(&key(2)).is_some());
+        assert_eq!(cache.give_ram(9), 16);
+        assert_eq!([1, 2, 3, 4].map(|n| cache.get(&key(n)).is_some()), [true, true, false, false]);
+        assert_eq!(cache.give_ram(100), 8);
+        assert!(cache.get(&key(1)).is_some());
     }
 
     #[test]

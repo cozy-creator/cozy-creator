@@ -1530,8 +1530,12 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.backend().engine().model_ceiling_bytes()
     }
 
-    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
-        self.session.step_bytes(graph, head)
+    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>, ram: u64) -> AuthorResult<(u64, u64)> {
+        self.session.step_bytes(graph, head, ram)
+    }
+
+    fn most_ram_for_experts(&self) -> u64 {
+        self.session.backend().most_ram_for_experts()
     }
 
     fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>> {
@@ -2285,6 +2289,10 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(Some((matched, state?)))
     }
 
+    fn llm_prefix_saved_at(&mut self, message: LlmPrefixQuery, end: usize) -> Arc<()> {
+        self.session.will_be_saved(message, end)
+    }
+
     fn llm_prefix_store(
         &mut self,
         mut prefixes: Vec<(CachedPrefixEntry, ModelState<u64>)>,
@@ -2609,6 +2617,12 @@ impl RequestHost for SessionRequestHost<'_> {
         }
         let ffn_row_stripes = match phase {
             MemoryPhase::Inspect => 1,
+            MemoryPhase::NeedsRam { bytes } => {
+                let short = varena::live_host_shortage(bytes);
+                let gave = if short > 0 { self.session.backend().give_ram(short) } else { 0 };
+                tracing::info!(needed_mib = bytes >> 20, short_mib = short >> 20, gave_mib = gave >> 20, "RAM is needed; weights with a LoRA worked in go for what is short");
+                1
+            }
             MemoryPhase::MayGoInParts(yes) => {
                 self.session.may_go_in_parts = yes;
                 1

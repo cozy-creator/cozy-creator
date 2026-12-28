@@ -129,6 +129,8 @@ pub struct AllocationContext {
     pub fixed_slabs: BTreeSet<String>,
     /// What the folder of runs' files still has room for.
     pub files_room_bytes: u64,
+    /// Nothing fits (`Event::HostRam`).
+    pub ram_is_gone: bool,
     pub ready_comms: BTreeSet<CommKey>,
     pub aborting_comms: BTreeSet<CommKey>,
     pub last_non_interactive_model: Option<String>,
@@ -242,23 +244,17 @@ pub fn pauses(gpus: &[GpuSlot], jobs: &[RunnableJob], ctx: &AllocationContext) -
     found
 }
 
+/// Whether a running job has a step to come at which it can pause.
+fn has_a_step_to_pause_at(job: &RunnableJob) -> bool {
+    matches!(&job.state, JobRunState::Running { phase, yielding: false, yieldable: true, .. } if phase.is_yieldable()) && !job.has_parked_gpu_ancestor
+}
+
 /// Strict anti-thrash & liveness predicate: true iff a running job may cooperatively yield now.
 pub fn can_yield_job(job: &RunnableJob, now: Tick) -> bool {
-    let JobRunState::Running {
-        phase,
-        started_at,
-        yielding,
-        steps_in_current_attempt,
-        yieldable,
-        ..
-    } = &job.state
-    else {
+    let JobRunState::Running { started_at, steps_in_current_attempt, .. } = &job.state else {
         return false;
     };
-    if !*yieldable || *yielding || !phase.is_yieldable() || job.has_parked_gpu_ancestor {
-        return false;
-    }
-    if !worth_pausing(job) {
+    if !has_a_step_to_pause_at(job) || !worth_pausing(job) {
         return false;
     }
     if job.yield_count > 0
@@ -303,7 +299,7 @@ pub fn plan_allocation(
                 for g in current_gpus {
                     yielding_owner.insert(g.clone(), (job.id, job.priority));
                 }
-            } else if can_yield_job(job, now) {
+            } else if can_yield_job(job, now) || ctx.ram_is_gone && has_a_step_to_pause_at(job) {
                 yieldable_running.insert(job.id);
                 let widths = effective_widths(job, total_gpus);
                 let can_shrink = widths.iter().any(|&w| w > 0 && (w as usize) < current_gpus.len());
@@ -913,6 +909,7 @@ struct HostAccounting {
     /// What each job without a GPU takes, or would take. It's never written out, so whoever displaces a job must leave room for it.
     paused_states: Vec<PausedState>,
     refused: RefCell<BTreeSet<JobId>>,
+    ram_is_gone: bool,
     files_room: u64,
     assigned_files: BTreeMap<JobId, u64>,
 }
@@ -947,6 +944,7 @@ impl HostAccounting {
                 })
                 .collect(),
             refused: RefCell::default(),
+            ram_is_gone: ctx.ram_is_gone,
             files_room: ctx.files_room_bytes,
             assigned_files: BTreeMap::new(),
         }
@@ -987,6 +985,10 @@ impl HostAccounting {
     }
 
     fn fits(&self, job: &RunnableJob, target: &[PhysicalGpuId]) -> bool {
+        if self.ram_is_gone {
+            self.refused.borrow_mut().insert(job.id);
+            return false;
+        }
         if job.files_bytes > 0 && self.files().saturating_add(job.files_bytes) > self.files_room {
             return false;
         }

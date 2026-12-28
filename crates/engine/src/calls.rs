@@ -3505,6 +3505,26 @@ mod cl1495_fast_package_calls_tests {
                         ] },
                         "result": { "fields": [{ "name": "reply", "type": "str" }] },
                         "models": []
+                    },
+                    {
+                        "name": "edit",
+                        "module": "fast_demo",
+                        "export": "edit",
+                        "schema_hash": "3344556677889900",
+                        "request": { "fields": [{ "name": "prompt", "type": { "prompt": { "kinds": ["image"] } } }] },
+                        "result": { "fields": [] },
+                        "models": [],
+                        "estimate": { "size": { "read": "sum(request.prompt.references.map(r, megapixels(r.file)))" } }
+                    },
+                    {
+                        "name": "film",
+                        "module": "fast_demo",
+                        "export": "film",
+                        "schema_hash": "4455667788990011",
+                        "request": { "fields": [{ "name": "seconds", "type": "float" }] },
+                        "result": { "fields": [] },
+                        "models": [],
+                        "estimate": { "size": { "seconds": "request.seconds" }, "ms": "size.seconds * 1000.0" }
                     }
                 ]
             });
@@ -3649,6 +3669,35 @@ mod cl1495_fast_package_calls_tests {
         let heard = &called.invocation.input["prompt"];
         assert_eq!(heard["text"], "image 1 at night, with the boat of image 2.", "{:?} {:?}", called.state, called.failure);
         assert_eq!(heard["references"], json!([{"key": "falls", "role": "edit"}, {"key": "red-boat"}]));
+        fx.stop();
+    }
+
+    /// A called model's picture is measured from the file its caller passed, and its time kept by that size (cl-1808).
+    #[test]
+    fn a_called_models_pictures_are_measured() {
+        let fx = FastCallFixture::new();
+        let mut photo = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        photo.extend([4000u32.to_be_bytes(), 3000u32.to_be_bytes()].concat());
+        photo.extend(b"\x08\x02\0\0\0\0\0\0\0\0\0\0\0IEND\xaeB`\x82");
+        let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&photo));
+        std::fs::create_dir_all(&fx.parent.spool).unwrap();
+        std::fs::write(fx.parent.spool.join("image-0"), &photo).unwrap();
+        let Some(Request::ChildCall(mut call)) = fx.child_call_frame(1, 0, "").request else { unreachable!() };
+        (call.export, call.schema_hash) = ("edit".into(), "3344556677889900".into());
+        call.saved = vec![executor_api::SavedFile { asset_ref: "attempt:parent/image/0".into(), digest: digest.clone(), media_type: "image/png".into() }];
+        let prompt = json!({"text": "A hat", "references": [{"key": "cat", "type": "image", "role": "edit", "file": digest}]});
+        call.payload = json!({"payload": {"prompt": prompt}, "models": {}}).to_string();
+        let (child, _) = fx.calls.admit_child_call(&fx.parent, &call).unwrap();
+        let called = fx.wait_child_ready(&child);
+        assert_eq!(called.size.and_then(|size| size.get("read")), Some(12.0), "{:?} {:?}", called.state, called.failure);
+        assert!(called.sized);
+        // One with a formula of its own isn't timed by its size alone.
+        let Some(Request::ChildCall(mut call)) = fx.child_call_frame(2, 1, "").request else { unreachable!() };
+        (call.export, call.schema_hash) = ("film".into(), "4455667788990011".into());
+        call.payload = json!({"payload": {"seconds": 15.0}, "models": {}}).to_string();
+        let (child, _) = fx.calls.admit_child_call(&fx.parent, &call).unwrap();
+        let called = fx.wait_child_ready(&child);
+        assert_eq!((called.size.and_then(|size| size.get("seconds")), called.sized), (Some(15.0), false), "{:?} {:?}", called.state, called.failure);
         fx.stop();
     }
 

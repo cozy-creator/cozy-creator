@@ -470,6 +470,22 @@ impl Machines {
         self.end_waits.notify_waiters();
     }
 
+    /// What became of the rental that `run`, which nothing has begun, was placed on, if that ended before it ever came up and nobody ended it: said on its box (cl-1799).
+    pub(crate) fn never_came(&self, run: &::api::calcifer::Run) -> Option<::api::calcifer::project::MissedRental> {
+        let last = lock(&self.calcifer.awaited).get(&run.id).filter(|last| !last.is_empty()).cloned();
+        let machine = last.or_else(|| run.placed.as_ref().map(|placed| placed.machine.clone())).or_else(|| run.machine.clone()).filter(|_| run.started_at_ms.is_none())?;
+        let row = self.calcifer.machine_now(&machine).ok().flatten().filter(|row| row.kind == MachineKind::Rental && row.state == MachineState::Ended && !row.served)?;
+        let why = row.reason.as_deref().filter(|why| *why != "owner_stop")?;
+        let asked = self.store().rent_ask(&row.name).ok().flatten().and_then(|ask| RentBody::of(&ask).ok());
+        let (sku, gpus) = asked.map(|RentBody { request, .. }| (request.sku, request.accelerator_count.and_then(|count| u32::try_from(count).ok()))).unzip();
+        let (sku, gpus): (Option<String>, Option<u32>) = (sku, gpus.flatten());
+        let card = sku.as_ref().map_or_else(|| "rental".to_owned(), |sku| cards(sku, gpus));
+        let why = sku.as_ref().map_or_else(|| why.to_owned(), |sku| unfilled(why, sku, gpus));
+        let free = row.rental_id.as_deref().and_then(|id| self.hubs.rental(&row.hub, id)).is_some_and(|rental| rental.spend_usd_micros == 0);
+        let line = format!("The new {card} didn't come up{}: {}.", if free { " and cost nothing" } else { "" }, why.trim_end_matches('.'));
+        Some(::api::calcifer::project::MissedRental { line, sku, gpus })
+    }
+
     /// An order as its asker hears it: its machine once its Hub takes it, or why not.
     async fn rented(self: &Arc<Self>, ask: Ask, fresh: bool) -> Result<Rented, Error> {
         let quote = quote_of(&RentBody::of(&ask)?.quote);
@@ -1041,11 +1057,7 @@ impl Machines {
                 let sku = me.spelled_sku(hub, &sku).await;
                 let gpus = Some(run.spec.gpus).filter(|gpus| *gpus > 0);
                 // Until its machine is named, the run says what it rents.
-                let card = sku.replace(['-', '_'], " ").to_uppercase();
-                me.calcifer.renting(&run.id, match gpus {
-                    Some(n) if n > 1 => format!("renting {n}× {card}"),
-                    _ => format!("renting {card}"),
-                });
+                me.calcifer.renting(&run.id, format!("renting {}", cards(&sku, gpus)));
                 let shape = Shape { gpus, agreed: run.agreed, ..Shape::default() };
                 let asked = me.ask_rent(&key, hub, &sku, shape, Some(run.id.clone()), false);
                 Ok(asked.await?.0)
@@ -2064,6 +2076,32 @@ fn ready_at(rental: &types::Rental, now: i64) -> Option<i64> {
     })
 }
 
+/// `gpus` cards `sku` as people read them, counted from two on: `RTX A4000`, `2× RTX 4090`.
+pub(crate) fn cards(sku: &str, gpus: Option<u32>) -> String {
+    let count = gpus.filter(|gpus| *gpus > 1).map(|gpus| format!("{gpus}× ")).unwrap_or_default();
+    count + &sku.replace(['-', '_'], " ").to_uppercase()
+}
+
+/// Why its Hub got none of `gpus` cards `sku` for an order, as people read it.
+fn unfilled(why: &str, sku: &str, gpus: Option<u32>) -> String {
+    let card = cards(sku, gpus);
+    if !why.contains(' ') {
+        return "its provider didn't get it started".to_owned();
+    }
+    if why.starts_with("every ") || [" is on sale from any provider", " is on sale now"].iter().any(|none| why.contains(none)) {
+        return format!("no {card} is free anywhere right now");
+    }
+    // `1.000 USD per hour`, as its price was agreed to: `$1.00/h`.
+    let mut said = String::new();
+    let mut rest = why;
+    while let Some((before, after)) = rest.split_once(" USD per hour") {
+        let (words, amount) = before.rsplit_once(' ').unwrap_or(("", before));
+        said += &amount.parse::<f64>().map_or_else(|_| format!("{before} USD per hour"), |usd| format!("{words} ${usd:.2}/h"));
+        rest = after;
+    }
+    (said + rest).replace(&format!("{sku} x{}", gpus.unwrap_or(1)), &card)
+}
+
 /// The Hub has no pod for this order yet: none can be bought now, or it is placing it again.
 fn no_pod_yet(rental: &types::Rental) -> bool {
     rental.state == "pending_acquisition" || rental.boot.as_ref().is_some_and(|boot| boot.state == "replanning")
@@ -2109,7 +2147,7 @@ fn placeholder(machine: &Machine, rental: Option<&types::Rental>, ordered: Optio
     let gpus = (rental.map(|rental| rental.accelerator_count))
         .or_else(|| ordered.and_then(|request| request.accelerator_count))
         .unwrap_or(1);
-    let what = sku.replace(['-', '_'], " ").to_uppercase();
+    let what = cards(&sku, None);
     Some(match gpus {
         2.. => format!("Renting {gpus}× {what}…"),
         _ if what.starts_with(['A', 'E', 'F', 'H', 'I', 'L', 'M', 'N', 'O', 'R', 'S', 'X', '8']) => format!("Renting an {what}…"),
@@ -2163,7 +2201,11 @@ fn boot_phase(rental: &types::Rental) -> Option<String> {
         });
     }
     let words: Vec<&str> = [
-        Some(pending.unwrap_or(rental.state.as_str())),
+        Some(pending.unwrap_or(match rental.state.as_str() {
+            "pending_acquisition" => "looking for a free one",
+            "acquiring" => "its provider is starting it",
+            state => state,
+        })),
         boot.and_then(|b| b.phase.as_deref()),
         boot.and_then(|b| b.activity.as_deref()),
     ]
@@ -2959,6 +3001,18 @@ pub(crate) mod tests {
         hub_gone.abort();
         machines.close();
         calcifer.close();
+    }
+
+    #[test]
+    fn why_an_order_found_nothing_is_said_in_words() {
+        let said = |why: &str, gpus| unfilled(why, "rtx-4090", gpus);
+        assert_eq!(said("no rtx-4090 x1 is on sale from any provider", None), "no RTX 4090 is free anywhere right now");
+        assert_eq!(said("every rtx-4090 x2 on sale was tried for this order: 1 had no capacity twice", Some(2)), "no 2× RTX 4090 is free anywhere right now");
+        assert_eq!(
+            said("no rtx-4090 x1 is on sale at the 1.000 USD per hour agreed; the cheapest that fits costs 1.250 USD per hour", Some(1)),
+            "no RTX 4090 is on sale at the $1.00/h agreed; the cheapest that fits costs $1.25/h"
+        );
+        assert_eq!(said("boot_idle", None), "its provider didn't get it started");
     }
 
     /// The projects are looked through before the first answer: only for a project's order, and only until it's found (cl-1549).

@@ -548,7 +548,7 @@ impl Offer {
 
     pub(crate) fn quoted(&self) -> crate::eta::Quoted {
         let at = |ms: Option<i64>| ms.map(|ms| ms as f64);
-        crate::eta::Quoted { start_at: at(self.start_at_ms), finish_at: at(self.finish_at_ms), basis: self.basis }
+        crate::eta::Quoted { start_at: at(self.start_at_ms), finish_at: at(self.finish_at_ms), basis: self.basis, size: self.size.clone() }
     }
 }
 

@@ -690,3 +690,26 @@ async fn held(api: &Api, hub: &str, package: &super::Package, called: &[(String,
     }
     models
 }
+
+#[cfg(test)]
+mod tests {
+    use api::estimate::Benchmark;
+    use serde_json::json;
+
+    use super::*;
+
+    /// MiniMax-H3 has a formula beside its seconds and steps, so a benchmark that names only seconds says what a rented card takes:
+    /// whoever waits 745 s for a shot hears of one that needs 230 (cl-1808).
+    #[test]
+    fn a_shot_is_compared_by_benchmarks_that_lack_its_steps() {
+        let h3 = api::builtins::find("minimax-h3").unwrap().interface_value();
+        let size = needs::Cost::of(api::interface::entrypoint(&h3, "generate").unwrap(), &json!({"duration_s": 15.0, "turbo": true}), &needs::Pictures::new()).size;
+        assert_eq!(size.get("steps"), Some(8.0));
+        let mut references = References::default();
+        let request = JobSize { values: [("seconds".to_owned(), 15.0)].into(), ..Default::default() };
+        references.add("minimax-h3", &[Benchmark { function: "generate".into(), gpu: "NVIDIA GeForce RTX 5090".into(), gpus: 1, warm_ms: 230_000, request, ..Default::default() }]);
+        let offers = [Offer { card: "RTX 5090".into(), usd_micros_per_hour: 1_500_000 }];
+        let (offer, ms) = compared(&references, "minimax-h3/generate", &size, Default::default(), &offers, Some(745_000.0)).unwrap();
+        assert_eq!((offer.card.as_str(), ms), ("RTX 5090", 230_000.0));
+    }
+}

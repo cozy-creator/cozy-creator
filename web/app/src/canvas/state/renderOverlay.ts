@@ -278,7 +278,8 @@ export function reconcileRenderFromRun(
     currentRunNumber?: number
   },
 ): { render: RenderOverlay; nextRun?: Run; updateRun: boolean } {
-  const terminal = run.status === "canceled" || run.status === "failed"
+  // One that no machine took goes back to where it waited (cl-1799): its take is still the one that's looked at.
+  const terminal = run.status === "canceled" || (run.status === "failed" && run.reason?.code !== "render_unsent")
   let nextRender = render
   if (opts.watchedRun === run.number && terminal) {
     nextRender = clearWatchOverlay(nextRender)

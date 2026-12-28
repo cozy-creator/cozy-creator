@@ -291,12 +291,15 @@ fn pieces(written: &str, pasted: &[(u32, u32)]) -> Vec<(bool, String)> {
     places.chunk_by(|a, b| theirs(a) == theirs(b)).map(|run| (theirs(&run[0]), run.iter().map(|&at| parts[at]).collect())).collect()
 }
 
-/// What the person wrote themselves of the question `version` answers, on one line, with `[pasted]` for the rest: all of it if its box doesn't
+/// In place of what they pasted, where only a person's own words are told.
+pub(crate) const PASTED: &str = "[pasted]";
+
+/// What the person wrote themselves of the question `version` answers, on one line, with [`PASTED`] for the rest: all of it if its box doesn't
 /// say what they wrote, as what was sent has the rest in it. None: nobody asked it.
 pub(crate) fn own_words(version: &folder::Version) -> Option<String> {
     let turn = version.turn.as_ref().filter(|turn| turn.asks())?;
-    let own = |(theirs, words): (bool, String)| if theirs { words } else { " [pasted] ".to_owned() };
-    let words: String = written(version).map_or_else(|| "[pasted]".to_owned(), |written| pieces(written, &turn.pasted).into_iter().map(own).collect());
+    let own = |(theirs, words): (bool, String)| if theirs { words } else { format!(" {PASTED} ") };
+    let words: String = written(version).map_or_else(|| PASTED.to_owned(), |written| pieces(written, &turn.pasted).into_iter().map(own).collect());
     Some(words.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 

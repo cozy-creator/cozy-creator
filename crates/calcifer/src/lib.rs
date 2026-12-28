@@ -106,6 +106,11 @@ pub(crate) enum Error {
     Refused(::api::error::Error),
 }
 
+#[cfg(test)]
+type Unnoted = tokio::sync::Mutex<()>;
+#[cfg(not(test))]
+type Unnoted = ();
+
 pub(crate) struct Calcifer {
     store: Store,
     /// Active owner routing only. Never serialized or used for public numeric lookup. `live` is never taken with it held.
@@ -114,6 +119,12 @@ pub(crate) struct Calcifer {
     project_owners: Mutex<HashMap<String, project::OpenProject>>,
     /// Projects whose last lock ended their work, which they didn't say then (`end_unrecorded`).
     ended_by_lock: Mutex<HashMap<String, EndedByLock>>,
+    /// The runs whose asker waits for their answer here, as a prompt's rewrite, each with the machine it was placed on last (empty: none yet).
+    /// One that no machine can run any more is refused, for its asker to go on, and doesn't wait where nobody sees it (cl-1799).
+    pub(crate) awaited: Mutex<HashMap<RunId, String>>,
+    /// While a test holds it, a run is recorded and whoever asked for it hasn't noted that yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) unnoted: Unnoted,
     inputs: PathBuf,
     events: broadcast::Sender<(RunId, Event)>,
     live: Mutex<HashMap<RunId, Live>>,
@@ -655,6 +666,8 @@ impl Calcifer {
             run_owners: Mutex::default(),
             project_owners: Mutex::default(),
             ended_by_lock: Mutex::default(),
+            awaited: Mutex::default(),
+            unnoted: Default::default(),
             inputs,
             events: broadcast::channel(4096).0,
             live: Mutex::default(),
@@ -1285,10 +1298,11 @@ impl Calcifer {
         self.machine_now(name).ok().flatten().map_or_else(|| name.to_owned(), |row| row.name)
     }
 
-    /// Each machine's function runs (accepted, waiting) across Calcifer's journal and every open project's: counts only.
-    pub(crate) fn machine_load(&self) -> store::Result<HashMap<String, (u32, u32)>> {
+    /// Each machine's function runs (accepted, waiting) across Calcifer's journal and every open project's: counts only. `stays`: without
+    /// those that are just being stopped.
+    pub(crate) fn machine_load(&self, stays: bool) -> store::Result<HashMap<String, (u32, u32)>> {
         let mut load = HashMap::new();
-        for journal in self.each_store(|store| store.machine_load())? {
+        for journal in self.each_store(|store| store.machine_load(stays))? {
             for (machine, (running, queued)) in journal {
                 let sum: &mut (u32, u32) = load.entry(self.machine_name_now(&machine)).or_default();
                 *sum = (sum.0 + running, sum.1 + queued);
@@ -2334,9 +2348,24 @@ impl Calcifer {
         }
     }
 
+    /// Whoever asked for a run has noted that it's theirs. One whose machine ended before that was left to wait in the queue, as nobody's
+    /// (`project::taken_back`), so the queue is looked at again (cl-1799).
+    pub(crate) fn noted(&self) {
+        if let Some(machines) = self.machines() { machines.placing.notify_one(); }
+    }
+
     /// Places an unplaced run on `machine`.
     pub(crate) fn place(&self, id: &RunId, machine: &str) -> Result<bool, Error> {
-        let placed = self.with_run_store(id.as_str(), |store| store.place(id.as_str(), machine))?;
+        // Noted first: once it's there, the machine's end can take it back before this goes on (cl-1799).
+        let before = lock(&self.awaited).get_mut(id).map(|last| std::mem::replace(last, machine.to_owned()));
+        let placed = self.with_run_store(id.as_str(), |store| store.place(id.as_str(), machine));
+        if !matches!(placed, Ok(true))
+            && let Some(before) = before
+            && let Some(last) = lock(&self.awaited).get_mut(id).filter(|last| last.as_str() == machine)
+        {
+            *last = before;
+        }
+        let placed = placed?;
         self.wake(id);
         Ok(placed)
     }
@@ -2606,14 +2635,15 @@ impl Calcifer {
         if run.kind != ::api::calcifer::Kind::Call || lock(&self.live).get(&run.id).is_some_and(|live| live.clock.is_some()) {
             return;
         }
-        let prior = self.prior(&run.target, machine, &run.spec);
+        let size = lock(&self.live).get(&run.id).and_then(|live| Some(live.quoted.as_ref()?.size.clone())).unwrap_or_default();
+        let prior = self.prior(&run.target, machine, &run.spec, &size);
         let mut clock = eta::Clock::new(prior);
         if started > 0 {
             clock.started(started as f64);
         }
         let mut live = lock(&self.live);
         let live = live.entry(run.id.clone()).or_default();
-        if let Some(quoted) = live.quoted {
+        if let Some(quoted) = live.quoted.clone() {
             clock.quoted(quoted);
         }
         live.clock = Some(clock);
@@ -2677,19 +2707,26 @@ impl Calcifer {
         }
         let mut live = lock(&self.live);
         let live = live.entry(id.clone()).or_default();
-        live.quoted = Some(quoted);
+        live.quoted = Some(quoted.clone());
         if let Some(clock) = &mut live.clock {
             clock.quoted(quoted);
         }
     }
 
-    /// The prior of a run of `target` on `machine` asked `spec`: its size as its input says,
-    /// scoped to `machine`'s active GPU VRAM limit regime (`cl-1452`).
-    fn prior(&self, target: &str, machine: &str, spec: &v1::RunSpec) -> Option<eta::Prior> {
+    /// The prior of a run of `target` on `machine` asked `spec`, of `size` as its quote had it, by the runs that time that size
+    /// (`JobSize::timed_by`) and scoped to `machine`'s active GPU VRAM limit regime (`cl-1452`). By `work` where its function says what a step of it takes: that
+    /// counts its pixels and its pictures, so any run of the function times it.
+    fn prior(&self, target: &str, machine: &str, spec: &v1::RunSpec, size: &v1::JobSize) -> Option<eta::Prior> {
         let asked = eta::Asked::of(spec);
         let steps = asked.input.get("steps").and_then(serde_json::Value::as_u64);
         let limit = self.memory_limit_of(machine);
-        eta::Prior::of(&self.history_like(target, limit, &asked), machine, &self.gpu_of(machine), megapixels(&asked.input)).map(|prior| prior.with_steps(steps))
+        let work = eta::work(size);
+        let mut like: Vec<eta::Took> = match work {
+            Some(_) => self.history_for(target, limit).into_iter().filter_map(eta::Took::by_work).collect(),
+            None => self.history_like(target, limit, &asked),
+        };
+        like.retain(|took| size.timed_by(&took.size));
+        eta::Prior::of(&like, machine, &self.gpu_of(machine), work.or_else(|| megapixels(&asked.input))).map(|prior| prior.with_steps(steps))
     }
 
     /// This computer's runs of `target` at one GPU on `machine`, else on others of its GPU, newest first: what a machine's estimate
@@ -4947,7 +4984,7 @@ impl Calcifer {
         }
     }
 
-    fn run_input_root(&self, run: &RunRow) -> store::Result<PathBuf> {
+    pub(crate) fn run_input_root(&self, run: &RunRow) -> store::Result<PathBuf> {
         match self.run_store(run.id.as_str())? {
             store::RunStore::Project(store)=>store.input_root(),
             store::RunStore::Maintenance(_)=>Ok(self.inputs.clone()),

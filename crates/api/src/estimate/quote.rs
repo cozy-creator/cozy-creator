@@ -60,13 +60,14 @@ impl Time {
 /// run was quoted 23 times as long, its rewrite growing about 2.4 times). And the median load of those that loaded. Until two widths
 /// ran it scales as `known` says (a `KNOWN` speed-up), else as `Scaling::PRIOR`. `warm`: the machine holds its model with its plan
 /// compiled, so its warm runs time it; else its cold one (its first call there, its plan compiling). With only one kind, that one: a
-/// cold time alone is the conservative quote. No runs: unknown.
+/// cold time alone is the conservative quote. No runs, or none that times this size (`JobSize::timed_by`): unknown.
 pub fn time(runs: &[TimedRun], size: &JobSize, shape: &Shape, known: Option<Scaling>, warm: bool) -> Time {
+    let runs: Vec<TimedRun> = runs.iter().filter(|run| size.timed_by(&run.size)).cloned().collect();
     let (cold, hot): (Vec<TimedRun>, Vec<TimedRun>) = runs.iter().cloned().partition(|run| run.cold);
     let runs: &[TimedRun] = match (warm, hot.is_empty(), cold.is_empty()) {
         (true, false, _) => &hot,
         (false, _, false) => &cold,
-        _ => runs,
+        _ => &runs,
     };
     let prior = known.unwrap_or(Scaling::PRIOR);
     let Some(fewest) = runs.iter().map(|run| switched(size, &run.size)).min() else {
@@ -336,7 +337,8 @@ impl<'r> Machine<'r> {
                 // install names local code, not by the `sha256:` name its benchmarks are under, while the job asked was timed 230 s).
                 let named = self.named.get(&root.function).map_or("", String::as_str);
                 let shape = self.shape(&root.function, named, Runs::default(), vec![]);
-                let (time, widths) = self.timed(&root.function, named, &root.size, Runs::default(), &shape, &[], root.widths.clone(), warm);
+                let size = JobSize { declared: root.sized, ..root.size.clone() };
+                let (time, widths) = self.timed(&root.function, named, &size, Runs::default(), &shape, &[], root.widths.clone(), warm);
                 let mut job = Job { widths, one_ms: time.one_ms, scaling: time.scaling, ready_ms: Some(0.0), running: None };
                 match root.running && !root.gpu_waits {
                     // On its GPUs: what it has left there, counted from when it took them (cl-1107); from its executor's start on a
@@ -958,6 +960,22 @@ mod tests {
     }
 
     /// cl-1585: only a machine that keeps an encrypted project's files in memory says how much room it has for them.
+    /// What waits behind a run knows when it starts, though the machine never ran that function and its only benchmark is from before the
+    /// function declared its steps. Not where the size alone says the time (`Queued::sized`).
+    #[test]
+    fn a_run_ahead_is_timed_by_a_benchmark_that_lacks_a_number() {
+        let size = |values: &[(&str, f64)]| JobSize { values: values.iter().map(|(name, n)| ((*name).to_owned(), *n)).collect(), ..Default::default() };
+        let mut refs = References::default();
+        refs.add("h3", &[super::super::Benchmark { function: "generate".into(), gpu: "NVIDIA H100".into(), gpus: 1, warm_ms: 247_000, request: size(&[("seconds", 15.0)]), ..Default::default() }]);
+        let start = |sized| {
+            let ahead = Queued { function: "org/h3/generate".into(), size: size(&[("seconds", 15.0), ("steps", 8.0)]), sized, widths: vec![1], ..Default::default() };
+            let frame = StatusFrame { queue: Some(vec![ahead]), ..frame_with_gpus(1, 1, &[]) };
+            quote(&frame, 1_000, &[sample_job(1)], &refs).remove(0).start_ms
+        };
+        assert!(start(false).is_some_and(|ms| ms >= 247_000), "{:?}", start(false));
+        assert_eq!(start(true), None);
+    }
+
     #[test]
     fn a_machine_with_too_little_memory_for_a_runs_files_is_not_quoted() {
         let refs = References::default();
@@ -1336,7 +1354,7 @@ mod tests {
                 ("height".into(), 768.0),
                 ("duration".into(), 10.0),
             ]),
-            refs: None,
+            ..Default::default()
         };
         let jobs = vec![
             EstimateJob {

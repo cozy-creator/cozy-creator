@@ -1081,7 +1081,7 @@ pub(crate) struct Take {
     /// Per-render opt-out of automatic prompt enhancement (`cozy render --no-enhance`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
-    /// How often a machine refused its run as its disk had no room for the models (cl-1762).
+    /// How often a machine refused its run as its disk had no room for the models (cl-1762), or none took it (cl-1799).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub roomless: u32,
 }
@@ -1097,6 +1097,11 @@ impl Take {
 }
 
 impl Lock {
+    /// The width and height of the file `sha256`, 0 where nothing measured it yet.
+    pub(super) fn measured(&self, sha256: &str) -> Option<(u64, u64)> {
+        self.files.get(sha256).map(|file| (file.width, file.height))
+    }
+
     /// The files whose hash starts with `prefix`.
     pub(crate) fn matching(&self, prefix: &str) -> Vec<&File> {
         let from = format!("sha256:{prefix}");
