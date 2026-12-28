@@ -87,6 +87,8 @@ mod copied_tests;
 #[cfg(test)]
 mod newer_tests;
 #[cfg(test)]
+mod lacks_cozy_tests;
+#[cfg(test)]
 mod link_tests;
 #[cfg(all(test, unix))]
 mod power_loss_tests;

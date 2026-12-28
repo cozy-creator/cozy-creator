@@ -668,6 +668,7 @@ async fn resolve_install_input(
     )
     .await?;
 
+    crate::packages_store::fits_this_cozy(&canonical_pkg, &card.release, card.interface_document())?;
     let wasm_meta = card
         .wasm_artifact()
         .ok_or_else(|| wasm_artifact_required_error(&canonical_pkg, &card.release))?;

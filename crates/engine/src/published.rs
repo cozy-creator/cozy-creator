@@ -1561,6 +1561,7 @@ impl Publisher {
             sent.take((MAX_WASM_BYTES as u64) + 1).read_to_end(&mut buf).map_err(io_failure)?;
             buf
         } else if !wasm.url.trim().is_empty() {
+            fits_this_cozy(&request.package, release, &card.interface)?;
             let url = wasm.url.clone();
             let download = self.machine.block(job.ends(&self.machine), async move {
                 let mut buf = Vec::new();
@@ -1697,6 +1698,7 @@ impl Publisher {
                 return Ok(held);
             }
         }
+        if !builtin { fits_this_cozy(&request.package, release, &card.interface)?; }
         let normalized_interface = execution_interface(&request.package, &card.interface, Some(&native))?;
         let mut id_doc = json!({
             "native": native.kind_str(),
@@ -3927,6 +3929,15 @@ fn installation_supports_multi_gpu_group(
     {
         Ok(native) => gpu.supports_multi_gpu_for_native(Some(&native)),
         Err(_) => true,
+    }
+}
+
+/// Whether this machine's cozy is one that `package`'s `release` says it needs: asked as it's installed here from the Hub, never of what's here
+/// already or what its controller sends, which installed it.
+fn fits_this_cozy(package: &str, release: &str, interface: &Value) -> Result<(), Failure> {
+    match api::interface::lacked_cozy(interface) {
+        None => Ok(()),
+        Some(cozy) => Err(("cozy_version_incompatible", format!("{}. Update Cozy, then install it again.", api::interface::uninstallable(package, release, &cozy)))),
     }
 }
 

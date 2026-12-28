@@ -4070,6 +4070,10 @@ installs?: string | null,
  */
 source?: string | null,
 /**
+ * What its package says it needs of cozy that this one isn't: `Cozy 0.31.0 or newer`. It runs all the same.
+ */
+lacks_cozy?: string | null,
+/**
  * What its box asks for, in its struct's order.
  */
 fields: Array<ToolField>,

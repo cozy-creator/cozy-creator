@@ -350,6 +350,9 @@ pub struct Tool {
     /// From a dev home's packages checkout (xs-195): its branch and commit, `rc/0.26.0 @ 1a2b3c4d`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// What its package says it needs of cozy that this one isn't: `Cozy 0.31.0 or newer`. It runs all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lacks_cozy: Option<String>,
     /// What its box asks for, in its struct's order.
     pub fields: Vec<ToolField>,
     /// It takes a pickup, which Pick up from here fills: the frames one may land on.
@@ -626,6 +629,7 @@ pub fn edit() -> Tool {
         local: false,
         installs: None,
         source: None,
+        lacks_cozy: None,
         pickup: None,
         any_length: false,
         model: None,
@@ -753,6 +757,7 @@ pub fn auto_tool(kind: &str) -> Tool {
         local: false,
         installs: None,
         source: None,
+        lacks_cozy: None,
         pickup: None,
         any_length: false,
         model: None,
@@ -1196,6 +1201,7 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         local: false,
         installs: None,
         source: None,
+        lacks_cozy: interface.cozy.as_deref().and_then(|req| crate::package_manifest::lacked_cozy(req, crate::RELEASE)),
         fields,
         pickup: pickup(&callable.request),
         any_length: callable.goes_on.is_some(),

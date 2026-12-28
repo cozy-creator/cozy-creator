@@ -528,6 +528,7 @@ pub(crate) async fn installed_release(api: &Arc<Api>, hub: &str, package: &str, 
     }
     let held = Held::read(api, hub, on, true).await;
     let Found { card, moved, cozy, .. } = release_of(api, hub, package, release, Some(&held)).await?;
+    crate::packages_store::fits_this_cozy(package, &card.release, card.interface_document())?;
     Ok((card.release, moved, cozy))
 }
 
