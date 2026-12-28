@@ -23,6 +23,7 @@ import {
   slotLeaf,
   stripRelease,
 } from "./autoRoute"
+import { formatInferredParamChips, type InferredParamChip } from "./inferredParams"
 
 export interface TakeLoraDetail {
   ref: string
@@ -51,6 +52,7 @@ export interface TakeDetailsData {
   negativePrompt: string | null
   seed: string | null
   routed: AutoRouteProvenance | null
+  inferredParams: InferredParamChip[]
 }
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
@@ -501,8 +503,17 @@ export function extractTakeDetails(
   const enhancedPrompt = extractEnhancedPrompt(take, fields, effectiveToolId, originalPrompt)
   const negativePrompt = extractNegativePrompt(fields)
   const seed = extractClientSeed(fields)
+  const inferredParams = formatInferredParamChips(take.inferred_params, toolObj?.fields)
 
-  if (!model && loras.length === 0 && !originalPrompt && !enhancedPrompt && !negativePrompt && !seed) {
+  if (
+    !model &&
+    loras.length === 0 &&
+    !originalPrompt &&
+    !enhancedPrompt &&
+    !negativePrompt &&
+    !seed &&
+    inferredParams.length === 0
+  ) {
     return null
   }
 
@@ -514,5 +525,6 @@ export function extractTakeDetails(
     negativePrompt,
     seed,
     routed: take.routed ?? null,
+    inferredParams,
   }
 }

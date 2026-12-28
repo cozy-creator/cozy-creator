@@ -379,8 +379,8 @@ fn a_render_whose_rental_never_came_waits_as_before() {
         drop(unnoted);
         let line = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Boat").and_then(|row| Some(row.no_machine?.line));
         until("it waits too", &|| held(&project).len() == 2 && line().is_some()).await;
-        assert_eq!(line().unwrap(), "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider. This computer has no GPU, and nothing measured says \
-            this runs without one: render it on a new rental.");
+        assert_eq!(line().unwrap(), "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider. This computer has no GPU, and this needs one: \
+            render it on a new rental.");
         free(&api, 60);
         until("it's sent once there's room", &|| went("minimax-h3", "rental")).await;
         assert!(missed("Shot").is_none());

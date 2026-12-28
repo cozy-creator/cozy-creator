@@ -240,6 +240,9 @@ pub(crate) struct Look {
     /// Outside this machine, on a shared computer, and what its other programs keep of it; -1 where neither counts.
     pub outside: i64,
     pub reserve: i64,
+    /// The computer's RAM, and its swap, all and free, where something ends programs once that is full.
+    pub computer: u64,
+    pub swap: (u64, u64),
     /// What the model processes hold beside files, and how many calls run on them.
     pub held: u64,
     pub calls: u64,
@@ -300,7 +303,7 @@ impl Look {
     /// What other programs are short of that they have to have.
     pub(crate) fn needed(&self) -> u64 {
         let reserve = u64::try_from(self.reserve).unwrap_or(0);
-        u64::try_from(self.outside).map_or(0, |outside| varena::ledger::host::needed(reserve).saturating_sub(outside))
+        u64::try_from(self.outside).map_or(0, |outside| varena::ledger::host::needed(reserve, self.swap, self.computer).saturating_sub(outside))
     }
 }
 
@@ -377,6 +380,8 @@ impl Host {
                 need: i64::try_from(need).unwrap_or(i64::MAX),
                 outside,
                 reserve: i64::try_from(reserve).unwrap_or(i64::MAX),
+                computer: host_memory::computer().unwrap_or(0),
+                swap: host_memory::swap_that_ends_programs(),
                 held,
                 calls: calls.iter().map(|call| call.running).sum(),
             }

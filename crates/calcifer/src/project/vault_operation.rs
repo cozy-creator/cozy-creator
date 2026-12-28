@@ -123,6 +123,7 @@ pub(super) async fn acknowledge(Path((named, id)): Path<(String, String)>) -> Re
 
 pub(super) async fn write(State(api): State<Arc<Api>>, Path((named, id)): Path<(String, String)>, Extension(lease): Extension<crate::api::MutationLease>, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
     if !valid_id(&id) { return Err(Refusal(Error::new(Kind::Usage, "vault_operation_id", "Use a unique operation ID of 16 to 128 letters, numbers, dashes or underscores."))); }
+    super::vault::stay_in_ram();
     let ask = super::vault::ScrubAsk(parse(&body?)?);
     if !matches!(ask.action.as_str(), "encrypt" | "unlock" | "lock" | "decrypt" | "passphrase" | "recovery" | "rotate") {
         return Err(Refusal(Error::new(Kind::Usage, "vault_action", "Cozy doesn't know that lock action.")));

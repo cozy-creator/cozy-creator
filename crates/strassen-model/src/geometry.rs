@@ -7,7 +7,7 @@ use strassen_media::edit_frame::{
     prepare_edit_frame_with_options, resolve_inherited_canvas_aspect,
 };
 use strassen_media::edit_preserve::{
-    SourceImage, snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
+    Kept, NEXT_TO_NOTHING, SourceImage, snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
 };
 use strassen_media::fit::SizeRule;
 use strassen_media::image::composite_rgba8_over_white;
@@ -385,13 +385,22 @@ pub(crate) async fn load_full_res_edit_snapback_source(
         .map_err(|e| author_op_err(op.to_owned(), e))
 }
 
+/// A finished picture without any change looks like a fault (cr-771). A crop may have been all that was asked for.
+fn say_if_idle(req: &mut strassen::prelude::Request<'_>, kept: &Kept, edit_frame: Option<EditFrame>) {
+    if kept.skipped.as_deref() == Some(NEXT_TO_NOTHING) && edit_frame.is_none_or(|frame| frame.is_identity()) {
+        req.warn("prompt", "The picture looks almost the same as before. If you wanted more, turn on \"Enhanced prompt\" if it's off, or try other words or another seed.");
+    }
+}
+
 /// Run automatic drift-less localized edit snapback (`cr-667`) on decoded RGB8 output and log
 /// alignment, keep-fraction, and bypass telemetry.
 pub(crate) fn apply_in_place_edit_snapback_rgb8(
+    req: &mut strassen::prelude::Request<'_>,
     source: &SourceImage,
     output_rgb: Vec<u8>,
     width: u32,
     height: u32,
+    edit_frame: Option<EditFrame>,
     model_label: &str,
 ) -> strassen::prelude::Result<Vec<u8>> {
     let t0 = std::time::Instant::now();
@@ -412,16 +421,19 @@ pub(crate) fn apply_in_place_edit_snapback_rgb8(
         elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
         "in-place drift-less edit snapback complete"
     );
+    say_if_idle(req, &kept, edit_frame);
     Ok(snapped)
 }
 
 /// Run automatic drift-less localized edit snapback (`cr-667`) on decoded RGBA8 output and log
 /// alignment, keep-fraction, and bypass telemetry.
 pub(crate) fn apply_in_place_edit_snapback_rgba8(
+    req: &mut strassen::prelude::Request<'_>,
     source: &SourceImage,
     output_rgba: Vec<u8>,
     width: u32,
     height: u32,
+    edit_frame: Option<EditFrame>,
     model_label: &str,
 ) -> strassen::prelude::Result<Vec<u8>> {
     let t0 = std::time::Instant::now();
@@ -442,6 +454,7 @@ pub(crate) fn apply_in_place_edit_snapback_rgba8(
         elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
         "in-place drift-less edit snapback complete"
     );
+    say_if_idle(req, &kept, edit_frame);
     Ok(snapped)
 }
 
@@ -480,7 +493,7 @@ pub(crate) async fn maybe_apply_in_place_edit_snapback_rgb8(
     }
     let op = format!("{}::edit_snapback", snapback.model_label);
     let src = load_full_res_edit_snapback_source(req, primary_ref_id, snapback.edit_frame, &op).await?;
-    apply_in_place_edit_snapback_rgb8(&src, output_rgb, width, height, snapback.model_label)
+    apply_in_place_edit_snapback_rgb8(req, &src, output_rgb, width, height, snapback.edit_frame, snapback.model_label)
 }
 
 /// Conditionally load the full-resolution primary edit source and apply drift-less localized edit
@@ -507,7 +520,7 @@ pub(crate) async fn maybe_apply_in_place_edit_snapback_rgba8(
     }
     let op = format!("{}::edit_snapback", snapback.model_label);
     let src = load_full_res_edit_snapback_source(req, primary_ref_id, snapback.edit_frame, &op).await?;
-    apply_in_place_edit_snapback_rgba8(&src, output_rgba, width, height, snapback.model_label)
+    apply_in_place_edit_snapback_rgba8(req, &src, output_rgba, width, height, snapback.edit_frame, snapback.model_label)
 }
 
 #[cfg(test)]
@@ -591,6 +604,26 @@ mod tests {
         .unwrap();
         assert_eq!((framed_with_src.vlm_rgb.len(), framed_with_src.vae_rgba.len()), (64 * 32 * 3, 64 * 32 * 4));
         assert!(framed_with_src.edit_source.is_some());
+    }
+
+    #[test]
+    fn an_edit_that_changed_nothing_says_so_once() {
+        use strassen::author::facade::{SessionRequestHost, with_request};
+        use strassen::author::{AuthorSession, OperationId, RequestSpec};
+        let (w, h) = (256u32, 192u32);
+        let budget = strassen::exec::HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 0.1 };
+        let scene: Vec<u8> = (0..w * h).flat_map(|i| [(i % w) as u8, (i / w) as u8, if i / 16 % 2 == i / (16 * w) % 2 { 60 } else { 180 }]).collect();
+        let source = SourceImage::rgb8(w as usize, h as usize, scene.clone()).unwrap();
+        let brighter: Vec<u8> = scene.iter().map(|v| v.saturating_add(12)).collect();
+        let crop = Some(EditFrame::rect(0.1, 0.1, 0.8, 0.8));
+        for (made, frame, says) in [(scene.clone(), None, true), (brighter, None, false), (scene, crop, false)] {
+            let mut session = AuthorSession::new(strassen::engine::Engine::cpu(strassen::SmArch::Sm120), RequestSpec::new(1, OperationId::new("test", "idle"), budget.clone()));
+            let mut host = SessionRequestHost::new(&mut session);
+            let out = with_request(&mut host, |req| apply_in_place_edit_snapback_rgb8(req, &source, made.clone(), w, h, frame, "test")).unwrap();
+            assert_eq!(out, made);
+            let warned = host.take_warnings();
+            assert_eq!(warned.iter().filter(|w| w["reason"].as_str().is_some_and(|r| r.starts_with("The picture looks almost the same as before."))).count(), usize::from(says), "{warned:?}");
+        }
     }
 
     #[test]
