@@ -444,6 +444,68 @@ fn retry_reason(err: &AuthorError) -> &str {
     }
 }
 
+fn normalize_text_match(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in word.chars() {
+            let mapped = match ch {
+                '\u{2018}' | '\u{2019}' => '\'',
+                '\u{201C}' | '\u{201D}' => '"',
+                _ => ch,
+            };
+            out.extend(mapped.to_lowercase());
+        }
+    }
+    out
+}
+
+/// Returns the first `"type": "text"` entry in an Ideogram `text_to_image_v1` JSON prompt whose
+/// `"text"` payload is empty or contains a line not present in the user's draft prompt.
+fn unsolicited_ideogram_text(draft: &str, prompt_json: &str) -> Option<String> {
+    let Value::Object(root) = serde_json::from_str::<Value>(prompt_json).ok()? else {
+        return None;
+    };
+    let elements = root
+        .get("compositional_deconstruction")
+        .and_then(Value::as_object)
+        .and_then(|cd| cd.get("elements"))
+        .and_then(Value::as_array)?;
+    let norm_draft = normalize_text_match(draft);
+    for elem in elements {
+        let Some(obj) = elem.as_object() else {
+            continue;
+        };
+        if !obj
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("text"))
+        {
+            continue;
+        }
+        let Some(raw_text) = obj.get("text").and_then(Value::as_str) else {
+            return Some(String::new());
+        };
+        let mut saw_line = false;
+        for line in raw_text
+            .lines()
+            .map(normalize_text_match)
+            .filter(|line| !line.is_empty())
+        {
+            saw_line = true;
+            if !norm_draft.contains(line.as_str()) {
+                return Some(raw_text.trim().to_owned());
+            }
+        }
+        if !saw_line {
+            return Some(String::new());
+        }
+    }
+    None
+}
+
 /// The prompt of Qwen4's `answer` to `canonical`, if a render can go by it, and the settings that `specs` ask for.
 fn usable(
     canonical: &CanonicalPrompt,
@@ -462,6 +524,18 @@ fn usable(
     let prompt = validate_enhanced_output(canonical, &prompt).map_err(|why| unusable(why.to_string()))?;
     if holds_notes(&prompt) {
         return Err(unusable("enhancer returned its notes on the way to a prompt".into()));
+    }
+    if allow_object_prompt
+        && let Some(invented) = unsolicited_ideogram_text(&canonical.prompt, &prompt)
+    {
+        let detail = if invented.is_empty() {
+            r#"enhancer emitted an empty "type":"text" entry"#.into()
+        } else {
+            format!(
+                r#"enhancer invented unsolicited "type":"text" entry {invented:?} not present in the user's draft"#
+            )
+        };
+        return Err(unusable(detail));
     }
     Ok((prompt, params))
 }
@@ -1999,5 +2073,127 @@ N/A";
             !retry_sys.contains("non-empty string"),
             "JSON-dialect retry must not contradict itself with 'non-empty string': {retry_sys}"
         );
+    }
+
+    #[test]
+    fn enhance_ideogram_rejects_unsolicited_text_elements_and_allows_draft_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let inferable = json!([{
+            "name": "aspect_ratio",
+            "type": "aspect_ratio",
+            "min_ratio": 0.16666666666666666,
+            "max_ratio": 6.0
+        }]);
+
+        // 1. Unsolicited `"type":"text"` entry (`SOUNDWAVE RECORDS` not in user draft) is rejected
+        //    on Attempt 1 with an explicit reason and succeeds on Attempt 2 once omitted.
+        let req_no_text = json!({
+            "prompt": "a cozy vinyl shop storefront at dusk",
+            "target_model": "ideogram-4-6/image",
+            "inferable_params": inferable,
+        });
+        let invented_reply = json!({
+            "prompt": {
+                "high_level_description": "A cozy vinyl shop storefront at dusk.",
+                "compositional_deconstruction": {
+                    "background": "Warm dusk street outside a brick storefront.",
+                    "elements": [
+                        {"type": "text", "text": "SOUNDWAVE RECORDS", "desc": "Neon awning sign."}
+                    ]
+                }
+            },
+            "params": {"aspect_ratio": "16:9"}
+        })
+        .to_string();
+        let clean_reply = json!({
+            "prompt": {
+                "high_level_description": "A cozy vinyl shop storefront at dusk.",
+                "compositional_deconstruction": {
+                    "background": "Warm dusk street outside a brick storefront.",
+                    "elements": [
+                        {"type": "obj", "desc": "Glass storefront window displaying vinyl sleeves in warm interior light."}
+                    ]
+                }
+            },
+            "params": {"aspect_ratio": "16:9"}
+        })
+        .to_string();
+        let (retry_ok, retry_calls) = run_enhance_with_mock(
+            req_no_text,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [invented_reply],
+                "finish_reason": "stop",
+                "again": { "texts": [clean_reply], "finish_reason": "stop" }
+            }),
+        );
+        let retry_out: EnhanceOutput =
+            serde_json::from_value(retry_ok.expect("retry after dropping unsolicited text succeeds"))
+                .unwrap();
+        assert_eq!(retry_calls.len(), 2);
+        assert!(!retry_out.prompt.contains("SOUNDWAVE RECORDS"));
+        let retry_sys = retry_calls[1].payload["payload"]["system"].as_str().unwrap();
+        assert!(retry_sys.contains(ONCE_MORE_STRUCTURED_JSON));
+        assert!(
+            retry_sys.contains("SOUNDWAVE RECORDS"),
+            "retry reason must name the unsolicited text entry: {retry_sys}"
+        );
+
+        // 2. Also rejects unsolicited text when `inferable_params` is empty (aspect_ratio locked).
+        let req_locked = json!({
+            "prompt": "a cozy vinyl shop storefront at dusk",
+            "target_model": "ideogram-4-6/image",
+            "aspect_ratio": "1:1"
+        });
+        let bare_invented = json!({
+            "high_level_description": "A cozy vinyl shop storefront at dusk.",
+            "compositional_deconstruction": {
+                "background": "Warm dusk street.",
+                "elements": [
+                    {"type": "text", "text": "OPEN 24 HOURS", "desc": "Window sign."}
+                ]
+            }
+        })
+        .to_string();
+        let (locked_err, _) = run_enhance_with_mock(
+            req_locked,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({ "texts": [bare_invented], "finish_reason": "stop" }),
+        );
+        assert!(locked_err.is_err(), "unsolicited text must also fail when inferable_params is empty");
+
+        // 3. Multi-line text requested in the user's draft (including curly apostrophe matching)
+        //    passes cleanly on Attempt 1.
+        let req_with_text = json!({
+            "prompt": "a vintage poster for Joe's Diner titled 'Midnight Sun'",
+            "target_model": "ideogram-4-6/image",
+            "inferable_params": inferable,
+        });
+        let valid_multiline = json!({
+            "prompt": {
+                "high_level_description": "A vintage poster for Joe's Diner titled Midnight Sun.",
+                "compositional_deconstruction": {
+                    "background": "Cream paper poster ground.",
+                    "elements": [
+                        {"type": "text", "text": "MIDNIGHT\nSUN", "desc": "Large stacked serif title."},
+                        {"type": "text", "text": "JOE\u{2019}S DINER", "desc": "Small subheading below."}
+                    ]
+                }
+            },
+            "params": {"aspect_ratio": "2:3"}
+        })
+        .to_string();
+        let (valid_ok, valid_calls) = run_enhance_with_mock(
+            req_with_text,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({ "texts": [valid_multiline], "finish_reason": "stop" }),
+        );
+        let valid_out: EnhanceOutput =
+            serde_json::from_value(valid_ok.expect("draft-grounded multiline text must pass")).unwrap();
+        assert_eq!(valid_calls.len(), 1);
+        assert!(valid_out.prompt.contains("MIDNIGHT\\nSUN"));
     }
 }

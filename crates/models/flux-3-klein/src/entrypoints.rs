@@ -120,29 +120,11 @@ fn klein_standard_ref_rgba(
     (src_w, src_h): (u32, u32),
     total_cond_refs: usize,
     patch_px: u32,
-    allow_reflect_pad: bool,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>, u32, u32)> {
     let (buf, w, h) = if patch_px == FLUX3_PATCH_PX {
         if total_cond_refs <= 1 {
-            if allow_reflect_pad {
-                let p = prepare_single_reference_rgba(rgba, src_w, src_h)?;
-                (p.rgba8, p.width, p.height)
-            } else {
-                let (_, (w, h)) = reference_canvas(src_w, src_h)?;
-                let buf = resize_cover_crop_rgba8(
-                    rgba,
-                    src_w as usize,
-                    src_h as usize,
-                    w as usize,
-                    h as usize,
-                    RoundingMode::HalfAwayFromZero,
-                )
-                .map_err(|e| AuthorError::InvalidOp {
-                    op: "flux3_klein::resize_single_ref".into(),
-                    detail: e.to_string(),
-                })?;
-                (buf, w, h)
-            }
+            let p = prepare_single_reference_rgba(rgba, src_w, src_h)?;
+            (p.rgba8, p.width, p.height)
         } else {
             prepare_multi_reference_rgba(rgba, src_w, src_h)?
         }
@@ -510,15 +492,7 @@ async fn run_klein_entrypoint<'r>(
                     Ok(canvas_dims)
                 }
             },
-            |rgba, dims, _| {
-                klein_standard_ref_rgba(
-                    rgba,
-                    dims,
-                    total_cond_refs,
-                    patch_px,
-                    layout.single_ref_crop_box.is_some(),
-                )
-            },
+            |rgba, dims, _| klein_standard_ref_rgba(rgba, dims, total_cond_refs, patch_px),
         )
         .await?;
         let mut ref_tensors =
@@ -1095,15 +1069,7 @@ mod tests {
                     Ok(canvas_dims)
                 }
             },
-            |buf, dims| {
-                klein_standard_ref_rgba(
-                    buf,
-                    dims,
-                    total_cond_refs,
-                    patch_px,
-                    layout.single_ref_crop_box.is_some(),
-                )
-            },
+            |buf, dims| klein_standard_ref_rgba(buf, dims, total_cond_refs, patch_px),
         )
     }
 
@@ -2265,55 +2231,5 @@ mod tests {
         let sampler = klein_sampler(FLUX3_TURBO_DEFAULT_STEPS, Some(asked.denoise)).unwrap();
         assert_eq!(sampler.sigmas(), [asked.denoise as f32, 0.0]);
         assert_eq!(klein_sampler(FLUX3_TURBO_DEFAULT_STEPS, None).unwrap().num_steps(), 16);
-    }
-
-    #[test]
-    fn single_ref_reflect_pads_only_when_crop_box_is_some() {
-        // Non-16-aligned 100x80 source -> 112x80 16-px grid (`left = 6` under reflect-pad).
-        // Mark `x = 6` bright blue inside a solid red left band so reflect-padding mirrors blue
-        // onto `dst_x = 0`, whereas cover-crop leaves `dst_x = 0` clean red.
-        let (sw, sh) = (100u32, 80u32);
-        let mut rgba = Vec::with_capacity((sw * sh * 4) as usize);
-        for _y in 0..sh {
-            for x in 0..sw {
-                let px = if x == 6 {
-                    [0u8, 0, 255, 255]
-                } else {
-                    [240u8, 20, 20, 255]
-                };
-                rgba.extend_from_slice(&px);
-            }
-        }
-
-        let mut layout = package()
-            .prepare_invocation(
-                "generate",
-                json!({"prompt": "edit <ref>", "width": 512, "height": 512}),
-                &PrepareMeta::default(),
-                None,
-            )
-            .unwrap()
-            .prepared_state::<KleinResolvedLayout>()
-            .unwrap()
-            .as_ref()
-            .clone();
-        assert!(layout.single_ref_crop_box.is_none());
-
-        // 1. `single_ref_crop_box == None`: aspect-preserving cover-crop onto 16-px grid (no mirrored border).
-        let cover = prepare_klein_reference_rgba(&rgba, (sw, sh), 0, &layout, None, 1, FLUX3_PATCH_PX).unwrap();
-        assert_eq!((cover.width, cover.height), (112, 80));
-        let mid_row = (cover.height as usize / 2) * (cover.width as usize);
-        let cover_edge = &cover.rgba[mid_row * 4..mid_row * 4 + 4];
-        assert!(
-            cover_edge[0] > 200 && cover_edge[2] < 40,
-            "single_ref_crop_box == None must not reflect-pad mirrored borders onto x=0: {cover_edge:?}"
-        );
-
-        // 2. `single_ref_crop_box == Some(...)`: reflect-pads so output crops padding cleanly back off.
-        layout.single_ref_crop_box = Some((6, 0, sw, sh));
-        let padded = prepare_klein_reference_rgba(&rgba, (sw, sh), 0, &layout, None, 1, FLUX3_PATCH_PX).unwrap();
-        assert_eq!((padded.width, padded.height), (112, 80));
-        let pad_edge = &padded.rgba[mid_row * 4..mid_row * 4 + 4];
-        assert_eq!(pad_edge, &[0, 0, 255, 255], "single_ref_crop_box.is_some() must reflect-pad x=6 onto x=0");
     }
 }
