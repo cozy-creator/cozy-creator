@@ -292,6 +292,10 @@ struct Live {
     attempt: u32,
     /// Monotonic sequence counter for committed `Event::OutputTextDelta` notifications on this run.
     text_seq: u64,
+    /// Whether this unsettled run was submitted as a speculative prompt-enhancement rewrite (`cl-1855`).
+    speculative_rewrite: bool,
+    /// Whether this unsettled run has been granted a GPU on its current machine (`cl-1855`).
+    had_gpu: bool,
 }
 
 impl Live {
@@ -2977,6 +2981,22 @@ impl Calcifer {
         lock(&self.live).get(id).map(|l| l.gpu_indices.clone()).unwrap_or_default()
     }
 
+    pub(crate) fn mark_speculative_rewrite(&self, id: &RunId) {
+        lock(&self.live).entry(id.clone()).or_default().speculative_rewrite = true;
+    }
+
+    pub(crate) fn is_speculative_rewrite(&self, id: &RunId) -> bool {
+        lock(&self.live)
+            .get(id)
+            .is_some_and(|l| l.speculative_rewrite)
+    }
+
+    pub(crate) fn had_gpu(&self, id: &RunId) -> bool {
+        lock(&self.live)
+            .get(id)
+            .is_some_and(|l| l.had_gpu || l.width > 0 || !l.gpu_indices.is_empty())
+    }
+
     /// Real allocated GPU width for an unsettled run from live `GpuAllocation` / `RunState` events
     /// or its machine's latest `StatusFrame`.
     fn live_gpu_width(&self, run: &Run) -> Option<u32> {
@@ -3148,7 +3168,8 @@ impl Calcifer {
                 self.publish(id, events);
                 return Ok(true);
             }
-            Ok(EnhanceOutcome::Off | EnhanceOutcome::Canceled) => (None, "info", "Prompt used as written.".into()),
+            Ok(EnhanceOutcome::Canceled { note }) => (None, "warning", note),
+            Ok(EnhanceOutcome::Off) => (None, "info", "Prompt used as written.".into()),
             // Only Calcifer's stop.
             Err(_) => {
                 wake.notified().await;
@@ -4415,11 +4436,15 @@ impl Calcifer {
                             if width > 0 {
                                 granted = live.width == 0;
                                 live.width = width;
+                                live.had_gpu = true;
                             }
-                            if !gpu.gpus.is_empty() && live.gpu_indices != gpu.gpus {
-                                live.gpu_indices = gpu.gpus.clone();
-                                changed = true;
-                                granted = true;
+                            if !gpu.gpus.is_empty() {
+                                live.had_gpu = true;
+                                if live.gpu_indices != gpu.gpus {
+                                    live.gpu_indices = gpu.gpus.clone();
+                                    changed = true;
+                                    granted = true;
+                                }
                             }
                         }
                         if let Some(clock) = live.clock.as_mut() {
@@ -4489,6 +4514,7 @@ impl Calcifer {
                         let entry = live.entry(id.clone()).or_default();
                         entry.place = state.place;
                         if !state.gpus.is_empty() {
+                            entry.had_gpu = true;
                             if let Ok(width) = u32::try_from(state.gpus.len()) {
                                 entry.width = width;
                             }
@@ -4561,6 +4587,7 @@ impl Calcifer {
                                 live.clock = None;
                                 live.width = 0;
                                 live.gpu_indices.clear();
+                                live.had_gpu = false;
                             }
                             self.publish(id, events);
                             return Ok(());

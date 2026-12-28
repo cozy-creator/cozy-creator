@@ -872,6 +872,7 @@ pub(super) async fn enhance_asset(
             on: asked.on,
             hub,
             priority: ::api::machine::Priority::Batch,
+            queue_when_busy: true,
             cancel,
             turn,
             phase: Some(phase_cb),
@@ -929,7 +930,7 @@ pub(super) async fn enhance_asset(
 
     match outcome {
         EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
-        EnhanceOutcome::Canceled => Ok(Json(json!({
+        EnhanceOutcome::Canceled { .. } => Ok(Json(json!({
             "status": "canceled",
             "model_key": model_key,
         }))),

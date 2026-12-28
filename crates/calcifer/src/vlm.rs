@@ -778,6 +778,7 @@ pub(crate) async fn run_call(
         placed,
         hub,
         priority,
+        queue_when_busy,
         cancel,
         in_line,
         turn,
@@ -807,6 +808,7 @@ pub(crate) async fn run_call(
             true,
             priority,
             priority > ::api::machine::Priority::Batch,
+            queue_when_busy,
             cancel,
             in_line,
             turn,
@@ -877,6 +879,7 @@ async fn ask_calcifer_run(
         req.plain,
         req.priority,
         req.allow_rent,
+        false,
         req.cancel,
         None,
         None,
@@ -904,6 +907,7 @@ async fn submit_internal_run(
     plain: bool,
     priority: ::api::machine::Priority,
     allow_rent: bool,
+    queue_when_busy: bool,
     mut cancel: Option<watch::Receiver<bool>>,
     mut in_line: Option<oneshot::Sender<()>>,
     turn: Option<crate::enhance::Turn>,
@@ -920,22 +924,35 @@ async fn submit_internal_run(
             .collect()
     };
     if priority == ::api::machine::Priority::Batch {
-        // Owner decision (2026-12-28, cl-1855): speculative prompt enhancements MUST NEVER rent a
-        // new GPU (`allow_rent: false`), and instead of refusing when GPUs are busy, queue cleanly
-        // onto ready machines at `Priority::Batch` (`Flex`) behind active renders (preferring idle
-        // ready machines when available, else shortest ETA via `runs::prepare`).
         if effective_on.contains(&On::Any) {
             effective_on.clear();
         }
         // Of its project's machines, when it names none.
         effective_on = crate::placement::candidates(api, &crate::placement::Work::named(project_id, &effective_on))?.machines;
-        effective_on.retain(|on| matches!(on, On::Machine(name) if api.machines.ready(name)));
-        if effective_on.is_empty() {
-            return Err(Error::new(
-                Kind::Unavailable,
-                DEFERRED,
-                "No ready GPU machine is available; prompt enhancement will run when you press Render.",
-            ));
+        if queue_when_busy {
+            // Speculative prompt enhancements never rent a new GPU (`allow_rent: false`, cl-1426).
+            // When GPUs are busy, queue on ready machines at `Priority::Batch` (`Flex`) behind
+            // active renders instead of skipping (`cl-1855`, preferring idle ready machines, else
+            // shortest ETA via `runs::prepare`).
+            effective_on.retain(|on| matches!(on, On::Machine(name) if api.machines.ready(name)));
+            if effective_on.is_empty() {
+                return Err(Error::new(
+                    Kind::Unavailable,
+                    DEFERRED,
+                    "No ready GPU machine is available; prompt enhancement will run when you press Render.",
+                ));
+            }
+        } else {
+            // Other background `Batch` callers without per-box supersede/withdraw (such as
+            // `divide.rs`) remain strictly idle-machine-only and never rent a new GPU (`cl-1426`).
+            effective_on.retain(|on| matches!(on, On::Machine(name) if api.machines.idle(name)));
+            if effective_on.is_empty() {
+                return Err(Error::new(
+                    Kind::Unavailable,
+                    DEFERRED,
+                    "All ready machines are busy; prompt enhancement will run when you press Render.",
+                ));
+            }
         }
     }
 
@@ -951,10 +968,16 @@ async fn submit_internal_run(
         no_enhance: true,
         plain,
         ahead: priority == ::api::machine::Priority::Batch,
-        // Send speculative enhancements at true `Priority::Batch` (`Flex`) so they never preempt
-        // or delay active renders; if Render (`Normal`) or Refresh (`Interactive`) arrives while
-        // still queued, Calcifer withdraws the waiting Batch run and re-asks immediately (`cl-1855`).
-        priority,
+        // Send speculative prompt enhancements (`queue_when_busy`) at true `Priority::Batch`
+        // (`Flex`) so they never preempt or delay active renders; if Render (`Normal`) or Refresh
+        // (`Interactive`) arrives while still queued, Calcifer withdraws the waiting Batch run and
+        // re-asks immediately (`cl-1855`). Idle-only `Batch` callers (`divide.rs`) keep RC's
+        // `priority.max(Normal)` behavior.
+        priority: if queue_when_busy {
+            priority
+        } else {
+            priority.max(::api::machine::Priority::Normal)
+        },
         ..Default::default()
     };
 
@@ -994,6 +1017,9 @@ async fn submit_internal_run(
             #[cfg(test)]
             drop(owner.calcifer.unnoted.lock().await);
             if !submitted.preparing {
+                if queue_when_busy && priority == ::api::machine::Priority::Batch {
+                    owner.calcifer.mark_speculative_rewrite(&submitted.run.id);
+                }
                 crate::machines::lock(&owner.calcifer.awaited).insert(submitted.run.id.clone(), submitted.run.machine.clone().unwrap_or_default());
                 owner.calcifer.noted();
             }

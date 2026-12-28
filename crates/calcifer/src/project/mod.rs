@@ -8212,7 +8212,10 @@ impl Walk {
                                     enhance_note = Some(note);
                                 }
                                 Ok(crate::enhance::EnhanceOutcome::Unwritten(error)) => return Err(error),
-                                Ok(crate::enhance::EnhanceOutcome::Off | crate::enhance::EnhanceOutcome::Canceled) => {}
+                                Ok(crate::enhance::EnhanceOutcome::Canceled { note }) => {
+                                    enhance_note = Some(note);
+                                }
+                                Ok(crate::enhance::EnhanceOutcome::Off) => {}
                                 // Cut off by Calcifer's stop: the take stays in the queue, for the next one to send (cl-1628).
                                 Err(_) => std::future::pending().await,
                             }

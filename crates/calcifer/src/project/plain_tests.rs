@@ -594,6 +594,455 @@ fn speculative_enhance_queues_on_busy_machine_and_withdraws_on_refresh_cl1855() 
     });
 }
 
+/// Canceled `Priority::Batch` runs that hold a GPU — and canceled non-speculative-rewrite `Batch`
+/// runs (such as chat summarization or shot division) — MUST remain visible in Machine Queue as
+/// canceling until settled; ONLY a canceled speculative prompt-enhancement rewrite that was still
+/// waiting for a GPU disappears immediately (`cl-1855`).
+#[test]
+fn canceled_batch_runs_stay_visible_while_holding_gpu_or_non_rewrite_cl1855() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let made = json!({"name": "Shot", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street at night."}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+
+        super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+        has_qwen4(&api);
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+
+        let insert_accepted = |key: &str, id: api::ids::RunId, target: &str, priority: Priority, number: u64| {
+            store
+                .submit(
+                    key,
+                    key,
+                    crate::store::NewRun {
+                        project: Some(project.id.clone()),
+                        id: id.clone(),
+                        kind: api::calcifer::Kind::Call,
+                        target: target.into(),
+                        hub: None,
+                        machine: Some("rental".into()),
+                        pinned: true,
+                        spec: v1::RunSpec { priority, ..Default::default() },
+                        out_dir: super::landing(&project.root),
+                        warnings: vec![],
+                        inputs: vec![],
+                        wants: None,
+                        agreed: None,
+                        stays: vec![],
+                        batch: String::new(),
+                        job: None,
+                        task: crate::store::Task::None,
+                    },
+                )
+                .unwrap();
+            store.mark_sent(id.as_str(), "rental").unwrap();
+            store
+                .accept(
+                    id.as_str(),
+                    "rental",
+                    &v1::RunState { id: id.to_string(), number, state: "running".into(), ..Default::default() },
+                )
+                .unwrap();
+        };
+
+        // Keep rental busy with an active Normal render so speculative rewrites queue at Batch.
+        let busy_render_id = api::ids::RunId::mint([11; 12]);
+        insert_accepted("busy-render", busy_render_id, "minimax-h3/generate", Priority::Normal, 1);
+        assert!(api.machines.ready("rental") && !api.machines.idle("rental"));
+
+        let wait_new_enhance = async |exclude: Option<&api::ids::RunId>| {
+            loop {
+                let (rows, ..) = store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap();
+                if let Some(row) = rows.into_iter().find(|r| {
+                    r.target.contains("prompt-enhancer/enhance")
+                        && r.spec.priority == Priority::Batch
+                        && exclude.is_none_or(|prev| &r.id != prev)
+                }) {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+
+        // (a) Canceled speculative rewrite STILL WAITING for a GPU disappears immediately.
+        let api_w = api.clone();
+        let proj_w = project.id.clone();
+        let wait_task = tokio::spawn(async move {
+            super::vlm_routes::enhance_asset(
+                State(api_w),
+                Path((proj_w, "Shot".into())),
+                Ok(Bytes::from(json!({"mode": "qwen4", "on": ["rental"], "speculative": true}).to_string())),
+            )
+            .await
+        });
+        let batch_waiting = tokio::time::timeout(Duration::from_secs(15), wait_new_enhance(None))
+            .await
+            .expect("waiting speculative rewrite must be recorded");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while api.enhancer.run_display_label(&batch_waiting.id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if batch_waiting.machine.is_none() {
+            store.place(batch_waiting.id.as_str(), "rental").unwrap();
+        }
+        store.mark_sent(batch_waiting.id.as_str(), "rental").unwrap();
+        store
+            .accept(
+                batch_waiting.id.as_str(),
+                "rental",
+                &v1::RunState { id: batch_waiting.id.to_string(), number: 2, state: "running".into(), ..Default::default() },
+            )
+            .unwrap();
+        let mut frame = api.machines.live_frame("rental").unwrap();
+        frame.runs.push(v1::RunState {
+            id: batch_waiting.id.to_string(),
+            number: 2,
+            state: "running".into(),
+            ..Default::default()
+        });
+        api.machines.stream_test_frame("rental", frame);
+
+        let _ = crate::api::cancel(
+            State(api.clone()),
+            Path(crate::api::RunPath::for_project(project.id.clone(), batch_waiting.id.to_string())),
+        )
+        .await
+        .unwrap();
+        let wait_row = store.run(batch_waiting.id.as_str()).unwrap().unwrap();
+        assert!(wait_row.cancel_requested && wait_row.state == crate::store::State::Accepted);
+
+        let listed_held = api.machines.list_for(false, &[project.id.clone()]).await.unwrap().machines;
+        let rental_held = listed_held.iter().find(|m| m.name == "rental").unwrap();
+        assert!(
+            !rental_held.status.as_ref().unwrap().runs.iter().any(|r| r.id == batch_waiting.id.as_str()),
+            "canceled speculative rewrite still waiting for a GPU must disappear immediately (frame.runs path)"
+        );
+        // Also verify project_runs_on fallback path (absent from frame.runs).
+        let mut frame_no_wait = api.machines.live_frame("rental").unwrap();
+        frame_no_wait.runs.retain(|r| r.id != batch_waiting.id.as_str());
+        api.machines.stream_test_frame("rental", frame_no_wait);
+        let listed_proj = api.machines.list_for(false, &[project.id.clone()]).await.unwrap().machines;
+        let rental_proj = listed_proj.iter().find(|m| m.name == "rental").unwrap();
+        assert!(
+            !rental_proj.status.as_ref().unwrap().runs.iter().any(|r| r.id == batch_waiting.id.as_str()),
+            "canceled speculative rewrite still waiting for a GPU must disappear immediately (project_runs_on path)"
+        );
+        wait_task.abort();
+
+        // (b) Canceled speculative rewrite HOLDING A GPU stays listed in Machine Queue as canceling.
+        let patch_body = json!({"fields": {"prompt": "A stormy lighthouse at midnight."}}).to_string();
+        assets::patch(State(api.clone()), Path((project.id.clone(), "Shot".into())), Ok(Bytes::from(patch_body)))
+            .await
+            .unwrap();
+        let api_g = api.clone();
+        let proj_g = project.id.clone();
+        let gpu_task = tokio::spawn(async move {
+            super::vlm_routes::enhance_asset(
+                State(api_g),
+                Path((proj_g, "Shot".into())),
+                Ok(Bytes::from(json!({"mode": "qwen4", "on": ["rental"], "speculative": true}).to_string())),
+            )
+            .await
+        });
+        let batch_on_gpu = tokio::time::timeout(Duration::from_secs(15), wait_new_enhance(Some(&batch_waiting.id)))
+            .await
+            .expect("second speculative rewrite must be recorded");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while api.enhancer.run_display_label(&batch_on_gpu.id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if batch_on_gpu.machine.is_none() {
+            store.place(batch_on_gpu.id.as_str(), "rental").unwrap();
+        }
+        store.mark_sent(batch_on_gpu.id.as_str(), "rental").unwrap();
+        store
+            .accept(
+                batch_on_gpu.id.as_str(),
+                "rental",
+                &v1::RunState { id: batch_on_gpu.id.to_string(), number: 3, state: "running".into(), gpus: vec![0], ..Default::default() },
+            )
+            .unwrap();
+        let mut frame_gpu = api.machines.live_frame("rental").unwrap();
+        frame_gpu.runs.push(v1::RunState {
+            id: batch_on_gpu.id.to_string(),
+            number: 3,
+            state: "running".into(),
+            gpus: vec![0],
+            ..Default::default()
+        });
+        api.machines.stream_test_frame("rental", frame_gpu);
+
+        let _ = crate::api::cancel(
+            State(api.clone()),
+            Path(crate::api::RunPath::for_project(project.id.clone(), batch_on_gpu.id.to_string())),
+        )
+        .await
+        .unwrap();
+
+        let listed_gpu = api.machines.list_for(false, &[project.id.clone()]).await.unwrap().machines;
+        let rental_gpu = listed_gpu.iter().find(|m| m.name == "rental").unwrap();
+        let canceling_gpu = rental_gpu
+            .status
+            .as_ref()
+            .unwrap()
+            .runs
+            .iter()
+            .find(|r| r.id == batch_on_gpu.id.as_str())
+            .expect("canceled Batch speculative rewrite holding GPU 0 must stay visible as canceling");
+        assert_eq!(canceling_gpu.gpus, vec![0]);
+        assert_eq!(canceling_gpu.state, "running");
+        assert!(canceling_gpu.run.as_ref().unwrap().cancel_requested);
+
+        // Also verify project_runs_on fallback when GPU 0 is reported via StatusFrame.queue.
+        let mut frame_q = api.machines.live_frame("rental").unwrap();
+        frame_q.runs.retain(|r| r.id != batch_on_gpu.id.as_str());
+        frame_q.queue = Some(vec![v1::Queued {
+            run: batch_on_gpu.id.to_string(),
+            running: true,
+            width: 1,
+            gpus: vec![0],
+            ..Default::default()
+        }]);
+        api.machines.stream_test_frame("rental", frame_q);
+        let listed_q = api.machines.list_for(false, &[project.id.clone()]).await.unwrap().machines;
+        let rental_q = listed_q.iter().find(|m| m.name == "rental").unwrap();
+        let canceling_q = rental_q
+            .status
+            .as_ref()
+            .unwrap()
+            .runs
+            .iter()
+            .find(|r| r.id == batch_on_gpu.id.as_str())
+            .expect("canceled Batch speculative rewrite holding GPU 0 via queue must stay visible");
+        assert_eq!(canceling_q.gpus, vec![0]);
+        assert!(canceling_q.run.as_ref().unwrap().cancel_requested);
+
+        // Once settled as canceled, it disappears from Machine Queue cleanly.
+        let canceled_outcome: v1::Outcome = serde_json::from_value(json!({"status": "canceled"})).unwrap();
+        let events = store.settle(batch_on_gpu.id.as_str(), &canceled_outcome, 1).unwrap();
+        api.calcifer.publish(&batch_on_gpu.id, events);
+        let listed_settled = api.machines.list_for(false, &[project.id.clone()]).await.unwrap().machines;
+        let rental_settled = listed_settled.iter().find(|m| m.name == "rental").unwrap();
+        assert!(
+            !rental_settled
+                .status
+                .as_ref()
+                .unwrap()
+                .runs
+                .iter()
+                .any(|r| r.id == batch_on_gpu.id.as_str()),
+            "settled canceled Batch rewrite must leave Machine Queue"
+        );
+        gpu_task.abort();
+
+        // (c) Canceled non-speculative-rewrite Batch runs (chat summarization and shot division)
+        // stay visible as canceling even when they do not currently hold a GPU.
+        let chat_batch_id = api::ids::RunId::mint([12; 12]);
+        let divide_batch_id = api::ids::RunId::mint([13; 12]);
+        insert_accepted("chat-summary", chat_batch_id.clone(), "qwen4/ask", Priority::Batch, 4);
+        insert_accepted("shot-divide", divide_batch_id.clone(), "_/prompt-enhancer/divide", Priority::Batch, 5);
+        store.request_cancel(chat_batch_id.as_str()).unwrap();
+        store.request_cancel(divide_batch_id.as_str()).unwrap();
+        let mut frame_non_rw = api.machines.live_frame("rental").unwrap();
+        frame_non_rw.runs.push(v1::RunState {
+            id: chat_batch_id.to_string(),
+            number: 4,
+            state: "queued".into(),
+            ..Default::default()
+        });
+        api.machines.stream_test_frame("rental", frame_non_rw);
+
+        let listed_non_rw = api.machines.list_for(false, &[project.id.clone()]).await.unwrap().machines;
+        let rental_non_rw = listed_non_rw.iter().find(|m| m.name == "rental").unwrap();
+        let runs_non_rw = &rental_non_rw.status.as_ref().unwrap().runs;
+        let chat_live = runs_non_rw
+            .iter()
+            .find(|r| r.id == chat_batch_id.as_str())
+            .expect("canceled chat-summary Batch run must stay listed as canceling");
+        assert!(chat_live.run.as_ref().unwrap().cancel_requested);
+        let divide_live = runs_non_rw
+            .iter()
+            .find(|r| r.id == divide_batch_id.as_str())
+            .expect("canceled divide Batch run must stay listed as canceling");
+        assert!(divide_live.run.as_ref().unwrap().cancel_requested);
+
+        api.down().await.unwrap();
+    });
+}
+
+/// When an explicit render joins an in-flight prompt enhancement and that rewrite's run is
+/// canceled in Machine Queue, the render proceeds with the typed prompt and records a clear
+/// user-visible take note on the project board (while the speculative drawer stays calm) (`cl-1855`).
+#[test]
+fn joined_render_records_take_note_when_in_flight_rewrite_is_canceled_cl1855() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let nodes = json!({
+            "nodes": {
+                "Shot": {
+                    "kind": "video",
+                    "minimax-h3/generate": { "prompt": "A lit street at night." },
+                    "rewriter": "qwen4"
+                }
+            }
+        });
+        let applied = super::apply::apply(
+            State(api.clone()),
+            Path(project.id.clone()),
+            Ok(Bytes::from(nodes.to_string())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(applied.applied && applied.errors.is_empty(), "{applied:?}");
+
+        // Idle ready machine holding Qwen-4 -> speculative rewrite enters Computing immediately.
+        super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+        has_qwen4(&api);
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+
+        let api_spec = api.clone();
+        let proj_id = project.id.clone();
+        let spec_task = tokio::spawn(async move {
+            super::vlm_routes::enhance_asset(
+                State(api_spec),
+                Path((proj_id, "Shot".into())),
+                Ok(Bytes::from(json!({"mode": "qwen4", "on": ["rental"], "speculative": true}).to_string())),
+            )
+            .await
+        });
+
+        let rewrite_row = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let (rows, ..) = store.runs(&RunFilter { limit: 10, ..Default::default() }).unwrap();
+                if let Some(row) = rows
+                    .into_iter()
+                    .find(|r| r.target.contains("prompt-enhancer/enhance"))
+                {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("speculative rewrite run must be recorded");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while api.enhancer.run_display_label(&rewrite_row.id).is_none()
+                || api.enhancer.is_run_waiting(&rewrite_row.id)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("speculative rewrite on idle machine must enter computing state");
+
+        if rewrite_row.machine.is_none() {
+            store.place(rewrite_row.id.as_str(), "rental").unwrap();
+        }
+        store.mark_sent(rewrite_row.id.as_str(), "rental").unwrap();
+        store
+            .accept(
+                rewrite_row.id.as_str(),
+                "rental",
+                &v1::RunState { id: rewrite_row.id.to_string(), number: 1, state: "running".into(), gpus: vec![0], ..Default::default() },
+            )
+            .unwrap();
+
+        // Explicit render joins the computing rewrite (no duplicate enhance run submitted).
+        super::render(
+            &api,
+            &project.id,
+            serde_json::from_value(json!({"names": ["Shot"], "on": ["rental"]})).unwrap(),
+        )
+        .await
+        .unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while project.rewriting.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("render must join the in-flight rewrite");
+
+        let enhance_count = store
+            .runs(&RunFilter { limit: 20, ..Default::default() })
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|r| r.target.contains("prompt-enhancer/enhance"))
+            .count();
+        assert_eq!(enhance_count, 1, "render must coalesce onto the computing rewrite");
+
+        // Cancel the rewrite run in Machine Queue and settle it as canceled.
+        let _ = crate::api::cancel(
+            State(api.clone()),
+            Path(crate::api::RunPath::for_project(project.id.clone(), rewrite_row.id.to_string())),
+        )
+        .await
+        .unwrap();
+        let canceled_outcome: v1::Outcome = serde_json::from_value(json!({"status": "canceled"})).unwrap();
+        let events = store.settle(rewrite_row.id.as_str(), &canceled_outcome, 1).unwrap();
+        api.calcifer.publish(&rewrite_row.id, events);
+
+        // Render proceeds with the typed prompt...
+        let render_row = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let (rows, ..) = store.runs(&RunFilter { limit: 10, ..Default::default() }).unwrap();
+                if let Some(row) = rows
+                    .into_iter()
+                    .find(|r| r.target.contains("minimax-h3/generate"))
+                {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("render must fall back to typed prompt after rewrite cancel");
+        let payload: Value = serde_json::from_str(render_row.spec.payload.as_ref().unwrap().get()).unwrap();
+        let sent_prompt = payload["prompt"]["text"]
+            .as_str()
+            .or_else(|| payload["prompt"].as_str())
+            .unwrap_or_default();
+        assert_eq!(sent_prompt, "A lit street at night.");
+
+        // ...and records a clear user-visible take note explaining enhancement was canceled.
+        let board = project.jobs.board();
+        let note = board
+            .said
+            .iter()
+            .find(|s| s.names.iter().any(|n| n == "Shot") && s.message.to_lowercase().contains("canceled"))
+            .unwrap_or_else(|| panic!("expected canceled prompt-enhancement note for Shot, got: {:?}", board.said));
+        assert!(
+            note.message.contains("Prompt enhancement") && note.message.contains("typed prompt"),
+            "unexpected take note: {}",
+            note.message
+        );
+
+        // Meanwhile, the speculative drawer caller stays calm (no skipped warning banner).
+        let spec_res = tokio::time::timeout(Duration::from_secs(15), spec_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(
+            matches!(spec_res["status"].as_str(), Some("superseded" | "canceled")),
+            "speculative drawer must not flash skipped warning: {spec_res}"
+        );
+
+        api.down().await.unwrap();
+    });
+}
+
 /// `cozy route` sends the user's own words, so the router reads what a text box they mention says.
 #[test]
 fn cozy_route_still_reads_the_text_boxes_its_prompt_mentions() {

@@ -167,7 +167,9 @@ pub(crate) enum EnhanceOutcome {
     /// The same, for a model that reads its prompt in a form of its own: nothing is sent to it until a person says so (cl-1819).
     Unwritten(Error),
     /// Canceled explicitly by the user (e.g. drawer or Machine Queue Cancel) or superseded (`cl-1855`).
-    Canceled,
+    /// Carries a user-facing note so an explicit render that joined the canceled rewrite still
+    /// records why the typed prompt was used, while speculative-only callers stay silent.
+    Canceled { note: String },
     Off,
 }
 
@@ -348,6 +350,10 @@ pub(crate) struct Place {
     pub hub: String,
     /// `Interactive`: someone asked for this rewrite and waits. `Normal`: part of a render. `Batch`: prepared while they type.
     pub priority: Priority,
+    /// Whether a `Priority::Batch` request may queue onto a busy ready machine rather than
+    /// refusing immediately when no machine is idle (`cl-1855`). Set `true` only for speculative
+    /// prompt enhancement; other background `Batch` callers (such as `divide.rs`) keep `false`.
+    pub queue_when_busy: bool,
     pub cancel: Option<watch::Receiver<bool>>,
     /// Dropped once a run for it is in line, this one's or an earlier one's, or can't be yet as its machine is made ready: who waits for that hears it.
     pub in_line: Option<oneshot::Sender<()>>,
@@ -1081,6 +1087,10 @@ impl EnhancerService {
         // Join an existing in-flight call for the same cache key, or withdraw-and-reask if a
         // waiting `Priority::Batch` run is overtaken by `Normal` (Render) or `Interactive`
         // (Refresh) (`cl-1539`, `cl-1855`).
+        let cancel_label = fallback_label.clone();
+        let canceled_note = move || {
+            format!("Prompt enhancement ({cancel_label}) was canceled; using typed prompt.")
+        };
         let mut asks = Some((fallback_label, allowed_params, run_enhancer));
         let mut joined_after_withdraw = false;
         loop {
@@ -1113,7 +1123,7 @@ impl EnhancerService {
                         if existing_stage.try_withdraw() {
                             in_flight.remove(&cache_key);
                             let Some((fallback_label, allowed_params, run_enhancer)) = asks.take() else {
-                                return Ok(EnhanceOutcome::Canceled);
+                                return Ok(EnhanceOutcome::Canceled { note: canceled_note() });
                             };
                             let number = self.numbers.fetch_add(1, Ordering::Relaxed);
                             let stage = Arc::new(StageControl::new(false));
@@ -1152,7 +1162,7 @@ impl EnhancerService {
                     }
                     _ => {
                         let Some((fallback_label, allowed_params, run_enhancer)) = asks.take() else {
-                            return Ok(EnhanceOutcome::Canceled);
+                            return Ok(EnhanceOutcome::Canceled { note: canceled_note() });
                         };
                         let number = self.numbers.fetch_add(1, Ordering::Relaxed);
                         let stage = Arc::new(StageControl::new(false));
@@ -1197,12 +1207,15 @@ impl EnhancerService {
                         joined_after_withdraw = true;
                         continue;
                     }
-                    Ok(EnhanceOutcome::Canceled)
+                    Ok(EnhanceOutcome::Canceled { note: canceled_note() })
                 }
                 // Made ahead, that one was put off until the Render, which this may be (cl-1754).
                 Err(fail) if joined && fail.error.code == vlm::DEFERRED => continue,
-                // Explicit cancel (e.g. Machine Queue Cancel or drawer Cancel): calm cancellation.
-                Err(fail) if fail.error.code == CANCELED => Ok(EnhanceOutcome::Canceled),
+                // Explicit cancel (e.g. Machine Queue Cancel or drawer Cancel): calm for
+                // speculative callers, while explicit renders record the user-visible note.
+                Err(fail) if fail.error.code == CANCELED => {
+                    Ok(EnhanceOutcome::Canceled { note: fail.note })
+                }
                 // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
                 Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
                 Err(fail) => Ok(EnhanceOutcome::Skipped {
@@ -1246,10 +1259,16 @@ impl EnhancerService {
                 biased;
                 _ = withdraw_rx.wait_for(|w| *w) => return Err(withdrawn_err()),
                 res = run_enhancer => res.map_err(|error| {
-                    let note = format!(
-                        "Prompt enhancement ({fallback_label}) skipped ({}); using raw prompt.",
-                        error.message
-                    );
+                    let note = if error.code == CANCELED {
+                        format!(
+                            "Prompt enhancement ({fallback_label}) was canceled; using typed prompt."
+                        )
+                    } else {
+                        format!(
+                            "Prompt enhancement ({fallback_label}) skipped ({}); using raw prompt.",
+                            error.message
+                        )
+                    };
                     RewriteError { error, note }
                 })?,
             };
@@ -1408,6 +1427,8 @@ impl EnhancerService {
                         &vlm::run_json_call(
                             &api,
                             Place {
+                                queue_when_busy: place.queue_when_busy
+                                    || priority == Priority::Batch,
                                 in_line,
                                 began,
                                 stage: Some(stage),

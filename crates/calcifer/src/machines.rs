@@ -1926,7 +1926,7 @@ impl Machines {
                 .calcifer
                 .project_runs_on(&row.name)
                 .into_iter()
-                .filter(|run| !listed.contains(run.id.as_str()) && !(run.cancel_requested && run.spec.priority == v1::Priority::Batch))
+                .filter(|run| !listed.contains(run.id.as_str()))
             {
                 let default_state = match project_run.state {
                     crate::store::State::Accepted => "running",
@@ -1936,6 +1936,9 @@ impl Machines {
                 if crate::project::vault::hidden(&project_run.out_dir) {
                     let mut state = project_run.machine_state.clone().unwrap_or_else(|| default_state.into());
                     let gpus = self.live_run_gpus(&project_run.id, &state, &queue);
+                    if self.hide_canceled_waiting_rewrite(&project_run, &gpus, &queue) {
+                        continue;
+                    }
                     if self.run_waiting_for_gpu(&project_run.id, &state, &gpus, &queue) {
                         state = "queued".into();
                     }
@@ -1945,6 +1948,12 @@ impl Machines {
                     continue;
                 }
                 let Ok(mut run) = self.calcifer.record(&project_run) else { continue };
+                let outside = outside(&project_run, projects);
+                let mut state = run.machine_state.clone().unwrap_or_else(|| default_state.into());
+                let gpus = self.live_run_gpus(&project_run.id, &state, &queue);
+                if self.hide_canceled_waiting_rewrite(&project_run, &gpus, &queue) {
+                    continue;
+                }
                 if let Some(progress) = run.progress.as_ref().filter(|progress| !progress.waiting_on.is_empty() && projects.contains(&project_run.owner)) {
                     waiters.push(Waiter {
                         id: project_run.id.as_str().to_owned(),
@@ -1954,9 +1963,6 @@ impl Machines {
                         on: progress.waiting_on.clone(),
                     });
                 }
-                let outside = outside(&project_run, projects);
-                let mut state = run.machine_state.clone().unwrap_or_else(|| default_state.into());
-                let gpus = self.live_run_gpus(&project_run.id, &state, &queue);
                 let mut waiting = if outside { String::new() } else { run.waiting.clone().unwrap_or_default() };
                 if self.run_waiting_for_gpu(&project_run.id, &state, &gpus, &queue) {
                     state = "queued".into();
@@ -2124,14 +2130,53 @@ impl Machines {
             })
     }
 
+    /// Whether `row` is a speculative prompt-enhancement rewrite (`Priority::Batch`, never
+    /// chat summarization or shot division).
+    fn is_speculative_rewrite(&self, row: &crate::store::RunRow) -> bool {
+        if row.spec.priority != v1::Priority::Batch {
+            return false;
+        }
+        if self.calcifer.is_speculative_rewrite(&row.id) {
+            return true;
+        }
+        let target = row.target.trim().split('@').next().unwrap_or_default();
+        let target = target.strip_prefix("_/").unwrap_or(target);
+        target == "prompt-enhancer/enhance"
+    }
+
+    /// Whether `id` currently holds a GPU or was granted one on this machine.
+    fn run_holds_or_had_gpu(&self, id: &RunId, gpus: &[u32], queue: &[v1::Queued]) -> bool {
+        if !gpus.is_empty() || self.calcifer.had_gpu(id) {
+            return true;
+        }
+        queue.iter().any(|q| {
+            !q.run.is_empty()
+                && crate::store::calcifer_id(&q.run) == id.as_str()
+                && (!q.gpus.is_empty() || q.width > 0 || q.gpu_at_unix_ms > 0)
+        })
+    }
+
+    /// Only a canceled speculative prompt-enhancement rewrite that was still waiting for a GPU
+    /// (never granted one) disappears immediately from Machine Queue. Any canceled run still
+    /// holding a GPU — and any non-speculative-rewrite `Batch` run (such as chat summarization
+    /// or shot division) — stays listed as `"Canceling"` until settled (`cl-1855`).
+    fn hide_canceled_waiting_rewrite(
+        &self,
+        row: &crate::store::RunRow,
+        gpus: &[u32],
+        queue: &[v1::Queued],
+    ) -> bool {
+        row.cancel_requested
+            && self.is_speculative_rewrite(row)
+            && !self.run_holds_or_had_gpu(&row.id, gpus, queue)
+    }
+
     /// A run the machine holds for this controller, with this controller's record of it: Calcifer's own or an open project's, a locked
     /// one's by its state alone, an encrypted one's to a reader not showing `projects` its own as an outsider may know it (cl-1242).
     fn held(&self, run:v1::RunState, projects:&[String], queue:&[v1::Queued])->Option<wire::LiveRun> {
         // A run sent again (cl-935) is `<id>~<attempt>` there.
         let row=self.calcifer.active_run(crate::store::calcifer_id(&run.id))?;
-        if row.state == crate::store::State::Settled
-            || (row.cancel_requested && row.spec.priority == v1::Priority::Batch)
-        {
+        if row.state == crate::store::State::Settled {
             return None;
         }
         let gpus = if !run.gpus.is_empty() {
@@ -2139,6 +2184,9 @@ impl Machines {
         } else {
             self.live_run_gpus(&row.id, &run.state, queue)
         };
+        if self.hide_canceled_waiting_rewrite(&row, &gpus, queue) {
+            return None;
+        }
         let mut state = run.state;
         let waiting_gpu = self.run_waiting_for_gpu(&row.id, &state, &gpus, queue);
         if waiting_gpu {

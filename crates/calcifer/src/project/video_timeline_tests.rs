@@ -151,6 +151,88 @@ fn a_long_shot_is_divided_where_its_model_ends_a_go() {
     });
 }
 
+/// Shot division (`divide.rs`) remains strictly idle-machine-only (matching RC): when the only
+/// ready machine holding Qwen-4 is busy running another render, `divide_shot` refuses immediately
+/// with `DEFERRED` rather than piling up queued Batch runs on busy GPUs (`cl-1855`).
+#[test]
+fn divide_shot_refuses_immediately_when_no_machine_is_idle() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+        plain_tests::has_qwen4(&api);
+
+        let made = json!({"name": "Walk", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "a walk"}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let shots = json!([
+            {"id": "long", "start": 120, "end": 1560, "cut": true, "prompt": "A minute walk on the quay."}
+        ]);
+        let timeline = json!({"version": 1, "frames": 1560, "fps": {"num": 24, "den": 1}, "generate": shots});
+        let body = Bytes::from(json!({"fields": {"video_timeline": timeline}}).to_string());
+        assets::patch(State(api.clone()), Path((project.id.clone(), "Walk".to_owned())), Ok(body))
+            .await
+            .unwrap();
+
+        // Mark `rental` busy with an active running render.
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let busy_id = api::ids::RunId::mint([21; 12]);
+        store
+            .submit(
+                "busy-render",
+                "busy-render",
+                crate::store::NewRun {
+                    project: Some(project.id.clone()),
+                    id: busy_id.clone(),
+                    kind: api::calcifer::Kind::Call,
+                    target: "minimax-h3/generate".into(),
+                    hub: None,
+                    machine: Some("rental".into()),
+                    pinned: true,
+                    spec: api::machine::RunSpec { priority: api::machine::Priority::Normal, ..Default::default() },
+                    out_dir: super::landing(&project.root),
+                    warnings: vec![],
+                    inputs: vec![],
+                    wants: None,
+                    agreed: None,
+                    stays: vec![],
+                    batch: String::new(),
+                    job: None,
+                    task: crate::store::Task::None,
+                },
+            )
+            .unwrap();
+        store.mark_sent(busy_id.as_str(), "rental").unwrap();
+        store
+            .accept(
+                busy_id.as_str(),
+                "rental",
+                &serde_json::from_value(json!({"id": busy_id, "number": 1, "state": "running"})).unwrap(),
+            )
+            .unwrap();
+        assert!(api.machines.ready("rental") && !api.machines.idle("rental"));
+
+        let err = divide::divide_shot(
+            State(api.clone()),
+            Path((project.id.clone(), "Walk".into(), "long".into())),
+            Ok(Bytes::from(json!({"on": ["rental"]}).to_string())),
+        )
+        .await
+        .expect_err("divide_shot must refuse immediately when no ready machine is idle");
+        assert_eq!(err.0.code, crate::vlm::DEFERRED);
+
+        let divide_runs = store
+            .runs(&RunFilter { limit: 10, ..Default::default() })
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|r| r.target.contains("prompt-enhancer/divide"))
+            .count();
+        assert_eq!(divide_runs, 0, "divide_shot must not queue onto a busy machine");
+
+        api.down().await.unwrap();
+    });
+}
+
 /// A box with one shot on its timeline is rendered as that shot, whatever its own fields say: one run, in the segments and words that are on
 /// the timeline. Its estimate reads the same shot. Several shots aren't rendered.
 #[test]
