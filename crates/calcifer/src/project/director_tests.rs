@@ -2748,7 +2748,7 @@ fn director_summarizes_long_conversation_via_chat_fit_under_tight_context_budget
                 project: Some(Holding::new(api.calcifer.clone(), project.root.clone()).plain(true)),
                 artifacts: bind::ArtifactResolver::None,
             };
-            bind::bind("qwen4/ask", None, qwen4.summary, iface, ask_callable, &terms)
+            bind::bind("qwen4/ask", None, qwen4.summary, &iface, ask_callable, &terms)
                 .await
                 .unwrap_or_else(|e| panic!("compaction chunk {ci} must bind cleanly for qwen4/ask: {e:?}"));
         }
