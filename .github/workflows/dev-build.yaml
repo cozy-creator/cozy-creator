@@ -115,7 +115,7 @@ jobs:
           cache-on-failure: true
           workspaces: . -> target/manylinux
           key: cozy-${{ inputs.profile }}
-          save-if: ${{ contains(inputs.build, 'cozy') && inputs.profile != 'dev' }}
+          save-if: false
       # Node + pnpm for the page the dev cozy's Calcifer embeds; `web/build.sh` runs in parallel
       # with `docker pull`, `cargo fetch`, and `prepare-securefs.sh` inside `Build cozy` below (xs-259).
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -129,14 +129,8 @@ jobs:
           install: false
       # Download verified kernel-pins.toml emitted by _build-kernels.yaml into $target (mounted as /target inside manylinux).
       - name: Download verified kernel pins manifest
-        if: ${{ inputs.kernel_pins_artifact != '' }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ${{ inputs.kernel_pins_artifact }}
-          path: target/manylinux/kernel-pins
-      # Stamped with its commit: a release's <version>+dev.g<sha8> here, the RC's monotonic
-      # <x.y.z>-rc.<N>+g<sha8> (when COZY_RC_NUMBER is set) or <x.y.z>-dev+g<sha8> by
-      # crates/api/build.rs from COZY_COMMIT / COZY_RC_NUMBER (cl-976).
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: mkdir -p target/manylinux/kernel-pins && gh release download "${{ inputs.kernel_pins_artifact }}" -R cozy-creator/cozy-creator -p 'KERNEL-PINS-*.toml' -O target/manylinux/kernel-pins/kernel-pins.toml
       - name: Build cozy
         env:
           FEATURES: ${{ inputs.features }}
