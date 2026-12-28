@@ -598,16 +598,6 @@ impl CausalTemporalDecodePlan {
     pub fn frames_of(&self, latents: usize) -> usize {
         latents.checked_sub(1).map_or(0, |later| self.frames_of_first + later * self.temporal_ratio)
     }
-
-    /// Number of pixel frames produced by each latent slot `latent_index`.
-    pub fn latent_frame_span(&self, latent_index: usize) -> usize {
-        let intra_tail = self.clip_length % self.temporal_ratio;
-        if intra_tail != 0 && latent_index.is_multiple_of(self.tokens_chunk_size) {
-            intra_tail
-        } else {
-            self.temporal_ratio
-        }
-    }
 }
 
 /// Temporal clip plan for causal 3D video encoding (`T == 1` image fast-path vs `clip_length` clips).

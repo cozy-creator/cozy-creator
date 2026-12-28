@@ -2184,7 +2184,7 @@ mod tests {
     /// a window tells where it lies, so a frame at the wrong place, or blended with another one, shows.
     #[test]
     fn windows_of_a_decoder_with_a_lone_first_frame_give_each_frame_once() {
-        for (latents, ranks) in [(1, 1), (6, 1), (11, 1), (12, 1), (18, 1), (31, 1), (31, 2), (61, 4)] {
+        for (latents, ranks) in [(1, 1), (6, 1), (11, 1), (12, 1), (12, 2), (18, 1), (31, 1), (31, 2), (61, 4)] {
             let temporal = CausalTemporalDecodePlan::first_frame_alone(latents, 7, 3, 8).unwrap();
             let frames = 8 * (latents - 1) + 1;
             assert_eq!(temporal.output_frames, frames);
