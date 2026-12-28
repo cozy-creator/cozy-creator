@@ -3197,9 +3197,58 @@ pub(crate) mod tests {
                 if boxed {
                     let deleted = reqwest::Client::new().delete(format!("{}/v1/projects/{}/assets/Walk", shot.base, shot.id)).header("idempotency-key", "gone").send().await.unwrap();
                     assert!(deleted.status().is_success(), "{}", deleted.text().await.unwrap());
-                    crate::project::purge::past_undo(&root);
+                    crate::project::purge::past_undo(&root).await;
                     assert_eq!(here(&["a still", "film 4", "film 5", "latents 5"]), []);
                 }
+                shot.api.down().await.unwrap();
+            }
+        });
+    }
+
+    /// A box is deleted while its last segment is made. The film it ends with is that box's: it's back with Undo, whenever that is, and gone with
+    /// the box if nobody wants it back. A new box of its name doesn't get it.
+    #[test]
+    fn a_film_that_ends_after_its_box_was_deleted_goes_and_comes_back_with_it() {
+        deep(async {
+            for (undone, another) in [(None, false), (None, true), (Some("before"), false), (Some("after"), false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let shot = Shooting::begun_by(dir.path(), false, true, &[]).await;
+                for n in 1..=4 {
+                    shot.makes(n, &shot.sent(n, n as u32).await, &[]);
+                }
+                let fifth = shot.sent(5, 5).await;
+                let root = crate::project::vault::resolve_path(crate::project::of_landing(&shot.row().out_dir).unwrap()).unwrap();
+                // What a person put there themselves is no run's.
+                std::fs::write(root.join("files").join("film of mine.txt"), "my film").unwrap();
+                let http = reqwest::Client::new();
+                let at = format!("{}/v1/projects/{}", shot.base, shot.id);
+                let sent = async |ask: reqwest::RequestBuilder, key: &str| {
+                    let answer = ask.header("idempotency-key", key).send().await.unwrap();
+                    assert!(answer.status().is_success(), "{key}: {}", answer.text().await.unwrap());
+                };
+                sent(http.delete(format!("{at}/assets/Walk")), "gone").await;
+                if another {
+                    let new = serde_json::json!({"name": "Walk", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A crow.", "duration_s": 5}});
+                    sent(http.post(format!("{at}/assets")).json(&new), "another").await;
+                }
+                if undone == Some("before") { sent(http.post(format!("{at}/history/undo")), "back").await; }
+                // Its machine had made it before it heard of that.
+                if shot.row().state != crate::store::State::Settled { shot.makes(5, &fifth, &[]); }
+                run_that(&shot.api, &shot.id, "ends", |row| row.id == shot.run && row.state == crate::store::State::Settled).await;
+                let film = shot.api.calcifer.record(&shot.row()).unwrap().output.iter().find(|output| output.name == "video").and_then(|output| output.sha256.as_ref()).unwrap().to_string();
+                let film = (1..=5).map(|n| format!("film {n}")).find(|text| Shooting::hash(text) == film).unwrap();
+                if undone == Some("after") {
+                    // Not before the project has taken it.
+                    let taken = async { while traces(&root.join("files"), &root, &[film.as_str()]).is_empty() || crate::project::purge::renders(&root) { tokio::time::sleep(std::time::Duration::from_millis(20)).await } };
+                    tokio::time::timeout(std::time::Duration::from_secs(60), taken).await.expect("the film lands");
+                    sent(http.post(format!("{at}/history/undo")), "back").await;
+                }
+                crate::project::purge::past_undo(&root).await;
+                let left = traces(&root.join("files"), &root, &["film ", "latents "]);
+                let films: Vec<_> = left.iter().filter(|(_, path)| std::fs::read_to_string(path).unwrap() == film).collect();
+                assert_eq!(films.len(), usize::from(undone.is_some()), "{undone:?}, another {another}: {left:?}");
+                assert!(undone.is_some() || left.iter().all(|(_, path)| path.ends_with("film of mine.txt")), "another {another}: {left:?}");
+                assert_eq!(std::fs::read_to_string(root.join("files").join("film of mine.txt")).unwrap(), "my film");
                 shot.api.down().await.unwrap();
             }
         });

@@ -229,9 +229,18 @@ fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> Option<i64>
     }
 }
 
-/// Every box deleted in the project at `dir` is gone for good, as if its window had ended.
+/// Whether something in the project at `dir` is still being made.
 #[cfg(test)]
-pub(crate) fn past_undo(dir: &Path) {
+pub(crate) fn renders(dir: &Path) -> bool {
+    !Folder::at(dir).walk_now().unwrap().is_empty()
+}
+
+/// Every box deleted in the project at `dir` is gone for good, as if its window had ended. Its renders have to be over: while one goes, a purge
+/// puts itself off.
+#[cfg(test)]
+pub(crate) async fn past_undo(dir: &Path) {
+    let over = async { while renders(dir) { tokio::time::sleep(Duration::from_millis(20)).await } };
+    assert!(tokio::time::timeout(Duration::from_secs(60), over).await.is_ok(), "its renders aren't over");
     purge(&Folder::at(dir), now_ms() + window_ms() + 1, &[]).unwrap();
 }
 
