@@ -143,9 +143,11 @@ pub struct PinnedHostBudget {
     /// Some was given back, and nothing could return since.
     given: AtomicBool,
     frees_spare: OnceLock<fn(usize) -> usize>,
-    /// Has idle models let go of theirs, once nothing spare is left to make way (cr-745).
-    frees_idle: OnceLock<fn(usize) -> usize>,
+    asks_idle: OnceLock<AsksIdle>,
 }
+
+/// Has idle models let go of their page-locked RAM one after the other, until the function it's given says that it's enough.
+pub type AsksIdle = fn(&mut dyn FnMut() -> bool);
 
 /// RAII reservation crediting `bytes` back to [`PinnedHostBudget`] on drop.
 #[derive(Debug)]
@@ -193,7 +195,7 @@ impl PinnedHostBudget {
             owed: Mutex::default(),
             given: AtomicBool::new(false),
             frees_spare: OnceLock::new(),
-            frees_idle: OnceLock::new(),
+            asks_idle: OnceLock::new(),
         })
     }
 
@@ -201,6 +203,27 @@ impl PinnedHostBudget {
     /// many. It mustn't reserve anything.
     pub fn gives_way(&self, frees: fn(usize) -> usize) {
         let _ = self.frees_spare.set(frees);
+    }
+
+    /// How idle models are asked from now on, see [`Self::or_from_idle`].
+    pub fn asks_idle(&self, asks: AsksIdle) {
+        let _ = self.asks_idle.set(asks);
+    }
+
+    /// What `reserve` gets for `bytes` that a run can't do without, such as a mixture's experts: if there's no room for them, idle models
+    /// let go of theirs, one after the other, until there is (cr-745). That empties a whole model, so nobody asks for what can be had
+    /// another way.
+    pub fn or_from_idle<T>(&self, bytes: usize, mut reserve: impl FnMut() -> Option<T>) -> Option<T> {
+        let mut got = reserve();
+        if got.is_none() && bytes <= self.limit_bytes()
+            && let Some(asks) = self.asks_idle.get()
+        {
+            asks(&mut || {
+                got = reserve();
+                got.is_some()
+            });
+        }
+        got
     }
 
     /// Whether anything frees what is spare when a reservation lacks room.
@@ -213,7 +236,7 @@ impl PinnedHostBudget {
     }
 
     /// What counts towards the limit. What is used is read first: what's freed meanwhile then counts once too often, not once too little.
-    pub fn counted_bytes(&self) -> usize {
+    fn counted_bytes(&self) -> usize {
         let used = self.used_bytes();
         used.saturating_sub(self.spare_bytes())
     }
@@ -233,11 +256,6 @@ impl PinnedHostBudget {
     fn makes_way(&self, bytes: usize, spare: bool, free: i64) -> bool {
         let lacking = self.lacking(bytes, spare, free).filter(|&lacking| (1..=self.spare_bytes()).contains(&lacking));
         lacking.zip(self.frees_spare.get()).is_some_and(|(lacking, frees)| frees(lacking) >= lacking)
-    }
-
-    /// Whether idle models let go of any for `bytes` that lack.
-    fn idle_makes_way(&self, bytes: usize) -> bool {
-        self.frees_idle.get().is_some_and(|frees| frees(bytes) > 0)
     }
 
     fn owed(&self) -> MutexGuard<'_, Owed> {
@@ -339,10 +357,9 @@ impl PinnedHostBudget {
         Some(reserved)
     }
 
-    /// Atomically reserve `bytes` if `used + bytes <= limit`, where what is spare isn't counted and makes way, and then idle models do.
+    /// Atomically reserve `bytes` if `used + bytes <= limit`, where what is spare isn't counted and makes way.
     pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<PinnedHostReservation> {
-        let reserve = || self.reserve(bytes, false);
-        reserve().or_else(|| self.makes_way(bytes, false, i64::MAX).then(reserve)?).or_else(|| self.idle_makes_way(bytes).then(reserve)?)
+        self.reserve(bytes, false).or_else(|| self.makes_way(bytes, false, i64::MAX).then(|| self.reserve(bytes, false))?)
     }
 
     /// The same, but nothing makes way.
@@ -383,7 +400,7 @@ impl PinnedHostBudget {
     ) -> Option<(PinnedHostReservation, host_ledger::HostPinReservation)> {
         let pin = || host_ledger::try_reserve_pin(bytes as u64, 0);
         let free = || host_ledger::admission(&host_ledger::budget());
-        let host_guard = pin().or_else(|| self.makes_way(bytes, false, free()).then(pin)?).or_else(|| self.idle_makes_way(bytes).then(pin)?)?;
+        let host_guard = pin().or_else(|| self.makes_way(bytes, false, free()).then(pin)?)?;
         let Some(budget_guard) = self.try_reserve(bytes) else {
             drop(host_guard);
             return None;
@@ -415,7 +432,7 @@ pub fn global_pinned_host_budget() -> &'static Arc<PinnedHostBudget> {
         let limit = compute_host_cache_limit_bytes(detect_total_host_ram_bytes(), None);
         let budget = PinnedHostBudget::with_limit(limit);
         #[cfg(feature = "cuda")]
-        let _ = budget.frees_idle.set(crate::manager::idle_models_give_ram);
+        budget.asks_idle(crate::manager::idle_models_give_ram);
         budget
     })
 }
@@ -435,15 +452,25 @@ mod tests {
     }
 
     #[test]
-    fn idle_models_make_way_before_a_reservation_is_refused() {
-        static EXPERTS: Mutex<Option<PinnedHostReservation>> = Mutex::new(None);
+    fn idle_models_give_only_for_what_a_run_cannot_do_without_and_no_more_of_them_than_it_takes() {
+        static IDLE: Mutex<Vec<PinnedHostReservation>> = Mutex::new(Vec::new());
         let budget = PinnedHostBudget::with_limit(8 * MIB);
-        *EXPERTS.lock().unwrap() = budget.try_reserve(7 * MIB);
-        assert!(budget.try_reserve(4 * MIB).is_none(), "nobody gives");
-        budget.frees_idle.set(|_| EXPERTS.lock().unwrap().take().map_or(0, |experts| experts.bytes())).unwrap();
-        assert!(budget.try_reserve_beside_spare(4 * MIB).is_none(), "nor for what is worth less");
-        let _needs = budget.try_reserve(4 * MIB).expect("the idle model's experts go");
-        assert!(budget.try_reserve(5 * MIB).is_none(), "it has no more");
+        let asks = |bytes| budget.or_from_idle(bytes, || budget.try_reserve(bytes));
+        let left = || IDLE.lock().unwrap().len();
+        IDLE.lock().unwrap().extend([3, 3].map(|mib| budget.try_reserve(mib * MIB).unwrap()));
+        budget.asks_idle(|enough| while let Some(one) = { IDLE.lock().unwrap().pop() } {
+            drop(one);
+            if enough() {
+                return;
+            }
+        });
+        assert!(budget.try_reserve(4 * MIB).is_none() && left() == 2, "a copy that only saves time");
+        assert!(asks(9 * MIB).is_none() && left() == 2, "more than the limit");
+        let experts = asks(4 * MIB).expect("one of them goes");
+        assert_eq!((left(), budget.used_bytes()), (1, 7 * MIB));
+        assert!(asks(5 * MIB).is_none() && left() == 0, "the last one isn't enough");
+        drop(experts);
+        assert!(asks(8 * MIB).is_some());
     }
 
     #[test]

@@ -2254,7 +2254,7 @@ impl AuthorSession {
     fn query_free_vram_bytes(&self) -> Option<u64> {
         self.backend
             .engine()
-            .mem_info()
+            .mem_info_for_run()
             .map(|(used, total)| total.saturating_sub(used))
     }
 
@@ -2712,7 +2712,7 @@ impl AuthorSession {
     pub(crate) fn free_gpu_bytes(&self) -> Option<u64> {
         let (engine, budget) = (self.backend.engine(), &self.spec.hw_budget);
         let pinned = self.backend.resident_pinned_bytes();
-        let Some((used, total)) = engine.mem_info().filter(|_| self.target().is_cuda) else {
+        let Some((used, total)) = engine.mem_info_for_run().filter(|_| self.target().is_cuda) else {
             return Some(budget.effective_cap_bytes()).filter(|&cap| cap > 0).map(|cap| cap.saturating_sub(pinned));
         };
         let caps = [Some(engine.vram_budget_bytes()), budget.vram_cap_bytes];

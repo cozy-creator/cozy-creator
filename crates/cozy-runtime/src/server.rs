@@ -4771,9 +4771,6 @@ impl ExecutorSession {
             .warm_runner
             .with_runner(WarmRunner::engines)
             .unwrap_or_default();
-        for engine in &incoming_engines {
-            engine.is_used();
-        }
         let incoming_live_resident = incoming
             .warm_runner
             .with_runner(|r| r.resident_weight_vram_bytes(dev))
@@ -4813,6 +4810,12 @@ impl ExecutorSession {
                 && !incoming_owner_ids_by_dev.contains(&(d, oid))
             {
                 incoming_owner_ids_by_dev.push((d, oid));
+            }
+        }
+        for &d in devs {
+            let owners: Vec<u64> = incoming_owner_ids_by_dev.iter().filter(|&&(on, _)| on == d).map(|&(_, owner)| owner).collect();
+            if let Some(mgr) = varena::GpuMemoryManager::get(d) {
+                mgr.run_begins(&owners);
             }
         }
         let relieved = run_pre_invoke_vram_relief(

@@ -1897,13 +1897,6 @@ impl LiveExecBackend {
         self.tensor_store.set_host_ram_budget(budget);
     }
 
-    pub(crate) fn set_host_ram_tier_reclaim(
-        &mut self,
-        reclaim: Arc<dyn Fn(usize) -> usize + Send + Sync>,
-    ) {
-        self.tensor_store.set_host_ram_reclaim(reclaim);
-    }
-
     /// Number of `(plan_layout_digest, segment_idx)` captures currently remembered as declined
     /// so they are not re-recorded on subsequent steps (`L1`).
     #[inline]
@@ -2130,7 +2123,8 @@ impl LiveExecBackend {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
             let missing = self.ram_missing_for(layers) as usize;
-            return varena::global_pinned_host_budget().may_return_over_spare(missing) && experts::room_in_ram(missing).is_ok();
+            let ram = varena::global_pinned_host_budget();
+            return ram.may_return_over_spare(missing) && (missing == 0 || ram.try_reserve_live_for_alloc(missing).is_some());
         }
         let _ = layers;
         false
@@ -13866,7 +13860,9 @@ impl LiveExecBackend {
         // Idle models are asked once for all that these need. Else each weight asks for its own few bytes, hundreds of times.
         let in_slabs = slab_groups.iter().flat_map(|(members, _)| members);
         let to_load = missing_keys.iter().chain(in_slabs).map(|(_, bytes)| *bytes).chain(rooms.values().map(|(slots, ..)| slots.room.bytes));
-        if let (Some(pool), Ok(bytes)) = (varena::GpuMemoryManager::get(self.engine.device_ordinal()), usize::try_from(to_load.sum::<u64>())) {
+        if let (Some(pool), Ok(bytes)) = (varena::GpuMemoryManager::get(self.engine.device_ordinal()), usize::try_from(to_load.sum::<u64>()))
+            && pool.shortfall_bytes(bytes) > 0
+        {
             // If that isn't enough, the first one without room says so.
             let _ = pool.ensure_free_vram(bytes);
         }

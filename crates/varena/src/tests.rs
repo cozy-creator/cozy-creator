@@ -248,31 +248,34 @@ fn four_rung_reclaim_ordering_and_off_lock_invariants() {
 /// cr-745: a picture model that nobody has used for an hour gives before the language model that has just answered, whichever was loaded first.
 #[test]
 fn the_model_used_longest_ago_gives_first() {
-    struct Idle(u64, Arc<Mutex<Vec<u64>>>);
+    struct Idle(u64, usize, Arc<Mutex<Vec<u64>>>);
     impl ReclaimHook for Idle {
         fn name(&self) -> &str { "idle model" }
         fn priority(&self) -> HookPriority { HookPriority::WarmCache }
         fn owner_id(&self) -> Option<u64> { Some(self.0) }
+        fn reclaimable_bytes(&self) -> usize { self.1 }
         fn reclaim(&self, _: usize) -> usize {
-            self.1.lock().unwrap().push(self.0);
+            self.2.lock().unwrap().push(self.0);
             0
         }
     }
     let mgr = GpuMemoryManager::with_backend_and_reserve(Arc::new(MockBackend::new(0, 64 * MIB, 0)), 0);
     let asked = Arc::new(Mutex::new(Vec::new()));
-    let loads = |id| mgr.register_hook(Arc::new(Idle(id, Arc::clone(&asked))));
+    let loads = |id| mgr.register_hook(Arc::new(Idle(id, 1 << id, Arc::clone(&asked))));
     let order = || {
         asked.lock().unwrap().clear();
         mgr.reclaim(MIB).unwrap();
         std::mem::take(&mut *asked.lock().unwrap())
     };
     let _held = [1, 2, 3].map(loads);
-    assert_eq!(order(), [1, 2, 3], "as they were loaded");
-    mgr.used(1);
-    assert_eq!(order(), [2, 3, 1]);
+    assert_eq!((order(), mgr.idle_bytes_beside_run()), (vec![1, 2, 3], 0), "as they were loaded, and nothing has run");
+    mgr.run_begins(&[1]);
+    assert_eq!((order(), mgr.idle_bytes_beside_run()), (vec![2, 3, 1], 0b1100));
     let _new = loads(4);
-    mgr.used(2);
-    assert_eq!(order(), [3, 1, 4, 2], "loading is a use too");
+    assert_eq!(mgr.idle_bytes_beside_run(), 0b1100, "what the run loads is its own");
+    // A text encoder and its transformer: neither counts as another's.
+    mgr.run_begins(&[2, 4]);
+    assert_eq!((order(), mgr.idle_bytes_beside_run()), (vec![3, 1, 2, 4], 0b1010));
 }
 
 #[test]

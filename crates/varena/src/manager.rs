@@ -704,12 +704,11 @@ fn global_managers() -> &'static Mutex<BTreeMap<i32, Arc<GpuMemoryManager>>> {
     MANAGERS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-/// Idle models let go of their page-locked RAM, on each GPU the one used longest ago first, until `bytes` are free or none has any. Says how
-/// many are.
-pub(crate) fn idle_models_give_ram(bytes: usize) -> usize {
+/// Idle models let go of their page-locked RAM, on each GPU the one used longest ago first, until that is `enough`.
+pub(crate) fn idle_models_give_ram(enough: &mut dyn FnMut() -> bool) {
     let managers: Vec<_> = global_managers().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
-    let idle = managers.iter().flat_map(|gpu| gpu.hooks.snapshot(HookPriority::WarmCache));
-    idle.fold(0, |freed, hook| if freed < bytes { freed + hook.reclaim_ram() } else { freed })
+    let mut idle = managers.iter().flat_map(|gpu| gpu.hooks.snapshot(HookPriority::WarmCache));
+    idle.any(|hook| hook.reclaim_ram() && enough());
 }
 
 /// Single authoritative GPU memory manager for one physical GPU.
@@ -1964,10 +1963,15 @@ impl GpuMemoryManager {
         self.hooks.reclaimable_bytes_beside(owner_id)
     }
 
-    /// The model of `owner_id` is used now: when memory lacks, all others that are idle give theirs first, the one used longest ago before
-    /// the rest.
-    pub fn used(&self, owner_id: u64) {
-        self.hooks.used(owner_id);
+    /// What idle models that the current [run](Self::run_begins) has no part in would give back. It's as good as free for that run.
+    pub fn idle_bytes_beside_run(&self) -> usize {
+        self.hooks.reclaimable_bytes_beside_run()
+    }
+
+    /// A run begins with the models of `owners`: when memory lacks, all others that are idle give theirs first, the one used longest ago
+    /// before the rest.
+    pub fn run_begins(&self, owners: &[u64]) {
+        self.hooks.run_begins(owners);
     }
 
     /// Create a scoped [`OwnerHandle`] for creating and demoting one model's `WeightRegion`s.

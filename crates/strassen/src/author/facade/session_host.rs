@@ -2669,7 +2669,7 @@ impl RequestHost for SessionRequestHost<'_> {
             (Some(a), Some(b)) => a.min(b),
             (a, b) => a.or(b).unwrap_or(0),
         };
-        let free_vram_bytes = eng.mem_info().map_or(0, |(used, total)| {
+        let free_vram_bytes = eng.mem_info_for_run().map_or(0, |(used, total)| {
             let ceiling = if vram_budget_bytes > 0 {
                 total.min(vram_budget_bytes)
             } else {
