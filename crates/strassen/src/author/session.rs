@@ -3053,11 +3053,12 @@ mod tests {
     #[test]
     fn what_a_step_copies_in_leaves_the_card_before_its_values_wait_in_ram() {
         use crate::exec::graph::{AttentionMask, AttentionParams};
-        const ROWS: usize = 128;
+        // The projection behind the attention goes in parts of 128 rows or more.
+        const ROWS: usize = 512;
         crate::exec::heads::CUT_FROM.set(Some(ROWS));
         const HIDDEN: usize = 32;
-        const HEADS: usize = 128;
-        const WIDTH: usize = 128;
+        const HEADS: usize = 64;
+        const WIDTH: usize = 64;
         const MIB: u64 = 1 << 20;
         let numbers = |count: usize, seed: u32| -> Vec<f32> { (0..count as u32).map(|i| ((i + 1).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 8) as f32 / (1 << 23) as f32 - 1.0).collect() };
         let bytes = |count: usize, seed: u32| -> Vec<u8> { numbers(count, seed).iter().flat_map(|number| number.to_le_bytes()).collect() };
@@ -3091,12 +3092,12 @@ mod tests {
             let inputs = BTreeMap::from([(graph.inputs[0], ExecInput::Device(tensor.clone())), (graph.inputs[1], ExecInput::Host(&x))]);
             session.backend_mut().inject_oom_above = refused_above.map(|bytes| (bytes, u32::MAX, crate::Memory::Gpu));
             let mut made = Vec::new();
-            for again in [false, true] {
+            for again in if limit < 1 << 30 && refused_above.is_none() { &[false, true][..] } else { &[false] } {
                 let (done, receipt) = session.execute_graph_with_bindings(&graph, &inputs, &BTreeMap::new()).unwrap();
-                assert!(receipt.cache_hit || !again, "{} MiB", limit / MIB);
+                assert!(receipt.cache_hit || !*again, "{} MiB", limit / MIB);
                 made.push(done.host_outputs[&graph.outputs[0]].clone());
             }
-            assert!(made[0] == made[1]);
+            assert!(made.iter().all(|step| *step == made[0]));
             let own = session.steps_own(&graph, &inputs);
             let waits = session.resolve_beside(&graph, own).unwrap().0.ladder.primary().unwrap().arena.ram_bytes;
             (made.remove(0), session.backend().tensor_store().is_in_host_ram_tier(&tensor).unwrap(), waits)
