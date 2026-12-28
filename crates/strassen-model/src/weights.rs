@@ -505,6 +505,33 @@ pub fn serialize_component_tensors_to_safetensors(
     Ok(out)
 }
 
+/// Deserialize and validate a typed `cozytensors/2` component config from `component.config`,
+/// refusing empty (legacy v1) configs loudly with [`tensorfs::format::V2_REQUIRED_ERROR`].
+pub fn parse_v2_component_config<C>(
+    component: &tensorfs::format::Component,
+    validate: impl FnOnce(&mut C) -> strassen::Result<()>,
+) -> strassen::Result<C>
+where
+    C: serde::de::DeserializeOwned,
+{
+    if component.config.is_empty() {
+        return Err(strassen::Error::Config(format!(
+            "component '{}' has empty config; {}",
+            component.name,
+            tensorfs::format::V2_REQUIRED_ERROR
+        )));
+    }
+    let mut cfg: C = component.config_as().map_err(|e| {
+        strassen::Error::Config(format!(
+            "parse {} from cozytensors/2 component '{}': {e}",
+            std::any::type_name::<C>(),
+            component.name
+        ))
+    })?;
+    validate(&mut cfg)?;
+    Ok(cfg)
+}
+
 /// Batch-read selected plain (`Body::Data`) tensors from `comp_name` in bounded parallel
 /// `read_targets_host` batches and insert them into `store` under `slot` converted to each
 /// tensor's requested target dtype (`F32`, `F16`, or `BF16`).

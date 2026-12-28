@@ -22,8 +22,7 @@ pub use config::{
     MulScaleInput, SqueezeBlock,
 };
 pub use entrypoints::{
-    BiRefNetOutputMode, BiRefNetResolvedRequest, REMOVE_BACKGROUND, REMOVE_BACKGROUND_REGISTRATION,
-    package,
+    BiRefNetResolvedRequest, REMOVE_BACKGROUND, REMOVE_BACKGROUND_REGISTRATION, package,
 };
 pub use model::{
     birefnet_alpha_forward, birefnet_logits_forward, image2patches_split, preprocess_rgb_imagenet,
