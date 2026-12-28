@@ -1280,14 +1280,16 @@ impl Lock {
     /// The row under `key` set aside, deleted now: what it holds stays, for Undo, until its window ends (`purge`), and that name starts with none.
     /// Whether it held a file, set aside so: its project's purge is due once the window ends.
     pub(crate) fn bury(&mut self, key: &str) -> bool {
-        let Some(mut held) = self.assets.remove(key).filter(Asset::holds) else { return false };
+        // One that holds nothing still knows the numbers it gave, for a box that comes back.
+        let Some(mut held) = self.assets.remove(key).filter(|held| held.holds() || held.numbered > 0) else { return false };
+        let holds = held.holds();
         if held.name.is_empty() {
             held.name = key.to_owned();
         }
         held.deleted_ms = Some(super::now_ms());
         let free = (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key");
         self.assets.insert(free, held);
-        true
+        holds
     }
 
     /// `version`, which landed only after box `id`, `name` until then, was deleted, on that box's row set aside, so that it comes back and goes
@@ -1330,7 +1332,7 @@ impl Lock {
     }
 
     /// Box `id`'s row a delete set aside, whatever it was called (any of `name`'s with no id), back under `name` as it was before, if its window hasn't ended and
-    /// nothing holds that name. Whether one came back.
+    /// nothing holds that name. Whether one came back. Of one whose window has ended only the numbers it gave do, so that none is given again.
     pub(crate) fn restore(&mut self, name: &str, id: &str) -> bool {
         let key = name_key(name);
         if self.assets.contains_key(&key) {
@@ -1338,11 +1340,16 @@ impl Lock {
         }
         let now = super::now_ms();
         let at = self.buried(name, id, |held| !held.lapsed(now) && held.holds()).cloned();
-        let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else { return false };
+        let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else {
+            let was = self.buried(name, id, |held| !id.is_empty() && held.id == id).map(|at| &self.assets[at]);
+            let numbered = was.map(|was| Asset { id: id.to_owned(), name: name.to_owned(), kind: was.kind.clone(), numbered: was.last_number(), ..Asset::default() });
+            if let Some(held) = numbered.filter(|held| held.numbered > 0) { self.assets.insert(key, held); }
+            return false;
+        };
         (held.deleted_ms, held.held) = (None, None);
         held.held_media.clear();
         held.name = name.to_owned();
-        if held.has_versions() {
+        if held.has_versions() || held.numbered > 0 {
             self.assets.insert(key, held);
         }
         true

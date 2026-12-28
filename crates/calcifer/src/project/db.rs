@@ -117,6 +117,8 @@ pub(crate) struct Stored {
     /// Whether project.db's rows are what this holds, their digest checked as they were read or kept as they were written: a write then
     /// writes only what it changed of them.
     pub(super) rows_held: bool,
+    /// The ids of the rows that were told apart as they were read (`crdt::second_rows`): the document has them otherwise, until the next write.
+    pub(super) mended: Vec<String>,
     pub seq: u64,
     pub written: Arc<Written>,
     /// By name key.
@@ -599,7 +601,18 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
         None => (from_document(read_document(conn, at)?)?, true),
     };
     let mut lock = read_lock(conn, at)?;
-    if from_doc
+    let others = crdt::second_rows(&lock.assets, &stored.written);
+    if !others.is_empty() {
+        // Rows of a Cozy before cl-1873: what the box made since it came back is in them, and not in the document.
+        let rows = crdt::part_rows(&mut lock.assets, others);
+        let mut doc = match &stored.crdt {
+            Some(doc) => (**doc).clone(),
+            None => read_document(conn, at)?,
+        };
+        doc.mend_rows(&rows, &lock.files)?;
+        lock.assets = doc.project_assets(&lock.assets)?;
+        (stored.mended, stored.rows_held) = (rows.into_values().map(|held| held.id).collect(), false);
+    } else if from_doc
         && let Some(doc) = stored.crdt.as_deref()
         && doc.has_assets_namespace()
     {
@@ -1090,7 +1103,8 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     let was = tx.total_changes();
     // Host-local state (files, runs, walk, measured, tried, failed, local Version.run) stays outside
     // Automerge: mutations to those alone leave the document untouched and undecoded.
-    let documented = !Arc::ptr_eq(&before.written, &after.written)
+    let documented = !before.mended.is_empty()
+        || !Arc::ptr_eq(&before.written, &after.written)
         || !Arc::ptr_eq(&before.canvas, &after.canvas)
         || !extra.ops.is_empty()
         || !extra.ops_gone.is_empty()
@@ -1132,6 +1146,10 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
         }
     };
     let old_heads = doc.doc.get_heads();
+    if !before.mended.is_empty() {
+        let rows = before.lock.assets.iter().filter(|(_, held)| before.mended.contains(&held.id)).map(|(key, held)| (key.clone(), held.clone())).collect();
+        doc.mend_rows(&rows, &before.lock.files)?;
+    }
     // Rows that weren't what `before` holds (its read decoded the document) are written whole with it, not by what changed.
     let kept = rows_kept(&tx, at)?.filter(|_| before.rows_held);
     let mut ops = doc.ops()?;
@@ -1165,6 +1183,7 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     };
     after.rows_held = rows_written(&tx, at, &after.written, digest)?;
     after.crdt = Some(Arc::new(doc));
+    after.mended.clear();
     tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('seq', ?1)", [seq.to_string()]).map_err(e)?;
     before_commit();
     tx.commit().map_err(e)?;
@@ -1723,10 +1742,17 @@ pub(super) fn apply_synced_merge(
     if !doc.has(began) {
         return Err(Error::conflict("vault_project_replaced", "An earlier version of this project was put back while it was being synced. Nothing was merged into it.").remedy("Sync again."));
     }
-    let before_lock = read_lock(&tx, path)?;
+    let kept_lock = read_lock(&tx, path)?;
     let seq = meta(&tx, "seq")
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
+    let mut before_lock = kept_lock.clone();
+    let others = crdt::second_rows(&before_lock.assets, &doc.written());
+    let mended = !others.is_empty();
+    if mended {
+        let rows = crdt::part_rows(&mut before_lock.assets, others);
+        doc.mend_rows(&rows, &before_lock.files)?;
+    }
 
     // Read these under the same write lock as the merge. Any edit committed while
     // the peer log or media was in flight must still be sent, even on a pull-only sync.
@@ -1753,7 +1779,7 @@ pub(super) fn apply_synced_merge(
     // import local + v1 envelope `lock_assets` into Automerge once. If the CRDT already
     // gained `ROOT["assets"]` from the remote while this local DB was pre-migration, fold
     // any un-migrated local takes without overwriting CRDT state.
-    let mut assets_migrated = false;
+    let mut assets_migrated = mended;
     if !doc.has_assets_namespace() {
         let mut sources: Vec<&BTreeMap<String, Asset>> = Vec::new();
         if before_lock.assets.values().any(crdt::has_canonical_content) {
@@ -1792,7 +1818,7 @@ pub(super) fn apply_synced_merge(
         after_lock.assets = doc.project_assets(&before_lock.assets)?;
     }
     let moved_pin = doc.reconcile_take_pins(&mut after_lock)?;
-    lock_changed |= before_lock.assets != after_lock.assets;
+    lock_changed |= kept_lock.assets != after_lock.assets;
 
     if crdt_changed || settled || assets_migrated || coalesced || moved_pin {
         let next_seq = seq + 1;
@@ -1818,7 +1844,7 @@ pub(super) fn apply_synced_merge(
         .map_err(e)?;
     }
     if lock_changed {
-        lock_written(&tx, &before_lock, &after_lock).map_err(e)?;
+        lock_written(&tx, &kept_lock, &after_lock).map_err(e)?;
     }
     if let Some(code) = project_code
         && !code.is_empty()

@@ -722,6 +722,30 @@ impl Document {
         self.update_projection(projection)
     }
 
+    /// `rows` into the document as they stand here: a Cozy before cl-1873 had two rows of one box, and wrote the emptied one over what the box has. That one
+    /// gave the box's numbers anew, so where a take here has the number of one gone for good, the gone one gets another: `<box.1>` stays what it is.
+    pub(super) fn mend_rows(&mut self, rows: &BTreeMap<String, Asset>, files: &BTreeMap<String, File>) -> Result<(), Error> {
+        let mut next = (*self.projection).clone();
+        let assets = records_mut(&mut next, "assets");
+        for (key, held) in rows {
+            let has = |number: u64| held.on_record().any(|take| u64::from(take.number) == number);
+            let mut was = assets.get(&held.id).map(|row| (**row).clone());
+            if let Some(versions) = was.as_mut().and_then(|row| row.get_mut("versions")?.as_object_mut()) {
+                let number = |version: &Value| version["original_number"].as_u64().unwrap_or(0);
+                let mut last = versions.values().map(number).max().unwrap_or(0).max(held.last_number().into());
+                for (_, gone) in versions.iter_mut().filter(|(id, _)| !held.on_record().any(|take| take.id == **id)) {
+                    if has(number(gone)) {
+                        last += 1;
+                        gone["original_number"] = json!(last);
+                    }
+                }
+            }
+            let row = asset_doc_value(key, held, files, was.as_ref());
+            assets.insert(held.id.clone(), Arc::new(row));
+        }
+        self.update_projection(next)
+    }
+
     fn update_projection(&mut self, projection: Projection) -> Result<(), Error> {
         let known_empty = self.beside.get().is_some_and(Vec::is_empty);
         reconcile_projection(&mut self.doc, &self.projection, &projection, self.packages.as_deref())?;
@@ -947,6 +971,10 @@ impl Document {
         let then = self.doc.clone().fork_at(&heads).map_err(invalid)?;
         let mut found = Vec::new();
         Ok(written_of(&project(&then, &mut found)?))
+    }
+
+    pub(super) fn written(&self) -> Written {
+        written_of(&self.projection)
     }
 
     pub(super) fn into_stored(self) -> Result<Stored, Error> {
@@ -1295,36 +1323,51 @@ pub(super) fn identify(before: &Stored, after: &mut Stored) {
     one_row_for_each_box(after);
 }
 
-/// The document has one record for each box, so its takes have to be in one row: that of the box that's there, else of the last time it was deleted. Undo
-/// can bring a box back whose time was over, and beside the row it then makes stands the one set aside. Emptied, that goes; one the purge hasn't got to yet
-/// is a row of its own from here on.
 fn one_row_for_each_box(after: &mut Stored) {
-    let (aside, lock) = (|key: &str| key.contains(TOMBSTONE), &after.lock);
-    let ids: BTreeSet<&str> = lock.assets.iter().filter(|(key, held)| aside(key) && !held.id.is_empty()).map(|(_, held)| held.id.as_str()).collect();
-    if ids.is_empty() {
-        return;
+    let others = second_rows(&after.lock.assets, &after.written);
+    if !others.is_empty() {
+        part_rows(&mut Arc::make_mut(&mut after.lock).assets, others);
     }
+}
+
+/// The document has one record for each box, so what it made has to be in one row: that of the box that's there, else of the last time it was deleted. The
+/// keys of the others: Undo can bring a box back whose time was over, and that row, set aside, isn't the box's any more.
+pub(super) fn second_rows(assets: &BTreeMap<String, Asset>, written: &Written) -> Vec<String> {
+    let aside = |key: &str| key.contains(TOMBSTONE);
     let mut its: BTreeMap<&str, Vec<(&String, &Asset)>> = BTreeMap::new();
-    let there: BTreeSet<&str> = after.written.boxes.iter().map(|held| held.id.as_str()).collect();
-    for (key, held) in lock.assets.iter().filter(|(key, held)| ids.contains(held.id.as_str()) && (aside(key) || there.contains(held.id.as_str()))) {
+    for (key, held) in assets.iter().filter(|(key, held)| aside(key) && !held.id.is_empty()) {
         its.entry(&held.id).or_default().push((key, held));
     }
-    let others: Vec<String> = its.into_values().flat_map(|mut rows| {
+    if its.is_empty() {
+        return vec![];
+    }
+    let there: BTreeSet<&str> = written.boxes.iter().map(|held| held.id.as_str()).filter(|id| its.contains_key(id)).collect();
+    for (key, held) in assets.iter().filter(|(key, held)| !aside(key) && there.contains(held.id.as_str())) {
+        its.entry(&held.id).or_default().push((key, held));
+    }
+    its.into_values().flat_map(|mut rows| {
         rows.sort_by_key(|(key, held)| (!aside(key), held.deleted_ms));
         rows.pop();
         rows.into_iter().map(|(key, _)| key.clone())
-    }).collect();
-    if others.is_empty() {
-        return;
-    }
-    let lock = Arc::make_mut(&mut after.lock);
+    }).collect()
+}
+
+/// `others` ([`second_rows`]) no rows of their boxes any more: an emptied one goes, and one the purge hasn't got to yet is a row of its own from here on.
+/// These, and the rows that stay their boxes'.
+pub(super) fn part_rows(assets: &mut BTreeMap<String, Asset>, others: Vec<String>) -> BTreeMap<String, Asset> {
+    let (mut ids, mut rows) = (BTreeSet::new(), BTreeMap::new());
     for key in others {
-        if let Some(held) = lock.assets.get_mut(&key).filter(|held| held.holds()) {
+        let Some(held) = assets.get_mut(&key) else { continue };
+        ids.insert(held.id.clone());
+        if held.holds() {
             held.id = super::new_key();
+            rows.insert(key, held.clone());
         } else {
-            lock.assets.remove(&key);
+            assets.remove(&key);
         }
     }
+    rows.extend(assets.iter().filter(|(_, held)| ids.contains(&held.id)).map(|(key, held)| (key.clone(), held.clone())));
+    rows
 }
 
 pub(super) fn identify_history(stored: &Stored, ops: &mut [OpRow]) {

@@ -201,50 +201,114 @@ async fn a_deleted_box_comes_back_with_its_new_name_and_takes() {
     }
 }
 
-/// A's box is deleted, its time ends, and Undo brings it back without its take. It gets a new one, B changes something, and they sync: the new take is on
-/// both. Deleted and brought back once more, renamed in between, it's there all the same.
+/// The takes of box `name` in the project at `dir`, by their number, read as this Cozy reads its own rows or `as_another`'s, from the document.
+fn numbers(dir: &FsPath, name: &str, as_another: bool) -> Vec<u32> {
+    let at = dir.join(db::DB);
+    let mut conn = db::open(&at).unwrap();
+    let tx = conn.transaction().unwrap();
+    if as_another {
+        assert_eq!(tx.execute("UPDATE meta SET value = json_set(value, '$.by', 'another build') WHERE key = 'rows_at'", []).unwrap(), 1);
+    }
+    let stored = db::load(&tx, &at).unwrap();
+    stored.lock.asset(name).into_iter().flat_map(|held| &held.versions).map(|take| take.number).collect()
+}
+
+/// A's box is deleted, its time ends, and Undo brings it back without its take. It gets a new one, with a number of its own, B changes something, and they
+/// sync: the take is on both, also as another build of Cozy reads it. Renamed, deleted and brought back once more, it's there all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_box_that_came_back_after_its_time_keeps_what_it_makes() {
     use crate::project::{now_ms, purge};
-    let f = Fixture::new().await;
-    edit(&f.a, |_, written| written.stamp_vocab());
-    import(&f.a, MEDIA);
-    add_box(&f.a, "shelf", "files to join");
-    let file = import_on(&f.a, "shelf", b"joined").1;
-    f.replicas().await;
-    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
-    let ok = async |method: &str, of: &Computer, path: &str, body: Value| {
-        let (status, said) = ask(method, of, path, body).await;
-        assert!(status < 300, "{method} {path}: {status} {said}");
-        said
-    };
-    let takes = |of: &Computer, name: &str| names::opened(&of.1).lock.asset(name).map_or(0, |held| held.versions.len());
-    let ends = |of: &Computer| drop(purge::purge(&of.0.folder, now_ms() + purge::window_ms() + 1, &[]).unwrap());
-    let synced = async |order: [&Computer; 3]| {
-        for of in order {
-            f.sync_open(&of.1, &of.0).await.unwrap();
-        }
-    };
-    // An older edit keeps the row of what's over.
-    ok("PATCH", &a, "canvas", json!({"cards": {"shelf": {"x": 40.0, "y": 60.0}}})).await;
-    ok("DELETE", &a, "assets/one", Value::Null).await;
-    ends(&a);
-    ok("POST", &a, "history/undo", json!({})).await;
-    assert_eq!(takes(&a, "one"), 0);
-    ok("POST", &a, "assets/one/versions", json!({"source": file})).await;
-    assert_eq!(takes(&a, "one"), 1);
-    let whole = ok("GET", &a, "integrity", Value::Null).await;
-    ok("PATCH", &b, "assets/shelf", json!({"fields": {"description": "on B"}})).await;
-    synced([&a, &b, &a]).await;
-    assert_eq!((takes(&a, "one"), takes(&b, "one"), whole.as_str()), (1, 1, r#"{"differences":[]}"#));
+    // The ids of its takes are drawn, and the document goes by them where two have one number.
+    for round in 0..6 {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.stamp_vocab());
+        import(&f.a, MEDIA);
+        add_box(&f.a, "shelf", "files to join");
+        let file = import_on(&f.a, "shelf", b"joined").1;
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        let ok = async |method: &str, of: &Computer, path: &str, body: Value| {
+            let (status, said) = ask(method, of, path, body).await;
+            assert!(status < 300, "{method} {path}: {status} {said}");
+            said
+        };
+        let whole = async |of: &Computer| assert_eq!(ok("GET", of, "integrity", Value::Null).await, r#"{"differences":[]}"#, "round {round}");
+        let ends = |of: &Computer| drop(purge::purge(&of.0.folder, now_ms() + purge::window_ms() + 1, &[]).unwrap());
+        let synced = async |order: [&Computer; 3]| {
+            for of in order {
+                f.sync_open(&of.1, &of.0).await.unwrap();
+            }
+        };
+        // An older edit keeps the row of what's over.
+        ok("PATCH", &a, "canvas", json!({"cards": {"shelf": {"x": 40.0, "y": 60.0}}})).await;
+        ok("DELETE", &a, "assets/one", Value::Null).await;
+        ends(&a);
+        ok("POST", &a, "history/undo", json!({})).await;
+        assert_eq!(numbers(&a.1, "one", false), []);
+        ok("POST", &a, "assets/one/versions", json!({"source": file})).await;
+        whole(&a).await;
+        assert_eq!((numbers(&a.1, "one", false), numbers(&a.1, "one", true)), (vec![2], vec![2]), "round {round}");
+        ok("PATCH", &b, "assets/shelf", json!({"fields": {"description": "on B"}})).await;
+        synced([&a, &b, &a]).await;
+        whole(&a).await;
+        assert_eq!((numbers(&a.1, "one", true), numbers(&b.1, "one", true)), (vec![2], vec![2]), "round {round}");
 
-    ok("POST", &a, "rename", json!({"from": "one", "to": "again"})).await;
-    ok("DELETE", &a, "assets/again", Value::Null).await;
-    ok("PATCH", &b, "assets/shelf", json!({"fields": {"description": "on B, later"}})).await;
-    synced([&b, &a, &b]).await;
-    ok("POST", &a, "history/undo", json!({})).await;
-    synced([&a, &b, &a]).await;
-    assert_eq!((takes(&a, "again"), takes(&b, "again")), (1, 1));
+        ok("POST", &a, "rename", json!({"from": "one", "to": "again"})).await;
+        ok("DELETE", &a, "assets/again", Value::Null).await;
+        ok("PATCH", &b, "assets/shelf", json!({"fields": {"description": "on B, later"}})).await;
+        synced([&b, &a, &b]).await;
+        ok("POST", &a, "history/undo", json!({})).await;
+        synced([&a, &b, &a]).await;
+        assert_eq!((numbers(&a.1, "again", true), numbers(&b.1, "again", true)), (vec![2], vec![2]), "round {round}");
+    }
+}
+
+/// A project as a Cozy before cl-1873 left it: the box that came back and the emptied row of its deletion both have its id, its new take has the number of
+/// the old one, and the document says nothing of it. Read, saved, read by another build, and synced, the take is there, and is still take 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_beside_the_emptied_row_of_its_box_is_kept() {
+    use crate::project::{now_ms, purge};
+    for (round, synced_first) in [false, true, false, true, false, true].into_iter().enumerate() {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.stamp_vocab());
+        import(&f.a, MEDIA);
+        f.replicas().await;
+        edit(&f.b, |_, written| written.boxes[0].set("description", json!("on B")));
+        let at = f.a.join(db::DB);
+        let folder = folder::Folder::at(&f.a);
+        let id = folder.written().unwrap().get("one").unwrap().id.clone();
+        folder.update_lock(|lock| lock.set_aside("one", &id, None, BTreeSet::new())).unwrap();
+        purge::purge(&folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
+        drop(folder);
+        let hash = format!("sha256:{}", write_media(&f.a, "png", b"a new picture"));
+        let conn = db::open(&at).unwrap();
+        conn.execute_batch("CREATE TABLE was_document AS SELECT * FROM crdt_document; CREATE TABLE was_changes AS SELECT * FROM crdt_changes; CREATE TABLE was_rows AS SELECT * FROM lock_assets; CREATE TABLE was_at AS SELECT * FROM meta WHERE key = 'rows_at';").unwrap();
+        edit(&f.a, |lock, _| {
+            lock.assets.retain(|key, _| !key.contains(folder::TOMBSTONE));
+            let take = folder::Version { id: crate::project::new_key(), number: 1, created_at_ms: Some(now_ms()), files: [("image".into(), hash.clone())].into(), imported: true, ..Default::default() };
+            lock.asset_mut("one", "image").list(take);
+            lock.asset_mut("one", "image").id = id.clone();
+        });
+        conn.execute_batch("DELETE FROM crdt_document; INSERT INTO crdt_document SELECT * FROM was_document; DELETE FROM crdt_changes; INSERT INTO crdt_changes SELECT * FROM was_changes; INSERT INTO lock_assets SELECT * FROM was_rows WHERE key LIKE '%#%'; INSERT OR REPLACE INTO meta SELECT * FROM was_at; DROP TABLE was_document; DROP TABLE was_changes; DROP TABLE was_rows; DROP TABLE was_at;").unwrap();
+        let rows: u32 = conn.query_row("SELECT count(*) FROM lock_assets WHERE json_extract(record, '$.id') = ?1", [&id], |row| row.get(0)).unwrap();
+        assert_eq!(rows, 2);
+        drop(conn);
+        assert_eq!((numbers(&f.a, "one", false), numbers(&f.a, "one", true)), (vec![1], vec![1]), "read, round {round}");
+        if synced_first {
+            f.sync(&f.b).await;
+            f.sync(&f.a).await;
+            assert_eq!(numbers(&f.a, "one", true), [1], "synced before any save, round {round}");
+        }
+        for description in ["saved", "saved twice"] {
+            edit(&f.a, |_, written| written.boxes[0].set("name_of_it", json!(description)));
+            assert_eq!((numbers(&f.a, "one", false), numbers(&f.a, "one", true)), (vec![1], vec![1]), "{description}, round {round}");
+        }
+        assert!(db::integrity(&db::open(&at).unwrap(), &at).unwrap().is_empty());
+        for dir in [&f.a, &f.b, &f.a, &f.b] {
+            f.sync(dir).await;
+        }
+        assert_eq!((numbers(&f.a, "one", true), numbers(&f.b, "one", true)), (vec![1], vec![1]), "on both, round {round}");
+    }
 }
 
 /// An older entry asked for by its id takes no later edit with it: it goes back whole, or is refused until its turn.
