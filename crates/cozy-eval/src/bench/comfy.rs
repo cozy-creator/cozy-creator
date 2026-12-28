@@ -1361,6 +1361,11 @@ def used_mib() -> float:
     return float(out.splitlines()[0].strip())
 
 
+def gpu_processes() -> int:
+    out = subprocess.check_output(["nvidia-smi", "-i", "0", "--query-compute-apps=pid", "--format=csv,noheader"], text=True, timeout=10)
+    return len(out.split())
+
+
 class RestOfTheGpu:
     """Another process that holds the GPU's memory but for `limit` bytes, until this one ends."""
     HOLD = (
@@ -1371,6 +1376,7 @@ class RestOfTheGpu:
         "sys.stdin.read()\n"
     )
     held_mib = 0.0
+    processes = 0
 
     def __init__(self, limit: int):
         before = used_mib()
@@ -1380,6 +1386,7 @@ class RestOfTheGpu:
         if not free or int(free) > limit + (64 << 20):
             raise RuntimeError(f"at most {limit} bytes of the GPU should be free, but it's {free or 'unknown'}")
         RestOfTheGpu.held_mib = used_mib() - before
+        RestOfTheGpu.processes = 1
 
     def stop(self) -> None:
         self.proc.stdin.close()
@@ -1387,9 +1394,11 @@ class RestOfTheGpu:
 
 
 class NvmlPeak:
+    """The most of the GPU's memory that ComfyUI had, and whether anything else ran on the GPU meanwhile."""
     def __init__(self, interval: float = 0.15):
         self.interval = interval
         self.peak_mib = 0.0
+        self.shared = False
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._run, daemon=True)
 
@@ -1405,6 +1414,7 @@ class NvmlPeak:
         while not self._stop.is_set():
             try:
                 self.peak_mib = max(self.peak_mib, used_mib())
+                self.shared |= gpu_processes() > 1 + RestOfTheGpu.processes
             except Exception:
                 pass
             self._stop.wait(self.interval)
@@ -1566,6 +1576,8 @@ class ComfyServer:
             e2e_s = round(time.perf_counter() - t0, 3)
             peak_mib = mon.stop()
             ws.close()
+            if mon.shared:
+                raise RuntimeError("something else ran on the GPU meanwhile, so this time doesn't count")
 
             # Locate the rendered output artifact via /history/<pid> or prefix glob.
             out_path = None
@@ -1699,7 +1711,6 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
     last_steps = []
     pictures = []
     encoder = next(node["class_type"] for node in GRAPHS[graph_key].values() if "$prompt" in node["inputs"].values())
-    before = used_mib()
     try:
         srv.start()
         for it, picture in enumerate(JOB["pictures"]):
@@ -1721,8 +1732,6 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
             pictures.append(dict(picture, e2e_s=res["e2e_s"], text_encoded_s=last_stages[encoder]))
     finally:
         srv.stop()
-    if used_mib() > before + 256:
-        raise RuntimeError("something else uses the GPU as well, so these times don't count")
     return {
         "cold_s": cold_s,
         "warm_times_s": warm_times_s,
