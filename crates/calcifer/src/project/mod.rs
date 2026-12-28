@@ -24,6 +24,7 @@ mod crdt;
 mod crop;
 mod cutouts;
 mod director_chat;
+mod director_loop;
 mod director_sync;
 mod timeline_diff;
 mod timeline_edit;
@@ -64,6 +65,8 @@ mod video_timeline_tests;
 mod director_tests;
 #[cfg(test)]
 mod old_boxes_tests;
+#[cfg(test)]
+mod director_loop_tests;
 #[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
@@ -327,6 +330,8 @@ pub(crate) struct Project {
     working: Mutex<HashMap<String, bool>>,
     /// Video node `box_id`s with an active node-scoped Director Chat turn in flight (`cl-1846`).
     director_active: Mutex<HashMap<String, director_chat::ActiveDirector>>,
+    /// Video node `box_id`s with an active Autonomous Director Loop in flight (`cl-1848`).
+    director_loop_active: Mutex<HashMap<String, director_loop::ActiveDirectorLoop>>,
     /// The summaries of its chats under way (`chat_fit`).
     sums: tokio::sync::watch::Sender<chat_fit::Sums>,
     /// Whether its files are being measured (`measure_soon`), and if so whether more landed meanwhile, measured once it ends.
@@ -446,6 +451,9 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/enhance", post(vlm_routes::enhance_asset))
         .route("/v1/projects/{id}/assets/{name}/director", get(director_chat::read).post(director_chat::send).delete(director_chat::clear))
         .route("/v1/projects/{id}/assets/{name}/director/stop", post(director_chat::stop))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/start", post(director_chat::loop_start))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/pause", post(director_chat::loop_pause))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/resume", post(director_chat::loop_resume))
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
         .route("/v1/projects/{id}/assets/{name}/as-written", post(as_written))
@@ -762,6 +770,7 @@ impl Projects {
                     unsaid: Mutex::default(),
                     working: Mutex::default(),
                     director_active: Mutex::default(),
+                    director_loop_active: Mutex::default(),
                     sums: tokio::sync::watch::Sender::default(),
                     measuring: Mutex::new(None),
                     tasks: Mutex::default(),
@@ -1301,6 +1310,7 @@ impl Holding {
         }
         let mut payload = Value::Object(std::mem::take(&mut bound.payload));
         binder::cuts_filled(&mut payload, &bound.cut_slots, &digests);
+        director_loop::attach_cached_media_files(&payload, &folder, &clips.home, &lock, &mut cut);
         let mut files = vec![];
         for (field, _, sha256) in tools::files_in(&payload, &folder, &lock, &cut) {
             if let Some(file) = given.iter().find(|file| file.digest.to_string() == sha256) {
@@ -1932,6 +1942,16 @@ impl Project {
             .collect();
         for cancel in active {
             let _ = cancel.send(true);
+        }
+        let active_loops: Vec<_> = self
+            .director_loop_active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for active_loop in active_loops {
+            let _ = active_loop.cancel.send(true);
         }
         let mut tasks = self.tasks.lock().expect("tasks lock");
         tasks.stopped = true;

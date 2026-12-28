@@ -10,34 +10,78 @@ use super::{CANCELED, GONE, Kind, STOPPING, Target, UNMADE, UNSENT, Walk, cannot
 use crate::vlm;
 
 /// The least of a film that's searched, in seconds: one frame may be blurred or show them from behind.
-const LEAST_S: f64 = 1.0;
+pub(super) const LEAST_S: f64 = 1.0;
 
 /// By a reference's place among its shot's: the picture of whom it names, its hash and its file.
 pub(super) type Cutouts = BTreeMap<usize, (String, PathBuf)>;
 
-struct Wanted<'a> {
-    at: usize,
-    name: &'a str,
-    /// The film they're in, and what's asked of it.
-    film: &'a str,
-    look: Value,
+/// Owned description of one cutout needed from an upstream shot's film (`cl-1848`).
+#[derive(Clone, Debug)]
+pub(super) struct CutoutSpec {
+    pub at: usize,
+    pub name: String,
+    pub film: String,
+    pub look: Value,
 }
 
-impl Wanted<'_> {
+impl CutoutSpec {
     /// What their picture is kept as: another film, moment or description is another picture. It begins with its film's hash, by which it goes with that
     /// film (`copies`).
-    fn kept_as(&self) -> String {
-        let hex = |digest: &str| digest.trim_start_matches("sha256:").to_owned();
-        format!("{}-{:.16}", hex(self.film), hex(&format::digest(&self.look)))
+    pub(super) fn kept_as(&self) -> String {
+        cutout_key(&self.film, &self.look)
     }
 
-    fn kept(&self, dir: &Path) -> Result<Option<(String, PathBuf)>, Error> {
-        let file = ["png", "webp", "jpg"].iter().map(|ext| dir.join(self.kept_as()).with_extension(ext)).find(|file| file.is_file());
-        file.map(|file| Ok((folder::hash(&file)?, file))).transpose()
+    pub(super) fn kept(&self, dir: &Path) -> Result<Option<(String, PathBuf)>, Error> {
+        find_cached_cutout(dir, &self.kept_as())
     }
 }
 
-fn wanted<'a>(name: &str, timeline: &'a Timeline, shot: &'a Shot) -> Result<Vec<Wanted<'a>>, Error> {
+/// Shared J8-safe `clips` cache directory for derived artifacts (`private_io::cache(..., "clips")`).
+pub(super) fn cutout_cache_dir(
+    folder: &folder::Folder,
+    home: &platform::paths::Home,
+) -> Result<PathBuf, Error> {
+    crate::private_io::cache(
+        crate::private_io::of_path(&folder.dir)?.as_ref(),
+        home.cache_dir().join("clips"),
+        "clips",
+    )
+}
+
+/// Filename stem `<source_64_hex>-<look_16_hex>` so `purge::forget_derived` cleans it up with its film.
+pub(super) fn cutout_key(film_sha: &str, look: &Value) -> String {
+    let hex = |digest: &str| digest.trim_start_matches("sha256:").to_owned();
+    format!("{}-{:.16}", hex(film_sha), hex(&format::digest(look)))
+}
+
+/// Look up an already-cached cutout by stem inside `dir`.
+pub(super) fn find_cached_cutout(dir: &Path, key: &str) -> Result<Option<(String, PathBuf)>, Error> {
+    let file = ["png", "webp", "jpg"]
+        .iter()
+        .map(|ext| dir.join(key).with_extension(ext))
+        .find(|file| file.is_file());
+    file.map(|file| Ok((folder::hash(&file)?, file))).transpose()
+}
+
+/// Look up any derived image in `dir` matching exact `sha256:` content digest (for VLM/upload staging).
+pub(super) fn find_cached_cutout_by_sha(dir: &Path, sha256: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| ["png", "webp", "jpg"].contains(&e))
+            && folder::hash(&p).ok().as_deref() == Some(sha256)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Resolve all subject/place cutouts requested by `shot.refs` against upstream shots' rendered films.
+pub(super) fn wanted_for_shot(name: &str, timeline: &Timeline, shot: &Shot) -> Result<Vec<CutoutSpec>, Error> {
     let fps = timeline.fps.as_f64();
     let mut all = vec![];
     for (at, one) in shot.refs.iter().enumerate() {
@@ -50,7 +94,7 @@ fn wanted<'a>(name: &str, timeline: &'a Timeline, shot: &'a Shot) -> Result<Vec<
         let (began, until) = (second(0), second(up.frames));
         let from = second(from).min(until - LEAST_S).max(began);
         let look = json!({"looks": format!("{who}: {looks}"), "place": place, "from_s": from, "until_s": until});
-        all.push(Wanted { at, name: who, film: &film.video_sha256, look });
+        all.push(CutoutSpec { at, name: who.to_owned(), film: film.video_sha256.clone(), look });
     }
     Ok(all)
 }
@@ -59,19 +103,19 @@ impl Walk {
     /// The pictures of whom `shot` of box `name` takes over from other shots, and a warning for each who isn't in that shot's film: this one is made
     /// without them. An error if that couldn't be looked for.
     pub(super) async fn cut_out(&self, job: &str, name: &str, timeline: &Timeline, shot: &Shot, target: &Target, priority: Priority) -> Result<(Cutouts, Vec<String>), Error> {
-        let wanted = wanted(name, timeline, shot)?;
+        let wanted = wanted_for_shot(name, timeline, shot)?;
         let (mut cut, mut warnings) = (Cutouts::new(), vec![]);
         if wanted.is_empty() {
             return Ok((cut, warnings));
         }
-        let kept_in = || crate::private_io::cache(crate::private_io::of_path(&self.folder().dir)?.as_ref(), self.host.home().cache_dir().join("clips"), "clips");
+        let kept_in = || cutout_cache_dir(self.folder(), self.host.home());
         let stopped = || Error::new(Kind::Validation, CANCELED, "The timeline render was canceled.");
         // Another shot made at the same time may want the same people.
         let _one_at_a_time = tokio::select! {
             turn = self.looking.lock() => turn,
             () = self.canceled(job) => return Err(stopped()),
         };
-        let mut films: BTreeMap<&str, Vec<&Wanted>> = BTreeMap::new();
+        let mut films: BTreeMap<&str, Vec<&CutoutSpec>> = BTreeMap::new();
         {
             let access = vault::admit_work(&self.project).await?;
             tokio::task::block_in_place(|| {
@@ -80,7 +124,7 @@ impl Walk {
                 for one in &wanted {
                     match one.kept(&dir)? {
                         Some(kept) => drop(cut.insert(one.at, kept)),
-                        None => films.entry(one.film).or_default().push(one),
+                        None => films.entry(one.film.as_str()).or_default().push(one),
                     }
                 }
                 Ok::<_, Error>(())
@@ -88,7 +132,7 @@ impl Walk {
         }
         let api = self.host.api();
         for (film, whom) in films {
-            let names = whom.iter().map(|one| one.name).collect::<Vec<_>>().join(", ");
+            let names = whom.iter().map(|one| one.name.as_str()).collect::<Vec<_>>().join(", ");
             let _row = self.films(name, &format!("looking for {names} in another shot"));
             let taking = crate::Taking::new(&api.calcifer);
             let began = taking.clone();
@@ -139,7 +183,7 @@ impl Walk {
                     let lost = |why: String| cannot(name, format!("the picture of {} that was found can't be kept: {why}", one.name));
                     let file = run.output.iter().find(|output| output.name == FOUND && output.index == still.index).and_then(|output| output.path.as_deref());
                     let file = vault::resolve_path(file.ok_or_else(|| lost("it didn't arrive here".into()))?)?;
-                    keep(&dir, &one.kept_as(), &file).map_err(|why| lost(why.to_string()))?;
+                    keep_cutout(&dir, &one.kept_as(), &file).map_err(|why| lost(why.to_string()))?;
                     cut.extend(one.kept(&dir)?.map(|kept| (one.at, kept)));
                 }
                 drop(taking);
@@ -155,7 +199,7 @@ impl Walk {
 }
 
 /// `file` as `dir/<name>`, with its own ending, whole or not at all.
-fn keep(dir: &Path, name: &str, file: &Path) -> std::io::Result<()> {
+pub(super) fn keep_cutout(dir: &Path, name: &str, file: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut whole = tempfile::NamedTempFile::new_in(dir)?;
     std::io::copy(&mut std::fs::File::open(file)?, &mut whole)?;

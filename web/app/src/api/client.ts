@@ -21,6 +21,9 @@ import type {
   Copied,
   Copies,
   DirectorCleared,
+  DirectorLoopResume,
+  DirectorLoopStart,
+  DirectorLoopView,
   DirectorSend,
   DirectorSendReply,
   DirectorStopped,
@@ -757,6 +760,32 @@ export class Client {
   /** Clears the focused video node's Director Chat thread (cl-1846). */
   clearDirectorThread(id: string, name: string, write: Write = {}): Promise<DirectorCleared> {
     return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/director`, undefined, undefined, write)
+  }
+
+  /** Explicitly approves and starts a proposed autonomous director loop with an Idempotency-Key (cl-1848). */
+  startDirectorLoop(id: string, name: string, body: DirectorLoopStart, key?: string, write: Write = {}): Promise<DirectorLoopView> {
+    const idempotencyKey = key ?? (write.action ? undefined : `director-loop-start-${crypto.randomUUID()}`)
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/start`, body, idempotencyKey, write)
+  }
+
+  /** Pauses an active autonomous director loop cleanly after the current shot finishes (cl-1848). */
+  pauseDirectorLoop(id: string, name: string, write: Write = {}): Promise<DirectorLoopView> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/pause`, {}, undefined, write)
+  }
+
+  /** Resumes a paused autonomous director loop ("Go on"), preserving counters and USD cap (cl-1848). */
+  resumeDirectorLoop(id: string, name: string, body: DirectorLoopResume = {}, write: Write = {}): Promise<DirectorLoopView> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/resume`, body, undefined, write)
+  }
+
+  /** Chooses a specific rendered shot film in `Asset.films` as the playing take (cl-1845/cl-1848). */
+  async chooseShotFilm(id: string, name: string, film: string, write: Write = {}): Promise<void> {
+    const asked = keyOf("POST", `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`, "", undefined, write.action)
+    await this.send(
+      `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`,
+      { method: "POST", headers: asked ? { "Idempotency-Key": asked } : undefined },
+      write,
+    )
   }
 
   /** The machines the project's runs and renders go to, each to whichever finishes first; none: any. */

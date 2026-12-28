@@ -17,8 +17,9 @@ use api::{
     calcifer::{
         Agreed, On,
         project::{
-            Called, DirectorCleared, DirectorSend, DirectorSendReply, DirectorStopped,
-            DirectorThread, DirectorTurnView, TimelineSyncCursor,
+            Called, DirectorCleared, DirectorLoopResume, DirectorLoopStart, DirectorLoopView,
+            DirectorSend, DirectorSendReply, DirectorStopped, DirectorThread, DirectorTurnView,
+            TimelineSyncCursor,
         },
     },
     error::{Error, Kind},
@@ -28,7 +29,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, State, rejection::BytesRejection},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use futures_util::FutureExt as _;
 use serde::{Deserialize, Serialize};
@@ -43,7 +44,7 @@ use super::{
     chat_asked::{self, Asked},
     chat_fit,
     db::DirectorTurnRow,
-    director_sync,
+    director_loop, director_sync,
     format::{VIDEO_TIMELINE, canonical},
     functions::{self, At, By, Came, Goes, Kept, Takes},
     history, keyed, new_key, nodes, now_ms, timeline_edit, vault,
@@ -124,18 +125,26 @@ pub(super) fn static_system_prompt() -> String {
 }
 
 /// Scoped tool list exposed to the node-focused Director (`list_boxes`, `read_box`, `look_at`,
-/// and `edit_video_timeline` — strictly NO `write_box`, `delete_box`, or unasked `render`).
+/// `edit_video_timeline`, and `propose_director_loop` — strictly NO `write_box`, `delete_box`, or
+/// unasked GPU rendering).
 pub(super) fn director_tool_schemas() -> Vec<Value> {
     let mut tools = functions::read_only_tool_schemas();
     tools.push(timeline_edit::tool_schema());
+    tools.push(director_loop::propose_tool_schema());
     tools
 }
 
 pub(super) fn director_function_names() -> BTreeSet<String> {
-    ["list_boxes", "read_box", "look_at", timeline_edit::TOOL_NAME]
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
+    [
+        "list_boxes",
+        "read_box",
+        "look_at",
+        timeline_edit::TOOL_NAME,
+        director_loop::PROPOSE_LOOP_TOOL,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 /// Request passed to the Director LLM backend (real `qwen4/ask` or deterministic test mock).
@@ -275,7 +284,7 @@ fn normalize_message_for_ask(msg: Value) -> Value {
     Value::Object(obj)
 }
 
-fn normalize_input_for_ask(mut input: Map<String, Value>) -> Map<String, Value> {
+pub(super) fn normalize_input_for_ask(mut input: Map<String, Value>) -> Map<String, Value> {
     if let Some(Value::Array(messages)) = input.get_mut("messages") {
         for msg in messages.iter_mut() {
             let taken = std::mem::take(msg);
@@ -287,7 +296,7 @@ fn normalize_input_for_ask(mut input: Map<String, Value>) -> Map<String, Value> 
 
 /// Normalize a `qwen4/ask` run result so top-level `"text"` is populated from `texts[0]`
 /// (with think blocks stripped) for `compaction::said` and `chat_asked::numbers`.
-fn normalize_ask_result(result: Value) -> Value {
+pub(super) fn normalize_ask_result(result: Value) -> Value {
     let Some(mut obj) = result.as_object().cloned() else {
         return result;
     };
@@ -310,7 +319,7 @@ fn user_text_for_ask(project_id: &str, turn: &Turn) -> String {
 }
 
 /// Combine the project shutdown/vault-lock signal with the per-`(project, box_id)` Stop signal.
-fn combined_cancel_signal(
+pub(super) fn combined_cancel_signal(
     api: &Api,
     root: &std::path::Path,
     mut user_cancel: watch::Receiver<bool>,
@@ -414,7 +423,7 @@ impl DirectorModel for Qwen4DirectorModel {
 }
 
 /// Resolve a project box by name and verify it is a video node, returning `(box_id, box_name, etag)`.
-fn resolve_video_box(project: &Project, name: &str) -> Result<(String, String, String), Error> {
+pub(super) fn resolve_video_box(project: &Project, name: &str) -> Result<(String, String, String), Error> {
     let snap = project.folder.node_snapshot()?;
     let (canonical_name, _) = nodes::named(&snap.written, name)?;
     let boxed = snap.written.get(&canonical_name).ok_or_else(|| {
@@ -495,7 +504,7 @@ fn current_box_identity_by_id(
 
 /// Look up the focused video node's current name & timeline by its immutable `box_id`
 /// (immune to mid-thread renames), failing strictly if the stored timeline cannot be parsed.
-fn current_box_by_id(
+pub(super) fn current_box_by_id(
     project: &Project,
     box_id: &str,
     fallback_name: &str,
@@ -552,8 +561,8 @@ fn mark_pasted_message(project_id: &str, raw: &str, pasted: &[(u32, u32)]) -> St
     format!("{}\n\n{} {own_note}", text.trim(), chat::whose(&mark))
 }
 
-struct HistoryState {
-    messages: Vec<Value>,
+pub(super) struct HistoryState {
+    pub messages: Vec<Value>,
     of: Vec<String>,
     earlier: Option<compaction::Summary>,
     last_room: Option<Room>,
@@ -578,7 +587,7 @@ fn reads_boxes(function: &str) -> bool {
 
 /// Replay persisted `director_turns` into a `HistoryState` in `qwen4/ask` format (oldest first),
 /// honoring the most recent persisted `Turn::summed` summary when present.
-fn build_history_state(
+pub(super) fn build_history_state(
     project_id: &str,
     rows: &[(DirectorTurnRow, DirectorTurnRecord)],
 ) -> HistoryState {
@@ -715,7 +724,7 @@ fn build_asked_turns(
     out
 }
 
-fn load_turns(
+pub(super) fn load_turns(
     project: &Project,
     box_id: &str,
 ) -> Result<Vec<(DirectorTurnRow, DirectorTurnRecord)>, Error> {
@@ -786,7 +795,7 @@ impl Drop for ActiveGuard {
     }
 }
 
-fn rendered_shots_of(lock: &super::folder::Lock, box_name: &str) -> BTreeSet<String> {
+pub(super) fn rendered_shots_of(lock: &super::folder::Lock, box_name: &str) -> BTreeSet<String> {
     lock.asset(box_name)
         .map(|asset| {
             asset
@@ -818,6 +827,7 @@ struct PreparedTurn {
 /// Synchronously validate the request, register `ActiveDirector`, and persist the user's question
 /// turn in `project.db` BEFORE invoking any model (Item 1).
 async fn prepare_director_turn(
+    api: &Arc<Api>,
     project: &Arc<Project>,
     box_name: &str,
     message: &str,
@@ -832,9 +842,17 @@ async fn prepare_director_turn(
     }
 
     let keyed = keyed::current_key();
+    let (box_id, current_name, initial_etag) = {
+        let _access = vault::admit_root(&project.root).await?;
+        project.require_view()?;
+        resolve_video_box(project, box_name)?
+    };
+    // Sending any new user message immediately revokes/clears any active, pausing, paused, or
+    // proposed autonomous director loop grant on this video node (`cl-1848`).
+    director_loop::revoke_for_new_message(api, project, &box_id).await?;
+
     let _access = vault::admit_root(&project.root).await?;
     project.require_view()?;
-    let (box_id, current_name, initial_etag) = resolve_video_box(project, box_name)?;
     // Reject unreadable / newer-schema timelines before persisting any turn or invoking the model.
     let _ = current_box_by_id(project, &box_id, &current_name)?;
     let first_turn_id = new_key();
@@ -888,6 +906,7 @@ async fn prepare_director_turn(
         running: true,
         timeline_etag: initial_etag,
         sync_cursor: initial_cursor,
+        loop_state: None,
     };
     project.folder.act(|| {
         project
@@ -1712,9 +1731,30 @@ async fn execute_director_loop(
                         }
                     }
                     .await,
+                    director_loop::PROPOSE_LOOP_TOOL => {
+                        director_loop::execute_propose_loop(
+                            &api,
+                            &project,
+                            &box_id,
+                            &current_name,
+                            &call.arguments,
+                        )
+                        .await
+                    }
+                    director_loop::RENDER_SHOT_TOOL
+                    | director_loop::WATCH_SHOT_TOOL
+                    | director_loop::ACCEPT_SHOT_TOOL
+                    | director_loop::EXTRACT_ANCHOR_TOOL => Ok(Did::failed(
+                        format!(
+                            "Tool `{}` requires an explicitly approved director loop grant. Call `{}` first so the user can review the scope and USD cap and click Start.",
+                            call.name,
+                            director_loop::PROPOSE_LOOP_TOOL,
+                        ),
+                        "Explicit approval required before rendering",
+                    )),
                     other => Ok(Did::failed(
                         format!(
-                            "Tool `{other}` is not available in node-scoped Director Chat. Allowed tools: list_boxes, read_box, look_at, edit_video_timeline."
+                            "Tool `{other}` is not available in node-scoped Director Chat. Allowed tools: list_boxes, read_box, look_at, edit_video_timeline, propose_director_loop."
                         ),
                         format!("Tool `{other}` not allowed"),
                     )),
@@ -1848,7 +1888,7 @@ async fn execute_director_loop(
         persist_row_best_effort(&project, &box_id, &current_name, last_row, last_rec).await;
     }
 
-    let (final_name, final_etag, final_cursor) = {
+    let (final_name, final_etag, final_cursor, loop_state) = {
         let _access = vault::admit_root(&project.root).await?;
         project.require_view()?;
         let (final_name, final_etag) =
@@ -1864,7 +1904,10 @@ async fn execute_director_loop(
                 .folder
                 .write_director_turns(vec![last_row.clone()], Vec::new())?;
         }
-        (final_name, final_etag, final_cursor)
+        let loop_state = director_loop::read_view(&api, &project, &box_id, &final_name)
+            .ok()
+            .flatten();
+        (final_name, final_etag, final_cursor, loop_state)
     };
     crate::events::project_settled(&project.folder.dir);
 
@@ -1882,6 +1925,7 @@ async fn execute_director_loop(
         running: false,
         timeline_etag: final_etag,
         sync_cursor: final_cursor,
+        loop_state,
     };
     if let Some((key, digest)) = prep.keyed.as_ref()
         && let Ok(_access) = vault::admit_root(&project.root).await
@@ -1965,7 +2009,7 @@ pub(super) async fn run_director_turn(
     pasted: &[(u32, u32)],
     model: &dyn DirectorModel,
 ) -> Result<DirectorSendReply, Error> {
-    let prep = prepare_director_turn(project, box_name, message, pasted).await?;
+    let prep = prepare_director_turn(api, project, box_name, message, pasted).await?;
     execute_director_loop(api.clone(), project.clone(), prep, model).await
 }
 
@@ -1983,7 +2027,7 @@ pub(super) async fn start_director_turn<F>(
 where
     F: FnOnce(watch::Receiver<bool>) -> Arc<dyn DirectorModel>,
 {
-    let prep = prepare_director_turn(project, box_name, message, pasted).await?;
+    let prep = prepare_director_turn(api, project, box_name, message, pasted).await?;
     let turn_id = prep.first_turn_id.clone();
     let model = make_model(prep.user_cancel.clone());
     let (tx, rx) = oneshot::channel();
@@ -1999,7 +2043,7 @@ where
     Ok((turn_id, rx))
 }
 
-async fn execute_read_only_tool(
+pub(super) async fn execute_read_only_tool(
     api: &Arc<Api>,
     project: &Arc<Project>,
     name: &str,
@@ -2103,6 +2147,14 @@ pub(super) fn refresh_keyed_replay(
         current_box_identity_by_id(project, &stored.box_id, &stored.box_name)
             .unwrap_or((stored.box_name, stored.timeline_etag));
 
+    let loop_state = project
+        .folder
+        .director_loop(&stored.box_id)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<director_loop::DirectorLoopState>(&raw).ok())
+        .map(|s| s.to_view());
+
     let refreshed = DirectorSendReply {
         box_id: stored.box_id,
         box_name,
@@ -2113,6 +2165,7 @@ pub(super) fn refresh_keyed_replay(
         running,
         timeline_etag,
         sync_cursor,
+        loop_state,
     };
     let encoded = serde_json::to_vec(&refreshed).ok()?;
     Some((*status, content_type.clone(), encoded))
@@ -2136,7 +2189,12 @@ pub(super) async fn read(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&box_id)
         .map(|a| a.turn_id.clone());
-    let running = active_turn_id.is_some();
+    let loop_active = project
+        .director_loop_active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&box_id);
+    let running = active_turn_id.is_some() || loop_active;
     if !running
         && let Some(last) = turns.last_mut()
         && last.ended.trim().is_empty()
@@ -2144,6 +2202,8 @@ pub(super) async fn read(
     {
         last.ended = CLOSED_BEFORE_DONE.to_owned();
     }
+    let loop_state = director_loop::read_view(&api, &project, &box_id, &box_name)
+        .map_err(Refusal)?;
     Ok(Json(DirectorThread {
         box_id,
         box_name,
@@ -2152,6 +2212,7 @@ pub(super) async fn read(
         running,
         active_turn_id,
         timeline_etag,
+        loop_state,
     }))
 }
 
@@ -2205,7 +2266,8 @@ pub(super) async fn send(
 }
 
 /// `POST /v1/projects/{id}/assets/{name}/director/stop`: explicitly cancel any active Director
-/// Chat turn on this video node, preserving committed edits and message-scoped Undo.
+/// Chat turn AND any active or paused autonomous director loop on this video node, preserving
+/// committed edits and message-scoped Undo.
 pub(super) async fn stop(
     State(api): State<Arc<Api>>,
     Path((id, name)): Path<(String, String)>,
@@ -2216,6 +2278,9 @@ pub(super) async fn stop(
         project.require_view().map_err(Refusal)?;
         resolve_video_box(&project, &name).map_err(Refusal)?.0
     };
+    let loop_stopped = director_loop::stop_loop(&api, &project, &box_id)
+        .await
+        .map_err(Refusal)?;
     let active = project
         .director_active
         .lock()
@@ -2225,7 +2290,7 @@ pub(super) async fn stop(
     let Some(active) = active else {
         return Ok(Json(DirectorStopped {
             box_id,
-            stopped: false,
+            stopped: loop_stopped,
             turn_id: None,
         }));
     };
@@ -2240,6 +2305,90 @@ pub(super) async fn stop(
     }))
 }
 
+/// `POST /v1/projects/{id}/assets/{name}/director/loop/start`: explicit user click approval to
+/// start a proposed autonomous director loop (`Idempotency-Key` required, `allow_rent: false`).
+pub(super) async fn loop_start(
+    State(api): State<Arc<Api>>,
+    Path((id, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<DirectorLoopView>, Refusal> {
+    let has_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_key {
+        return Err(Refusal(Error::new(
+            Kind::Validation,
+            "idempotency_key_required",
+            "Starting a director loop requires an Idempotency-Key header.",
+        )));
+    }
+    let req: DirectorLoopStart = parse(&body?)?;
+    let project = api.projects.get(&api, &id)?;
+    let api_m = api.clone();
+    let proj_m = project.clone();
+    let (view, _rx) = director_loop::spawn_start_with(
+        &api,
+        &project,
+        &name,
+        req,
+        move |user_cancel, on, hub| {
+            let cancel = combined_cancel_signal(&api_m, &proj_m.root, user_cancel);
+            director_loop::qwen4_loop_model(api_m, proj_m, on, hub, cancel)
+        },
+        Arc::new(director_loop::CalciferLoopExecutor),
+    )
+    .await
+    .map_err(Refusal)?;
+    Ok(Json(view))
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/director/loop/pause`: pause cleanly after the current
+/// shot finishes and saves its film (`Pausing -> Paused`).
+pub(super) async fn loop_pause(
+    State(api): State<Arc<Api>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<DirectorLoopView>, Refusal> {
+    let project = api.projects.get(&api, &id)?;
+    let view = director_loop::pause_loop(&api, &project, &name)
+        .await
+        .map_err(Refusal)?;
+    Ok(Json(view))
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/director/loop/resume`: `"Go on"` — clears the pause flag
+/// (`Paused -> Running`), preserving exact spent USD, render counts, USD cap, and shot scope.
+pub(super) async fn loop_resume(
+    State(api): State<Arc<Api>>,
+    Path((id, name)): Path<(String, String)>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<DirectorLoopView>, Refusal> {
+    let bytes = body?;
+    let req: DirectorLoopResume = if bytes.is_empty() {
+        DirectorLoopResume::default()
+    } else {
+        parse(&bytes)?
+    };
+    let project = api.projects.get(&api, &id)?;
+    let api_m = api.clone();
+    let proj_m = project.clone();
+    let (view, _rx) = director_loop::spawn_resume_with(
+        &api,
+        &project,
+        &name,
+        req,
+        move |user_cancel, on, hub| {
+            let cancel = combined_cancel_signal(&api_m, &proj_m.root, user_cancel);
+            director_loop::qwen4_loop_model(api_m, proj_m, on, hub, cancel)
+        },
+        Arc::new(director_loop::CalciferLoopExecutor),
+    )
+    .await
+    .map_err(Refusal)?;
+    Ok(Json(view))
+}
+
 /// `DELETE /v1/projects/{id}/assets/{name}/director`: clear the video node's Director thread.
 pub(super) async fn clear(
     State(api): State<Arc<Api>>,
@@ -2249,6 +2398,18 @@ pub(super) async fn clear(
     let _access = vault::admit_root(&project.root).await.map_err(Refusal)?;
     project.require_view().map_err(Refusal)?;
     let (box_id, _, _) = resolve_video_box(&project, &name).map_err(Refusal)?;
+    if project
+        .director_loop_active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&box_id)
+    {
+        return Err(Refusal(Error::new(
+            Kind::Conflict,
+            "director_loop_busy",
+            "Stop the active director loop before clearing Director Chat.",
+        )));
+    }
     let clear_key = format!("clear:{}", new_key());
     let (_guard, _) = ActiveGuard::acquire(&project, &box_id, &clear_key).map_err(Refusal)?;
     let existing = project.folder.director_turns(&box_id).map_err(Refusal)?;
@@ -2259,5 +2420,6 @@ pub(super) async fn clear(
             .write_director_turns(Vec::new(), vec![box_id.clone()])
             .map_err(Refusal)?;
     }
+    let _ = project.folder.delete_director_loop(&box_id);
     Ok(Json(DirectorCleared { box_id, cleared }))
 }

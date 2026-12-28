@@ -1,0 +1,130 @@
+.dl-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+  background: var(--surface-2, rgba(255, 255, 255, 0.04));
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.dl-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dl-title {
+  font-weight: 600;
+}
+
+.dl-status {
+  opacity: 0.85;
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dl-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.dl-label {
+  opacity: 0.72;
+}
+
+.dl-cap-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dl-cap-input {
+  width: 78px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.18));
+  background: var(--surface-1, rgba(0, 0, 0, 0.25));
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dl-btn {
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.18));
+  background: var(--surface-1, rgba(255, 255, 255, 0.08));
+  color: inherit;
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.dl-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.dl-btn-primary {
+  background: var(--accent, #2563eb);
+  border-color: transparent;
+  color: #fff;
+}
+
+.dl-btn-danger {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.dl-msg {
+  opacity: 0.9;
+}
+
+.dl-compare {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dl-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+}
+
+.dl-take-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+  background: var(--surface-1, rgba(0, 0, 0, 0.2));
+}
+
+.dl-take-card.playing {
+  border-color: var(--accent, #2563eb);
+}
+
+.dl-take-diag {
+  opacity: 0.85;
+  font-size: 11px;
+}
