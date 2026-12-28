@@ -155,7 +155,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     id: "_/prompt-enhancer",
     aliases: &[],
     title: "Prompt Enhancer",
-    summary: "Weightless composable prompt enhancer calling Qwen-4 or a target model's official upsampler with 1024 px image capping and strict output validation",
+    summary: "Turns a few words into the full description that a picture or video model works best with, and divides a long shot into parts",
     runtime: RuntimeKind::Strassen,
     family: "prompt-enhancer",
     application: "prompt_enhancer:app",

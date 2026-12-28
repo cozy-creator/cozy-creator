@@ -397,7 +397,7 @@ struct Answer {
 impl Answer {
     fn ask(machine: &Machine, source: &hub::Source, named: &Named, hardware: &Hardware) -> Result<Self, Failure> {
         let r = origin::resolve(machine, source, &named.model, &named.release, &named.lane, hardware)
-            .map_err(|e| unsigned(source, refused("model_resolution_failed", e.clone()), &e))?;
+            .map_err(|e| not_there(source, named, e))?;
         Ok(Self { release: r.release, lane: r.lane, checkpoint: r.checkpoint, header: r.header, reasons: r.reasons, hardware: hardware.clone() })
     }
     /// Free VRAM would pick another lane now: it lowered this one and more is free, or this one no longer fits.
@@ -1144,7 +1144,7 @@ impl Publisher {
         let some = |text: &str| (!text.is_empty()).then(|| text.to_owned());
         let want = Wanted::Model { name: named.model.clone(), release: some(&named.release), lane: some(&named.lane),
             hardware: hardware.clone(), structure };
-        let failed = |e: Refusal| unsigned(source, refused("model_resolution_failed", e.clone()), &e);
+        let failed = |e: Refusal| not_there(source, named, e);
         let remote = origin::remote(&self.machine, source, Some(want)).map_err(failed)?;
         let listing = self.machine.listing(&remote, &stop.cloned().unwrap_or_default()).map_err(failed)?;
         let Some(resolved) = listing.and_then(|listing| listing.resolved.clone()) else {
@@ -2626,6 +2626,24 @@ fn unsigned(source: &hub::Source, failure: Failure, refusal: &tensorfs::err::Ref
     }
 }
 
+/// Why its Hub didn't resolve `named`, for a person: a model or release it doesn't have is said by its name (cl-1849). To who isn't signed in,
+/// a private one reads as absent too. Where a lane was asked for, that may be what's missing, and the Hub's own words say which.
+fn not_there(source: &hub::Source, named: &Named, refusal: tensorfs::err::Refusal) -> Failure {
+    use tensorfs::err::Code;
+    if !named.lane.is_empty() || !matches!(refusal.code, Code::REF_NOT_FOUND | Code::REPOSITORY_ABSENT) {
+        return unsigned(source, refused("model_resolution_failed", refusal.clone()), &refusal);
+    }
+    let what = match named.release.as_str() {
+        "" => format!("model {}", named.model),
+        release => format!("release {release} of {}", named.model),
+    };
+    let private = match source.capability.is_none() {
+        true => " If it's private, sign in first on the computer that sent this run: `cozy login <email>`.",
+        false => "",
+    };
+    ("model_resolution_failed", format!("There's no {what} on the Hub.{private}"))
+}
+
 /// `failure` of `named`, a checkpoint by hash, read with no sign-in: it is private (or absent).
 fn private(source: &hub::Source, named: &Named, failure: Failure, refusal: &tensorfs::err::Refusal) -> Failure {
     use tensorfs::err::Code;
@@ -4031,6 +4049,20 @@ fn select_unpinned_installation<'a>(
 mod tests {
     use super::*;
     use crate::native_executor::NativeExecutor;
+
+    #[test]
+    fn a_model_the_hub_doesnt_have_is_said_by_its_name() {
+        let source = hub::Source { origin: "https://hub.example".into(), ca_der: None, capability: None };
+        let absent = Refusal { code: tensorfs::err::Code::REF_NOT_FOUND, detail: "POST https://hub.example/v1/models/grants: not_found: no release".into() };
+        let said = |release: &str, lane: &str| {
+            let named = Named { model: "acme/big".into(), release: release.into(), lane: lane.into(), tree: None, header: None, reasons: vec![] };
+            not_there(&source, &named, absent.clone()).1
+        };
+        let private = " If it's private, sign in first on the computer that sent this run: `cozy login <email>`.";
+        assert_eq!(said("", ""), format!("There's no model acme/big on the Hub.{private}"));
+        assert_eq!(said("0.1.2", ""), format!("There's no release 0.1.2 of acme/big on the Hub.{private}"));
+        assert!(said("0.1.2", "fp8").contains("not_found"));
+    }
 
     #[test]
     fn a_part_the_person_names_goes_by_its_own_list() {

@@ -368,10 +368,9 @@ pub(crate) fn exec(path: &Path, provider: Option<&super::provider::ProviderSelf>
     if provider.is_some_and(|own| !super::provider::hand_on(own)) {
         return io::Error::other("Failed to pass the machine provider credential to the restarted process.");
     }
-    let mut args = std::env::args_os();
     let mut command = Command::new(path);
-    if let Some(name) = args.next() {
+    if let Some(name) = std::env::args_os().next() {
         command.arg0(name);
     }
-    command.args(args).exec()
+    command.args(::api::env::own_arguments()).exec()
 }

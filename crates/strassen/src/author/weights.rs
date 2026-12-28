@@ -615,6 +615,8 @@ struct StoreState {
     slots: BTreeSet<String>,
     slot_revisions: BTreeMap<String, u64>,
     slot_adapter_digests: BTreeMap<String, [u8; 32]>,
+    /// What the adapters do to each weight that they change.
+    weight_adapter_digests: BTreeMap<(String, String), [u8; 32]>,
     entries: BTreeMap<(String, String), WeightEntry>,
     overrides: BTreeMap<(String, String), WeightEntry>,
     adapters: Vec<(String, AdapterOverlay)>,
@@ -700,6 +702,7 @@ impl StoreState {
 
     fn recompute_slot_adapter_digests(&mut self) {
         self.slot_adapter_digests.clear();
+        self.weight_adapter_digests.clear();
         if self.adapters.is_empty() {
             return;
         }
@@ -781,11 +784,13 @@ impl StoreState {
             }
         }
 
-        let mut slot_states: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+        let mut changed: BTreeMap<(String, String), [u8; 32]> = BTreeMap::new();
         for (slot, key) in keys {
             let Some(mk) = key.strip_suffix(".weight") else {
                 continue;
             };
+            let mut state = SLOT_ADAPTER_DIGEST_SEEDS;
+            let mut any = false;
             for (ov_idx, (ov_name, ov)) in self.adapters.iter().enumerate() {
                 if ov.is_empty() || !ov.applies_to_slot(slot) {
                     continue;
@@ -794,14 +799,12 @@ impl StoreState {
                 if deltas.is_empty() {
                     continue;
                 }
-                let state = slot_states
-                    .entry(slot.to_owned())
-                    .or_insert(SLOT_ADAPTER_DIGEST_SEEDS);
-                mix_u64_4(state, ov_idx as u64);
-                mix_str_4(state, ov_name);
-                mix_str_4(state, ov.slot.as_deref().unwrap_or("*"));
-                mix_str_4(state, key);
-                mix_u64_4(state, deltas.len() as u64);
+                any = true;
+                mix_u64_4(&mut state, ov_idx as u64);
+                mix_str_4(&mut state, ov_name);
+                mix_str_4(&mut state, ov.slot.as_deref().unwrap_or("*"));
+                mix_str_4(&mut state, key);
+                mix_u64_4(&mut state, deltas.len() as u64);
                 for d in &deltas {
                     let cache_key = (
                         ov_idx,
@@ -810,16 +813,25 @@ impl StoreState {
                     );
                     let payload = delta_hashes[&cache_key];
                     for chunk in payload.as_chunks::<8>().0 {
-                        mix_u64_4(state, u64::from_le_bytes(*chunk));
+                        mix_u64_4(&mut state, u64::from_le_bytes(*chunk));
                     }
                 }
             }
+            if any {
+                changed.insert((slot.to_owned(), key.to_owned()), finalize_digest_256(state));
+            }
         }
 
-        for (slot, state) in slot_states {
-            self.slot_adapter_digests
-                .insert(slot, finalize_digest_256(state));
+        let mut slot_states: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+        for ((slot, key), digest) in &changed {
+            let state = slot_states.entry(slot.clone()).or_insert(SLOT_ADAPTER_DIGEST_SEEDS);
+            mix_str_4(state, key);
+            for chunk in digest.as_chunks::<8>().0 {
+                mix_u64_4(state, u64::from_le_bytes(*chunk));
+            }
         }
+        self.slot_adapter_digests = slot_states.into_iter().map(|(slot, state)| (slot, finalize_digest_256(state))).collect();
+        self.weight_adapter_digests = changed;
     }
 }
 
@@ -829,6 +841,7 @@ impl Default for StoreState {
             slots: BTreeSet::new(),
             slot_revisions: BTreeMap::new(),
             slot_adapter_digests: BTreeMap::new(),
+            weight_adapter_digests: BTreeMap::new(),
             entries: BTreeMap::new(),
             overrides: BTreeMap::new(),
             adapters: Vec::new(),
@@ -1197,6 +1210,11 @@ impl CheckpointWeightStore {
             .unwrap_or_else(|e| e.into_inner())
             .slot_adapter_digests
             .clone()
+    }
+
+    /// A digest for each weight that the adapters change, of what they do to it.
+    pub fn weight_adapter_digests(&self) -> BTreeMap<(String, String), [u8; 32]> {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).weight_adapter_digests.clone()
     }
 
     pub fn with_strict_slots(mut self, strict: bool) -> Self {

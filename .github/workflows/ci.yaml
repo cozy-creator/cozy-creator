@@ -120,6 +120,10 @@ jobs:
           install: false
       - name: Build web/app (with cross-OS case-sensitivity guard)
         run: bash web/build.sh
+      - name: Test web/app
+        # As unit-tests: not on feature -> rc/* PRs, whose check is build + lint.
+        if: github.event_name != 'pull_request' || github.base_ref == 'master'
+        run: pnpm --dir web/app test
       - name: Typecheck web/journeys
         run: |
           set -euo pipefail

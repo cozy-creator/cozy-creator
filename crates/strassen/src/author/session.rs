@@ -29,7 +29,7 @@ use crate::author::saved_chats::{self, Chat, Left};
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
 use crate::exec::copies_ahead;
 use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
-use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats, step_bytes};
+use crate::exec::cuda_backend::{ChangedWeights, CudaExecBackend, LiveBackendConfig, LiveBackendStats, step_bytes};
 use crate::exec::expert_slots::{ExpertFit, ExpertFitted, ExpertLayer, ExpertLimits, Reads, SlotLayers};
 use crate::exec::executor::{
     ExecBackend, ExecError, ExecOutput, Fit, OomStepDownRunner, StepDownReceipt, planned_tensors, surviving_bytes,
@@ -632,6 +632,7 @@ pub struct AuthorSession {
     bound_slot_revisions: BTreeMap<String, u64>,
     bound_adapter_digest: u64,
     bound_slot_adapter_digests: BTreeMap<String, [u8; 32]>,
+    bound_weight_adapter_digests: BTreeMap<(String, String), [u8; 32]>,
     last_weight_invalidation: WeightInvalidationSummary,
     plan_cache: BoundedPlanCache,
     /// How each graph's last run fitted.
@@ -977,6 +978,7 @@ impl AuthorSession {
             bound_slot_revisions: BTreeMap::new(),
             bound_adapter_digest: 0,
             bound_slot_adapter_digests: BTreeMap::new(),
+            bound_weight_adapter_digests: BTreeMap::new(),
             last_weight_invalidation: WeightInvalidationSummary::default(),
             plan_cache: BoundedPlanCache::new(
                 DEFAULT_PLAN_CACHE_MAX_ENTRIES,
@@ -1932,11 +1934,12 @@ impl AuthorSession {
             .weights
             .as_ref()
             .is_some_and(|p| Arc::ptr_eq(p, &store));
-        let (rev, digest, new_slot_revs, new_slot_adapter_digests) = (
+        let (rev, digest, new_slot_revs, new_slot_adapter_digests, new_weight_adapter_digests) = (
             store.revision(),
             store.adapter_digest(),
             store.slot_revisions(),
             store.slot_adapter_digests(),
+            store.weight_adapter_digests(),
         );
         let cloned = Arc::clone(&store);
         let summary = if !same {
@@ -1956,7 +1959,7 @@ impl AuthorSession {
             }
         } else if rev == self.bound_store_revision && digest == self.bound_adapter_digest {
             let empty = BTreeSet::new();
-            let inv = self.backend.bind_weight_source_slots(cloned, Some(&empty));
+            let inv = self.backend.bind_weight_source_slots(cloned, Some(&ChangedWeights::default()));
             WeightInvalidationSummary {
                 invalidated_slots: Some(empty),
                 invalidated_plans: 0,
@@ -1967,6 +1970,7 @@ impl AuthorSession {
             }
         } else {
             let mut changed_slots = BTreeSet::new();
+            let mut changed = ChangedWeights::default();
             let mut rev_changed_without_slot = false;
             if rev != self.bound_store_revision {
                 let mut rev_changed = BTreeSet::new();
@@ -1983,7 +1987,8 @@ impl AuthorSession {
                 if rev_changed.is_empty() {
                     rev_changed_without_slot = true;
                 } else {
-                    changed_slots.extend(rev_changed);
+                    changed_slots.extend(rev_changed.iter().cloned());
+                    changed.slots = rev_changed;
                 }
             }
             if digest != self.bound_adapter_digest {
@@ -1997,6 +2002,8 @@ impl AuthorSession {
                         changed_slots.insert(slot.clone());
                     }
                 }
+                let (old, new) = (&self.bound_weight_adapter_digests, &new_weight_adapter_digests);
+                changed.weights = old.keys().chain(new.keys()).filter(|weight| old.get(*weight) != new.get(*weight)).cloned().collect();
             }
             self.clear_llm_prefix_cache();
             self.clear_reusable_cache();
@@ -2019,7 +2026,7 @@ impl AuthorSession {
                 }
                 let inv = self
                     .backend
-                    .bind_weight_source_slots(cloned, Some(&changed_slots));
+                    .bind_weight_source_slots(cloned, Some(&changed));
                 WeightInvalidationSummary {
                     invalidated_slots: Some(changed_slots),
                     invalidated_plans: evicted_plan_keys.len(),
@@ -2049,6 +2056,7 @@ impl AuthorSession {
         self.bound_slot_revisions = new_slot_revs;
         self.bound_adapter_digest = digest;
         self.bound_slot_adapter_digests = new_slot_adapter_digests;
+        self.bound_weight_adapter_digests = new_weight_adapter_digests;
         self.last_weight_invalidation = summary;
         self.weights = Some(store);
     }

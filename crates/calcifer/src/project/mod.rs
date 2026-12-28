@@ -7772,16 +7772,21 @@ impl Walk {
         let sent = async {
             let _inputs = standing.inputs.clone().ok_or_else(|| cannot(&name, "something it reads isn't ready yet".into()))?;
             for read in &standing.reads {
-                let gone: Vec<&str> = read
-                    .files
-                    .iter()
-                    .filter(|(role, _)| role.as_str() != format::CLEANED)
-                    .map(|(_, sha256)| sha256)
-                    .filter(|sha256| lock.files.get(*sha256).is_none_or(|file| self.folder().missing(file)))
-                    .map(|sha256| folder::prefix_of(sha256))
-                    .collect();
-                if !gone.is_empty() {
-                    return Err(cannot(&name, format!("{} of {} isn't on this computer. Open the project in the browser to download it", gone.join(", "), read.name)));
+                // One a machine keeps isn't missing: it's fetched, or what binds the call names the machine.
+                let gone = read.files.iter().any(|(role, sha256)| {
+                    role.as_str() != format::CLEANED && lock.files.get(sha256).is_none_or(|file| self.folder().missing(file))
+                });
+                if gone {
+                    let of = &read.name;
+                    let what = match doc.assets[read.asset].kind.as_str() {
+                        "image" => "picture",
+                        "video" => "video",
+                        "audio" => "sound",
+                        _ => "file",
+                    };
+                    let again = if doc.makes(read.asset) { format!("Render {of} again") } else { format!("Add {of}'s {what} again") };
+                    return Err(cannot(&name, format!("{of}'s {what} isn't on this computer"))
+                        .remedy(format!("{again}, take it out of {name}, or bring the file back from a computer that still has it.")));
                 }
             }
             let with = doc.target(i);

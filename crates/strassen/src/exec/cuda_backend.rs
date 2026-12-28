@@ -708,6 +708,32 @@ pub struct LiveBackendConfig {
     pub oom_limit_bytes: Option<u64>,
 }
 
+/// The weights that have other bytes than when they were last bound.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangedWeights {
+    /// All weights of these slots.
+    pub slots: BTreeSet<String>,
+    /// These alone, by slot and key: what a LoRA changes, or changed.
+    pub weights: BTreeSet<(String, String)>,
+}
+
+impl ChangedWeights {
+    /// Whether any weight of `slot` is another.
+    fn any_in(&self, slot: &str) -> bool {
+        self.slots.contains(slot) || self.weights.range((slot.to_owned(), String::new())..).next().is_some_and(|(first, _)| first == slot)
+    }
+
+    /// Whether what is held under `key` is another: the weight, what some of the adapters make of it, or a layer's room, which can hold
+    /// any of its experts.
+    fn has(&self, key: &(String, String)) -> bool {
+        if self.slots.contains(&key.0) || key.1.contains(ROOM) && self.any_in(&key.0) {
+            return true;
+        }
+        let own = key.1.split_once("::adapters[").map_or(key.1.as_str(), |(own, _)| own);
+        self.weights.contains(&(key.0.clone(), own.to_owned()))
+    }
+}
+
 /// Exact pinned-weight eviction and retention counts from one weight-source rebind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendWeightInvalidation {
@@ -3002,15 +3028,14 @@ impl LiveExecBackend {
         self.weight_source = Some(source);
     }
 
-    /// Publish a new source version invalidating ONLY pinned/staged weights belonging to
-    /// `changed_slots` (when `Some`), preserving unrelated resident slots and captured graphs on
-    /// unified multi-network sessions (`AUDIT.md` #3).
+    /// Publish a new source version invalidating ONLY the pinned/staged weights in `changed` (when `Some`),
+    /// preserving all others and captured graphs on unified multi-network sessions (`AUDIT.md` #3).
     pub fn bind_weight_source_slots(
         &mut self,
         source: Arc<dyn WeightByteSource>,
-        changed_slots: Option<&BTreeSet<String>>,
+        changed: Option<&ChangedWeights>,
     ) -> BackendWeightInvalidation {
-        let inv = self.invalidate_weight_bindings_scoped(None, changed_slots);
+        let inv = self.invalidate_weight_bindings_scoped(None, changed);
         self.weight_source = Some(source);
         inv
     }
@@ -3059,7 +3084,7 @@ impl LiveExecBackend {
     fn invalidate_weight_bindings_scoped(
         &mut self,
         replaced: Option<&(String, String)>,
-        changed_slots: Option<&BTreeSet<String>>,
+        changed: Option<&ChangedWeights>,
     ) -> BackendWeightInvalidation {
         let host_weights = &self.host_weights;
         let matches_base = |key: &WeightKey, binding: &(String, String)| -> bool {
@@ -3071,17 +3096,17 @@ impl LiveExecBackend {
                         .strip_prefix(&binding.1)
                         .is_some_and(|rest| rest.starts_with("::adapters[")))
         };
-        let affected = |key: &WeightKey| match (replaced, changed_slots) {
+        let affected = |key: &WeightKey| match (replaced, changed) {
             (Some(binding), _) => matches_base(key, binding),
-            (None, Some(slots)) => slots.contains(&key.0) && !host_weights.contains_key(key),
+            (None, Some(changed)) => changed.has(key) && !host_weights.contains_key(key),
             (None, None) => !host_weights.contains_key(key),
         };
         #[cfg(feature = "cuda")]
         if let Some(state) = &mut self.cuda_state {
             // Any part of a layer's experts may be another now, not only the one whose key they go by.
-            state.experts_in_ram.retain(|key, _| match (replaced, changed_slots) {
+            state.experts_in_ram.retain(|key, _| match (replaced, changed) {
                 (Some(binding), _) => key.0 != binding.0,
-                (None, Some(slots)) => !slots.contains(&key.0),
+                (None, Some(changed)) => !changed.any_in(&key.0),
                 (None, None) => false,
             });
             let before_bytes = state.pinned.total_bytes();
@@ -3090,7 +3115,7 @@ impl LiveExecBackend {
                 .staged
                 .values()
                 .any(|s| s.offsets.keys().any(|k| affected(k)));
-            if changed_slots.is_some() && !any_pinned_affected && !any_staged_affected {
+            if changed.is_some() && !any_pinned_affected && !any_staged_affected {
                 self.stats.resident_pinned_bytes = before_bytes;
                 return BackendWeightInvalidation {
                     evicted_pinned_weights: 0,

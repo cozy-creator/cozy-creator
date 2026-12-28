@@ -100,6 +100,12 @@ impl Services {
         sys::clear(&self.dir, spec)
     }
 
+    /// How `spec`'s service ended, as its manager says it, once it isn't running any more; none while it runs, or when it ended as it
+    /// should. Windows has no manager: there the process `start` answered is watched.
+    pub fn ended(&self, spec: &ServiceSpec) -> Option<String> {
+        sys::ended(spec)
+    }
+
     /// Called by the running service itself, first thing: records its birth where `stop` looks
     /// for it. Windows' `Run` key has no manager to ask; systemd and launchd track it themselves.
     pub fn announce(&self, name: &str) -> Result<()> {

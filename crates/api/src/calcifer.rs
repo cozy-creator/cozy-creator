@@ -827,6 +827,10 @@ pub struct OutputItem {
     /// Where Calcifer serves those bytes once they landed, an API path; a folder's is its tree document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The file in its project's folder that holds them, by its path there (`files/<sha256>.webp`). None of an encrypted project, whose
+    /// files are readable only while it's open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// A picture's or video's size, measured as this revision landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
@@ -1028,6 +1032,12 @@ pub struct Progress {
     /// installs first: its box and row say it waits and link there, and show no bytes of their own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
+    /// The bytes those downloads have fetched of what they have to, together (0: nobody knows yet), for who follows only the run: a
+    /// terminal. The page's rows say each download's own.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub fetched: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub to_fetch: u64,
 }
 
 impl Progress {
@@ -2143,6 +2153,10 @@ pub struct Gpu {
 }
 
 fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 

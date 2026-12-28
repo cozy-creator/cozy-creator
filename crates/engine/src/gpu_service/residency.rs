@@ -210,6 +210,10 @@ impl Pool {
             }
         }
 
+        for model in snapshot {
+            self.resident_session_is(gpu_ordinal, &model.construction, model.session);
+        }
+
         // Update warm-model identity alone without fabricating or clobbering real VRAM/host
         // telemetry reported by permanent workers (`B4b`).
         let warm_models: Vec<String> = snapshot
