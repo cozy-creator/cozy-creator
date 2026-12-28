@@ -1747,8 +1747,11 @@ impl Calcifer {
             for item in spec.set.iter_mut().flat_map(|set| set.items.iter_mut()) {
                 groups.push(&mut item.models);
             }
-            let warnings = crate::hub::models::recommended_groups(&machines.hubs, &submit.hub, &mut groups).await;
+            let warnings = crate::hub::models::recommended(&machines, &submit.hub, &mut groups).await;
             submit.warnings.extend(warnings);
+            if submit.spec.kind == v1::RunKind::Warm {
+                crate::hub::models::keep_cards(&machines, &submit.hub, &submit.spec.models);
+            }
         }
         let recorded = self.submission_store(&submit)?.keyed(key)?.is_some();
         let mut named = None;
@@ -2295,18 +2298,34 @@ impl Calcifer {
     }
 
     /// What the send of `run` as `spec` carries besides it: its Hub access and model-source
-    /// tokens, minted now. Without machines (a bare core) it carries the run's Hub origin only.
-    async fn access(&self, run: &RunRow, spec: &v1::RunSpec) -> Result<access::Access, Stop> {
+    /// tokens, minted now (`asked`: its machine waits for them, `needs_access`). Without machines (a bare core) it carries the run's Hub origin only.
+    async fn access(&self, run: &RunRow, spec: &v1::RunSpec, asked: bool) -> Result<access::Access, Stop> {
         let Some(machines) = self.machines() else {
             return Ok(access::Access::default());
         };
         machines
-            .access(run, spec)
+            .access(run, spec, asked)
             .await
             .map_err(|denied| match denied {
                 access::Denied::Refused(reason) => Stop::Refused(reason),
                 access::Denied::Unreachable(message) | access::Denied::NoConnection(message) => Stop::Waiting(message),
             })
+    }
+
+    /// `run`'s turn to send to `machine`, and what its send to this computer's own carries, got before: a Hub that's slow to answer holds up
+    /// only the run that needs it. A warm set's is merged in its turn.
+    async fn turn<'a>(&self, run: &RunRow, machine: &str, sending: &'a tokio::sync::Mutex<()>, asked: bool) -> Result<(Option<access::Access>, tokio::sync::MutexGuard<'a, ()>), Stop> {
+        if machine != "local" || run.spec.set.is_some() {
+            return Ok((None, sending.lock().await));
+        }
+        loop {
+            let access = self.access(run, &run.spec, asked).await?;
+            let turn = sending.lock().await;
+            // The machine goes on with what's signed last, for all runs: one that came since it was asked for has to be in it.
+            if self.machines().is_none_or(|machines| machines.covers(run, &access)) {
+                return Ok((Some(access), turn));
+            }
+        }
     }
 
     /// Ends a run no machine took, with `reason`.
@@ -3992,14 +4011,14 @@ impl Calcifer {
                         }
                     }
                 };
-                let _turn = sending.lock().await;
+                let (access, _turn) = self.turn(run, machine, sending, false).await?;
                 self.still_there(run.id.as_str())?;
                 // Looked at again as it goes: work that came while it was written goes first (cl-1201).
                 if run.kind == ::api::calcifer::Kind::Update && self.yields(run, machine) {
                     return Ok(());
                 }
                 let token = ensure_placed()?;
-                match self.deliver(run, machine, link, &token, carried).await? {
+                match self.deliver(run, machine, link, &token, carried, access).await? {
                     Some(delivered) => delivered,
                     // Sent with another run of its batch, or canceled: as its row now says.
                     None => return Ok(()),
@@ -4051,27 +4070,27 @@ impl Calcifer {
                                 }
                             }
                         };
-                        let _turn = sending.lock().await;
+                        let (access, _turn) = self.turn(run, machine, sending, false).await?;
                         if settle_if_canceled()? {
                             return Ok(());
                         }
                         let token = ensure_placed()?;
-                        match self.deliver(run, machine, link, &token, carried).await? {
+                        match self.deliver(run, machine, link, &token, carried, access).await? {
                             Some(delivered) => delivered,
                             None => return Ok(()),
                         }
                     }
-                    // A restart before it began kept it without its access, which stays off the
-                    // machine's disk: the same spec sent again brings it, and it prepares on.
+                    // This computer's own was sent none, and lacks a model (`Machines::access`). Another's restart before it began kept it
+                    // without its access, which stays off the machine's disk. The same spec sent again brings it, and it prepares on.
                     Ok((state, events)) if state.state == "needs_access" => {
+                        let (access, _turn) = self.turn(run, machine, sending, true).await?;
                         // Said in the run's own log: Calcifer's diagnostics hold no run ids.
-                        let said = format!("{machine} restarted before this run began, so Cozy sent the run's access again");
+                        let said = format!("{machine} asked for the access this run needs, so Cozy sent it");
                         if let Ok(noted) = self.with_run_store(run.id.as_str(), |store| store.note(run.id.as_str(), "info", &said)) {
                             self.publish(&run.id, noted);
                         }
-                        let _turn = sending.lock().await;
                         let token = ensure_placed()?;
-                        let Some((state, _)) = self.deliver(run, machine, link, &token, vec![]).await? else { return Ok(()) };
+                        let Some((state, _)) = self.deliver(run, machine, link, &token, vec![], access).await? else { return Ok(()) };
                         (state, Some(events))
                     }
                     attached => {
@@ -4123,6 +4142,7 @@ impl Calcifer {
         link: &Link,
         placed: &crate::placement::Placed,
         mut carried: Vec<v1::CarriedObject>,
+        mut access: Option<access::Access>,
     ) -> Result<Option<(v1::RunState, Option<link::Live<v1::RunEvent>>)>, Stop> {
         let mut sent = vec![];
         if machine == "local" && let store::RunStore::Project(store) = self.run_store(run.id.as_str())? {
@@ -4140,7 +4160,7 @@ impl Calcifer {
                     true => vec![],
                 };
                 self.known_warm(&row, machine, link).await?;
-                Ok::<_, Stop>((self.sent_spec(&row, machine).await?, carried))
+                Ok::<_, Stop>((self.sent_spec(&row, machine, if own { access.take() } else { None }).await?, carried))
             };
             let spec = match spec.await {
                 Ok((spec, more)) => {
@@ -5149,7 +5169,7 @@ impl Calcifer {
     /// The spec as the machine is sent it, under the machine's send lock: a warm set merged into
     /// what the machine reported after the runs sent before it, then the access minted for it. `batch` only goes to an engine that says
     /// it knows it: an older one refuses every run sent with it. There it's `normal`.
-    async fn sent_spec(&self, run: &RunRow, machine: &str) -> Result<v1::RunSpec, Stop> {
+    async fn sent_spec(&self, run: &RunRow, machine: &str, access: Option<access::Access>) -> Result<v1::RunSpec, Stop> {
         let mut spec = run.spec.clone();
         if let Some(machine) = &run.machine
             && let Some(warm) = lock(&self.warm).get_mut(&(run.project_root.as_ref().map(|_|run.owner.clone()),machine.clone()))
@@ -5162,7 +5182,10 @@ impl Calcifer {
                 spec.priority = v1::Priority::Normal;
             }
         }
-        let access = self.access(run, &spec).await?;
+        let access = match access {
+            Some(access) => access,
+            None => self.access(run, &spec, false).await?,
+        };
         self.finish_spec(run, &mut spec, access);
         Ok(spec)
     }
@@ -5822,7 +5845,7 @@ mod tests {
             out_dir: dir.path().to_owned(), warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![],
             batch: String::new(), job: None, task: store::Task::None,
         }).unwrap();
-        let sent = async || calcifer.sent_spec(&run, "pod").await.unwrap_or_else(|_| panic!("it isn't sent")).priority;
+        let sent = async || calcifer.sent_spec(&run, "pod", None).await.unwrap_or_else(|_| panic!("it isn't sent")).priority;
         assert_eq!(sent().await, v1::Priority::Normal, "nothing was heard of its engine");
         for (says, priority) in [(vec![], v1::Priority::Normal), (vec![v1::node_cap::PRIORITIES_V1.into()], v1::Priority::Batch)] {
             let mut frame = v1::StatusFrame::default();

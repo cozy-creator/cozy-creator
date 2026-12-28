@@ -1015,7 +1015,7 @@ mod tests {
             lane: "bf16-full".into(),
             tree: old_tree,
         }
-        .record(&store)
+        .record(&store, "https://hub.example", true)
         .unwrap();
         crate::held_models::Pulled {
             model: "minimaxai/minimax-h3".into(),
@@ -1023,7 +1023,7 @@ mod tests {
             lane: "bf16-full".into(),
             tree: new_tree.clone(),
         }
-        .record(&store)
+        .record(&store, "https://hub.example", true)
         .unwrap();
 
         let pulled = crate::held_models::Pulled::of(&store, &header_ref)

@@ -207,7 +207,7 @@ async fn held(api: &Api, client: &Client, endpoint: Option<&Endpoint>, hub: &Ori
         _ => return None,
     };
     let card = client.get_model(&model.org, &model.name).await.inspect_err(|why| tracing::debug!("{reference}: {why}")).ok()?;
-    api.model_tags.record_card(hub.as_str(), &card);
+    api.machines.hubs.model_tags.record_card(hub.as_str(), &card);
     let parsed = match parsed {
         ModelRef::Hub { model, release: Some(release) } => ModelRef::Hub { release: Some(newest_fix(&release, &card).to_owned()), model },
         other => other,
@@ -344,7 +344,7 @@ pub(crate) fn families(api: &std::sync::Arc<Api>, hub: &str, tools: &mut [Tool])
                     changed
                 };
                 if !cards.is_empty() {
-                    api.model_tags.record_cards(origin.as_str(), &cards);
+                    api.machines.hubs.model_tags.record_cards(origin.as_str(), &cards);
                 }
                 keep_families(api);
                 if changed {

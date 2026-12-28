@@ -1121,7 +1121,6 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_submission ON executions(actor,submission_id) WHERE actor IS NOT NULL;
             CREATE INDEX IF NOT EXISTS executions_actor_order ON executions(actor,id) WHERE actor IS NOT NULL; COMMIT;").map_err(db_error)?;
     connection.execute_batch(plans::TABLES).map_err(db_error)?;
-    connection.execute_batch(plans::PUBLIC_TABLE).map_err(db_error)?;
     crate::project_objects::ensure_objects_client_sealed_column(connection)?;
     ensure_root_times_memory_limit_column(connection)?;
     let existing: Option<String> = connection
@@ -1968,12 +1967,6 @@ impl Journal {
             .optional()
             .map_err(db_error)?;
         Ok(catalog.and_then(|c| c.parse().ok()).unwrap_or(0))
-    }
-    pub(crate) fn is_public(&self, tree: &str) -> io::Result<bool> {
-        self.connection.prepare("SELECT 1 FROM public_checkpoints WHERE tree=?1").and_then(|mut read| read.exists([tree])).map_err(db_error)
-    }
-    pub(crate) fn keep_public(&mut self, tree: &str) -> io::Result<()> {
-        self.connection.execute("INSERT OR IGNORE INTO public_checkpoints(tree) VALUES(?1)", [tree]).map(drop).map_err(db_error)
     }
     pub(crate) fn move_catalog(&mut self) -> io::Result<()> {
         let next = (self.catalog()? + 1).to_string();
