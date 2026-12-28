@@ -2098,8 +2098,8 @@ fn verify_segment_opts(
         let quantizes = matches!(kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8" | "gemm_nvfp4") || opt.is_some_and(|opt| opt.swiglu_linear_out.contains_key(&idx));
         let of_norm = graph.node(*node_id).is_some_and(|node| matches!(node.op, OpKind::Linear { .. })) && kernel_id == "gemm_int8_mma";
         let has_it = |val: &ValId| opt.is_some_and(|opt| opt.segmented_broadcast.contains_key(val)) || (of_norm && in_8_bits == Some((start, *val)));
-        let written = output_slices.iter().find(|(_, slice)| slice.is_outside() && !skipped && merged.is_none());
-        let read = input_slices.iter().find(|(val, slice)| slice.is_outside() && !graph.in_place.contains(val) && !skipped && !has_it(val));
+        let written = output_slices.iter().find(|(_, slice)| slice.is_outside() && slice.in_ram().is_none() && !skipped && merged.is_none());
+        let read = input_slices.iter().find(|(val, slice)| slice.is_outside() && slice.in_ram().is_none() && !graph.in_place.contains(val) && !skipped && !has_it(val));
         if quantizes && !skipped && in_8_bits.is_some_and(|(_, norm)| input_slices.iter().all(|&(val, _)| val != norm)) {
             in_8_bits = None;
         }
