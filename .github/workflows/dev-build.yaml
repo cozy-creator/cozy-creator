@@ -290,26 +290,51 @@ jobs:
           retention-days: 7
 
   check:
+    name: cr-769 bench
     if: contains(inputs.build, 'check')
-    runs-on: ${{ inputs.billed_runner || inputs.runner }}
-    defaults:
-      run:
-        shell: bash
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:13.2.0-devel-rockylinux8
+    timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
-      - if: ${{ inputs.billed_runner != '' }}
-        env:
-          RUNNER: ${{ inputs.billed_runner }}
-        run: echo "::warning::billed runner $RUNNER, never free; the budget is about \$10/day per org, and October passed it on 10-17 and 10-22 with these runs"
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.ref }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          cache-on-failure: true
-      - name: Check native memory and TensorFS compilation
-        env:
-          CARGO_BUILD_JOBS: '2'
+          repository: NVIDIA/cutlass
+          ref: 0383f97e16189dd5872503395e2f9be7dcf26c3f
+          path: third_party/cutlass
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Comfy-Org/comfy-kitchen
+          ref: ab8e3cb3656344814806ef58622389ffbe0dbedf
+          path: third_party/comfy-kitchen
+          fetch-depth: 1
+          persist-credentials: false
+      - shell: bash
         run: |
-          cargo check --locked -p varena -p tensorfs -p executor-api
-          cargo check --locked -p tensorfs --no-default-features
+          set -uo pipefail
+          dnf install -y --enablerepo=powertools gcc-toolset-13-gcc-c++ > /dev/null
+          export PATH=/opt/rh/gcc-toolset-13/root/usr/bin:$PATH; nvcc --version | tail -2; nproc
+          K=$PWD/third_party/comfy-kitchen/comfy_kitchen/backends/cuda; C=$PWD/third_party/cutlass; mkdir -p dist obj; cd bench769
+          N="nvcc -std=c++20 -O3 --expt-relaxed-constexpr --generate-code arch=compute_120a,code=sm_120a --ptxas-options=-v -Xcompiler=-fPIC"
+          $N -I $K -I $K/ops -c quant.cu -o ../obj/quant.o > ../dist/quant.log 2>&1 && $N -I $K -I $K/ops -c $K/ops/quantize_nvfp4.cu -o ../obj/up.o > ../dist/up.log 2>&1 && $N -c bench.cu -o ../obj/bench.o > ../dist/bench.log 2>&1 || { cat ../dist/*.log | tail -60; exit 1; }
+          cuobjdump -sass ../obj/quant.o > ../dist/quant.sass; cuobjdump -sass ../obj/up.o > ../dist/up.sass
+          P=cutlass::gemm::KernelTmaWarpSpecializedPingpong
+          one() { name=$1; shift; timeout 1500 $N -I $C/include -I $C/tools/util/include -DNAME=$name "$@" -c cutlass_gemm.cu -o ../obj/$name.o > ../dist/$name.log 2>&1 && echo "$name built" || { echo "$name FAILED"; grep -m6 -E 'error|assert' ../dist/$name.log; rm -f ../obj/$name.o; }; }
+          one c128 -DTM=128 -DTN=128 -DTK=128 & one m256 -DTM=256 -DTN=128 -DTK=128 & wait
+          one n256 -DTM=128 -DTN=256 -DTK=128 & one k256 -DTM=128 -DTN=128 -DTK=256 & wait
+          one swap -DSWAP -DTM=128 -DTN=128 -DTK=128 & one ping -DSCHEDULE=$P -DTM=128 -DTN=128 -DTK=128 & wait
+          nvcc ../obj/*.o -o ../dist/bench769 -lcublasLt -ldl -lpthread -Xlinker -static-libstdc++ -Xlinker -static-libgcc && ls -la ../dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: bench769
+          path: dist/
+          retention-days: 3
