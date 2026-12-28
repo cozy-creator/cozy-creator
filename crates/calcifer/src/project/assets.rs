@@ -717,7 +717,7 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
             for (path, splices) in &typed.fields {
                 // An old plan is typed on as it's shown, and saved as that.
-                if let Some(plan) = super::video_timeline::typed_on_old(fields.get(format::VIDEO_TIMELINE).or_else(|| held.get(format::VIDEO_TIMELINE)), path, splices, typed.to.get(path).map(String::as_str)) {
+                if let Some(plan) = super::video_timeline::typed_on_old(held.get(format::VIDEO_TIMELINE), fields.get(format::VIDEO_TIMELINE), path, splices, typed.to.get(path).map(String::as_str)) {
                     fields.insert(format::VIDEO_TIMELINE.to_owned(), plan);
                     continue;
                 }
