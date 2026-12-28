@@ -7,9 +7,11 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use super::{
-    AssemblyPlan, AudioLane, AudioPiece, AudioPieceSource, Rate, VideoPieceSource,
+    AssemblyPlan, AudioDiagnostics, AudioLane, AudioPiece, AudioPieceSource, Rate,
+    VideoPieceSource, WatchFrameCrop, compute_audio_diagnostics_from_pcm,
 };
 use crate::mux::{ffmpeg_file_arg, reject_if_symlink, run_ffmpeg_checked};
+use crate::resize::{CropRegion, RoundingMode, crop_rgb_u8, resize_bilinear_rgb8};
 use crate::{
     MediaError, Mp4Probe, Mp4Reader, Rational, Result, encode_png_rgb, ffmpeg_input_args,
     ffmpeg_passthrough_args,
@@ -37,6 +39,128 @@ pub fn extract_single_frame_png(video_path: &Path, frame_idx: usize) -> Result<V
         )));
     }
     encode_png_rgb(&decoded.data, decoded.width, decoded.height)
+}
+
+/// Extract sampled inspection frames for `watch_shot` (`cl-1848` §2.1):
+/// decodes requested timestamps in one CPU pass via `Mp4Reader::read_video_frames_at`,
+/// applies optional normalized `0..=1000` `crop` at native resolution first (keeping faces/hands/text
+/// sharp), downscales to `max_long_edge` px (e.g. 768 px), and encodes each frame as PNG.
+pub fn extract_watch_frames_png(
+    video_path: &Path,
+    timestamps_s: &[f64],
+    max_long_edge: u32,
+    crop: Option<WatchFrameCrop>,
+) -> Result<Vec<(f64, Vec<u8>)>> {
+    if !video_path.is_file() {
+        return Err(MediaError::Config(format!(
+            "No local video at {}",
+            video_path.display()
+        )));
+    }
+    if timestamps_s.is_empty() {
+        return Err(MediaError::Config(
+            "watch_shot requires at least one timestamp.".into(),
+        ));
+    }
+    if let Some(c) = crop {
+        c.validate().map_err(MediaError::Config)?;
+    }
+    let times = Mp4Reader::video_frame_times(video_path)?;
+    if times.is_empty() {
+        return Err(MediaError::Geometry(format!(
+            "Video {} has no decodable frames.",
+            video_path.display()
+        )));
+    }
+    let mut index_set = BTreeSet::new();
+    for &t in timestamps_s {
+        if !t.is_finite() || t < 0.0 {
+            return Err(MediaError::Config(format!(
+                "Invalid watch timestamp {t}s."
+            )));
+        }
+        let pos = times.partition_point(|&pt| pt <= t);
+        let idx = if pos == 0 {
+            0
+        } else if pos >= times.len() {
+            times.len() - 1
+        } else if (times[pos] - t).abs() < (t - times[pos - 1]).abs() {
+            pos
+        } else {
+            pos - 1
+        };
+        index_set.insert(idx);
+    }
+    let ordered_indices: Vec<usize> = index_set.iter().copied().collect();
+    let decoded = Mp4Reader::read_video_frames_at(video_path, &index_set)?;
+    if decoded.frame_count != ordered_indices.len() {
+        return Err(MediaError::Geometry(format!(
+            "Expected {} watch frames from {}, decoded {}.",
+            ordered_indices.len(),
+            video_path.display(),
+            decoded.frame_count
+        )));
+    }
+    let edge_cap = max_long_edge.max(64) as usize;
+    let mut out = Vec::with_capacity(decoded.frame_count);
+    for (slot, &frame_idx) in ordered_indices.iter().enumerate() {
+        let mut rgb = decoded
+            .frame(slot)
+            .ok_or_else(|| MediaError::Geometry(format!("Missing decoded frame slot {slot}.")))?
+            .to_vec();
+        let mut w = decoded.width as usize;
+        let mut h = decoded.height as usize;
+        if let Some(c) = crop {
+            let (cx, cy, cw, ch) = c.to_pixels(w, h);
+            rgb = crop_rgb_u8(
+                &rgb,
+                w,
+                h,
+                CropRegion {
+                    x: cx,
+                    y: cy,
+                    width: cw,
+                    height: ch,
+                },
+            )?;
+            w = cw;
+            h = ch;
+        }
+        let long_edge = w.max(h);
+        if long_edge > edge_cap {
+            let scale = edge_cap as f64 / long_edge as f64;
+            let dst_w = ((w as f64 * scale).round() as usize).max(2);
+            let dst_h = ((h as f64 * scale).round() as usize).max(2);
+            rgb = resize_bilinear_rgb8(&rgb, w, h, dst_w, dst_h, RoundingMode::HalfToEven)?;
+            w = dst_w;
+            h = dst_h;
+        }
+        let png = encode_png_rgb(&rgb, w as u32, h as u32)?;
+        let actual_t = (times[frame_idx] * 1000.0).round() / 1000.0;
+        out.push((actual_t, png));
+    }
+    Ok(out)
+}
+
+/// Pure-Rust CPU audio diagnostics for `watch_shot` (`cl-1848` §2.1): detects silent renders,
+/// clipping samples, A/V duration drift, and active speech/sound spans in <20 ms.
+pub fn analyze_audio_diagnostics(
+    video_path: &Path,
+    video_duration_s: f64,
+) -> Result<AudioDiagnostics> {
+    if !video_path.is_file() {
+        return Err(MediaError::Config(format!(
+            "No local video at {}",
+            video_path.display()
+        )));
+    }
+    let decoded = Mp4Reader::read_audio_stereo_f32(video_path, 16_000, None, None)?;
+    Ok(compute_audio_diagnostics_from_pcm(
+        &decoded.left,
+        &decoded.right,
+        decoded.sample_rate,
+        video_duration_s,
+    ))
 }
 
 /// Slice `[start_s, end_s)` from a time-aligned audio file into `output` (WAV PCM stereo 48 kHz)

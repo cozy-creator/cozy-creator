@@ -228,4 +228,89 @@ describe("videoPlan: sourceFrames, initialPlan, validPlan, and splitAt", () => {
       false,
     )
   })
+
+  it("validates ContinuityLedger and unified ShotAnchor references (cl-1848)", () => {
+    const valid = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 240,
+      shots: [
+        { id: "shot_1", frames: 120, prompt: "Elena walks in the rain" },
+        {
+          id: "shot_2",
+          frames: 120,
+          prompt: "Elena looks back",
+          refs: [
+            {
+              kind: "shot_anchor",
+              key: "elena_anchor",
+              from_shot: "shot_1",
+              at: { kind: "auto" },
+              mode: { mode: "subject_cutout", subject: "Elena in yellow raincoat" },
+              role: "returns_subject",
+              description: "Elena in yellow raincoat",
+              added_by: "qwen4",
+            },
+          ],
+        },
+      ],
+      clips: [
+        { id: "c1", shot_id: "shot_1", track: "V1", at: 0, in: 0, out: 120 },
+        { id: "c2", shot_id: "shot_2", track: "V1", at: 120, in: 0, out: 120 },
+      ],
+      continuity: {
+        version: 1,
+        revision: 1,
+        setting: { location: "Rainy alley", lighting: "neon reflections" },
+        entities: [
+          {
+            id: "elena",
+            name: "Elena",
+            kind: "character",
+            origin: { kind: "invented_in_shot", shot_id: "shot_1", take_id: "tk_1" },
+            appearance: "yellow raincoat",
+            user_locked: true,
+          },
+        ],
+        state_log: [
+          {
+            shot_id: "shot_1",
+            take_id: "tk_1",
+            observed_at_ms: 1000,
+            summary: "Elena enters alley",
+            source: "vlm_observed",
+          },
+        ],
+      },
+    }
+    assert.equal(validPlanV2(valid), true)
+
+    // Rejects `auto` time with `frame` mode
+    assert.equal(
+      validPlanV2({
+        ...valid,
+        shots: [
+          valid.shots[0],
+          {
+            ...valid.shots[1],
+            refs: [
+              {
+                kind: "shot_anchor",
+                key: "bad_frame",
+                from_shot: "shot_1",
+                at: { kind: "auto" },
+                mode: { mode: "frame" },
+                role: "world_state",
+                added_by: "user",
+              },
+            ],
+          },
+        ],
+      }),
+      false,
+    )
+
+    // Rejects invalid ContinuityLedger version
+    assert.equal(validPlanV2({ ...valid, continuity: { ...valid.continuity, version: 2 } }), false)
+  })
 })

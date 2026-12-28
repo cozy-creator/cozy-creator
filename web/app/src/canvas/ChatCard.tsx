@@ -13,7 +13,7 @@ import { useSignal } from "../ui/signal"
 import { AssetEdit } from "./AssetEdit"
 import { selectionOffsets } from "./caret"
 import { answered, beside, branch, type ChatUi, endOf, heardOf, lineOf, moving, newestFrom, type Turn, turnsOf, wentOn } from "./chat"
-import { Asks, Changed, Did } from "./ChatWork"
+import { Asks, Changed, Did, DirectorBar } from "./ChatWork"
 import { useCanvasStore } from "./context"
 import { Thumb, useWords, useWriting } from "./Media"
 import { MentionText } from "./MentionText"
@@ -483,6 +483,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                 {thought && <Aside line={turn === live && !answer ? "Thinking…" : "Thoughts"} text={thought} live={turn === live && !answer} />}
                 {answer && <Markdown text={answer} />}
                 {own.length > 0 && <Did calls={own} working={Boolean(working && !working.asks)} />}
+                {working?.director && <DirectorBar name={name} answer={working.answer} director={working.director} saying={saying === working.answer} />}
                 {working?.asks && <Asks key={`${working.answer} ${working.asks.call}`} name={name} answer={working.answer} asks={working.asks} saying={saying === working.answer} changed={view.ui.asksAgain === working.asks.call} />}
                 {theirs.length > 0 && <Calls calls={theirs} onReturn={turn === last && answered(turn) && !work ? (returned) => {
                   doing.current++

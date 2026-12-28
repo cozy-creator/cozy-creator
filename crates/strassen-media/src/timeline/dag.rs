@@ -109,18 +109,37 @@ impl Timeline {
                             });
                         }
                     }
-                    ShotRef::Mention { mention, .. } => {
-                        if let Some(inner) = unwrap_single_mention(mention)
-                            && let Some(parsed) = parse_inline_frame_mention(inner)
-                            && let Some(sel) = parsed.selector
-                            && let Some(from_id) = canonical_by_key.get(&name_key(parsed.name))
-                        {
+                    ShotRef::ShotAnchor(anchor) => {
+                        if let Some(from_id) = canonical_by_key.get(&name_key(&anchor.from_shot)) {
                             edges.push(DepEdge {
                                 from_shot: from_id.clone(),
                                 to_shot: shot.id.clone(),
                                 kind: DepKind::TrayRef {
                                     ref_index: ri,
-                                    selector: sel.selector_text(),
+                                    selector: anchor.selector_summary(),
+                                },
+                                field_path: format!("shots[{si}].refs[{ri}]"),
+                            });
+                        }
+                    }
+                    ShotRef::Mention { mention, .. } => {
+                        if let Some(inner) = unwrap_single_mention(mention)
+                            && let Some(parsed) = parse_inline_frame_mention(inner)
+                            && let Some(from_id) = canonical_by_key.get(&name_key(parsed.name))
+                            && (parsed.selector.is_some() || (parsed.auto_time && parsed.cutout_subject.is_some()))
+                        {
+                            let selector = parsed
+                                .selector
+                                .map(|s| s.selector_text())
+                                .unwrap_or_else(|| {
+                                    format!("auto#cutout:{}", parsed.cutout_subject.unwrap_or_default())
+                                });
+                            edges.push(DepEdge {
+                                from_shot: from_id.clone(),
+                                to_shot: shot.id.clone(),
+                                kind: DepKind::TrayRef {
+                                    ref_index: ri,
+                                    selector,
                                 },
                                 field_path: format!("shots[{si}].refs[{ri}].mention"),
                             });
@@ -148,15 +167,19 @@ impl Timeline {
             }
             for inner in extract_bracketed_mentions(&shot.prompt) {
                 if let Some(parsed) = parse_inline_frame_mention(inner)
-                    && let Some(sel) = parsed.selector
                     && let Some(from_id) = canonical_by_key.get(&name_key(parsed.name))
+                    && (parsed.selector.is_some() || (parsed.auto_time && parsed.cutout_subject.is_some()))
                 {
+                    let selector = parsed
+                        .selector
+                        .map(|s| s.selector_text())
+                        .unwrap_or_else(|| {
+                            format!("auto#cutout:{}", parsed.cutout_subject.unwrap_or_default())
+                        });
                     edges.push(DepEdge {
                         from_shot: from_id.clone(),
                         to_shot: shot.id.clone(),
-                        kind: DepKind::PromptRef {
-                            selector: sel.selector_text(),
-                        },
+                        kind: DepKind::PromptRef { selector },
                         field_path: format!("shots[{si}].prompt"),
                     });
                 }
@@ -375,6 +398,35 @@ impl Timeline {
         visited
     }
 
+    /// Transitive upstream prerequisites of `target_shot_id` (excluding `target_shot_id` itself),
+    /// ordered according to `schedule().order` so prerequisites execute strictly before dependents.
+    pub fn upstream_closure(&self, target_shot_id: &str) -> Vec<String> {
+        let Some(target) = self.shot(target_shot_id) else {
+            return Vec::new();
+        };
+        let edges = self.dependency_edges();
+        let mut rev_adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for edge in edges {
+            rev_adj.entry(edge.to_shot).or_default().push(edge.from_shot);
+        }
+        let mut needed = BTreeSet::new();
+        let mut stack = vec![target.id.clone()];
+        while let Some(cur) = stack.pop() {
+            if let Some(preds) = rev_adj.get(&cur) {
+                for p in preds {
+                    if p != &target.id && needed.insert(p.clone()) {
+                        stack.push(p.clone());
+                    }
+                }
+            }
+        }
+        if let Ok(sched) = self.schedule() {
+            sched.order.into_iter().filter(|id| needed.contains(id)).collect()
+        } else {
+            needed.into_iter().collect()
+        }
+    }
+
     /// Upstream dependency edges targeting `shot_id`.
     pub fn upstream_edges(&self, shot_id: &str) -> Vec<DepEdge> {
         let key = name_key(shot_id);
@@ -554,13 +606,25 @@ impl Timeline {
                 ShotRef::ShotFrame { shot_id, selector, .. } if name_key(shot_id) == from_key => {
                     Some((selector.selector_text(), format!("shots[{si}].refs[{ri}]")))
                 }
+                ShotRef::ShotAnchor(anchor) if name_key(&anchor.from_shot) == from_key => {
+                    Some((anchor.selector_summary(), format!("shots[{si}].refs[{ri}]")))
+                }
                 ShotRef::Mention { mention, .. } => unwrap_single_mention(mention)
                     .and_then(parse_inline_frame_mention)
                     .and_then(|p| {
-                        (name_key(p.name) == from_key)
-                            .then_some(p.selector)
-                            .flatten()
-                            .map(|sel| (sel.selector_text(), format!("shots[{si}].refs[{ri}].mention")))
+                        if name_key(p.name) != from_key {
+                            return None;
+                        }
+                        if let Some(sel) = p.selector {
+                            Some((sel.selector_text(), format!("shots[{si}].refs[{ri}].mention")))
+                        } else if p.auto_time && p.cutout_subject.is_some() {
+                            Some((
+                                format!("auto#cutout:{}", p.cutout_subject.unwrap_or_default()),
+                                format!("shots[{si}].refs[{ri}].mention"),
+                            ))
+                        } else {
+                            None
+                        }
                     }),
                 _ => None,
             };
@@ -634,10 +698,15 @@ fn strip_shot_mentions(text: &str, from_key: &str) -> (String, Vec<String>) {
         if let Some(inner) = inner
             && let Some(parsed) = parse_inline_frame_mention(inner)
             && name_key(parsed.name) == from_key
-            && let Some(sel) = parsed.selector
+            && (parsed.selector.is_some() || (parsed.auto_time && parsed.cutout_subject.is_some()))
         {
             out.push_str(&rest[..open]);
-            removed.push(sel.selector_text());
+            removed.push(
+                parsed
+                    .selector
+                    .map(|s| s.selector_text())
+                    .unwrap_or_else(|| format!("auto#cutout:{}", parsed.cutout_subject.unwrap_or_default())),
+            );
             rest = &after[inner.len() + 1..];
         } else {
             out.push_str(&rest[..=open]);

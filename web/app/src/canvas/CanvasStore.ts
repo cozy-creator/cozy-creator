@@ -3457,7 +3457,7 @@ export class CanvasStore {
         this.start<WorkNow[]>(id, [id, said.answer], { send: (served, write) => this.client.chatWork(project, served, said, write), done, gone: () => done([]), refused }))
       if (said.say === "agree" && now.some((work) => work.answer === said.answer && work.asks?.call === said.asked.call)) this.patchUiById(id, { asksAgain: said.asked.call })
     } catch (error) {
-      if (error !== CANCELED) this.note(said.say === "agree" ? "Couldn't do it" : said.say === "go_on" ? "Couldn't go on" : "Couldn't say no", error)
+      if (error !== CANCELED) this.note(said.say === "agree" ? "Couldn't do it" : said.say === "go_on" ? "Couldn't go on" : said.say === "pause" ? "Couldn't pause" : "Couldn't say no", error)
     } finally {
       if (this.records.get(id)?.ui.saying === said.answer) this.patchUiById(id, { saying: undefined })
     }

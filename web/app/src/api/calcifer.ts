@@ -863,6 +863,16 @@ export type DevBuild = { sha256: Digest, name: string, version?: string | null, 
 export type Digest = string;
 
 /**
+ * Explicit user-authorized budget for an opt-in autonomous video director loop (`cl-1848`).
+ */
+export type DirectorGrant = { max_retries_per_shot: number, max_session_renders: number, max_anchor_extractions: number, max_usd_micros?: number | null, shot_ids?: Array<string>, };
+
+/**
+ * Live autonomous director loop progress and budget accounting (`cl-1848`).
+ */
+export type DirectorProgress = { total_renders: number, max_session_renders: number, total_extractions: number, max_anchor_extractions: number, spent_usd_micros: number, max_usd_micros?: number | null, shot_attempts?: { [key in string]: number }, max_retries_per_shot: number, pause_after_current?: boolean, };
+
+/**
  * This computer's disk with too little room for its machine to start: what a person reads, and the models they can remove
  * (`POST /v1/machines/local/models/remove`), least recently used first. None on another disk is listed.
  */
@@ -4814,13 +4824,17 @@ asks?: WorkAsks | null,
 /**
  * It waits for a render they agreed to.
  */
-renders?: boolean, };
+renders?: boolean,
+/**
+ * Active autonomous director budget & progress when running an authorized director loop (`cl-1848`).
+ */
+director?: DirectorProgress | null, };
 
 /**
  * `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as its calls are done, answered with what it's doing
  * then (`Asset::work`).
  */
-export type WorkSay = { "say": "agree", answer: string, asked: WorkAsks, on: Array<On>, gpus?: number | null, agreed?: Agreed | null, } | { "say": "refuse", answer: string, call: string, } | { "say": "go_on", answer: string, on: Array<On>, };
+export type WorkSay = { "say": "agree", answer: string, asked: WorkAsks, on: Array<On>, gpus?: number | null, agreed?: Agreed | null, director?: DirectorGrant | null, } | { "say": "refuse", answer: string, call: string, } | { "say": "pause", answer: string, } | { "say": "go_on", answer: string, on: Array<On>, };
 
 /** Clean whole-number standard ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
 export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:4","4:5","5:4","3:2","2:3","21:9","9:21","2:1","1:2"]

@@ -176,6 +176,8 @@ pub enum ShotRef {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subject: Option<String>,
     },
+    /// Unified cross-shot visual anchor (full frame OR isolated subject cutout / clean background, `cl-1848`).
+    ShotAnchor(ShotAnchor),
     /// Content-addressed frozen project file (`sha256:<64 hex>`).
     Digest {
         sha256: String,
@@ -208,6 +210,10 @@ fn default_track_v1() -> VideoTrack {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Latent/motion continuation from another shot in the same timeline.
@@ -250,6 +256,18 @@ pub struct ShotTake {
     pub input_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
+    /// 1-based attempt number recorded by the autonomous director loop (`cl-1848`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    /// Concise 1-line Qwen-4 VLM verdict preserved for user take-picking after vision compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critique_summary: Option<String>,
+    /// Verbatim shot prompt snapshot used to produce this take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_snapshot: Option<String>,
+    /// Unix timestamp in ms when this take completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<u64>,
 }
 
 /// One concrete `<= 15 s` MiniMax-H3 invocation.
@@ -299,6 +317,15 @@ pub struct Shot {
     /// Preserved earlier takes (capped at 16) for user take-picking & Phase 5 director review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub take_history: Vec<ShotTake>,
+    /// Who last authored/edited `prompt` so AI never silently overwrites user prose (`cl-1848`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_edited_by: Option<AuthorKind>,
+    /// `ContinuityLedger::revision` last reconciled into this shot's script & anchors.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub synced_ledger_rev: u64,
+    /// Explicitly approved take ID (set by `accept_shot` or user take approval).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_take_id: Option<String>,
 }
 
 impl Shot {
@@ -459,6 +486,9 @@ pub struct Timeline {
     pub edit_sources: Vec<EditSourceClip>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_tracks: Vec<AudioTrackClip>,
+    /// VLM-observed & human-editable scene/temporal continuity ledger (`cl-1848`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity: Option<ContinuityLedger>,
 }
 
 /// Structured field-level diagnostic returned by `Timeline::validate_detailed`.
@@ -509,10 +539,6 @@ pub struct Segment {
     pub prompt: String,
     #[serde(default)]
     pub ends: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub in_picture: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub place_in_picture: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -699,6 +725,9 @@ impl TimelineV1 {
                         turbo: None,
                         take: None,
                         take_history: Vec::new(),
+                        prompt_edited_by: None,
+                        synced_ledger_rev: 0,
+                        approved_take_id: None,
                     });
                     clips.push(Clip {
                         id: format!("clip-{shot_id}"),
@@ -752,6 +781,9 @@ impl TimelineV1 {
                     turbo: None,
                     take: None,
                     take_history: Vec::new(),
+                    prompt_edited_by: None,
+                    synced_ledger_rev: 0,
+                    approved_take_id: None,
                 });
                 clips.push(Clip {
                     id: format!("clip-{shot_id}"),
@@ -842,6 +874,9 @@ impl TimelineV1 {
                         turbo: None,
                         take: None,
                         take_history: Vec::new(),
+                        prompt_edited_by: None,
+                        synced_ledger_rev: 0,
+                        approved_take_id: None,
                     });
                     clips.push(Clip {
                         id: format!("clip-{shot_id}"),
@@ -868,6 +903,7 @@ impl TimelineV1 {
             clips,
             edit_sources,
             audio_tracks: Vec::new(),
+            continuity: None,
         })
     }
 }
@@ -897,13 +933,18 @@ pub fn is_valid_shot_id(id: &str) -> bool {
         && !id.eq_ignore_ascii_case("self")
 }
 
-/// Parsed single-frame selector reference from `<name:selector>` or `<slot:name:selector>`.
+/// Parsed single-frame selector reference from `<name:selector>`, `<slot:name:selector>`,
+/// `<name:7.2s#cutout:subject>`, or `<name:auto#cutout:subject>`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedShotMention<'a> {
     pub name: &'a str,
     pub selector: Option<FrameSelector>,
     /// True if a colon span was present but is NOT a single-frame selector (e.g. `:48-120` range).
     pub non_single_span: bool,
+    /// Optional `#cutout:<subject>` isolation target (`cl-1848` §1.3).
+    pub cutout_subject: Option<&'a str>,
+    /// True when selector is `auto` (valid only alongside `cutout_subject`).
+    pub auto_time: bool,
 }
 
 fn parse_single_frame_selector(text: &str) -> Option<FrameSelector> {
@@ -969,28 +1010,38 @@ fn looks_like_any_span(text: &str) -> bool {
     decimal_deg(text)
 }
 
-/// Parse the inner text of `<...>` into `(name, optional single-frame selector)`.
+/// Parse the inner text of `<...>` into `(name, optional single-frame selector, optional `#cutout:<subject>`)`.
 /// Mirrors `calcifer::project::graph::mention` disambiguation for `<16:9>`, `<3:00>`, `<0:07>`,
 /// `<https://...>`, and `<first-frame:last>`.
 pub fn parse_inline_frame_mention(inner: &str) -> Option<ParsedShotMention<'_>> {
-    let rest = if let Some((head, tail)) = inner.split_once(':') {
+    let (main_inner, cutout_subject) = match inner.split_once("#cutout:") {
+        Some((before, subj)) => {
+            let trimmed = subj.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            (before, Some(trimmed))
+        }
+        None => (inner, None),
+    };
+    let rest = if let Some((head, tail)) = main_inner.split_once(':') {
         if head.eq_ignore_ascii_case("edit") {
             tail
         } else if is_role_prefix(head) && !tail.starts_with("//") {
-            if !tail.contains(':') && looks_like_any_span(tail) {
+            if !tail.contains(':') && (looks_like_any_span(tail) || (cutout_subject.is_some() && tail.eq_ignore_ascii_case("auto"))) {
                 if tail.eq_ignore_ascii_case("last") && is_known_media_slot_prefix(head) {
                     tail
                 } else {
-                    inner
+                    main_inner
                 }
             } else {
                 tail
             }
         } else {
-            inner
+            main_inner
         }
     } else {
-        inner
+        main_inner
     };
 
     let (head, raw_span) = match rest.split_once(':') {
@@ -1002,12 +1053,31 @@ pub fn parse_inline_frame_mention(inner: &str) -> Option<ParsedShotMention<'_>> 
         return None;
     }
     match raw_span {
-        None => Some(ParsedShotMention {
-            name,
-            selector: None,
-            non_single_span: false,
-        }),
+        None => {
+            if cutout_subject.is_some() {
+                return None;
+            }
+            Some(ParsedShotMention {
+                name,
+                selector: None,
+                non_single_span: false,
+                cutout_subject: None,
+                auto_time: false,
+            })
+        }
         Some(span_str) => {
+            if cutout_subject.is_some() && span_str.eq_ignore_ascii_case("auto") {
+                if name.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                return Some(ParsedShotMention {
+                    name,
+                    selector: None,
+                    non_single_span: false,
+                    cutout_subject,
+                    auto_time: true,
+                });
+            }
             if let Some(sel) = parse_single_frame_selector(span_str) {
                 if name.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
@@ -1016,12 +1086,16 @@ pub fn parse_inline_frame_mention(inner: &str) -> Option<ParsedShotMention<'_>> 
                     name,
                     selector: Some(sel),
                     non_single_span: false,
+                    cutout_subject,
+                    auto_time: false,
                 })
-            } else if looks_like_any_span(span_str) {
+            } else if looks_like_any_span(span_str) && cutout_subject.is_none() {
                 Some(ParsedShotMention {
                     name,
                     selector: None,
                     non_single_span: true,
+                    cutout_subject: None,
+                    auto_time: false,
                 })
             } else {
                 None
@@ -1691,6 +1765,17 @@ impl Timeline {
                             }
                         }
                     }
+                    ShotRef::ShotAnchor(anchor) => {
+                        continuity::validate_shot_anchor(
+                            si,
+                            ri,
+                            anchor,
+                            self.fps,
+                            fps_valid,
+                            &shot_by_key,
+                            &mut issues,
+                        );
+                    }
                     ShotRef::Digest { sha256, take_id, .. } => {
                         if !is_valid_sha256(sha256) {
                             issues.push(TimelineIssue::new(
@@ -1729,6 +1814,7 @@ impl Timeline {
                                 ));
                             }
                         }
+                        None if parsed.auto_time && parsed.cutout_subject.is_some() => {}
                         None => {
                             issues.push(TimelineIssue::new(
                                 format!("shots[{si}].prompt"),
@@ -1854,7 +1940,12 @@ impl Timeline {
             }
         }
 
-        // 7. DAG acyclicity (skip when duplicate shot IDs exist to avoid aliasing distinct shots)
+        // 7. ContinuityLedger validation (`cl-1848`)
+        if let Some(ledger) = &self.continuity {
+            continuity::validate_continuity(ledger, &shot_by_key, &mut issues);
+        }
+
+        // 8. DAG acyclicity (skip when duplicate shot IDs exist to avoid aliasing distinct shots)
         let has_duplicate_shot_ids = issues.iter().any(|i| i.code == "duplicate_shot_id");
         if !has_duplicate_shot_ids && let Err(cycle) = self.schedule() {
             let chain = cycle.cycle_shots.join(" -> ");
@@ -1921,6 +2012,9 @@ impl Timeline {
                     ShotRef::ShotFrame { shot_id, .. } if name_key(shot_id) == old_key => {
                         *shot_id = new_id.to_owned();
                     }
+                    ShotRef::ShotAnchor(anchor) if name_key(&anchor.from_shot) == old_key => {
+                        anchor.from_shot = new_id.to_owned();
+                    }
                     ShotRef::Mention { mention, .. } => {
                         *mention = rewrite_shot_mentions(mention, &old_key, new_id);
                     }
@@ -1931,6 +2025,9 @@ impl Timeline {
                 kf.image = rewrite_shot_mentions(&kf.image, &old_key, new_id);
             }
             shot.prompt = rewrite_shot_mentions(&shot.prompt, &old_key, new_id);
+        }
+        if let Some(ledger) = &mut self.continuity {
+            ledger.rename_shot(&old_key, new_id);
         }
         Ok(())
     }
@@ -2028,6 +2125,17 @@ fn rewrite_shot_mentions(text: &str, old_key: &str, new_id: &str) -> String {
     out
 }
 
+mod continuity;
+pub use continuity::{
+    AnchorAuthor, AnchorMode, AnchorRole, AnchorTime, AudioDiagnostics, AuthorKind, BlockingState,
+    CONTINUITY_LEDGER_VERSION, ContinuityLedger, ContinuityMergeResult, ContinuityPatch,
+    DownstreamSyncCandidate, EntityKind, EntityOrigin, EntityState, EntrySource,
+    MAX_ANCHOR_KEY_LEN, MAX_CONTINUITY_ENTITIES, MAX_CONTINUITY_JSON_BYTES, MAX_CONTINUITY_PROPS,
+    MAX_CONTINUITY_STATE_LOG, MAX_SLUG_LEN, MAX_STATE_LOG_DELTAS, PropState, ScreenSide,
+    SettingPatch, SettingState, ShotAnchor, StateLogEntry, WatchFrameCrop,
+    compute_audio_diagnostics_from_pcm, is_valid_slug,
+};
+
 mod dag;
 pub use dag::{BrokenConstraint, CycleError, DepEdge, DepKind, Schedule};
 
@@ -2040,7 +2148,10 @@ pub use windows::{
 #[cfg(feature = "ffmpeg")]
 mod media;
 #[cfg(feature = "ffmpeg")]
-pub use media::{Prepared, ShotMedia, extract_single_frame_png, materialize_audio_slice};
+pub use media::{
+    Prepared, ShotMedia, analyze_audio_diagnostics, extract_single_frame_png,
+    extract_watch_frames_png, materialize_audio_slice,
+};
 
 #[cfg(test)]
 mod tests;

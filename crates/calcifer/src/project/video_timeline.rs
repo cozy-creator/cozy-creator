@@ -13,14 +13,15 @@ use api::{
 };
 use serde_json::{Map, Value, json};
 use strassen_media::timeline::{
-    AssemblyPlan, ContinueFrom, FrameSelector, Goes, H3_DEFAULT_GOES, Prepared, RefMediaKind,
-    Schedule, Shot, ShotEditMode, ShotFramePlan, ShotMedia, ShotRef, ShotTake, TIMELINE_V1,
-    TIMELINE_V2, Timeline, TimelineIssue, VideoTrack, extract_bracketed_mentions,
+    AnchorMode, AssemblyPlan, ContinueFrom, FrameSelector, Goes, H3_DEFAULT_GOES, Prepared,
+    RefMediaKind, Schedule, Shot, ShotEditMode, ShotFramePlan, ShotMedia, ShotRef, ShotTake,
+    TIMELINE_V1, TIMELINE_V2, Timeline, TimelineIssue, VideoTrack, extract_bracketed_mentions,
     extract_single_frame_png, is_valid_sha256, materialize_audio_slice, name_key,
     parse_inline_frame_mention, unwrap_single_mention,
 };
 
 use super::{
+    anchors,
     folder::{self, Folder, Lock},
     format::{self, Doc, VIDEO_TIMELINE, invalid},
     written::Written,
@@ -351,8 +352,6 @@ pub(super) fn divided(timeline: &Value, ends: &[u32]) -> Option<api::calcifer::g
         .map(|part| Segment {
             happens: part.prompt,
             ends: part.ends,
-            in_picture: part.in_picture,
-            place_in_picture: part.place_in_picture,
         })
         .collect();
     Some(Divided {
@@ -589,6 +588,18 @@ pub(super) fn compute_effective_digests(
                         "selector": selector.selector_text(),
                         "subject": subject,
                         "upstream_key": upstream_key(target_id, &digests, &fresh),
+                    }));
+                }
+                ShotRef::ShotAnchor(anchor) => {
+                    ref_keys.push(json!({
+                        "shot_anchor": anchor.key,
+                        "from_shot": anchor.from_shot,
+                        "take_id": anchor.take_id,
+                        "at": anchor.at,
+                        "mode": anchor.mode,
+                        "role": anchor.role,
+                        "description": anchor.description,
+                        "upstream_key": upstream_key(&anchor.from_shot, &digests, &fresh),
                     }));
                 }
                 ShotRef::Digest { sha256, media, .. } => {
@@ -1024,6 +1035,7 @@ pub(super) fn prepare_shot_inputs(
     stand: &[format::Standing],
     explicit_seed: Option<u64>,
     allow_pickup_latents: bool,
+    resolved_anchors: &BTreeMap<String, (String, PathBuf)>,
 ) -> Result<PreparedShotInputs, Error> {
     let is_edit = assembly.edit_plates.contains_key(&shot.id);
     if is_edit && !shot.keyframes.is_empty() {
@@ -1145,9 +1157,30 @@ pub(super) fn prepare_shot_inputs(
                 extra_prompt_refs.push(json!({
                     "key": key,
                     "type": "image",
+                    "asset_type": "world_state",
+                    "role": "reference",
                     "file": png_sha,
                 }));
                 inline_seen.insert(cache_key, key);
+            }
+            ShotRef::ShotAnchor(anchor) => {
+                let (img_sha, img_path) = if let Some((sha, path)) = resolved_anchors.get(&anchor.key) {
+                    (sha.clone(), path.clone())
+                } else if matches!(anchor.mode, AnchorMode::Frame) {
+                    let resolved = anchors::resolve_frame_anchor(folder, home, timeline, lock, anchor)?;
+                    (resolved.sha256, resolved.path)
+                } else if let Some(sha) = &anchor.resolved_sha256
+                    && let Some(path) = anchors::find_cached_anchor_file(folder, home, sha)
+                {
+                    (sha.clone(), path)
+                } else {
+                    return Err(bad(format!(
+                        "ShotAnchor `{}` on shot `{}` has not been materialized yet.",
+                        anchor.key, shot.id
+                    )));
+                };
+                extra_clips.push((img_sha.clone(), img_path));
+                extra_prompt_refs.push(anchors::h3_prompt_reference_json(anchor, &img_sha));
             }
             ShotRef::Mention { mention, voice_owner, .. } => {
                 if let Some(inner) = unwrap_single_mention(mention)

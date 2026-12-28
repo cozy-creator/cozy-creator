@@ -321,6 +321,37 @@ pub fn schema(tools: &[Tool]) -> Value {
             },
             {
                 "type": "object",
+                "required": ["kind", "key", "from_shot", "at", "mode", "role", "added_by"],
+                "additionalProperties": false,
+                "properties": {
+                    "kind": {"const": "shot_anchor"},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "from_shot": {"type": "string", "minLength": 1},
+                    "take_id": {"type": ["string", "null"]},
+                    "at": {
+                        "oneOf": [
+                            {"type": "object", "required": ["kind", "at_s"], "additionalProperties": false, "properties": {"kind": {"const": "seconds"}, "at_s": {"type": "number", "minimum": 0}}},
+                            {"type": "object", "required": ["kind", "frame"], "additionalProperties": false, "properties": {"kind": {"const": "frame"}, "frame": {"type": "integer", "minimum": 0}}},
+                            {"type": "object", "required": ["kind"], "additionalProperties": false, "properties": {"kind": {"const": "last"}}},
+                            {"type": "object", "required": ["kind"], "additionalProperties": false, "properties": {"kind": {"const": "auto"}, "from_s": {"type": ["number", "null"], "minimum": 0}, "until_s": {"type": ["number", "null"], "exclusiveMinimum": 0}}}
+                        ]
+                    },
+                    "mode": {
+                        "oneOf": [
+                            {"type": "object", "required": ["mode"], "additionalProperties": false, "properties": {"mode": {"const": "frame"}}},
+                            {"type": "object", "required": ["mode", "subject"], "additionalProperties": false, "properties": {"mode": {"const": "subject_cutout"}, "subject": {"type": "string", "minLength": 1}}},
+                            {"type": "object", "required": ["mode", "description"], "additionalProperties": false, "properties": {"mode": {"const": "clean_background"}, "description": {"type": "string", "minLength": 1}}}
+                        ]
+                    },
+                    "role": {"enum": ["world_state", "returns_subject", "returns_setting", "reference"]},
+                    "description": {"type": "string"},
+                    "resolved_sha256": {"type": ["string", "null"], "pattern": "^sha256:[a-f0-9]{64}$"},
+                    "resolved_from_video_sha256": {"type": ["string", "null"], "pattern": "^sha256:[a-f0-9]{64}$"},
+                    "added_by": {"enum": ["user", "qwen4"]}
+                }
+            },
+            {
+                "type": "object",
                 "required": ["kind", "sha256", "media"],
                 "additionalProperties": false,
                 "properties": {
@@ -374,7 +405,10 @@ pub fn schema(tools: &[Tool]) -> Value {
             "quality": {"type": ["string", "null"]},
             "turbo": {"type": ["boolean", "null"]},
             "take": {"$ref": "#/$defs/video_timeline_shot_take"},
-            "take_history": {"type": "array", "items": {"$ref": "#/$defs/video_timeline_shot_take"}}
+            "take_history": {"type": "array", "items": {"$ref": "#/$defs/video_timeline_shot_take"}},
+            "prompt_edited_by": {"enum": ["user", "ai", null]},
+            "synced_ledger_rev": {"type": "integer", "minimum": 0, "default": 0},
+            "approved_take_id": {"type": ["string", "null"]}
         }
     });
     let clip_schema = json!({
@@ -445,7 +479,100 @@ pub fn schema(tools: &[Tool]) -> Value {
             "shots": {"type": "array", "items": shot_schema},
             "clips": {"type": "array", "items": clip_schema},
             "edit_sources": {"type": "array", "items": edit_source_schema},
-            "audio_tracks": {"type": "array", "items": audio_track_schema}
+            "audio_tracks": {"type": "array", "items": audio_track_schema},
+            "continuity": {"$ref": "#/$defs/video_timeline_continuity"}
+        }
+    }));
+    defs.insert("video_timeline_continuity".to_owned(), json!({
+        "type": ["object", "null"],
+        "description": "VLM-observed & human-editable spatial/state continuity ledger (cl-1848).",
+        "additionalProperties": false,
+        "properties": {
+            "version": {"const": 1},
+            "setting": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "location": {"type": "string"},
+                    "room_geometry": {"type": "string"},
+                    "lighting": {"type": "string"},
+                    "palette": {"type": "string"},
+                    "audio_ambience": {"type": "string"},
+                    "props": {
+                        "type": "array",
+                        "maxItems": 32,
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "name", "position", "state"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "id": {"type": "string", "pattern": "^[a-z0-9_-]{1,48}$"},
+                                "name": {"type": "string"},
+                                "position": {"type": "string"},
+                                "state": {"type": "string"},
+                                "last_updated_shot_id": {"type": ["string", "null"]}
+                            }
+                        }
+                    },
+                    "user_locked": {"type": "array", "items": {"type": "string"}}
+                }
+            },
+            "entities": {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                    "type": "object",
+                    "required": ["id", "name", "kind", "origin"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "id": {"type": "string", "pattern": "^[a-z0-9_-]{1,48}$"},
+                        "name": {"type": "string"},
+                        "kind": {"enum": ["character", "animal", "prop"]},
+                        "origin": {
+                            "oneOf": [
+                                {"type": "object", "required": ["kind", "mention"], "additionalProperties": false, "properties": {"kind": {"const": "user_referenced"}, "mention": {"type": "string"}}},
+                                {"type": "object", "required": ["kind", "shot_id", "take_id"], "additionalProperties": false, "properties": {"kind": {"const": "invented_in_shot"}, "shot_id": {"type": "string"}, "take_id": {"type": "string"}}},
+                                {"type": "object", "required": ["kind"], "additionalProperties": false, "properties": {"kind": {"const": "planned"}}}
+                            ]
+                        },
+                        "appearance": {"type": "string"},
+                        "blocking": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "position": {"type": "string"},
+                                "screen_side": {"enum": ["left", "center", "right", "offscreen", null]},
+                                "facing": {"type": "string"}
+                            }
+                        },
+                        "last_seen_shot_id": {"type": ["string", "null"]},
+                        "best_anchor_key": {"type": ["string", "null"]},
+                        "user_locked": {"type": "boolean"}
+                    }
+                }
+            },
+            "state_log": {
+                "type": "array",
+                "maxItems": 128,
+                "items": {
+                    "type": "object",
+                    "required": ["shot_id", "take_id", "observed_at_ms", "summary", "source"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "shot_id": {"type": "string"},
+                        "take_id": {"type": "string"},
+                        "observed_at_ms": {"type": "integer", "minimum": 0},
+                        "summary": {"type": "string"},
+                        "deltas": {"type": "array", "maxItems": 12, "items": {"type": "string"}},
+                        "visible_entities": {"type": "array", "items": {"type": "string"}},
+                        "ending_entities": {"type": "array", "items": {"type": "string"}},
+                        "setting_changed": {"type": "boolean"},
+                        "source": {"enum": ["vlm_observed", "user_edited"]}
+                    }
+                }
+            },
+            "manual_notes": {"type": "string"},
+            "revision": {"type": "integer", "minimum": 0}
         }
     }));
     defs.insert("video_timeline_shot_take".to_owned(), json!({
@@ -461,7 +588,11 @@ pub fn schema(tools: &[Tool]) -> Value {
             "content_offset_frames": {"type": "integer", "minimum": 0, "default": 0},
             "latents_carry_frames": {"enum": [0, 22, 39, 56], "default": 0},
             "input_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
-            "seed": {"type": ["integer", "null"], "minimum": 0}
+            "seed": {"type": ["integer", "null"], "minimum": 0},
+            "attempt": {"type": ["integer", "null"], "minimum": 1},
+            "critique_summary": {"type": ["string", "null"]},
+            "prompt_snapshot": {"type": ["string", "null"]},
+            "created_at_ms": {"type": ["integer", "null"], "minimum": 0}
         }
     }));
     defs.insert("video_timeline_v1".to_owned(), json!({
@@ -528,9 +659,7 @@ pub fn schema(tools: &[Tool]) -> Value {
                                     "start": {"type": "integer", "minimum": 0},
                                     "end": {"type": "integer", "minimum": 1},
                                     "prompt": {"type": "string"},
-                                    "ends": {"type": "string"},
-                                    "in_picture": {"type": ["array", "null"], "items": {"type": "string"}},
-                                    "place_in_picture": {"type": ["boolean", "null"]}
+                                    "ends": {"type": "string"}
                                 }
                             }
                         }

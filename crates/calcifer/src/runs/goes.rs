@@ -112,7 +112,7 @@ pub(crate) fn heard_on_in(calcifer: &crate::Calcifer, project: Option<&str>, cal
 #[cfg(test)]
 mod tests {
     use super::*;
-    use api::calcifer::goes::{Divided, FILM, LATENTS, REVISIONS, Same, Segment, Still};
+    use api::calcifer::goes::{Divided, FILM, LATENTS, REVISIONS, Same, Segment};
     use serde_json::json;
 
     fn asked(payload: Value, divide: bool) -> Option<Goes> {
@@ -299,108 +299,6 @@ mod tests {
         let mut fresh = asked(5.0, &["song"], None);
         heard_on(generate, &mut fresh, |_| panic!("nothing is picked up"));
         assert_eq!((began(&unknown), began(&fresh)), (vec![None, None], vec![None, None]));
-    }
-
-    /// A shot whose segments end with these in the picture, of `people` in a yard; `*` is the yard.
-    fn leaving(people: &[&str], ends: &[&[&str]]) -> Goes {
-        leaving_beside("Tom", people, ends)
-    }
-
-    /// The request has a picture named `key`.
-    fn leaving_beside(key: &str, people: &[&str], ends: &[&[&str]]) -> Goes {
-        let prompt = json!({"text": "a yard", "references": [{"key": key, "type": "image", "file": "sha256:aa"}]});
-        let mut goes = asked(json!({"duration_s": 60.0, "prompt": prompt}), true).unwrap();
-        let segment = |(n, there): (usize, &&[&str])| Segment {
-            happens: format!("Step {n}"), ends: "All rest".into(),
-            in_picture: Some(there.iter().filter(|name| **name != "*").map(|name| (*name).to_owned()).collect()), place_in_picture: Some(there.contains(&"*")),
-        };
-        let same = Same { people: people.iter().map(|who| (*who).to_owned()).collect(), place: "A yard with a well".into(), ..Default::default() };
-        assert!(goes.divided(Divided { same, segments: ends.iter().enumerate().map(segment).collect(), ..Default::default() }));
-        goes
-    }
-
-    /// Whom each go but the first is asked to be looked for, by the frames they were last seen in.
-    fn looked_for(goes: &mut Goes) -> Vec<Vec<(String, u32, u32)>> {
-        let mut asked = vec![];
-        for (n, end) in [294, 583, 872, 1161, 1450].into_iter().enumerate() {
-            let asks = goes.looks_for().map(|asks| asks["look_for"].as_array().unwrap().iter().map(|one| {
-                let frame = |at: &str| (one[at].as_f64().unwrap() * 24.0).round() as u32;
-                (one["looks"].as_str().unwrap().to_owned(), frame("from_s"), frame("until_s"))
-            }).collect::<Vec<_>>());
-            assert!(goes.looks_for().is_none(), "asked twice");
-            if n > 0 { asked.push(asks.unwrap_or_default()) } else { assert_eq!(asks, None) }
-            goes.done(&outcome("film", end), n as u32 + 1).unwrap();
-        }
-        asked
-    }
-
-    #[test]
-    fn only_who_was_away_and_comes_back_is_looked_for() {
-        let (old, young) = ("the old woman: a grey shawl", "the young woman: red hair");
-        let yard = |from, until| ("A yard with a well".to_owned(), from, until);
-        let of = |who: &str, from, until| (who.to_owned(), from, until);
-        let none = Vec::<(String, u32, u32)>::new;
-        // Nobody leaves; somebody comes late; somebody leaves for good; or nobody says who's there.
-        for ends in [[&["the old woman", "*"][..]; 5], [&["*"], &["*"], &["the old woman", "*"], &["the old woman", "*"], &["the old woman"]], [&["the old woman", "*"], &["*"], &["*"], &["*"], &["*"]]] {
-            assert!(looked_for(&mut leaving(&[old], &ends)).concat().is_empty(), "{ends:?}");
-        }
-        // Both leave, one after the other, and come back; the young one is no picture of the old one.
-        let both: [&[&str]; 5] = [&["the old woman", "the young woman", "*"], &["the young woman", "*"], &["the old woman", "*"], &["*"], &["the old woman", "The young woman", "*"]];
-        let asked = looked_for(&mut leaving(&[old, young, "<Tom>"], &both));
-        assert_eq!(asked, [none(), vec![of(old, 0, 583), yard(0, 583)], none(), vec![of(old, 583, 1161), of(young, 294, 872), yard(294, 1161)]]);
-        // The camera walks off with her, and the yard comes back by itself. Tom has a picture of his own.
-        let walk: [&[&str]; 5] = [&["the old woman", "<Tom>", "*"], &["the old woman"], &[], &["<Tom>", "the old woman"], &["*"]];
-        assert_eq!(looked_for(&mut leaving(&[old, "<Tom>"], &walk)), [none(), none(), vec![of(old, 294, 872)], vec![yard(0, 583)]]);
-    }
-
-    /// H3 takes "Old_Woman" and "old woman" for one name, and the last picture of it.
-    #[test]
-    fn a_still_has_a_name_of_its_own() {
-        let ends: [&[&str]; 5] = [&["the old woman", "*"], &["*"], &["the old woman", "*"], &[], &[]];
-        let mut goes = leaving_beside("Old_Woman", &["the old woman: a grey shawl"], &ends);
-        for (n, end) in [(1, 294), (2, 583)] {
-            goes.done(&outcome("film", end), n).unwrap();
-        }
-        assert!(goes.looks_for().is_some());
-        let still = Still { run: api::ids::RunId::mint([1; 12]), index: 1, file: api::calcifer::goes::Left { digest: "her".into(), length: 5 }, media_type: "image/webp".into() };
-        goes.found(vec![(0, still)]);
-        let (payload, _, words) = goes.go(true);
-        let shown: Vec<_> = payload["prompt"]["references"].as_array().unwrap().iter().filter(|one| one["role"] == "returns").map(|one| one["key"].as_str().unwrap()).collect();
-        assert_eq!((shown, words.contains("<old woman 2>")), (vec!["old woman 2"], true), "{words}");
-    }
-
-    #[test]
-    fn who_comes_back_is_shown_in_a_picture_and_told_of_by_its_name() {
-        let still = |run: &str, index: u32| Still {
-            run: api::ids::RunId::mint([index as u8; 12]), index, file: api::calcifer::goes::Left { digest: run.into(), length: 5 }, media_type: "image/webp".into(),
-        };
-        let people = ["the old woman: a grey shawl.", "the young woman: red hair", "<Tom>"];
-        let ends: [&[&str]; 5] = [&["the old woman", "*"], &["the young woman"], &["the old woman", "the young woman", "*"], &[], &[]];
-        let mut goes = leaving(&people, &ends);
-        for (n, end) in [(1, 294), (2, 583)] {
-            assert!(goes.looks_for().is_none(), "{n}");
-            goes.done(&outcome("film", end), n).unwrap();
-        }
-        let plain = goes.go(true);
-        assert!(goes.looks_for().is_some());
-        assert_eq!(goes.looked_for(), "the old woman");
-        // The place alone, without her: nothing is shown.
-        goes.found(vec![(1, still("place", 1))]);
-        assert_eq!((goes.looked_for().as_str(), goes.stills().len(), &goes.go(true)), ("the old woman", 0, &plain));
-        goes.found(vec![(0, still("her", 1)), (1, still("place", 2))]);
-        assert_eq!(goes.looked_for(), "");
-        let (payload, files, words) = goes.go(true);
-        assert!(words.contains("the old woman, <old woman>: a grey shawl. ") && words.contains("A yard with a well. The place is <setting>. "), "{words}");
-        let shown = &payload["prompt"]["references"];
-        assert_eq!(shown[0], json!({"key": "old woman", "type": "image", "asset_type": "character", "role": "returns", "description": "a grey shawl.", "file": "her"}));
-        assert_eq!((&shown[1]["key"], &shown[1]["asset_type"], &shown[2]), (&json!("setting"), &json!("background"), &Value::Null));
-        let sent: Vec<_> = files.iter().filter(|file| file.field.starts_with("prompt.")).map(|file| (file.field.as_str(), file.digest.as_str(), file.length)).collect();
-        assert_eq!(sent, [("prompt.references[0].file", "her", 5), ("prompt.references[1].file", "place", 5)]);
-        // Kept with the run, and the next go is shown nothing of it.
-        let mut goes: Goes = serde_json::from_value(json!(goes)).unwrap();
-        assert_eq!(goes.stills().len(), 2);
-        goes.done(&outcome("film", 872), 3).unwrap();
-        assert!(goes.stills().is_empty() && !goes.go(true).2.contains("<old woman>"));
     }
 
     #[test]

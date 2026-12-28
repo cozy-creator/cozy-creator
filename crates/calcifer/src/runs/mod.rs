@@ -2929,13 +2929,12 @@ pub(crate) mod tests {
             Self { api: self.api.clone(), base: self.base.clone(), id: self.id.clone(), run, told: self.told.clone() }.divided(away).await
         }
 
-        async fn divided(self, away: &[usize]) -> Self {
+        async fn divided(self, _away: &[usize]) -> Self {
             let divide = run_that(&self.api, &self.id, "divides", |row| row.target.contains("prompt-enhancer/divide") && row.state == crate::store::State::Accepted).await;
             let given: serde_json::Value = serde_json::from_str(divide.spec.payload.as_ref().unwrap().get()).unwrap();
             assert_eq!(given["segments"].as_array().unwrap().len(), 5, "{given}");
-            let there = |n: usize| if away.contains(&n) { vec![] } else { vec!["the red fox"] };
             let segments: Vec<_> = (1..=5)
-                .map(|n| serde_json::json!({"happens": format!("Step {n}"), "ends": format!("It stops at {n}"), "in_picture": there(n), "place_in_picture": true})).collect();
+                .map(|n| serde_json::json!({"happens": format!("Step {n}"), "ends": format!("It stops at {n}")})).collect();
             self.api.calcifer.ended_here(&divide.id, Ok(serde_json::json!({"same": {"people": ["A red fox"], "place": "Deep snow"}, "segments": segments, "warnings": ["A line is lost."]})));
             self
         }
@@ -3019,35 +3018,6 @@ pub(crate) mod tests {
             }).await.unwrap_or_else(|_| panic!("{name} {index} isn't here"));
         }
 
-        /// What looks for the fox in its film so far.
-        async fn finder(&self) -> crate::store::RunRow {
-            run_that(&self.api, &self.id, "looks for the fox", |row| row.target.contains("character/find_in_video") && row.state == crate::store::State::Accepted).await
-        }
-
-        /// `finder` finds the place, its first picture, and the fox, its second.
-        fn finds(&self, finder: &crate::store::RunRow) {
-            self.finds_as(finder, "a still");
-        }
-
-        /// Both are `picture`.
-        fn finds_as(&self, finder: &crate::store::RunRow, picture: &'static str) {
-            self.told["rental"].made.lock().unwrap().insert((finder.sent_id().as_str().to_owned(), "pictures".into()), picture.into());
-            let still = |index| ::api::machine::Product {
-                output: "pictures".into(), index, rev: 1, length: picture.len() as u64, digest: Self::hash(picture), media_type: "image/webp".into(), ..Default::default()
-            };
-            let result = ::api::machine::Json::parse(r#"{"of": [1, 0]}"#).ok();
-            self.settle_run(&finder.id, ::api::machine::Outcome { status: "succeeded".into(), result, outputs: vec![still(1), still(2)], ..Default::default() });
-        }
-
-        /// Both pictures of `finder` have landed.
-        async fn landed(&self, finder: &::api::ids::RunId) {
-            use crate::store::RunJournal as _;
-            let landed = |index| self.store().output(finder.as_str(), "pictures", index).unwrap().is_some_and(|item| item.exported_rev == Some(item.rev));
-            tokio::time::timeout(std::time::Duration::from_secs(60), async {
-                while !(landed(1) && landed(2)) { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
-            }).await.unwrap_or_else(|_| panic!("the pictures of {finder} haven't landed"));
-        }
-
         fn arrive(&self) {
             self.told.values().for_each(|told| told.slow.send_modify(|slow| slow.clear()));
         }
@@ -3125,102 +3095,6 @@ pub(crate) mod tests {
         });
     }
 
-    /// Whoever is out of the picture as a segment ends, and in it again later, is looked for in the film so far, and that segment is shown
-    /// them, no other. If they can't be found, it goes without, and the run says so.
-    #[test]
-    fn who_comes_back_into_a_shot_is_shown_out_of_its_film() {
-        deep(async {
-            for found in [true, false] {
-                let dir = tempfile::tempdir().unwrap();
-                let shot = Shooting::begun_by(dir.path(), false, false, &[2]).await;
-                shot.makes(1, &shot.sent(1, 1).await, &[]);
-                shot.makes(2, &shot.sent(2, 2).await, &[]);
-                let finder = shot.finder().await;
-                let waits = shot.api.calcifer.record(&shot.row()).unwrap().waiting;
-                assert_eq!(waits.as_deref(), Some("looking for A red fox in the film so far, for segment 3 of 5"));
-                let asked: serde_json::Value = serde_json::from_str(finder.spec.payload.as_ref().unwrap().get()).unwrap();
-                let look: Vec<_> = asked["look_for"].as_array().unwrap().iter()
-                    .map(|one| (one["looks"].as_str().unwrap(), one["place"].as_bool().unwrap(), one["from_s"].as_f64().unwrap(), one["until_s"].as_f64().unwrap())).collect();
-                assert_eq!(look, [("A red fox", false, 0.0, 583.0 / 24.0), ("Deep snow", true, 0.0, 583.0 / 24.0)]);
-                assert_eq!(asked["video"], Shooting::hash("film 2"));
-
-                match found {
-                    true => shot.finds(&finder),
-                    false => shot.settle_run(&finder.id, ::api::machine::Outcome { status: "failed".into(), ..Default::default() }),
-                }
-                let third = shot.sent(3, 3).await;
-                let payload = |row: &crate::store::RunRow| serde_json::from_str::<serde_json::Value>(row.spec.payload.as_ref().unwrap().get()).unwrap();
-                let shown = payload(&third)["prompt"]["references"].as_array().cloned().unwrap_or_default();
-                let brings = |row: &crate::store::RunRow| row.inputs.iter().any(|(input, _)| input.to_string() == Shooting::hash("a still"));
-                let names: Vec<_> = shown.iter().map(|one| (one["key"].as_str().unwrap(), one["role"].as_str().unwrap())).collect();
-                assert_eq!((names, brings(&third)), if found { (vec![("red fox", "returns"), ("setting", "returns")], true) } else { (vec![], false) });
-                assert_eq!(sent_prompt(&third).contains("A red fox, <red fox>. Deep snow. The place is <setting>."), found, "{}", sent_prompt(&third));
-                let said = shot.api.calcifer.record(&shot.row()).unwrap().warnings;
-                assert_eq!(said.iter().any(|warning| warning.code == "shot_still" && warning.message.starts_with("No picture of A red fox was found")), !found, "{said:?}");
-
-                shot.makes(3, &third, &[]);
-                let fourth = shot.sent(4, 4).await;
-                assert!(payload(&fourth)["prompt"]["references"].as_array().is_none_or(Vec::is_empty) && !brings(&fourth));
-                shot.api.down().await.unwrap();
-            }
-        });
-    }
-
-    /// `count` files hold one of `texts` under `root`, all staged for a run.
-    async fn staged_only(root: &std::path::Path, texts: &[&str], count: usize) {
-        let mut found = vec![];
-        for _ in 0..1000 {
-            found = traces(root, root, texts);
-            if found.len() == count && found.iter().all(|(_, path)| path.starts_with(root.join(".vault-inputs"))) {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        panic!("{texts:?}: {found:?}");
-    }
-
-    /// The stills are in the project only until the segment they're for has them, and staged for it only until the shot ends, as is the film
-    /// it goes on from. Once its box is deleted for good, nothing of the shot is left.
-    #[test]
-    fn the_stills_of_a_shot_are_gone_before_its_film_is() {
-        deep(async {
-            for boxed in [false, true] {
-                let dir = tempfile::tempdir().unwrap();
-                let shot = Shooting::begun_by(dir.path(), false, boxed, &[4]).await;
-                for n in 1..=4 {
-                    shot.makes(n, &shot.sent(n, n as u32).await, &[]);
-                }
-                shot.finds(&shot.finder().await);
-                let fifth = shot.sent(5, 5).await;
-                let root = crate::project::vault::resolve_path(crate::project::of_landing(&shot.row().out_dir).unwrap()).unwrap();
-                let here = |texts: &[&str]| traces(&root, &root, texts);
-                staged_only(&root, &["a still"], 1).await;
-                if !boxed {
-                    // A person has the same film searched meanwhile: those pictures are theirs.
-                    let look = serde_json::json!([{"looks": "a fox", "place": false, "from_s": 0, "until_s": 5}]);
-                    let input = serde_json::json!({"video": Shooting::hash("film 4"), "look_for": look}).as_object().cloned();
-                    let ask = RunRequest { target: "_/character/find_in_video".into(), on: vec![super::On::Machine("rental".into())], project: Some(shot.id.clone()), input, ..Default::default() };
-                    let mine = super::request(&shot.api, "mine", ask).await.unwrap().run.id;
-                    shot.finds_as(&run_that(&shot.api, &shot.id, "is sent", |row| row.id == mine && row.state == crate::store::State::Accepted).await, "my picture");
-                    shot.landed(&mine).await;
-                }
-                shot.makes(5, &fifth, &[]);
-                shot.ended(5, &[1, 2, 3, 4, 5]).await;
-                // What a person's own run read stays with that run.
-                staged_only(&root, if boxed { &["a still", "film 4"] } else { &["a still"] }, 0).await;
-                assert!(!here(&["film 5"]).is_empty());
-                assert_eq!(here(&["my picture"]).is_empty(), boxed);
-                if boxed {
-                    let deleted = reqwest::Client::new().delete(format!("{}/v1/projects/{}/assets/Walk", shot.base, shot.id)).header("idempotency-key", "gone").send().await.unwrap();
-                    assert!(deleted.status().is_success(), "{}", deleted.text().await.unwrap());
-                    crate::project::purge::past_undo(&root).await;
-                    assert_eq!(here(&["a still", "film 4", "film 5", "latents 5"]), []);
-                }
-                shot.api.down().await.unwrap();
-            }
-        });
-    }
-
     /// A box is deleted while its last segment is made. The film it ends with is that box's: it's back with Undo, whenever that is, and gone with
     /// the box if nobody wants it back. A new box of its name doesn't get it.
     #[test]
@@ -3267,55 +3141,6 @@ pub(crate) mod tests {
                 assert_eq!(std::fs::read_to_string(root.join("files").join("film of mine.txt")).unwrap(), "my film");
                 shot.api.down().await.unwrap();
             }
-        });
-    }
-
-    /// A shot is stopped as its pictures are found but not here yet: they don't stay either.
-    #[test]
-    fn the_stills_of_a_stopped_shot_go_as_they_land() {
-        deep(async {
-            let dir = tempfile::tempdir().unwrap();
-            let shot = Shooting::begun_by(dir.path(), false, false, &[2]).await;
-            for n in 1..=2 {
-                shot.makes(n, &shot.sent(n, n as u32).await, &[]);
-            }
-            let finder = shot.finder().await;
-            shot.told["rental"].slow.send_modify(|slow| drop(slow.insert((finder.sent_id().as_str().to_owned(), "pictures".into()))));
-            shot.finds(&finder);
-            shot.api.calcifer.cancel(&shot.run).unwrap();
-            run_that(&shot.api, &shot.id, "ends", |row| row.id == shot.run && row.state == crate::store::State::Settled).await;
-            shot.arrive();
-            shot.landed(&finder.id).await;
-            let root = crate::project::vault::resolve_path(crate::project::of_landing(&shot.row().out_dir).unwrap()).unwrap();
-            staged_only(&root, &["a still"], 0).await;
-            shot.api.down().await.unwrap();
-        });
-    }
-
-    /// Of a shot in an encrypted project, neither the stills nor whom they show, the words or the film are anywhere on this computer but in it.
-    #[test]
-    fn the_stills_of_an_encrypted_shot_are_only_in_its_project() {
-        use crate::project::vault::{self, locking_tests::{VAULT_TEST_SERIAL, open_test_vault}};
-        deep(async {
-            let _serial = VAULT_TEST_SERIAL.lock().await;
-            let dir = tempfile::tempdir().unwrap();
-            let dir = platform::durable::canonical(dir.path()).unwrap();
-            let api = offline(&dir);
-            let project = open_test_vault(&api, &dir, "secret", "a passphrase of some length");
-            let base = served(&api).await;
-            let shot = Shooting::begun_in(&dir, (api, base, project.id.clone()), false, false, &[2]).await;
-            for n in [1, 2] {
-                shot.makes(n, &shot.sent(n, n as u32).await, &[]);
-            }
-            shot.finds(&shot.finder().await);
-            let third = shot.sent(3, 3).await;
-            assert!(third.inputs.iter().any(|(input, _)| input.to_string() == Shooting::hash("a still")));
-            let view = vault::resolve_path(&project.root).unwrap();
-            let texts = ["a still", "film 2", "red fox", "Deep snow", "fox runs"];
-            assert_eq!(traces(&dir, &view, &texts), []);
-            let inside = traces(&view, &dir, &texts);
-            assert!(["a still", "film 2"].iter().all(|text| inside.iter().any(|(found, _)| found == text)), "the search finds nothing: {inside:?}");
-            shot.api.down().await.unwrap();
         });
     }
 

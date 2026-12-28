@@ -113,6 +113,9 @@ fn bare_shot(id: &str, frames: u32) -> Shot {
         turbo: None,
         take: None,
         take_history: vec![],
+        prompt_edited_by: None,
+        synced_ledger_rev: 0,
+        approved_take_id: None,
     }
 }
 
@@ -178,6 +181,7 @@ fn edit_on_each_side_of_protected_footage_plus_v2_cutaway_and_frame_extract() ->
             retain_audio: true,
         }],
         audio_tracks: vec![],
+        continuity: None,
     };
 
     let plan = timeline.compile_assembly(&H3_DEFAULT_GOES)?;
@@ -303,6 +307,7 @@ fn split_shot_v2_cutaway_and_double_audio_suppression_real_ffmpeg() -> Result<()
             gain_db: 0.0,
             muted: false,
         }],
+        continuity: None,
     };
 
     let audio_paths = BTreeMap::from([("bgm".to_owned(), song_wav.clone())]);

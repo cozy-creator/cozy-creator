@@ -469,6 +469,47 @@ pub struct FunctionFile {
     pub path: String,
 }
 
+fn default_director_retries() -> u32 {
+    2
+}
+
+fn default_director_extractions() -> u32 {
+    6
+}
+
+/// Explicit user-authorized budget for an opt-in autonomous video director loop (`cl-1848`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorGrant {
+    #[serde(default = "default_director_retries")]
+    pub max_retries_per_shot: u32,
+    pub max_session_renders: u32,
+    #[serde(default = "default_director_extractions")]
+    pub max_anchor_extractions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_usd_micros: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shot_ids: Vec<String>,
+}
+
+/// Live autonomous director loop progress and budget accounting (`cl-1848`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorProgress {
+    pub total_renders: u32,
+    pub max_session_renders: u32,
+    pub total_extractions: u32,
+    pub max_anchor_extractions: u32,
+    pub spent_usd_micros: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_usd_micros: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shot_attempts: BTreeMap<String, u32>,
+    pub max_retries_per_shot: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pause_after_current: bool,
+}
+
 /// A chat whose answer called functions (cl-1486): the answer whose calls Calcifer is doing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -481,6 +522,9 @@ pub struct WorkNow {
     /// It waits for a render they agreed to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renders: bool,
+    /// Active autonomous director budget & progress when running an authorized director loop (`cl-1848`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub director: Option<DirectorProgress>,
 }
 
 /// What a call of a chat's would do once its person agrees (`Function::asks`).
@@ -513,9 +557,13 @@ pub enum WorkSay {
         gpus: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agreed: Option<crate::calcifer::Agreed>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        director: Option<DirectorGrant>,
     },
     /// No to it.
     Refuse { answer: String, call: String },
+    /// Pause an active autonomous director loop after the currently running shot completes & saves (`cl-1848`).
+    Pause { answer: String },
     /// It goes on from answer `answer`, where it had stopped (`VersionPrefix::ended`).
     GoOn {
         answer: String,

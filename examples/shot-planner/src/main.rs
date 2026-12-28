@@ -459,6 +459,7 @@ fn run(args: Args) -> Result<Value, String> {
                 retain_audio: true,
             }],
             audio_tracks: Vec::new(),
+            continuity: None,
         };
         timeline
             .validate()
@@ -1971,6 +1972,7 @@ mod tests {
                 retain_audio: true,
             }],
             audio_tracks: vec![],
+            continuity: None,
         };
         let payload =
             project::build_apply_payload(&resolved.canonical_name, &resolved.rev, &tl).unwrap();

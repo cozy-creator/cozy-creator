@@ -36,6 +36,7 @@ use super::{
     apply::{self, Worked},
     assets,
     chat::{Did, Looked, Saw},
+    director::{self, AcceptContinuityUpdates, AcceptShotParams, DirectorStartedShot, ExtractAnchorParams, WatchShotParams},
     folder::{self, Ask, NodeSnapshot},
     format::{self, TEXT},
     graph::{self, name_key},
@@ -184,6 +185,104 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             tells: None,
             run: |at, args| Box::pin(render(at, args)),
         },
+        Function {
+            name: "render_shot",
+            description: "Renders one shot on a v2 video timeline in topological DAG order (materializing any ShotAnchors first), preserving prior takes. Opt-in: requires user approval or an active DirectorBudget.",
+            parameters: takes(
+                json!({
+                    "name": {"type": "string", "description": "Video node name holding the timeline (optional when chatting inside the video node itself)"},
+                    "shot_id": {"type": "string", "description": "ID of the shot in this video timeline to render"},
+                    "wait": {"type": "boolean", "description": "Wait for the GPU render to complete before returning (default: true)"},
+                    "include_upstream": {"type": "boolean", "description": "If upstream DAG dependencies are unrendered, render them in topological order first (default: false)"},
+                }),
+                &["shot_id"],
+            ),
+            asks: true,
+            does: "render shot",
+            tells: None,
+            run: |at, args| Box::pin(async move { render_shot(at, args) }),
+        },
+        Function {
+            name: "watch_shot",
+            description: "Extracts sampled keyframes (6-8 frames, optional close-up 0..1000 crop) and deterministic CPU audio diagnostics from a rendered shot take so you can visually inspect pixels before judging or accepting it.",
+            parameters: takes(
+                json!({
+                    "name": {"type": "string", "description": "Video node name holding the timeline (optional when chatting inside the video node itself)"},
+                    "shot_id": {"type": "string", "description": "Shot ID to watch"},
+                    "take_id": {"type": "string", "description": "Specific take ID to inspect (defaults to active take)"},
+                    "sample_count": {"type": "integer", "minimum": 2, "maximum": 12, "description": "Uniformly sampled keyframes including start and end (default: 6 for <=8s, 8 for >8s)"},
+                    "timestamps_s": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 1, "description": "Explicit timestamps in seconds (max 12; overrides sample_count)"},
+                    "crop": {"type": "object", "description": "Optional normalized 0..1000 crop {x, y, width, height} for close-up inspection of faces, hands, props, or text"},
+                    "compare_with_take_id": {"type": "string", "description": "Optional prior take ID kept uncompacted for A/B comparison (<=12 live images total)"},
+                    "include_audio_meta": {"type": "boolean", "description": "Include CPU audio RMS/silence/clipping diagnostics (default: true)"},
+                }),
+                &["shot_id"],
+            ),
+            asks: false,
+            does: "watch shot",
+            tells: None,
+            run: |at, args| Box::pin(watch_shot(at, args)),
+        },
+        Function {
+            name: "accept_shot",
+            description: "Approves a watched take of a shot, commits pixel-observed ContinuityLedger updates (honoring user_locked fields), attaches acyclic downstream ShotAnchors, and compacts watched frames.",
+            parameters: takes(
+                json!({
+                    "name": {"type": "string", "description": "Video node name holding the timeline (optional when chatting inside the video node itself)"},
+                    "shot_id": {"type": "string", "description": "Shot ID being accepted"},
+                    "take_id": {"type": "string", "description": "Take ID to approve (defaults to active take; must have been watched via watch_shot first)"},
+                    "critique_summary": {"type": "string", "description": "Concise verdict (<=600 chars) preserved verbatim after vision-context compaction"},
+                    "continuity_updates": {"type": "object", "description": "Optional {setting_patch, entity_upserts, remove_entity_ids, state_delta, suggested_anchors}"},
+                }),
+                &["shot_id", "critique_summary"],
+            ),
+            asks: false,
+            does: "accept shot",
+            tells: None,
+            run: |at, args| Box::pin(async move { accept_shot(at, args) }),
+        },
+        Function {
+            name: "extract_subject_anchor",
+            description: "Isolates a returning character/animal cutout (or clean background) from a rendered shot via SubjectExtractor and attaches an inspectable ShotAnchor chip to downstream shots.",
+            parameters: takes(
+                json!({
+                    "name": {"type": "string", "description": "Video node name holding the timeline (optional when chatting inside the video node itself)"},
+                    "shot_id": {"type": "string", "description": "Source shot ID to extract from"},
+                    "take_id": {"type": "string", "description": "Optional pinned take ID on source shot"},
+                    "subject": {"type": "string", "description": "Concise visual description of the subject or background to isolate"},
+                    "at_s": {"type": "number", "minimum": 0, "description": "Exact timestamp in seconds of clearest view (uses fast narrow +/-0.2s window)"},
+                    "from_s": {"type": "number", "minimum": 0, "description": "Auto-search window start in seconds (when at_s is omitted)"},
+                    "until_s": {"type": "number", "minimum": 0, "description": "Auto-search window end in seconds (when at_s is omitted)"},
+                    "key": {"type": "string", "description": "Reference key used in downstream prompts (e.g. bartender, bar_set)"},
+                    "target_shot_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Downstream shot IDs receiving this ShotAnchor chip"},
+                    "clean_background": {"type": "boolean", "description": "True to extract a people-free background plate instead of a subject cutout"},
+                }),
+                &["shot_id", "subject", "key", "target_shot_ids"],
+            ),
+            asks: true,
+            does: "extract subject anchor",
+            tells: None,
+            run: |at, args| Box::pin(async move { extract_subject_anchor(at, args) }),
+        },
+        Function {
+            name: "update_continuity_ledger",
+            description: "Updates unlocked fields of a video timeline's ContinuityLedger (setting, entities, props, state_log) while strictly preserving user_locked fields and manual_notes.",
+            parameters: takes(
+                json!({
+                    "name": {"type": "string", "description": "Video node name holding the timeline (optional when chatting inside the video node itself)"},
+                    "setting_patch": {"type": "object", "description": "Partial updates to setting fields and props"},
+                    "entity_upserts": {"type": "array", "items": {"type": "object"}, "description": "Entities to add or update"},
+                    "remove_entity_ids": {"type": "array", "items": {"type": "string"}, "description": "Unlocked entity IDs to remove"},
+                    "state_delta": {"type": "object", "description": "Optional StateLogEntry to record"},
+                    "manual_notes": {"type": "string", "description": "Freeform notes (user-authored only; AI cannot overwrite)"},
+                }),
+                &[],
+            ),
+            asks: false,
+            does: "update continuity ledger",
+            tells: None,
+            run: |at, args| Box::pin(async move { update_continuity_ledger(at, args) }),
+        },
     ]
 });
 
@@ -214,7 +313,12 @@ pub(super) fn offered(payload: &mut Map<String, Value>, accepts: &BTreeSet<Strin
     let calls = accepts.contains(FIELD);
     if accepts.contains(SYSTEM) {
         let own = payload.get(SYSTEM).and_then(Value::as_str).unwrap_or_default().trim();
-        let said = [HERE, if calls { ABLE } else { UNABLE }, MATERIAL, own].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+        let director_guide = if calls { director::DIRECTOR_RUBRIC } else { "" };
+        let said = [HERE, if calls { ABLE } else { UNABLE }, director_guide, MATERIAL, own]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         payload.insert(SYSTEM.into(), said.into());
     }
     if !calls {
@@ -274,14 +378,22 @@ impl Seen {
     }
 }
 
-/// What a chat's model knows of the boxes, by name key, from its calls since a person last spoke.
+/// What a chat's model knows of the boxes, by name key, from its calls since a person last spoke,
+/// plus `(shot_key, take_id)` pairs inspected via `watch_shot` (anti-rubber-stamp guard, `cl-1848`).
 #[derive(Default)]
-pub(super) struct Known(HashMap<String, Seen>);
+pub(super) struct Known {
+    boxes: HashMap<String, Seen>,
+    pub(super) watched_takes: BTreeSet<(String, String)>,
+}
 
 impl Known {
     /// After `did`, a call's.
     pub(super) fn learns(&mut self, did: &Did) {
-        did.saw.iter().for_each(|saw| Seen::after(&mut self.0, saw));
+        did.saw.iter().for_each(|saw| Seen::after(&mut self.boxes, saw));
+        if let Some(meta) = &did.watch_meta {
+            self.watched_takes
+                .insert((name_key(&meta.shot_id), meta.take_id.clone()));
+        }
     }
 }
 
@@ -315,6 +427,12 @@ pub(super) struct Doing {
     did: Did,
     /// What a person agrees to first, when their chat calls it.
     pub asks: Option<Wants>,
+    /// For `render_shot`: the exact shots in topological closure order to charge against `DirectorBudget`.
+    pub director_shots: Vec<String>,
+    /// For `render_shot`: target video node name & shot ID (for budget-exhaustion take summaries).
+    pub director_target: Option<(String, String)>,
+    /// Optional granular undo tag (overrides `chat:<question>` so director steps undo one at a time).
+    pub edit_tag: Option<String>,
     then: Then,
 }
 
@@ -341,6 +459,31 @@ enum Then {
     Delete { name: String, id: String, etag: String },
     /// New takes of `names`, `n` each: `takes` in all, of `boxes`, and `said` of them.
     Render { names: Vec<String>, n: u32, takes: BTreeMap<String, u32>, boxes: BTreeMap<String, String>, said: Vec<String> },
+    /// Autonomous director shot render (`cl-1848`).
+    RenderShot {
+        box_name: String,
+        box_id: String,
+        shot_id: String,
+        shots_to_render: Vec<String>,
+        timeline_digest_before: String,
+    },
+    /// Accept a watched take + commit ContinuityLedger updates + compact vision frames (`cl-1848`).
+    AcceptShot {
+        chat_box: Option<String>,
+        watched: Option<BTreeSet<(String, String)>>,
+        params: Box<AcceptShotParams>,
+    },
+    /// Extract subject cutout / clean background via SubjectExtractor and attach ShotAnchor (`cl-1848`).
+    ExtractAnchor {
+        chat_box: Option<String>,
+        params: Box<ExtractAnchorParams>,
+    },
+    /// Update unlocked fields of ContinuityLedger (`cl-1848`).
+    UpdateContinuity {
+        box_name: Option<String>,
+        chat_box: Option<String>,
+        patch: Box<strassen_media::timeline::ContinuityPatch>,
+    },
 }
 
 /// What a call came to as it was done.
@@ -359,6 +502,9 @@ pub(crate) struct Started {
     /// What there is to know of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub said: Vec<String>,
+    /// Present when started via `render_shot` (`cl-1848`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub director_shot: Option<DirectorStartedShot>,
 }
 
 /// Where a call that takes a machine goes: nowhere said, wherever the project's renders do.
@@ -369,6 +515,8 @@ pub(super) struct Goes {
     pub agreed: Option<Agreed>,
     /// Answered as a render action is, with its own takes alone.
     pub receipt: bool,
+    /// `(attempt, max_attempts, session_renders_used, session_renders_budget)` for `render_shot`.
+    pub director_meta: Option<(u32, u32, u32, u32)>,
 }
 
 /// Said in the transaction a call is done in: whether it's still wanted, and what it came to. An error undoes it all.
@@ -485,12 +633,19 @@ pub(super) fn renamed(given: &mut Value, from: &str, to: &str) {
 
 impl Doing {
     fn read(output: String, said: String) -> Self {
-        Self { did: Did { output, said, ..Did::default() }, asks: None, then: Then::Read }
+        Self {
+            did: Did { output, said, ..Did::default() },
+            asks: None,
+            director_shots: Vec::new(),
+            director_target: None,
+            edit_tag: None,
+            then: Then::Read,
+        }
     }
 
-    /// The file it's to show, by its kind.
-    pub(super) fn shows(&self) -> Option<&Looked> {
-        self.did.file.as_ref()
+    /// All media files this call returns to the model (`file` plus multi-image `files`).
+    pub(super) fn shows(&self) -> Vec<&Looked> {
+        self.did.all_files()
     }
 
     /// Does it, with what `kept` says of it in the same transaction, or nothing.
@@ -505,16 +660,64 @@ impl Doing {
                 }
                 ask.takes.iter().try_for_each(|take| folder.track_job(&take.key))?;
                 let jobs = ask.takes.iter().map(|take| (take.key.clone(), take.asset.clone())).collect();
-                (kept.came)(Came::Started(Started { ask: ask.id.clone(), jobs, said: said.clone() }))
+                (kept.came)(Came::Started(Started { ask: ask.id.clone(), jobs, said: said.clone(), director_shot: None }))
             };
             let runs = api::calcifer::project::Runs { gpus: goes.gpus, agreed: goes.agreed, ..super::chat_work::runs(names, n, goes.on) };
             let how = Terms { receipt: goes.receipt, whole: true, with: Some(&with), says: kept.asked, ..Terms::default() };
             return render_scoped(api, &project.id, runs, how).await.map(drop).map_err(|Refusal(why)| why);
         }
+        if let Then::RenderShot { box_name, box_id, shot_id, shots_to_render, timeline_digest_before } = then {
+            let (attempt, max_attempts, used, budget) = goes.director_meta.unwrap_or((1, 1, 1, 1));
+            let with = |ask: &Ask| {
+                (kept.wanted)()?;
+                if !box_id.is_empty() && !folder.reading_boxes(|now| now.calls(&box_id, &box_name))? {
+                    return Err(Error::new(Kind::Conflict, CHANGED, "The video box changed since this render was asked."));
+                }
+                ask.takes.iter().try_for_each(|take| folder.track_job(&take.key))?;
+                let jobs = ask.takes.iter().map(|take| (take.key.clone(), take.asset.clone())).collect();
+                (kept.came)(Came::Started(Started {
+                    ask: ask.id.clone(),
+                    jobs,
+                    said: vec![],
+                    director_shot: Some(DirectorStartedShot {
+                        box_name: box_name.clone(),
+                        shot_id: shot_id.clone(),
+                        dispatched_shots: shots_to_render.clone(),
+                        timeline_digest_before: Some(timeline_digest_before.clone()),
+                        attempt,
+                        max_attempts,
+                        session_renders_used: used,
+                        session_renders_budget: budget,
+                    }),
+                }))
+            };
+            let mut runs = super::chat_work::runs(vec![box_name], 1, goes.on);
+            runs.gpus = goes.gpus;
+            runs.agreed = goes.agreed;
+            runs.video_shot = Some(shot_id);
+            let how = Terms { receipt: goes.receipt, whole: true, with: Some(&with), says: kept.asked, ..Terms::default() };
+            return render_scoped(api, &project.id, runs, how).await.map(drop).map_err(|Refusal(why)| why);
+        }
+        if let Then::ExtractAnchor { chat_box, params } = then {
+            let hub = api.machines.hubs.default_origin();
+            let (extracted_did, _tag) = director::execute_extract_subject_anchor(
+                api,
+                project,
+                chat_box.as_deref(),
+                goes.on,
+                hub,
+                *params,
+            )
+            .await?;
+            return folder.act(|| {
+                (kept.wanted)()?;
+                (kept.came)(Came::Did(extracted_did.clone()))
+            });
+        }
         folder.act(|| {
             (kept.wanted)()?;
             match &then {
-                Then::Read | Then::Render { .. } => {}
+                Then::Read | Then::Render { .. } | Then::RenderShot { .. } | Then::ExtractAnchor { .. } => {}
                 Then::Write { name, worked, unsure } => {
                     worked.write(project)?;
                     let (id, etag) = folder.reading_boxes(|written| written.get(name).map(|held| (held.id.clone(), held.etag())))?.unwrap_or_default();
@@ -527,6 +730,31 @@ impl Doing {
                         return Err(changed(name));
                     }
                     assets::deleted(api, project, &project.id, name).map_err(|Refusal(why)| why)?;
+                }
+                Then::AcceptShot { chat_box, watched, params } => {
+                    let (accepted_did, _) = director::execute_accept_shot(
+                        api,
+                        project,
+                        chat_box.as_deref(),
+                        watched.as_ref(),
+                        AcceptShotParams {
+                            name: params.name.clone(),
+                            shot_id: params.shot_id.clone(),
+                            take_id: params.take_id.clone(),
+                            critique_summary: params.critique_summary.clone(),
+                            continuity_updates: params.continuity_updates.clone(),
+                        },
+                    )?;
+                    did = accepted_did;
+                }
+                Then::UpdateContinuity { box_name, chat_box, patch } => {
+                    let (updated_did, _) = director::execute_update_continuity_ledger(
+                        project,
+                        box_name.as_deref(),
+                        chat_box.as_deref(),
+                        (**patch).clone(),
+                    )?;
+                    did = updated_did;
                 }
             }
             (kept.came)(Came::Did(did.clone()))
@@ -549,6 +777,9 @@ pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<D
     }
     let mut jobs: Vec<Job> = started.jobs.iter().map(|(id, name)| Job { id: id.clone(), asset: name.clone(), ..Job::default() }).collect();
     folder.resolve_action_jobs(&mut jobs)?;
+    if let Some(info) = &started.director_shot {
+        return Ok(Some(director::format_render_shot_completed(project, info, &jobs)));
+    }
     let said = |job: &Job| {
         let why = || job.error.as_ref().map(|error| error.message.clone()).or_else(|| job.why.clone());
         match (job.state, job.number) {
@@ -594,9 +825,10 @@ pub(super) async fn call(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
     let came = |came: Came| {
         let mut answer = answer.lock().expect("answer lock");
         *answer = match came {
-            Came::Did(Did { output, said, file, saw, .. }) => {
+            Came::Did(Did { output, said, file, files, saw, .. }) => {
                 let path = |sha256: &str| project.folder.reading_lock(|lock| lock.files.get(sha256).map(|file| file.path.clone()).unwrap_or_default());
-                let file = file.map(|Looked { name, kind, sha256 }| path(&sha256).map(|path| FunctionFile { name, kind, path })).transpose()?;
+                let first = file.or_else(|| files.into_iter().next());
+                let file = first.map(|Looked { name, kind, sha256 }| path(&sha256).map(|path| FunctionFile { name, kind, path })).transpose()?;
                 (FunctionDid { output, said, file, rev: saw.as_ref().and_then(|saw| saw.rev.clone()), renders: None }, saw)
             }
             Came::Started(Started { jobs, said, .. }) => {
@@ -668,6 +900,24 @@ fn unfit(schema: &Value, given: &Value) -> Option<String> {
             let (least, most) = (schema["minimum"].as_i64().unwrap_or(0), schema["maximum"].as_i64().unwrap_or(u32::MAX.into()));
             (!whole(given).is_some_and(|count| (least..=most).contains(&count))).then(|| format!("a whole number, {least} to {most}"))
         }
+        ("number", Value::Number(_)) => {
+            let val = given.as_f64().unwrap_or(f64::NAN);
+            if !val.is_finite() {
+                return Some("a finite number".into());
+            }
+            if let Some(min) = schema["minimum"].as_f64()
+                && val < min
+            {
+                return Some(format!("a number >= {min}"));
+            }
+            if let Some(max) = schema["maximum"].as_f64()
+                && val > max
+            {
+                return Some(format!("a number <= {max}"));
+            }
+            None
+        }
+        ("boolean", Value::Bool(_)) => None,
         ("array", Value::Array(each)) => match each.is_empty() && schema["minItems"].as_u64().is_some_and(|least| least > 0) {
             true => Some("a list of one or more".into()),
             false => each.iter().find_map(|one| unfit(&schema["items"], one)).map(|what| format!("a list, each {what}")),
@@ -675,6 +925,8 @@ fn unfit(schema: &Value, given: &Value) -> Option<String> {
         ("object", Value::Object(_)) => None,
         ("string", _) => Some("words".into()),
         ("integer", _) => Some("a whole number".into()),
+        ("number", _) => Some("a number".into()),
+        ("boolean", _) => Some("true or false".into()),
         ("array", _) => Some("a list".into()),
         _ => Some("an object".into()),
     }
@@ -867,7 +1119,7 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         let value = one(&name, field, &fields)?;
         saw.only = Some(field.to_owned());
         let output = json!({"name": name, "field": field, "value": value}).to_string();
-        return Ok(Doing { did: Did { output, said: format!("Read {field} of {name}"), saw: Some(saw), ..Did::default() }, asks: None, then: Then::Read });
+        return Ok(Doing { did: Did { output, said: format!("Read {field} of {name}"), saw: Some(saw), ..Did::default() }, asks: None, director_shots: Vec::new(), director_target: None, edit_tag: None, then: Then::Read });
     }
     let mut said = Map::from_iter([("name".to_owned(), json!(name)), ("kind".to_owned(), held.get("kind").cloned().unwrap_or_default())]);
     if let Some(tool) = tool {
@@ -888,7 +1140,7 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     fields.retain(|field, value| ABOUT.contains(&field.as_str()) || set.contains_key(field) || named(field) || (field == node::LORAS && *value != json!([])));
     let (output, left) = cut(said, "fields", fields, "read_box with its name and one of these as `field`.");
     saw.left = left;
-    Ok(Doing { did: Did { output, said: format!("Read {name}"), saw: Some(saw), ..Did::default() }, asks: None, then: Then::Read })
+    Ok(Doing { did: Did { output, said: format!("Read {name}"), saw: Some(saw), ..Did::default() }, asks: None, director_shots: Vec::new(), director_target: None, edit_tag: None, then: Then::Read })
 }
 
 /// A take as a chat reads of it: nothing of where its file is.
@@ -931,7 +1183,7 @@ fn look_at(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     };
     let shape = if file.width > 0 { format!(", {} by {}", file.width, file.height) } else { String::new() };
     let output = format!("{what}, {kind}{shape}:");
-    Ok(Doing { did: Did { output, said, file: Some(Looked { name, kind: kind.to_owned(), sha256 }), ..Did::default() }, asks: None, then: Then::Read })
+    Ok(Doing { did: Did { output, said, file: Some(Looked { name, kind: kind.to_owned(), sha256 }), ..Did::default() }, asks: None, director_shots: Vec::new(), director_target: None, edit_tag: None, then: Then::Read })
 }
 
 /// The tools on Cozy's list: any other is code, or a package no one installed.
@@ -1137,7 +1389,7 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
         let rev = match at.by {
             By::Client(rev) => rev.map_or(now, str::to_owned),
             By::Chat(_, known) => {
-                let seen = known.0.get(&name_key(&name)).filter(|seen| seen.id == held.id).ok_or_else(|| wrong(format!("Read {name} first, then change it.")))?;
+                let seen = known.boxes.get(&name_key(&name)).filter(|seen| seen.id == held.id).ok_or_else(|| wrong(format!("Read {name} first, then change it.")))?;
                 if let Some(field) = touched.iter().find(|field| !seen.knows(field)) {
                     return Err(wrong(format!("You haven't read {field} of {name} as it is. Read this field first: read_box with name {name} and field {field}.")));
                 }
@@ -1193,7 +1445,7 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
         false => (format!("Changed {name}: {changed}.{notes}"), format!("Changed {name}: {changed}")),
     };
     let output = if merges { format!("{output}\nSomeone else changed {name} too since you read it. Read it again before you change more of it.") } else { output };
-    Ok(Doing { did: Did { output, said, ..Did::default() }, asks: None, then: Then::Write { name, worked: Box::new(worked), unsure } })
+    Ok(Doing { did: Did { output, said, ..Did::default() }, asks: None, director_shots: Vec::new(), director_target: None, edit_tag: None, then: Then::Write { name, worked: Box::new(worked), unsure } })
 }
 
 fn changed(name: &str) -> Error {
@@ -1210,7 +1462,7 @@ async fn delete_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     }
     not_own(at, &name, "delete")?;
     let read = match at.by {
-        By::Chat(_, known) => known.0.get(&name_key(&name)).filter(|seen| seen.id == id).ok_or_else(|| wrong(format!("Read {name} first, then delete it.")))?.etag == etag,
+        By::Chat(_, known) => known.boxes.get(&name_key(&name)).filter(|seen| seen.id == id).ok_or_else(|| wrong(format!("Read {name} first, then delete it.")))?.etag == etag,
         By::Client(None) => true,
         By::Client(Some(rev)) => {
             let document = at.project.folder.document()?;
@@ -1236,7 +1488,7 @@ async fn delete_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         words if words.is_empty() => String::new(),
         words => format!(" It held: {words}"),
     };
-    Ok(Doing { did: Did { output: format!("{said}. Undo brings it back.{held}"), said, ..Did::default() }, asks: None, then: Then::Delete { name, id, etag } })
+    Ok(Doing { did: Did { output: format!("{said}. Undo brings it back.{held}"), said, ..Did::default() }, asks: None, director_shots: Vec::new(), director_target: None, edit_tag: None, then: Then::Delete { name, id, etag } })
 }
 
 async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
@@ -1257,7 +1509,206 @@ async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         _ => format!("render {}", each.join("")),
     };
     let wants = Wants { what, takes: takes.clone(), of: boxes.clone() };
-    Ok(Doing { did: Did::default(), asks: Some(wants), then: Then::Render { names, n, takes, boxes, said } })
+    Ok(Doing { did: Did::default(), asks: Some(wants), director_shots: Vec::new(), director_target: None, edit_tag: None, then: Then::Render { names, n, takes, boxes, said } })
+}
+
+fn render_shot(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let shot_id = args.name("shot_id")?;
+    let include_upstream = args.given.get("include_upstream").and_then(Value::as_bool).unwrap_or(false);
+    let prep = director::prepare_render_shot(at.project, args.named("name"), at.chat(), shot_id, include_upstream)?;
+    let takes = BTreeMap::from([(prep.box_name.clone(), prep.shots_to_render.len() as u32)]);
+    let of = if prep.box_id.is_empty() {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(prep.box_id.clone(), prep.box_name.clone())])
+    };
+    let wants = Wants { what: prep.what, takes, of };
+    Ok(Doing {
+        did: Did::default(),
+        asks: Some(wants),
+        director_shots: prep.shots_to_render.clone(),
+        director_target: Some((prep.box_name.clone(), prep.shot_id.clone())),
+        edit_tag: None,
+        then: Then::RenderShot {
+            box_name: prep.box_name,
+            box_id: prep.box_id,
+            shot_id: prep.shot_id,
+            shots_to_render: prep.shots_to_render,
+            timeline_digest_before: prep.timeline_digest_before,
+        },
+    })
+}
+
+async fn watch_shot(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let shot_id = args.name("shot_id")?.to_owned();
+    let name = args.named("name").map(str::to_owned);
+    let take_id = args.words("take_id").map(str::to_owned);
+    let sample_count = args.count("sample_count").map(|c| c as usize);
+    let timestamps_s = args
+        .given
+        .get("timestamps_s")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_f64).collect::<Vec<_>>());
+    let crop = match args.given.get("crop") {
+        Some(v) => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|e| wrong(format!("watch_shot: invalid `crop`: {e}")))?,
+        ),
+        None => None,
+    };
+    let compare_with_take_id = args.words("compare_with_take_id").map(str::to_owned);
+    let include_audio_meta = args.given.get("include_audio_meta").and_then(Value::as_bool).unwrap_or(true);
+    let params = WatchShotParams {
+        name,
+        shot_id,
+        take_id,
+        sample_count,
+        timestamps_s,
+        crop,
+        compare_with_take_id,
+        include_audio_meta,
+    };
+    let api = at.api.clone();
+    let project = at.project.clone();
+    let chat_box = at.chat().map(str::to_owned);
+    let did = tokio::task::spawn_blocking(move || {
+        director::execute_watch_shot(&api, &project, chat_box.as_deref(), params)
+    })
+    .await
+    .map_err(|e| Error::new(Kind::Internal, "watch_shot_task", e.to_string()))??;
+    Ok(Doing {
+        did,
+        asks: None,
+        director_shots: Vec::new(),
+        director_target: None,
+        edit_tag: None,
+        then: Then::Read,
+    })
+}
+
+fn accept_shot(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let shot_id = args.name("shot_id")?.to_owned();
+    let critique_summary = args
+        .words("critique_summary")
+        .ok_or_else(|| wrong("accept_shot: say `critique_summary`."))?
+        .to_owned();
+    let continuity_updates: AcceptContinuityUpdates = match args.given.get("continuity_updates") {
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| wrong(format!("accept_shot: invalid `continuity_updates`: {e}")))?,
+        None => AcceptContinuityUpdates::default(),
+    };
+    let take_id = args.words("take_id").map(str::to_owned);
+    let name = args.named("name").map(str::to_owned);
+    let watched = match at.by {
+        By::Chat(_, known) => Some(known.watched_takes.clone()),
+        By::Client(_) => None,
+    };
+    let edit_tag = Some(format!(
+        "director:accept:{}:{}",
+        shot_id,
+        take_id.as_deref().unwrap_or("active")
+    ));
+    Ok(Doing {
+        did: Did::default(),
+        asks: None,
+        director_shots: Vec::new(),
+        director_target: None,
+        edit_tag,
+        then: Then::AcceptShot {
+            chat_box: at.chat().map(str::to_owned),
+            watched,
+            params: Box::new(AcceptShotParams {
+                name,
+                shot_id,
+                take_id,
+                critique_summary,
+                continuity_updates,
+            }),
+        },
+    })
+}
+
+fn extract_subject_anchor(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let shot_id = args.name("shot_id")?.to_owned();
+    let subject = args
+        .words("subject")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| wrong("extract_subject_anchor: say `subject`."))?
+        .to_owned();
+    let key = args
+        .words("key")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| wrong("extract_subject_anchor: say `key`."))?
+        .to_owned();
+    let target_shot_ids: Vec<String> = args
+        .given
+        .get("target_shot_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    if target_shot_ids.is_empty() {
+        return Err(wrong("extract_subject_anchor: give at least one target shot ID."));
+    }
+    let name = args.named("name").map(str::to_owned);
+    let (box_name, _) = director::resolve_video_box_name(at.project, name.as_deref(), at.chat())?;
+    let wants = Wants {
+        what: format!("extract anchor `{key}` from `{shot_id}` on {box_name}"),
+        takes: BTreeMap::from([(box_name.clone(), 1)]),
+        of: BTreeMap::new(),
+    };
+    let edit_tag = Some(format!("director:anchor:{shot_id}:{key}"));
+    Ok(Doing {
+        did: Did::default(),
+        asks: Some(wants),
+        director_shots: Vec::new(),
+        director_target: Some((box_name, shot_id.clone())),
+        edit_tag,
+        then: Then::ExtractAnchor {
+            chat_box: at.chat().map(str::to_owned),
+            params: Box::new(ExtractAnchorParams {
+                name,
+                shot_id,
+                take_id: args.words("take_id").map(str::to_owned),
+                subject,
+                at_s: args.given.get("at_s").and_then(Value::as_f64),
+                from_s: args.given.get("from_s").and_then(Value::as_f64),
+                until_s: args.given.get("until_s").and_then(Value::as_f64),
+                key,
+                target_shot_ids,
+                clean_background: args.given.get("clean_background").and_then(Value::as_bool).unwrap_or(false),
+            }),
+        },
+    })
+}
+
+fn update_continuity_ledger(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let mut patch_map = args.given.clone();
+    patch_map.remove("name");
+    let patch: strassen_media::timeline::ContinuityPatch =
+        serde_json::from_value(Value::Object(patch_map))
+            .map_err(|e| wrong(format!("update_continuity_ledger: invalid patch: {e}")))?;
+    let box_name = args.named("name").map(str::to_owned);
+    let edit_tag = Some(format!(
+        "director:continuity:{}",
+        box_name.as_deref().or(at.chat()).unwrap_or("timeline")
+    ));
+    Ok(Doing {
+        did: Did::default(),
+        asks: None,
+        director_shots: Vec::new(),
+        director_target: None,
+        edit_tag,
+        then: Then::UpdateContinuity {
+            box_name,
+            chat_box: at.chat().map(str::to_owned),
+            patch: Box::new(patch),
+        },
+    })
 }
 
 /// The takes a render of `names` would make now, `n` new ones each, box by box, those boxes' names by id, and what there is to know of it:

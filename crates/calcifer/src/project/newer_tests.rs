@@ -61,8 +61,9 @@ fn summed() -> chat::Summed {
 fn turn() -> chat::Turn {
     let did = chat::Did {
         output: "Read it.".into(), said: "Read pier".into(), failed: true, file: Some(chat::Looked { name: "pier".into(), kind: "image".into(), sha256: sha('2') }),
+        files: Vec::new(),
         saw: Some(chat::Saw { name: "pier".into(), id: "box-2".into(), etag: "\"e\"".into(), rev: Some("4".into()), only: Some("text".into()), left: vec!["prompt".into()] }),
-        again: true, refused: vec!["pier".into()],
+        again: true, refused: vec!["pier".into()], watch_meta: None,
     };
     chat::Turn {
         after: Some("take-0".into()), prompt: json!({"text": "A lamp in the fog", "references": [{"key": "pier", "file": sha('2')}]}), field: "words".into(), pasted: vec![(0, 2)],
@@ -70,7 +71,7 @@ fn turn() -> chat::Turn {
         calls: vec![Called { id: "call-1".into(), name: "read_box".into(), arguments: "{}".into(), own: true, did: "Read pier".into(), failed: true }],
         thinking: "Look first.".into(), functions: BTreeSet::from(["read_box".into()]), did: BTreeMap::from([("call-1".into(), did)]), again: true, ended: "It stopped.".into(),
         room: Some(compaction::Room { tokens: 10, fits: 100, target: 50, short_of_ram: true }), summed: Some(summed()), ahead: Some(summed()),
-        unsummed: Some(chat_fit::Unsummed { why: "Too short.".into(), tokens: 10, stopped: true }),
+        unsummed: Some(chat_fit::Unsummed { why: "Too short.".into(), tokens: 10, stopped: true }), director: None,
     }
 }
 
@@ -119,15 +120,15 @@ fn boxes() -> Vec<Boxed> {
 }
 
 fn walk() -> WalkFile {
-    let next = chat::Next { field: "prompt".into(), after: Some("take-0".into()), asks: true, pasted: vec![(0, 1)], waited: true, returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], again: true, refused: Some((compaction::Room { tokens: 9, fits: 8, target: 7, short_of_ram: true }, Some(summed()))) };
+    let next = chat::Next { field: "prompt".into(), after: Some("take-0".into()), asks: true, pasted: vec![(0, 1)], waited: true, returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], again: true, refused: Some((compaction::Room { tokens: 9, fits: 8, target: 7, short_of_ram: true }, Some(summed()))), director: None };
     let take = |key: &str| Take {
         key: key.into(), asset: BOX.into(), number: 3, created_at_ms: Some(1_003), asked_as: "0123".into(), reads: BTreeSet::from(["take-0".into()]), target: target(), approve: true, pickup: Some(Pickup { take: "<pier.1>".into(), out_frame: 3 }),
         chat: Some(next.clone()), character_look: Some("look-1".into()), video_shot: Some("shot-1".into()), video_span: Some("span-1".into()), seed: Some(4), rewriter: Some("off".into()), no_enhance: true, roomless: 1,
     };
     let landed = RunFile { id: "row-2".into(), run_id: Some(run_id()), run: 4, function: "painter/image".into(), output: "image".into(), sha256: sha('1') };
-    let work = |waits| chat_work::Work { name: BOX.into(), target: target(), waits: Some(chat_work::Waits { call: "call-1".into(), what: waits }), asked: BTreeMap::from([("call-1".into(), chat_asked::Asked::Yes)]) };
+    let work = |waits| chat_work::Work { name: BOX.into(), target: target(), waits: Some(chat_work::Waits { call: "call-1".into(), what: waits }), asked: BTreeMap::from([("call-1".into(), chat_asked::Asked::Yes)]), director: None };
     let wants = functions::Wants { what: "render pier".into(), takes: BTreeMap::from([("pier-1".into(), 2)]), of: BTreeMap::from([("box-2".into(), "pier".into())]) };
-    let started = functions::Started { ask: "render-1".into(), jobs: vec![("take-9".into(), "pier".into())], said: vec!["One picture.".into()] };
+    let started = functions::Started { ask: "render-1".into(), jobs: vec![("take-9".into(), "pier".into())], said: vec!["One picture.".into()], director_shot: None };
     let message = chat_line::Message { key: "take-8".into(), of: "box-1".into(), text: "And gulls?".into(), pasted: vec![(0, 1)], after: Some("take-1".into()), returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], target: target(), goes: chat_line::Goes::Held, failure: Some(refusal()) };
     WalkFile {
         bound: None,

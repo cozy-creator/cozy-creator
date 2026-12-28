@@ -871,6 +871,9 @@ fn build_edit_shot_chunks(
             turbo: None,
             take: None,
             take_history: Vec::new(),
+            prompt_edited_by: None,
+            synced_ledger_rev: 0,
+            approved_take_id: None,
         });
         clips.push(Clip {
             id: format!("clip-{id}"),
@@ -1579,6 +1582,7 @@ pub(crate) fn build_timeline_plan(
             retain_audio: true,
         }],
         audio_tracks: Vec::new(),
+        continuity: None,
     };
     video_timeline
         .validate()

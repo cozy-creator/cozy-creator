@@ -31,6 +31,98 @@ export type ClipAudioMode = "use_shot" | "mute" | "replace" | "mix"
 export type ShotEditMode = "character_swap" | "head_swap" | "motion_transfer" | "style_transfer" | "vfx_edit"
 export type ShotRefRole = "reference" | "voice" | "style" | "motion"
 export type RefMediaKind = "image" | "video" | "audio"
+export type AuthorKind = "user" | "ai"
+export type EntityKind = "character" | "animal" | "prop"
+export type ScreenSide = "left" | "center" | "right" | "offscreen"
+export type EntrySource = "vlm_observed" | "user_edited"
+export type AnchorRole = "world_state" | "returns_subject" | "returns_setting" | "reference"
+export type AnchorAuthor = "user" | "qwen4"
+
+export type EntityOrigin =
+  | { kind: "user_referenced"; mention: string }
+  | { kind: "invented_in_shot"; shot_id: string; take_id: string }
+  | { kind: "planned" }
+
+export type AnchorTime =
+  | { kind: "seconds"; at_s: number }
+  | { kind: "frame"; frame: number }
+  | { kind: "last" }
+  | { kind: "auto"; from_s?: number | null; until_s?: number | null }
+
+export type AnchorMode =
+  | { mode: "frame" }
+  | { mode: "subject_cutout"; subject: string }
+  | { mode: "clean_background"; description: string }
+
+export interface ShotAnchor {
+  key: string
+  from_shot: string
+  take_id?: string | null
+  at: AnchorTime
+  mode: AnchorMode
+  role: AnchorRole
+  description?: string
+  resolved_sha256?: string | null
+  resolved_from_video_sha256?: string | null
+  added_by: AnchorAuthor
+}
+
+export interface BlockingState {
+  position?: string
+  screen_side?: ScreenSide | null
+  facing?: string
+}
+
+export interface PropState {
+  id: string
+  name: string
+  position: string
+  state: string
+  last_updated_shot_id?: string | null
+}
+
+export interface SettingState {
+  location?: string
+  room_geometry?: string
+  lighting?: string
+  palette?: string
+  audio_ambience?: string
+  props?: PropState[]
+  user_locked?: string[]
+}
+
+export interface EntityState {
+  id: string
+  name: string
+  kind: EntityKind
+  origin: EntityOrigin
+  appearance?: string
+  blocking?: BlockingState
+  last_seen_shot_id?: string | null
+  best_anchor_key?: string | null
+  user_locked?: boolean
+}
+
+export interface StateLogEntry {
+  shot_id: string
+  take_id: string
+  observed_at_ms: number
+  summary: string
+  deltas?: string[]
+  visible_entities?: string[]
+  ending_entities?: string[]
+  setting_changed?: boolean
+  source: EntrySource
+}
+
+export interface ContinuityLedger {
+  version: number
+  setting?: SettingState
+  entities?: EntityState[]
+  state_log?: StateLogEntry[]
+  manual_notes?: string
+  revision?: number
+}
 
 export type FrameSelector =
   | { by: "frame"; frame: number }
@@ -40,6 +132,7 @@ export type FrameSelector =
 export type ShotRef =
   | { kind: "mention"; mention: string; label?: string | null; role?: ShotRefRole | null; voice_owner?: string | null }
   | { kind: "shot_frame"; shot_id: string; selector: FrameSelector; label?: string | null; subject?: string | null }
+  | ({ kind: "shot_anchor" } & ShotAnchor)
   | { kind: "digest"; sha256: string; media: RefMediaKind; take_id?: string | null; label?: string | null }
 
 export interface ShotKeyframe {
@@ -63,6 +156,10 @@ export interface ShotTake {
   latents_carry_frames?: 0 | 22 | 39 | 56
   input_digest: string
   seed?: number | null
+  attempt?: number | null
+  critique_summary?: string | null
+  prompt_snapshot?: string | null
+  created_at_ms?: number | null
 }
 
 /** One concrete <= 15 s MiniMax-H3 invocation (`cl-1845`). */
@@ -83,6 +180,9 @@ export interface Shot {
   turbo?: boolean | null
   take?: ShotTake | null
   take_history?: ShotTake[]
+  prompt_edited_by?: AuthorKind | null
+  synced_ledger_rev?: number | null
+  approved_take_id?: string | null
 }
 
 /** One editorial placement of a slice `[in, out)` of a `Shot` on `V1` or `V2`. */
@@ -124,7 +224,7 @@ export interface AudioTrackClip {
   muted?: boolean
 }
 
-/** Canonical `video_timeline` v2 document (`cl-1845`). */
+/** Canonical `video_timeline` v2 document (`cl-1845`, `cl-1848`). */
 export interface VideoPlanV2 {
   version: 2
   fps: TimelineRate
@@ -133,6 +233,7 @@ export interface VideoPlanV2 {
   clips: TimelineClip[]
   edit_sources?: EditSourceClip[]
   audio_tracks?: AudioTrackClip[]
+  continuity?: ContinuityLedger | null
 }
 
 /** Read-compatible union accepted by `validPlan`. */
@@ -151,11 +252,73 @@ export interface SourceTake {
 const SHA256_RE = /^sha256:[a-f0-9]{64}$/
 const SHOT_ID_RE = /^[A-Za-z0-9_-]+$/
 const VALID_CARRIED = new Set([22, 39, 56])
+const VALID_ANCHOR_ROLES = new Set<AnchorRole>(["world_state", "returns_subject", "returns_setting", "reference"])
+const VALID_ANCHOR_AUTHORS = new Set<AnchorAuthor>(["user", "qwen4"])
 const frame = (n: number) => Number.isInteger(n) && n >= 0 && n <= 2_147_483_647
 const nameKey = (s: string) => s.replace(/[_-]/g, " ").trim().split(/\s+/).join(" ").toLowerCase()
 const isValidShotIdString = (id: string): boolean =>
   SHOT_ID_RE.test(id) && !/^[0-9]+$/.test(id) && id.toLowerCase() !== "self"
 const validShotId = (id: unknown): id is string => typeof id === "string" && isValidShotIdString(id)
+
+function validShotAnchor(a: unknown, shotsByKey: Map<string, Shot>): a is ShotAnchor {
+  if (!a || typeof a !== "object") return false
+  const anchor = a as ShotAnchor
+  if (typeof anchor.key !== "string" || !anchor.key.trim() || anchor.key.length > 64) return false
+  if (typeof anchor.from_shot !== "string" || !shotsByKey.has(nameKey(anchor.from_shot))) return false
+  if (!VALID_ANCHOR_ROLES.has(anchor.role) || !VALID_ANCHOR_AUTHORS.has(anchor.added_by)) return false
+  if (!anchor.mode || typeof anchor.mode !== "object") return false
+  if (anchor.mode.mode === "subject_cutout") {
+    if (typeof anchor.mode.subject !== "string" || !anchor.mode.subject.trim()) return false
+  } else if (anchor.mode.mode === "clean_background") {
+    if (typeof anchor.mode.description !== "string" || !anchor.mode.description.trim()) return false
+  } else if (anchor.mode.mode !== "frame") {
+    return false
+  }
+  if (!anchor.at || typeof anchor.at !== "object") return false
+  if (anchor.at.kind === "frame") {
+    if (!frame(anchor.at.frame)) return false
+  } else if (anchor.at.kind === "seconds") {
+    if (typeof anchor.at.at_s !== "number" || !Number.isFinite(anchor.at.at_s) || anchor.at.at_s < 0) return false
+  } else if (anchor.at.kind === "auto") {
+    if (anchor.mode.mode === "frame") return false
+  } else if (anchor.at.kind !== "last") {
+    return false
+  }
+  if (anchor.resolved_sha256 != null && !SHA256_RE.test(anchor.resolved_sha256)) return false
+  if (anchor.resolved_from_video_sha256 != null && !SHA256_RE.test(anchor.resolved_from_video_sha256)) return false
+  return true
+}
+
+function validContinuityLedger(ledger: unknown, shotsByKey: Map<string, Shot>): ledger is ContinuityLedger {
+  if (!ledger || typeof ledger !== "object") return false
+  const c = ledger as ContinuityLedger
+  if (c.version !== 1) return false
+  if (c.entities != null) {
+    if (!Array.isArray(c.entities) || c.entities.length > 32) return false
+    const entityIds = new Set<string>()
+    for (const e of c.entities) {
+      if (!e || typeof e.id !== "string" || !e.id.trim() || entityIds.has(nameKey(e.id))) return false
+      if (typeof e.name !== "string" || !e.name.trim()) return false
+      entityIds.add(nameKey(e.id))
+    }
+  }
+  if (c.setting?.props != null) {
+    if (!Array.isArray(c.setting.props) || c.setting.props.length > 32) return false
+    const propIds = new Set<string>()
+    for (const p of c.setting.props) {
+      if (!p || typeof p.id !== "string" || !p.id.trim() || propIds.has(nameKey(p.id))) return false
+      if (typeof p.name !== "string" || !p.name.trim()) return false
+      propIds.add(nameKey(p.id))
+    }
+  }
+  if (c.state_log != null) {
+    if (!Array.isArray(c.state_log) || c.state_log.length > 128) return false
+    for (const entry of c.state_log) {
+      if (!entry || typeof entry.shot_id !== "string" || !shotsByKey.has(nameKey(entry.shot_id)) || typeof entry.summary !== "string") return false
+    }
+  }
+  return true
+}
 
 export function validPlanV1(input: unknown): input is VideoPlanV1 {
   if (!input || typeof input !== "object") return false
@@ -257,7 +420,17 @@ export function validPlanV2(input: unknown): input is VideoPlanV2 {
       const out = cf.out_frame ?? prev.frames
       if (!frame(out) || out < carried || out > prev.frames) return false
     }
+    if (shot.refs != null) {
+      if (!Array.isArray(shot.refs)) return false
+      for (const ref of shot.refs) {
+        if (!ref || typeof ref !== "object") return false
+        if (ref.kind === "shot_anchor") {
+          if (!validShotAnchor(ref, shotsByKey) || nameKey(ref.from_shot) === nameKey(shot.id)) return false
+        }
+      }
+    }
   }
+  if (p.continuity != null && !validContinuityLedger(p.continuity, shotsByKey)) return false
   const clipIds = new Set<string>()
   const v1: TimelineClip[] = []
   const v2: TimelineClip[] = []

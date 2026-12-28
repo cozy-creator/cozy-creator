@@ -127,7 +127,7 @@ fn a_long_shot_is_divided_where_its_model_ends_a_go() {
         let store = api.projects.store(&api, &project.id).await.unwrap();
         let run = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.remove(0);
         let same = json!({"look": "Photorealistic film.", "people": ["<Performer>"], "place": "A quay.", "light": "", "camera": "", "sound": "", "music": ""});
-        let segments: Vec<Value> = (1..=5).map(|n| json!({"happens": format!("Part {n}."), "ends": format!("End {n}."), "in_picture": ["Performer"], "place_in_picture": n < 3})).collect();
+        let segments: Vec<Value> = (1..=5).map(|n| json!({"happens": format!("Part {n}."), "ends": format!("End {n}.")})).collect();
         let result = json!({"status": "succeeded", "result": {"same": same, "segments": segments, "warnings": ["A line is lost."]}});
         store.mark_sent(run.id.as_str(), "rental").unwrap();
         store.accept(run.id.as_str(), "rental", &serde_json::from_value(json!({"id": run.id, "number": 1, "state": "running"})).unwrap()).unwrap();
@@ -138,7 +138,7 @@ fn a_long_shot_is_divided_where_its_model_ends_a_go() {
         assert_eq!((&said["same"], &said["warnings"]), (&same, &json!(["A line is lost."])));
         let parts: Vec<_> = said["segments"].as_array().unwrap().iter().map(|part| (part["start"].as_u64().unwrap(), part["end"].as_u64().unwrap())).collect();
         assert_eq!(parts, [(120, 414), (414, 703), (703, 992), (992, 1281), (1281, 1560)]);
-        let last = json!({"start": 1281, "end": 1560, "prompt": "Part 5.", "ends": "End 5.", "in_picture": ["Performer"], "place_in_picture": false});
+        let last = json!({"start": 1281, "end": 1560, "prompt": "Part 5.", "ends": "End 5."});
         assert_eq!(said["segments"][4], last);
 
         for key in ["same", "segments"] {
@@ -914,6 +914,9 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
         turbo: None,
         take: None,
         take_history: vec![],
+        prompt_edited_by: None,
+        synced_ledger_rev: None,
+        approved_take_id: None,
     };
     let prev_shot = make_shot("s1", 124);
     let next_shot = make_shot("s2", 120);
@@ -927,6 +930,10 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
         latents_carry_frames: 56,
         input_digest: "sha256:0".into(),
         seed: None,
+        attempt: None,
+        critique_summary: None,
+        prompt_snapshot: None,
+        created_at_ms: None,
     };
 
     // Carry mismatch (56 exported != 22 requested) MUST fall back to video pickup (never latent fast-path).
@@ -1027,6 +1034,7 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
             &asking.stand,
             None,
             true,
+            &std::collections::BTreeMap::new(),
         )
         .unwrap();
         assert_eq!(
@@ -1093,6 +1101,10 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
                 latents_carry_frames: 0,
                 input_digest: "sha256:0".into(),
                 seed: None,
+                attempt: None,
+                critique_summary: None,
+                prompt_snapshot: None,
+                created_at_ms: None,
             });
             let asm2 = tl_audio.compile_assembly(&goes).unwrap();
             let prep2 = super::video_timeline::prepare_assembly(&project.folder, &asm2).unwrap();
@@ -1112,6 +1124,7 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
                 &asking.stand,
                 None,
                 true,
+                &std::collections::BTreeMap::new(),
             )
             .unwrap();
             let audio_ref = inp2

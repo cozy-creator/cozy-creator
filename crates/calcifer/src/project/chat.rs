@@ -29,6 +29,9 @@ pub(crate) const MESSAGES: &str = "messages";
 pub(crate) const CUT_SHORT: &str = "cut_short";
 pub(crate) const STOPPED: &str = "stopped";
 
+/// Maximum live watched images kept simultaneously across a conversation's `View::messages` (`cl-1848` §2.3).
+pub(crate) const MAX_LIVE_WATCH_IMAGES: usize = 12;
+
 /// A version's question, which the turns after it send again.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Turn {
@@ -78,6 +81,9 @@ pub(crate) struct Turn {
     /// Why there's none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsummed: Option<Unsummed>,
+    /// Active autonomous director budget propagated across continuation turns (`cl-1848`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub director: Option<super::director::DirectorBudget>,
 }
 
 /// A summary of a conversation's older turns, and the turns its model still gets as they were.
@@ -93,6 +99,24 @@ pub(crate) struct Summed {
     pub answer: bool,
 }
 
+/// Metadata attached to a `watch_shot` tool result for deterministic boundary-aligned
+/// vision-context compaction (`cl-1848` §2.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WatchMeta {
+    pub shot_id: String,
+    pub take_id: String,
+    pub attempt: u32,
+    pub frame_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timestamps_s: Vec<f64>,
+    /// Optional prior take explicitly requested for A/B side-by-side comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compared_take_id: Option<String>,
+    /// Populated once `accept_shot` commits or a later shot/attempt supersedes this view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_reason: Option<String>,
+}
+
 /// What a call of one of Cozy's own functions did. It commits with what it changed.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Did {
@@ -102,9 +126,15 @@ pub(crate) struct Did {
     pub said: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
-    /// The file it looked at, which the model gets with it.
+    /// The file it looked at, which the model gets with it (backward-compatible single-file form).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<Looked>,
+    /// Multiple files returned by a single tool call (e.g. `watch_shot` sampled frame strip, `cl-1848`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Looked>,
+    /// Vision-context compaction metadata for `watch_shot` tool turns (`cl-1848`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_meta: Option<WatchMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saw: Option<Saw>,
     /// The same call said the same since a person last spoke, and its model is told so.
@@ -145,16 +175,71 @@ impl Did {
         Self { output: output.into(), said: said.into(), failed: true, ..Default::default() }
     }
 
-    /// Its words as the model reads them, with its file as a question's mention gives one.
-    fn text(&self) -> Value {
-        let again = if self.again { "\n\nYou called this already and it said the same. Do something else, or answer the person." } else { "" };
-        match &self.file {
-            None => json!(format!("{}{again}", self.output)),
-            Some(file) => json!({
-                "text": format!("{}{again}\n<{}>", self.output, file.name),
-                "references": [{"key": file.name, "type": file.kind, "file": file.sha256, "description": "", "role": "reference"}],
-            }),
+    /// All media files attached to this tool result (`file` plus multi-image `files`).
+    pub(crate) fn all_files(&self) -> Vec<&Looked> {
+        self.file.iter().chain(&self.files).collect()
+    }
+
+    /// True when this is a `watch_shot` turn whose pixels were compacted after acceptance/superseding.
+    pub(crate) fn is_compacted_watch(&self) -> bool {
+        self.watch_meta
+            .as_ref()
+            .is_some_and(|meta| meta.compacted_reason.is_some())
+    }
+
+    /// File digests still pinned by this tool result. Compacted `watch_shot` turns release their
+    /// transient PNG handles (`cl-1848` §2.3 Tier 2).
+    pub(crate) fn kept_files(&self) -> Vec<&String> {
+        if self.is_compacted_watch() {
+            return Vec::new();
         }
+        self.file
+            .iter()
+            .chain(&self.files)
+            .map(|f| &f.sha256)
+            .collect()
+    }
+
+    /// Its words as the model reads them, with deterministic vision-context compaction when
+    /// `watch_meta.compacted_reason` or `force_compact_reason` is present (`cl-1848` §2.3).
+    pub(crate) fn text_with_compaction(&self, force_compact_reason: Option<&str>) -> Value {
+        if let Some(meta) = &self.watch_meta
+            && let Some(reason) = meta.compacted_reason.as_deref().or(force_compact_reason)
+        {
+            let t_start = meta.timestamps_s.first().copied().unwrap_or(0.0);
+            let t_end = meta.timestamps_s.last().copied().unwrap_or(t_start);
+            let stub = format!(
+                "[Watched frames compacted: shot {} take {} (attempt {}, {} frames @ {t_start:.1}..{t_end:.1}s).\n\
+                 Status: {reason}. Critique preserved in assistant turn & ContinuityLedger.\n\
+                 Call watch_shot(shot_id=\"{}\", take_id=\"{}\") to re-inspect pixels if needed.]",
+                meta.shot_id,
+                meta.take_id,
+                meta.attempt,
+                meta.frame_count,
+                meta.shot_id,
+                meta.take_id,
+            );
+            return json!(stub);
+        }
+        let again = if self.again { "\n\nYou called this already and it said the same. Do something else, or answer the person." } else { "" };
+        let attached = self.all_files();
+        if attached.is_empty() {
+            return json!(format!("{}{again}", self.output));
+        }
+        let capped: Vec<&Looked> = if self.watch_meta.is_some() {
+            attached.into_iter().take(MAX_LIVE_WATCH_IMAGES).collect()
+        } else {
+            attached
+        };
+        let tags: Vec<String> = capped.iter().map(|f| format!("<{}>", f.name)).collect();
+        let refs: Vec<Value> = capped
+            .iter()
+            .map(|f| json!({"key": f.name, "type": f.kind, "file": f.sha256, "description": "", "role": "reference"}))
+            .collect();
+        json!({
+            "text": format!("{}{again}\n{}", self.output, tags.join(" ")),
+            "references": refs,
+        })
     }
 }
 
@@ -182,13 +267,17 @@ pub(crate) struct Next {
     /// Its model refused it once as longer than it can hold, sent with this summary: it's asked again with the older turns summed up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<(Room, Option<Summed>)>,
+    /// Active autonomous director budget propagated into continuation turns (`cl-1848`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub director: Option<super::director::DirectorBudget>,
 }
 
 impl Turn {
     /// Every file it needs: what its question mentions, what its summary names, and what its answer's calls looked at.
     pub(crate) fn kept(&self) -> impl Iterator<Item = &String> {
         let named = self.summed.iter().chain(&self.ahead).flat_map(|summed| summed.summary.kept());
-        self.files().chain(named).chain(self.did.values().filter_map(|did| Some(&did.file.as_ref()?.sha256)))
+        let did_files = self.did.values().flat_map(|did| did.kept_files().into_iter());
+        self.files().chain(named).chain(did_files)
     }
 
     /// The files its question mentions.
@@ -478,10 +567,99 @@ pub(crate) fn deleted(name: &str) -> Error {
     Error::new(Kind::NotFound, "chat_no_answer", format!("{name}: the answer this question goes on from was deleted."))
 }
 
+/// Deterministic boundary-aligned vision-context compaction (`cl-1848` §2.3):
+/// Given conversation turns in chronological order (oldest first), returns `(turn_idx, call_id) -> reason`
+/// for every uncompacted `watch_shot` result that must be compacted so `View::messages` NEVER holds
+/// more than `MAX_LIVE_WATCH_IMAGES` (12) live watched images across the entire conversation.
+pub(crate) fn compute_watch_compaction(turns_oldest_first: &[&Turn]) -> BTreeMap<(usize, String), String> {
+    let mut live: Vec<(usize, String, &WatchMeta)> = Vec::new();
+    for (ti, turn) in turns_oldest_first.iter().enumerate() {
+        for call in &turn.calls {
+            if let Some(did) = turn.did.get(&call.id)
+                && let Some(meta) = &did.watch_meta
+                && meta.compacted_reason.is_none()
+            {
+                live.push((ti, call.id.clone(), meta));
+            }
+        }
+    }
+    let Some(&(latest_ti, ref latest_call, latest_meta)) = live.last() else {
+        return BTreeMap::new();
+    };
+    let active_shot = graph::name_key(&latest_meta.shot_id);
+    let mut keep_live: BTreeSet<(usize, String)> = BTreeSet::new();
+    keep_live.insert((latest_ti, latest_call.clone()));
+    let mut live_images = (latest_meta.frame_count as usize).min(MAX_LIVE_WATCH_IMAGES);
+
+    // Keep at most one explicitly requested A/B comparison take on the same shot if total <= 12 images.
+    if let Some(cmp_take) = &latest_meta.compared_take_id
+        && let Some((cmp_ti, cmp_call, cmp_meta)) = live
+            .iter()
+            .rev()
+            .skip(1)
+            .find(|(_, _, m)| graph::name_key(&m.shot_id) == active_shot && m.take_id == *cmp_take)
+        && live_images + (cmp_meta.frame_count as usize) <= MAX_LIVE_WATCH_IMAGES
+    {
+        keep_live.insert((*cmp_ti, cmp_call.clone()));
+        live_images += cmp_meta.frame_count as usize;
+    }
+    let _ = live_images;
+
+    let mut compact = BTreeMap::new();
+    for (ti, call_id, meta) in live {
+        if keep_live.contains(&(ti, call_id.clone())) {
+            continue;
+        }
+        let reason = if graph::name_key(&meta.shot_id) != active_shot {
+            "superseded_by_next_shot"
+        } else {
+            "superseded_by_newer_attempt"
+        };
+        compact.insert((ti, call_id), reason.to_owned());
+    }
+    compact
+}
+
+/// Stamp `compacted_reason` onto every persisted `watch_shot` turn for `shot_id` inside `chat_name`
+/// (called on `accept_shot`) and return the transient frame digests released for cache cleanup.
+pub(crate) fn compact_shot_watches(
+    lock: &mut Lock,
+    chat_name: &str,
+    shot_id: &str,
+    reason: &str,
+) -> Vec<String> {
+    let target = graph::name_key(shot_id);
+    let mut released = Vec::new();
+    let Some(held) = lock.assets.get_mut(&graph::name_key(chat_name)) else {
+        return released;
+    };
+    for version in &mut held.versions {
+        let Some(turn) = &mut version.turn else { continue };
+        for did in turn.did.values_mut() {
+            if let Some(meta) = &mut did.watch_meta
+                && graph::name_key(&meta.shot_id) == target
+                && meta.compacted_reason.is_none()
+            {
+                released.extend(did.file.iter().chain(&did.files).map(|f| f.sha256.clone()));
+                meta.compacted_reason = Some(reason.to_owned());
+            }
+        }
+    }
+    released
+}
+
 /// What the calls of `turn`'s answer came to, as its model reads it: what Cozy's own did, and what was `returned` of any other.
-fn tool_turns(turn: &Turn, returned: &[Returned]) -> Vec<Value> {
+fn tool_turns_compacted(
+    turn: &Turn,
+    returned: &[Returned],
+    compacted: &BTreeMap<(usize, String), String>,
+    chrono_idx: usize,
+) -> Vec<Value> {
     let came = |call: &Called| match (turn.did.get(&call.id), returned.iter().find(|one| one.call == call.id)) {
-        (Some(did), _) => Some(did.text()),
+        (Some(did), _) => {
+            let reason = compacted.get(&(chrono_idx, call.id.clone())).map(String::as_str);
+            Some(did.text_with_compaction(reason))
+        }
         (None, Some(one)) => Some(json!(one.output)),
         (None, None) => call.own.then(|| json!("Not done.")),
     };
@@ -531,11 +709,15 @@ pub(crate) fn view(folder: &Folder, lock: &Lock, name: &str, after: &str, return
     let (Some(held), Some(version)) = (held, held.and_then(|held| held.by_id(after)).filter(|version| version.answers())) else {
         return Err(deleted(name));
     };
-    let mut view = said(folder, lock, name, held, version, summed)?;
+    let (mut view, compacted, last_chrono_idx) = said(folder, lock, name, held, version, summed)?;
     if view.messages.is_empty() && !returned.is_empty() {
         return Err(deleted(name));
     }
-    let came = version.turn.as_ref().map(|answered| tool_turns(answered, returned)).unwrap_or_default();
+    let came = version
+        .turn
+        .as_ref()
+        .map(|answered| tool_turns_compacted(answered, returned, &compacted, last_chrono_idx))
+        .unwrap_or_default();
     view.of.extend(came.iter().map(|_| String::new()));
     view.messages.extend(came);
     Ok(view)
@@ -588,11 +770,21 @@ pub(crate) fn sent<'a, 'b>(line: &'b [(&'a folder::Version, &'a Turn)], next: Op
     (&line[..count.unwrap_or(line.len())], Some(summed))
 }
 
-/// What was said up to `last`'s answer, oldest first.
-fn said(folder: &Folder, lock: &Lock, name: &str, held: &Asset, last: &folder::Version, next: Option<&Summed>) -> Result<View, Error> {
+/// What was said up to `last`'s answer, oldest first, plus deterministic vision-context compaction map.
+fn said(
+    folder: &Folder,
+    lock: &Lock,
+    name: &str,
+    held: &Asset,
+    last: &folder::Version,
+    next: Option<&Summed>,
+) -> Result<(View, BTreeMap<(usize, String), String>, usize), Error> {
     let (line, cut) = line(held, last);
     let (sent, summed) = sent(&line, next);
     let cut = cut && summed.is_none();
+    let chrono_turns: Vec<&Turn> = sent.iter().rev().map(|(_, t)| *t).collect();
+    let compacted = compute_watch_compaction(&chrono_turns);
+    let last_chrono_idx = chrono_turns.len().saturating_sub(1);
     // The summary's oldest turn may keep its answer alone.
     let alone = |version: &folder::Version| summed.is_some_and(|summed| summed.answer && summed.from.as_ref() == Some(&version.id));
     let mut turns = vec![];
@@ -609,7 +801,13 @@ fn said(folder: &Folder, lock: &Lock, name: &str, held: &Asset, last: &folder::V
             answer["thinking"] = json!(turn.thinking);
         }
         let asked = (turn.asks() && !alone(version)).then(|| json!({"role": "user", "text": turn.question()}));
-        let came = sent.get(at + 1).map(|(_, before)| tool_turns(before, &turn.returned)).unwrap_or_default();
+        let came = sent
+            .get(at + 1)
+            .map(|(_, before)| {
+                let before_chrono = sent.len() - 1 - (at + 1);
+                tool_turns_compacted(before, &turn.returned, &compacted, before_chrono)
+            })
+            .unwrap_or_default();
         turns.push((version, turn, came.into_iter().chain(asked).chain([answer]).collect::<Vec<_>>()));
     }
     // What was returned to an answer that's gone means nothing without its calls.
@@ -627,5 +825,5 @@ fn said(folder: &Folder, lock: &Lock, name: &str, held: &Asset, last: &folder::V
         view.of.extend(said.iter().map(|_| version.id.clone()));
         view.messages.extend(said);
     }
-    Ok(view)
+    Ok((view, compacted, last_chrono_idx))
 }

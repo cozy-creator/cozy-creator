@@ -6,6 +6,7 @@
 //! here, free. One walker per project takes every render asked of it, and what it owes is kept in `project.db` too, so a restarted
 //! Calcifer goes on with it. Its clients ask and watch; the runs go on without them.
 mod actions;
+mod anchors;
 mod apply;
 mod assets;
 mod canvas;
@@ -20,6 +21,7 @@ pub(crate) mod code;
 mod db;
 mod crdt;
 mod crop;
+mod director;
 mod divide;
 mod benchmarks;
 pub(crate) mod fit;
@@ -3961,6 +3963,8 @@ struct Terms<'a> {
     with: Option<&'a (dyn Fn(&Ask) -> Result<(), Error> + Send + Sync)>,
     /// Keeps what a keyed request that asked it answers, in that transaction: None, this render's own answer.
     says: Option<&'a (dyn Fn(&Asked) + Send + Sync)>,
+    /// Active autonomous director budget propagated across continuation turns (`cl-1848`).
+    director: Option<director::DirectorBudget>,
 }
 
 async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, how: Terms<'_>) -> Result<Asked, Refusal> {
@@ -4291,7 +4295,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
                 let after = pickup.as_ref().map(|pickup| chat::answer(&lock, &name, &pickup.take)).transpose().map_err(Refusal)?;
                 chat::returns(&name, after, &asked.returned).map_err(Refusal)?;
                 let said = asked.question.as_deref().is_some_and(|question| !question.trim().is_empty());
-                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), pasted: asked.pasted.clone(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None })
+                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), pasted: asked.pasted.clone(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None, director: how.director.clone() })
             }
             None => None,
         };
@@ -7660,7 +7664,7 @@ impl Walk {
         let (Some(next), Some(doc)) = (&take.chat, self.project.read_for(ask)) else { return Ok(()) };
         let Some(i) = doc.find(&take.asset) else { return Ok(()) };
         let fields = doc.authoring_fields(i);
-        let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), field: chat::other(&next.field), pasted: next.pasted.clone(), returned: next.returned.clone(), again: next.again, ..Default::default() };
+        let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), field: chat::other(&next.field), pasted: next.pasted.clone(), returned: next.returned.clone(), again: next.again, director: next.director.clone(), ..Default::default() };
         if vault::hidden(&self.project.root) && chat_line::is_kept(&self.project, name, &turn)? {
             return Ok(());
         }
@@ -8191,6 +8195,7 @@ impl Walk {
                     let returned = asked.map_or(&[][..], |asked| &asked.returned);
                     let (mut turn, view) = chat::turn(self.folder(), &now, &name, prompt, &input, after, returned)?;
                     turn.again = asked.is_some_and(|asked| asked.again);
+                    turn.director = asked.and_then(|asked| asked.director.clone());
                     turn.pasted = pasted.to_vec();
                     turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks());
                     if turn.asks() {
@@ -8778,6 +8783,28 @@ impl Walk {
                         None => false,
                     };
 
+                    // Materialize any GPU SubjectCutout / CleanBackground `ShotAnchor`s before CPU shot prep.
+                    let mut resolved_anchors: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
+                    let host_api = self.host.api();
+                    for r in &shot.refs {
+                        if let strassen_media::timeline::ShotRef::ShotAnchor(anchor) = r
+                            && !matches!(anchor.mode, strassen_media::timeline::AnchorMode::Frame)
+                        {
+                            let resolved = anchors::materialize_cutout_anchor(
+                                &host_api,
+                                &self.project,
+                                &home_clone,
+                                &timeline_snap,
+                                &lock_snap,
+                                anchor,
+                                target_clone.on.clone(),
+                                target_clone.hub.clone(),
+                                None,
+                            )
+                            .await?;
+                            resolved_anchors.insert(anchor.key.clone(), (resolved.sha256, resolved.path));
+                        }
+                    }
                     let prep = {
                         let access = vault::admit_work(&self.project).await?;
                         let _row = self.films(&name_clone, &format!("preparing shot {}", shot.id));
@@ -8797,6 +8824,7 @@ impl Walk {
                                 stand,
                                 shot_seed,
                                 allow_pickup_latents,
+                                &resolved_anchors,
                             )
                         })?
                     };
@@ -9084,6 +9112,7 @@ impl Walk {
                         })?
                     };
 
+                    let attempt_num = (shot.take_history.len() + usize::from(shot.take.is_some()) + 1) as u32;
                     let take = strassen_media::timeline::ShotTake {
                         take_id: shot_key.clone(),
                         run_id: Some(ended.id.to_string()),
@@ -9098,6 +9127,10 @@ impl Walk {
                         },
                         input_digest: expected_digest,
                         seed: used_seed,
+                        attempt: Some(attempt_num),
+                        critique_summary: None,
+                        prompt_snapshot: Some(shot.prompt.clone()),
+                        created_at_ms: Some(now_ms().max(0) as u64),
                     };
                     // Keep `_plate` alive through upload & run completion.
                     drop(prep._plate);
@@ -9282,6 +9315,8 @@ impl Walk {
         for (digest, path) in extra_clips {
             clips.insert(digest.clone(), path.clone());
         }
+        // Also resolve any watch_shot frames or anchor cutouts stored in J8-safe cache directories.
+        director::attach_cached_media_files(&payload, self.folder(), self.host.home(), &lock, &mut clips);
         for (field, path, digest) in tools::files_in(&payload, self.folder(), &lock, &clips) {
             // What stays on a machine: read there by its hash, else fetched now that a run needs it.
             let mut on_machine = false;

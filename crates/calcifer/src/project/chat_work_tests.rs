@@ -1160,7 +1160,7 @@ fn its_model_reads_what_each_call_did() {
 
         // They said yes, and one take of the two is made as Calcifer stops.
         Walk::new(&chat.api, &chat.project).record(None, "shot_2", "image", Version { id: id_of(8), number: 1, ..Default::default() }, "take", false, |_, _, _| {}).unwrap();
-        let started = functions::Started { ask: "ended".into(), jobs: vec![(id_of(8), "shot_2".into()), (id_of(9), "shot_2".into())], said: vec![] };
+        let started = functions::Started { ask: "ended".into(), jobs: vec![(id_of(8), "shot_2".into()), (id_of(9), "shot_2".into())], said: vec![], director_shot: None };
         chat.project.folder.update_walk(|walk| {
             walk.walk.works.get_mut(&id).unwrap().waits.as_mut().unwrap().what = chat_work::Waited::End(started);
         }).unwrap();
@@ -1941,7 +1941,7 @@ fn an_answers_work_is_read_with_the_answer() {
         let (folder, id) = (&chat.project.folder, id_of(1));
         let lands = |lock: &mut Lock| {
             lock.asset_mut("chat", "text").versions.push(turn(1, 1, None, "Render it"));
-            lock.walk.works.insert(id.clone(), chat_work::Work { name: "chat".into(), target: Default::default(), waits: None, asked: BTreeMap::new() });
+            lock.walk.works.insert(id.clone(), chat_work::Work { name: "chat".into(), target: Default::default(), waits: None, asked: BTreeMap::new(), director: None });
         };
         let goes = |lock: &mut Lock| {
             lock.asset_mut("chat", "text").versions.clear();

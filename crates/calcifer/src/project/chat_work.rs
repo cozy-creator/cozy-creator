@@ -13,7 +13,7 @@ use std::{
 use api::{
     calcifer::{
         On, Run,
-        project::{Called, Pickup, Runs, WorkAsks, WorkNow, WorkSay},
+        project::{Called, DirectorGrant, Pickup, Runs, WorkAsks, WorkNow, WorkSay},
         tool::FieldType,
     },
     error::{Error, Kind},
@@ -33,6 +33,7 @@ use super::{
     begin,
     chat::{self, Did, Looked, Turn},
     chat_asked::Asked,
+    director::{self, DirectorBudget},
     folder::{Ask, Folder, Lock, Pending, Target, WalkFile},
     format::canonical,
     functions::{self, At, By, Came, Goes, Kept, Known, Started, Wants},
@@ -60,6 +61,10 @@ pub(crate) struct Work {
     /// Of the calls that take something of a person's, by id, whether they asked for that.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub asked: BTreeMap<String, Asked>,
+    /// Server-enforced budget for an opt-in autonomous video director loop (`cl-1848`).
+    /// Persisted in `Owed::works` so restarts never reset retry/spend counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub director: Option<DirectorBudget>,
 }
 
 /// A call that waits, and for what.
@@ -89,7 +94,13 @@ impl Work {
             // The machine rented for it: going on rents no other.
             target.on = run.machine.iter().map(|machine| On::Machine(machine.to_string())).collect();
         }
-        Self { name: pending.asset.clone(), target, waits: None, asked: BTreeMap::new() }
+        Self {
+            name: pending.asset.clone(),
+            target,
+            waits: None,
+            asked: BTreeMap::new(),
+            director: pending.version.turn.as_ref().and_then(|t| t.director.clone()),
+        }
     }
 
     pub(super) fn renamed(&mut self, from: &str, to: &str) {
@@ -112,7 +123,12 @@ impl Work {
             Waited::Yes { wants: Wants { what, takes, .. }, .. } => Some(WorkAsks { call: waits.call.clone(), what: what.clone(), takes: takes.clone() }),
             Waited::End(_) => None,
         });
-        WorkNow { answer: answer.to_owned(), renders: self.waits.is_some() && asks.is_none(), asks }
+        WorkNow {
+            answer: answer.to_owned(),
+            renders: self.waits.is_some() && asks.is_none(),
+            asks,
+            director: self.director.as_ref().map(DirectorBudget::to_progress),
+        }
     }
 }
 
@@ -266,10 +282,21 @@ pub(super) async fn step(api: &Arc<Api>, project: &Arc<Project>, answer: &str) -
             functions::forgets(&project.folder, started)?;
             keep(project, answer, call, did)
         })?;
+        // Pause-after-current-shot (`WorkSay::Pause`, `cl-1848` §2.2): the in-flight GPU render
+        // completed and saved its take; halt cleanly before watch/revise/next-shot!
+        if now.work.director.as_ref().is_some_and(|b| b.pause_after_current) {
+            return ended(
+                project,
+                answer,
+                "the person paused the director loop after this shot",
+                "Paused after completing the shot.",
+            );
+        }
         return Ok(true);
     }
-    if now.done.len() >= MOST {
-        return ended(project, answer, &format!("you had done {MOST} things for one question"), &format!("It did {MOST} things for this, so it stopped."));
+    let call_cap = now.work.director.as_ref().map_or(MOST, DirectorBudget::turn_call_cap);
+    if now.done.len() >= call_cap {
+        return ended(project, answer, &format!("you had done {call_cap} things for one question"), &format!("It did {call_cap} things for this, so it stopped."));
     }
     match undone {
         Some(call) => call_done(api, project, answer, &now, call).await,
@@ -298,18 +325,87 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         Err(error) => return failed(&error),
         Ok(doing) => doing,
     };
-    if let Some(shows) = doing.shows()
-        && !sees(api, project, name, shows).await?
-    {
-        let said = format!("{} is {} {}, which your model can't take.", shows.name, if matches!(&*shows.kind, "image" | "audio") { "an" } else { "a" }, shows.kind);
-        return failed(&Error::new(Kind::Validation, "function_call", said));
+    for shows in doing.shows() {
+        if !sees(api, project, name, shows).await? {
+            let said = format!("{} is {} {}, which your model can't take.", shows.name, if matches!(&*shows.kind, "image" | "audio") { "an" } else { "a" }, shows.kind);
+            return failed(&Error::new(Kind::Validation, "function_call", said));
+        }
     }
     if functions::asks(&call.name) {
-        let wants = doing.asks.unwrap_or_else(|| Wants { what: functions::meant(&call.name, &arguments), ..Wants::default() });
+        let wants = doing.asks.clone().unwrap_or_else(|| Wants { what: functions::meant(&call.name, &arguments), ..Wants::default() });
         // Their no stands until they write again.
         if wants.of.values().any(|name| refused.contains(&(call.name.clone(), name_key(name)))) {
             let output = format!("Not done: the person said no to this: {}. They weren't asked again.", wants.what);
             return keep(project, answer, &call.id, did(Did::failed(output, "Not asked again: you said no"))).map(|_| true);
+        }
+        // Opt-in autonomous director loop (`cl-1848` §2.2): if an active user-approved
+        // `DirectorBudget` covers `render_shot` or `extract_subject_anchor` (without silently
+        // renting a new GPU), enforce hard retry/session/spend limits and auto-execute!
+        let rents_new = now.work.target.on.iter().any(|on| matches!(on, On::New(_)));
+        if matches!(call.name.as_str(), "render_shot" | "extract_subject_anchor")
+            && !rents_new
+            && let Some(mut budget) = now.work.director.clone()
+        {
+            let check = if call.name == "render_shot" {
+                budget.check_render(&doing.director_shots, 0)
+            } else {
+                budget.check_extraction(0)
+            };
+            match check {
+                Err(refusal) => {
+                    let takes = doing
+                        .director_target
+                        .as_ref()
+                        .and_then(|(box_name, shot_id)| {
+                            director::resolve_video_box_name(project, Some(box_name), None)
+                                .ok()
+                                .map(|(_, tl)| director::shot_takes_summary(&tl, shot_id))
+                        })
+                        .unwrap_or_default();
+                    let shot_id = doing.director_target.as_ref().map(|(_, s)| s.as_str());
+                    let output = refusal.to_tool_json(shot_id, takes).to_string();
+                    let said = match refusal.status() {
+                        "paused" => "Director paused",
+                        "canceled" => "Director canceled",
+                        _ => "Director budget exhausted",
+                    };
+                    return keep(project, answer, &call.id, did(Did::failed(output, said))).map(|_| true);
+                }
+                Ok(()) => {
+                    if call.name == "render_shot" {
+                        budget.record_render(&doing.director_shots, 0);
+                    } else {
+                        budget.record_extraction(0);
+                    }
+                    let shot_attempt = doing
+                        .director_target
+                        .as_ref()
+                        .map_or(1, |(_, s)| budget.attempts_for(s).max(1));
+                    let director_meta = Some((
+                        shot_attempt,
+                        budget.max_attempts_per_shot(),
+                        budget.total_renders,
+                        budget.max_session_renders,
+                    ));
+                    project.folder.update_walk(|walk| {
+                        if let Some(work) = walk.walk.works.get_mut(answer) {
+                            work.director = Some(budget.clone());
+                        }
+                    })?;
+                    let goes = Goes {
+                        on: now.work.target.on.clone(),
+                        director_meta,
+                        ..Goes::default()
+                    };
+                    match done_auto(api, project, name, answer, call, doing, goes, &did).await {
+                        Err(error) if error.code == GONE => {}
+                        Err(error) if passes(&error) => return Err(error),
+                        Err(error) => return failed(&error),
+                        Ok(()) => {}
+                    }
+                    return Ok(true);
+                }
+            }
         }
         project.folder.act(|| match owed(project, answer, call, false)? {
             true => waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::Yes { wants, given: given(call) } })),
@@ -378,7 +474,26 @@ async fn done(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, 
         Came::Started(started) => waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::End(started) })),
     };
     let kept = Kept { wanted: &wanted, came: &came, asked: None };
-    history::as_chat(name, edit_of(project, name, answer)?, doing.done(api, project, goes.unwrap_or_default(), kept)).await
+    let tag = match doing.edit_tag.clone() {
+        Some(tag) => tag,
+        None => edit_of(project, name, answer)?,
+    };
+    history::as_chat(name, tag, doing.done(api, project, goes.unwrap_or_default(), kept)).await
+}
+
+/// Auto-authorized director step executing under an already-granted `DirectorBudget` (not waiting at `Waited::Yes`).
+async fn done_auto(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, call: &Called, doing: functions::Doing, goes: Goes, did: &(dyn Fn(Did) -> Did + Send + Sync)) -> Result<(), Error> {
+    let wanted = || if owed(project, answer, call, false)? { Ok(()) } else { Err(gone()) };
+    let came = |came: Came| match came {
+        Came::Did(done) => keep(project, answer, &call.id, did(done)).map(drop),
+        Came::Started(started) => waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::End(started) })),
+    };
+    let kept = Kept { wanted: &wanted, came: &came, asked: None };
+    let tag = match doing.edit_tag.clone() {
+        Some(tag) => tag,
+        None => edit_of(project, name, answer)?,
+    };
+    history::as_chat(name, tag, doing.done(api, project, goes, kept)).await
 }
 
 /// All that a person's message leads to is one step of the history, named by the answer that message got first: what answer `answer` of chat
@@ -498,7 +613,7 @@ async fn on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now, aga
         let stopped = again.is_some_and(|since| project.canceled_ids.lock().expect("canceled lock").has(answer, since));
         if going || stopped || walk.walk.works.contains_key(answer) == again.is_some() { Err(gone()) } else { Ok(()) }
     };
-    let how = Terms { goes_on: Some(again.is_some()), with: Some(&with), ..Terms::default() };
+    let how = Terms { goes_on: Some(again.is_some()), with: Some(&with), director: now.work.director.clone(), ..Terms::default() };
     let plan = planned(api, &project.id, asked, &how).await.map_err(|Refusal(why)| why)?;
     begin(api, plan, &how).map(drop).map_err(|Refusal(why)| why)
 }
@@ -588,13 +703,46 @@ pub(super) async fn say(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
     let project = api.projects.get(&api, &id)?;
     let since = project.canceled_ids.lock().expect("canceled lock").ever;
     match said {
-        WorkSay::Agree { answer, asked, on, gpus, agreed } => agree(&api, &project, &name, &answer, &asked, Goes { on, gpus, agreed, receipt: false }).await.map_err(Refusal)?,
+        WorkSay::Agree { answer, asked, on, gpus, agreed, director } => {
+            agree(&api, &project, &name, &answer, &asked, Goes { on, gpus, agreed, receipt: false, director_meta: None }, director).await.map_err(Refusal)?
+        }
         WorkSay::Refuse { answer, call } => {
             let (_, wants, _) = asking(&project, &name, &answer, &call).map_err(Refusal)?;
             let output = format!("Not done: the person said no to this: {}. Don't ask for it again unless they do.", wants.what);
             let did = Did { refused: wants.of.into_values().collect(), ..Did::failed(output, "You said no") };
             if !keep(&project, &answer, &call, did).map_err(Refusal)? {
                 return Err(Refusal(gone()));
+            }
+        }
+        WorkSay::Pause { answer } => {
+            let mut in_flight_render = false;
+            let mut found = false;
+            project.folder.update_walk(|walk| {
+                if let Some(work) = walk.walk.works.get_mut(&answer)
+                    && name_key(&work.name) == name_key(&name)
+                {
+                    found = true;
+                    in_flight_render = matches!(&work.waits, Some(Waits { what: Waited::End(_), .. }));
+                    if let Some(budget) = &mut work.director {
+                        budget.pause();
+                    } else {
+                        let mut b = DirectorBudget::from_grant(&DirectorGrant {
+                            max_retries_per_shot: 0,
+                            max_session_renders: 1,
+                            max_anchor_extractions: 0,
+                            max_usd_micros: None,
+                            shot_ids: Vec::new(),
+                        });
+                        b.pause();
+                        work.director = Some(b);
+                    }
+                }
+            }).map_err(Refusal)?;
+            if !found {
+                return Err(Refusal(gone()));
+            }
+            if !in_flight_render {
+                halted(&project.folder, &answer, "the person paused the director loop", "Paused.").map_err(Refusal)?;
             }
         }
         WorkSay::GoOn { answer, on } => again(&api, &project, &name, &answer, on, since).await.map_err(Refusal)?,
@@ -617,8 +765,9 @@ fn asking(project: &Project, name: &str, answer: &str, call: &str) -> Result<(Ca
 
 /// A person's yes to what a call `asked`, as they were shown it. What it would do by now is worked out again, and if that's anything else
 /// they're asked again: nothing is done that they weren't shown.
-async fn agree(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, asked: &WorkAsks, goes: Goes) -> Result<(), Error> {
+async fn agree(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, asked: &WorkAsks, goes: Goes, grant: Option<DirectorGrant>) -> Result<(), Error> {
     let mut goes = Some(goes);
+    let mut grant = grant;
     loop {
         let (call, was, given) = asking(project, name, answer, &asked.call)?;
         let (known, _) = learned(project, name, answer)?;
@@ -631,13 +780,38 @@ async fn agree(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str,
         };
         let wants = doing.asks.clone().unwrap_or_else(|| Wants { what: functions::meant(&call.name, &given), ..Wants::default() });
         let shown = wants == was && (&wants.what, &wants.takes) == (&asked.what, &asked.takes);
-        let Some(goes) = goes.take().filter(|_| shown) else {
+        let Some(mut goes) = goes.take().filter(|_| shown) else {
             return project.folder.act(|| {
                 // Renamed since, it's asked again of what it's called by now.
                 let (_, _, given) = asking(project, name, answer, &asked.call)?;
                 waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::Yes { wants, given } }))
             });
         };
+        if let Some(grant) = grant.take() {
+            let mut budget = DirectorBudget::from_grant(&grant);
+            if call.name == "render_shot" {
+                budget.check_render(&doing.director_shots, 0).map_err(|r| Error::new(Kind::Validation, r.reason(), r.message()))?;
+                budget.record_render(&doing.director_shots, 0);
+                let attempt = doing
+                    .director_target
+                    .as_ref()
+                    .map_or(1, |(_, s)| budget.attempts_for(s).max(1));
+                goes.director_meta = Some((
+                    attempt,
+                    budget.max_attempts_per_shot(),
+                    budget.total_renders,
+                    budget.max_session_renders,
+                ));
+            } else if call.name == "extract_subject_anchor" {
+                budget.check_extraction(0).map_err(|r| Error::new(Kind::Validation, r.reason(), r.message()))?;
+                budget.record_extraction(0);
+            }
+            project.folder.update_walk(|walk| {
+                if let Some(work) = walk.walk.works.get_mut(answer) {
+                    work.director = Some(budget.clone());
+                }
+            })?;
+        }
         match done(api, project, name, answer, &call, doing, Some(goes), &|did| did).await {
             Err(error) if matches!(&*error.code, functions::CHANGED | super::PLAN_CHANGED) => {}
             done => return done,
@@ -652,7 +826,7 @@ pub(super) async fn again(api: &Arc<Api>, project: &Arc<Project>, name: &str, an
     let version = lock.asset(name).and_then(|held| held.by_id(answer)).ok_or_else(|| chat::deleted(name))?;
     let turn = version.turn.clone().filter(|turn| turn.own().next().is_some()).ok_or_else(gone)?;
     let target = Target { any: on.is_empty(), on, hub: String::new() };
-    let now = Now { work: Work { name: name.to_owned(), target, waits: None, asked: BTreeMap::new() }, number: version.number, turn, done: vec![], stuck: false };
+    let now = Now { work: Work { name: name.to_owned(), target, waits: None, asked: BTreeMap::new(), director: turn.director.clone() }, number: version.number, turn, done: vec![], stuck: false };
     drop(lock);
     self::on(api, project, answer, &now, Some(since)).await
 }

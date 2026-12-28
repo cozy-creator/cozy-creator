@@ -3177,20 +3177,10 @@ impl Calcifer {
         Ok(path.and_then(|path| project::vault::resolve_path(&path).ok()).filter(|path| path.is_file()))
     }
 
-    /// Waits until all that `run` made is here, or doesn't come.
-    async fn all_here(&self, run: &RunId) {
-        loop {
-            let mut tail = self.subscribe();
-            let owed = self.with_run_store(run.as_str(), |store| store.outputs_to_export(run.as_str()));
-            if owed.is_ok_and(|owed| owed.is_empty()) { return }
-            Self::moved(&mut tail, run).await;
-        }
-    }
-
     /// Writes the next go of `run`, one of several (`runs::Prompt::goes`), for `machine`, where it goes: it goes on from the film so far.
     /// False: there's nothing to be written.
     async fn write_go(self: &Arc<Self>, run: &RunRow, machine: &str, wake: &Notify) -> store::Result<bool> {
-        use ::api::calcifer::goes::{Divided, DIVIDER, FINDER, FOUND, LATENTS, Left, Still};
+        use ::api::calcifer::goes::{Divided, DIVIDER, LATENTS, Left};
         let id = &run.id;
         let mut prompt = self.prompt(run)?;
         let Some(goes) = prompt.goes.as_deref_mut().filter(|goes| goes.waits(run.attempt)) else { return Ok(false) };
@@ -3250,37 +3240,6 @@ impl Calcifer {
                 return Ok(true);
             }
         }
-        // Whoever comes back into the picture in it is shown to its model, out of the film so far.
-        let file = |still: &Still| self.output_file(&still.run, FOUND, still.index, &still.file.digest);
-        for still in goes.stills() {
-            if file(&still)?.is_none() && staged(&still.file).is_none() { goes.look_again(); }
-        }
-        let looks = goes.looks_for();
-        let looked = looks.is_some();
-        if let Some(asks) = looks {
-            self.waiting(id, format!("looking for {} in the film so far, for {}", goes.looked_for(), goes.said()));
-            let Some(answered) = Box::pin(self.asked_first(run, machine, wake, FINDER, asks)).await? else { return Ok(true) };
-            let mut stills = vec![];
-            if let Ok(finder) = &answered {
-                if self.while_queued(run, wake, self.all_here(&finder.id)).await?.is_none() { return Ok(true) }
-                for (whom, still) in Still::of(finder) {
-                    if file(&still)?.is_some() { stills.push((whom, still)); }
-                }
-            }
-            goes.found(stills);
-            let missing = goes.looked_for();
-            if !missing.is_empty() {
-                let why = answered.err().map(|why| format!(" ({})", why.trim_end_matches('.'))).unwrap_or_default();
-                let message = format!("No picture of {missing} was found in the film so far{why}: in {}, they may look different.", goes.said());
-                let events = self.with_run_store(id.as_str(), |store| store.warned(id.as_str(), &::api::calcifer::Warning { code: "shot_still".into(), message }))?;
-                self.publish(id, events);
-            }
-        }
-        for still in goes.stills() {
-            if let (Some(path), Ok(digest)) = (file(&still)?, still.file.digest.parse()) {
-                given.push(StagedInput { path, digest, length: still.file.length });
-            }
-        }
         let attempt = run.attempt + u32::from(goes.made.last().is_some_and(|made| made.attempt == run.attempt));
         goes.ready = attempt;
         let (payload, files, _) = goes.go(latents);
@@ -3311,7 +3270,6 @@ impl Calcifer {
             }
             Ok::<_, StoreError>(events)
         })?;
-        if looked && let Some(goes) = prompt.goes.as_deref() { self.forget_found(id, goes); }
         // Its clock is made again, for this go.
         if let Some(live) = lock(&self.live).get_mut(id) {
             (live.clock, live.width) = (None, 0);
@@ -5136,47 +5094,9 @@ impl Calcifer {
         }
     }
 
-    /// The film that a shot had searched by `finder`. None: it's another run, or a person's own search.
-    fn searched_film(&self, finder: &RunRow) -> Option<String> {
-        let key = || self.with_run_store(finder.id.as_str(), |store| store.key(finder.id.as_str())).ok().flatten();
-        if !finder.target.starts_with(::api::calcifer::goes::FINDER) || !key()?.starts_with(vlm::OWN_KEY) { return None }
-        let asked: serde_json::Value = serde_json::from_str(finder.spec.payload.as_ref()?.get()).ok()?;
-        asked["video"].as_str().map(str::to_owned)
-    }
-
-    /// The pictures that a shot had found by `finder` go.
-    fn forget_pictures(&self, finder: &RunRow) {
-        let gone = match project::of_landing(&finder.out_dir) {
-            Some(project) => project::drop_run(project, &finder.id).map_err(|error| error.code.clone()),
-            None => self.record(finder).map_err(|error| error.to_string()).map(|made| made.output.iter().filter_map(|output| output.path.as_ref()).for_each(|path| drop(std::fs::remove_file(path)))),
-        };
-        if let Err(why) = gone { warn!(run = %finder.id, "the pictures found in a shot's film stay: {why}"); }
-    }
-
-    /// The pictures that shot `run` had found in its film as it was made go: the segment that's shown them has them staged, and nobody asked
-    /// for them. What can't go now goes as the shot ends.
-    fn forget_found(&self, run: &RunId, goes: &::api::calcifer::goes::Goes) {
-        let filter = store::RunFilter { target: Some(::api::calcifer::goes::FINDER.into()), limit: 1000, ..Default::default() };
-        let Ok((finders, ..)) = self.with_run_store(run.as_str(), |store| store.runs(&filter)) else { return };
-        let of_it = |finder: &&RunRow| finder.state == State::Settled && self.searched_film(finder).is_some_and(|film| goes.has_made(&film));
-        finders.iter().filter(of_it).for_each(|finder| self.forget_pictures(finder));
-    }
-
-    /// Something of `run` has landed. A picture that was found for a shot goes at once if the shot has ended meanwhile: nobody else lets it go.
-    pub(crate) fn found_late(&self, run: &RunRow) {
-        let Some(film) = self.searched_film(run) else { return };
-        let Ok(unsettled) = self.with_run_store(run.id.as_str(), |store| store.unsettled()) else { return };
-        let its = |id: &RunId| {
-            let shot = self.with_run_store(id.as_str(), |store| store.run(id.as_str())).ok().flatten();
-            shot.and_then(|shot| self.prompt(&shot).ok()?.goes).is_some_and(|goes| goes.has_made(&film))
-        };
-        if !unsettled.iter().any(its) { self.forget_pictures(run); }
-    }
-
     /// Deletes the staged inputs of a settled run that no unsettled run names.
     fn release_inputs(&self, run: &RunRow) {
         let goes = self.prompt(run).ok().and_then(|prompt| prompt.goes);
-        if let Some(goes) = &goes { self.forget_found(&run.id, goes); }
         // Project inputs are part of its retained execution/source closure.
         // Their lifetime follows the project, including completed run history.
         // What a shot's segments went on from and were shown isn't: nobody asked for it.

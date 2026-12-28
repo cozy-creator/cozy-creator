@@ -34,8 +34,13 @@ fn timeline_digests(timeline: Option<&Value>) -> Vec<&str> {
             }
         }
         for r in shot.get("refs").and_then(Value::as_array).into_iter().flatten() {
-            if r.get("kind").and_then(Value::as_str) == Some("digest")
+            let kind = r.get("kind").and_then(Value::as_str);
+            if kind == Some("digest")
                 && let Some(s) = r.get("sha256").and_then(Value::as_str)
+            {
+                out.push(s);
+            } else if kind == Some("shot_anchor")
+                && let Some(s) = r.get("resolved_sha256").and_then(Value::as_str)
             {
                 out.push(s);
             }

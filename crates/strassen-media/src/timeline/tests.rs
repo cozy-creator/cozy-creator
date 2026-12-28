@@ -31,6 +31,9 @@ fn shot(id: &str, frames: u32, prompt: &str) -> Shot {
         turbo: None,
         take: None,
         take_history: vec![],
+        prompt_edited_by: None,
+        synced_ledger_rev: 0,
+        approved_take_id: None,
     }
 }
 
@@ -175,6 +178,7 @@ fn validation_catches_all_structural_invariants_with_exact_codes() {
             retain_audio: true,
         }],
         audio_tracks: vec![],
+        continuity: None,
     };
 
     let codes: Vec<&str> = tl.validate_detailed().iter().map(|i| i.code).collect();
@@ -248,6 +252,7 @@ fn dag_topological_wave_sort_renders_forward_referenced_master_before_opening_cl
         ],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
 
     tl.validate().expect("forward-ref DAG is valid");
@@ -281,6 +286,7 @@ fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
         clips: vec![clip("c1", "s1", VideoTrack::V1, 0, 0, 120)],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let err = self_loop.schedule().unwrap_err();
     assert_eq!(err.cycle_shots, vec!["s1", "s1"]);
@@ -320,6 +326,7 @@ fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
         ],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let b1 = tier1.break_cycles(None);
     assert_eq!(b1.len(), 1);
@@ -350,6 +357,7 @@ fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
         ],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let mut tier2 = prior.clone();
     // User just pinned `<s2:last>` as a keyframe on `s1`, closing `s1 -> s2 -> s1`.
@@ -406,6 +414,7 @@ fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
         ],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let b4 = tier4.break_cycles(None);
     assert_eq!(b4.len(), 1);
@@ -427,6 +436,7 @@ fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
         ],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let b5 = tier5.break_cycles(None);
     assert_eq!(b5.len(), 1);
@@ -492,6 +502,7 @@ fn duplicate_shot_ids_and_edit_shot_constraints_are_validated_without_panicking(
         clips: vec![clip("c1", "s1", VideoTrack::V1, 0, 0, 120)],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let exact_codes: Vec<&str> = exact_dup.validate_detailed().iter().map(|i| i.code).collect();
     assert!(exact_codes.contains(&"duplicate_shot_id"), "{exact_codes:?}");
@@ -516,6 +527,7 @@ fn duplicate_shot_ids_and_edit_shot_constraints_are_validated_without_panicking(
         clips: vec![clip("c1", "Hero_Shot", VideoTrack::V1, 0, 0, 120)],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let case_codes: Vec<&str> = case_dup.validate_detailed().iter().map(|i| i.code).collect();
     assert!(case_codes.contains(&"duplicate_shot_id"), "{case_codes:?}");
@@ -546,6 +558,7 @@ fn duplicate_shot_ids_and_edit_shot_constraints_are_validated_without_panicking(
             retain_audio: true,
         }],
         audio_tracks: vec![],
+        continuity: None,
     };
     let edit_codes: Vec<&str> = bad_edit.validate_detailed().iter().map(|i| i.code).collect();
     assert!(
@@ -591,6 +604,7 @@ fn assembly_plan_suppresses_double_audio_only_when_unmuted_audio_track_overlaps_
             gain_db: 0.0,
             muted: false,
         }],
+        continuity: None,
     };
     let plan = tl.compile_assembly(&H3_DEFAULT_GOES).unwrap();
     // [0..120) suppressed to Silence because s_copy has hear_source_audio=true && generate_audio=false.
@@ -726,4 +740,310 @@ fn assembly_plan_double_audio_suppression_matches_h3_generate_and_edit_defaults(
             AudioPieceSource::Shot { shot_id: "edit_no_hear".into() },
         ]
     );
+}
+
+#[test]
+fn continuity_ledger_validation_non_clobber_merge_and_propagation() {
+    let mut ledger = ContinuityLedger::default();
+    assert_eq!(ledger.version, CONTINUITY_LEDGER_VERSION);
+
+    // User sets initial setting, locks lighting + prop:red_lamp + manual_notes.
+    let user_init = ContinuityPatch {
+        setting_patch: Some(SettingPatch {
+            location: Some("Warm brick coffee bar, rainy night".into()),
+            lighting: Some("Warm tungsten pendant overhead; cool blue rain outside".into()),
+            props_upsert: vec![PropState {
+                id: "red_lamp".into(),
+                name: "Red table lamp".into(),
+                position: "left end of oak counter".into(),
+                state: "lit upright".into(),
+                last_updated_shot_id: Some("seg1".into()),
+            }],
+            lock_fields: vec!["lighting".into(), "prop:red_lamp".into()],
+            ..Default::default()
+        }),
+        entity_upserts: vec![
+            EntityState {
+                id: "paul".into(),
+                name: "Paul".into(),
+                kind: EntityKind::Character,
+                origin: EntityOrigin::UserReferenced { mention: "<Paul>".into() },
+                appearance: "dark wool coat".into(),
+                blocking: BlockingState {
+                    position: "near doorway".into(),
+                    screen_side: Some(ScreenSide::Right),
+                    facing: "facing screen-left".into(),
+                },
+                last_seen_shot_id: Some("seg1".into()),
+                best_anchor_key: None,
+                user_locked: true,
+            },
+            EntityState {
+                id: "bartender".into(),
+                name: "Bartender".into(),
+                kind: EntityKind::Character,
+                origin: EntityOrigin::InventedInShot {
+                    shot_id: "seg1".into(),
+                    take_id: "tk_1".into(),
+                },
+                appearance: "olive canvas apron, short beard".into(),
+                blocking: BlockingState {
+                    position: "behind espresso counter".into(),
+                    screen_side: Some(ScreenSide::Left),
+                    facing: "facing screen-right".into(),
+                },
+                last_seen_shot_id: Some("seg1".into()),
+                best_anchor_key: Some("bartender".into()),
+                user_locked: false,
+            },
+        ],
+        state_delta: Some(StateLogEntry {
+            shot_id: "seg1".into(),
+            take_id: "tk_1".into(),
+            observed_at_ms: 1000,
+            summary: "Establishing bar layout and bartender.".into(),
+            deltas: vec!["Red lamp lit upright on left counter.".into()],
+            visible_entities: vec!["paul".into(), "bartender".into()],
+            ending_entities: vec!["paul".into()],
+            setting_changed: false,
+            source: EntrySource::UserEdited,
+        }),
+        manual_notes: Some("Keep rain streaks on rear glass door.".into()),
+        ..Default::default()
+    };
+    let r1 = ledger.apply_patch(user_init, EntrySource::UserEdited);
+    assert!(r1.changed);
+    assert_eq!(r1.revision, 1);
+    assert!(r1.skipped_locked_fields.is_empty());
+
+    // AI attempts to overwrite user-locked lighting, prop:red_lamp, locked entity paul,
+    // UserEdited state_log seg1, and manual_notes, while legitimately updating unlocked room_geometry,
+    // bartender appearance, and appending seg2 state_log.
+    let ai_patch = ContinuityPatch {
+        setting_patch: Some(SettingPatch {
+            room_geometry: Some("Counter left wall; oak tables center-right".into()),
+            lighting: Some("Harsh neon daylight".into()),
+            props_upsert: vec![PropState {
+                id: "red_lamp".into(),
+                name: "Red table lamp".into(),
+                position: "floor".into(),
+                state: "shattered".into(),
+                last_updated_shot_id: Some("seg2".into()),
+            }],
+            ..Default::default()
+        }),
+        entity_upserts: vec![
+            EntityState {
+                id: "paul".into(),
+                name: "Paul".into(),
+                kind: EntityKind::Character,
+                origin: EntityOrigin::Planned,
+                appearance: "neon tracksuit".into(),
+                blocking: BlockingState::default(),
+                last_seen_shot_id: Some("seg2".into()),
+                best_anchor_key: None,
+                user_locked: false,
+            },
+            EntityState {
+                id: "bartender".into(),
+                name: "Bartender".into(),
+                kind: EntityKind::Character,
+                origin: EntityOrigin::InventedInShot {
+                    shot_id: "seg1".into(),
+                    take_id: "tk_1".into(),
+                },
+                appearance: "olive apron with espresso stain, short beard".into(),
+                blocking: BlockingState {
+                    position: "wiping bar".into(),
+                    screen_side: Some(ScreenSide::Left),
+                    facing: "facing center".into(),
+                },
+                last_seen_shot_id: Some("seg2".into()),
+                best_anchor_key: Some("bartender".into()),
+                user_locked: false,
+            },
+        ],
+        state_delta: Some(StateLogEntry {
+            shot_id: "seg1".into(),
+            take_id: "tk_1b".into(),
+            observed_at_ms: 2000,
+            summary: "AI tried to replace user-edited seg1 log.".into(),
+            deltas: vec![],
+            visible_entities: vec![],
+            ending_entities: vec![],
+            setting_changed: false,
+            source: EntrySource::VlmObserved,
+        }),
+        manual_notes: Some("AI overwrite attempt".into()),
+        ..Default::default()
+    };
+    let r2 = ledger.apply_patch(ai_patch, EntrySource::VlmObserved);
+    assert!(r2.changed);
+    assert_eq!(r2.revision, 2);
+    assert!(r2.skipped_locked_fields.contains(&"lighting".to_owned()));
+    assert!(r2.skipped_locked_fields.contains(&"prop:red_lamp".to_owned()));
+    assert!(r2.skipped_locked_fields.contains(&"entity:paul".to_owned()));
+    assert!(r2.skipped_locked_fields.contains(&"state_log:seg1".to_owned()));
+    assert!(r2.skipped_locked_fields.contains(&"manual_notes".to_owned()));
+    // Locked values stay untouched; unlocked values updated cleanly.
+    assert_eq!(ledger.setting.lighting, "Warm tungsten pendant overhead; cool blue rain outside");
+    assert_eq!(ledger.setting.room_geometry, "Counter left wall; oak tables center-right");
+    assert_eq!(ledger.manual_notes, "Keep rain streaks on rear glass door.");
+    assert_eq!(ledger.entities[0].appearance, "dark wool coat");
+    assert_eq!(ledger.entities[1].appearance, "olive apron with espresso stain, short beard");
+
+    // Validate inside a full timeline, including downstream sync candidates & shot rename propagation.
+    let mut seg2 = shot("seg2", 120, "Close-up of action");
+    seg2.prompt_edited_by = Some(AuthorKind::Ai);
+    seg2.synced_ledger_rev = 1;
+    let mut seg3 = shot("seg3", 120, "User hand-crafted finale");
+    seg3.prompt_edited_by = Some(AuthorKind::User);
+    seg3.synced_ledger_rev = 1;
+    seg3.refs.push(ShotRef::ShotAnchor(ShotAnchor {
+        key: "bartender".into(),
+        from_shot: "seg1".into(),
+        take_id: None,
+        at: AnchorTime::Seconds { at_s: 3.5 },
+        mode: AnchorMode::SubjectCutout { subject: "bartender".into() },
+        role: AnchorRole::ReturnsSubject,
+        description: "olive canvas apron, short beard".into(),
+        resolved_sha256: None,
+        resolved_from_video_sha256: None,
+        added_by: AnchorAuthor::Qwen4,
+    }));
+
+    let mut tl = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 360,
+        shots: vec![shot("seg1", 120, "Master bar"), seg2, seg3],
+        clips: vec![
+            clip("c1", "seg1", VideoTrack::V1, 0, 0, 120),
+            clip("c2", "seg2", VideoTrack::V1, 120, 0, 120),
+            clip("c3", "seg3", VideoTrack::V1, 240, 0, 120),
+        ],
+        edit_sources: vec![],
+        audio_tracks: vec![],
+        continuity: Some(ledger),
+    };
+    tl.validate().expect("timeline with ContinuityLedger + ShotAnchor validates");
+
+    // Round-trip JSON serde
+    let raw = serde_json::to_value(&tl).expect("serialize timeline");
+    let decoded = Timeline::from_value(&raw).expect("round-trip deserialize timeline");
+    assert_eq!(decoded, tl);
+
+    // Downstream sync candidates distinguish AI-drafted vs user-edited shots.
+    let candidates = tl.continuity.as_ref().unwrap().downstream_sync_candidates(&tl, "seg1");
+    assert_eq!(candidates.len(), 2);
+    assert!(!candidates.iter().find(|c| c.shot_id == "seg2").unwrap().requires_user_review);
+    assert!(candidates.iter().find(|c| c.shot_id == "seg3").unwrap().requires_user_review);
+
+    // Shot rename propagates into ShotAnchor.from_shot AND ContinuityLedger entries.
+    tl.rename_shot("seg1", "master_bar").expect("rename succeeds");
+    assert!(matches!(
+        &tl.shot("seg3").unwrap().refs[0],
+        ShotRef::ShotAnchor(a) if a.from_shot == "master_bar"
+    ));
+    let cl = tl.continuity.as_ref().unwrap();
+    assert_eq!(cl.state_log[0].shot_id, "master_bar");
+    assert_eq!(cl.setting.props[0].last_updated_shot_id.as_deref(), Some("master_bar"));
+    assert!(cl.prompt_context_summary(&["master_bar".into()]).contains("ContinuityLedger v1"));
+}
+
+#[test]
+fn shot_anchor_validation_staleness_inline_cutout_dag_and_audio_diagnostics() {
+    // Inline `#cutout:` parsing
+    let p_sec = parse_inline_frame_mention("seg1:7.2s#cutout:bartender").unwrap();
+    assert_eq!(p_sec.name, "seg1");
+    assert_eq!(p_sec.selector, Some(FrameSelector::Seconds { at_s: 7.2 }));
+    assert_eq!(p_sec.cutout_subject, Some("bartender"));
+    assert!(!p_sec.auto_time);
+
+    let p_auto = parse_inline_frame_mention("seg1:auto#cutout:bartender").unwrap();
+    assert_eq!(p_auto.name, "seg1");
+    assert_eq!(p_auto.selector, None);
+    assert_eq!(p_auto.cutout_subject, Some("bartender"));
+    assert!(p_auto.auto_time);
+
+    // Staleness check
+    let mut anchor = ShotAnchor {
+        key: "bar_layout".into(),
+        from_shot: "seg1".into(),
+        take_id: None,
+        at: AnchorTime::Last,
+        mode: AnchorMode::Frame,
+        role: AnchorRole::WorldState,
+        description: "Coffee bar layout".into(),
+        resolved_sha256: None,
+        resolved_from_video_sha256: None,
+        added_by: AnchorAuthor::User,
+    };
+    assert!(anchor.is_stale(&sha('1')));
+    anchor.resolved_sha256 = Some(sha('a'));
+    anchor.resolved_from_video_sha256 = Some(sha('1'));
+    assert!(!anchor.is_stale(&sha('1')));
+    assert!(anchor.is_stale(&sha('2')), "re-rendered upstream video invalidates cached anchor");
+
+    // Validation refuses `Auto` time on `AnchorMode::Frame`, accepts `Auto` on `SubjectCutout`.
+    let mut bad_frame_auto = anchor.clone();
+    bad_frame_auto.at = AnchorTime::Auto { from_s: None, until_s: None };
+    let mut tl = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 240,
+        shots: vec![
+            shot("seg1", 120, "Master"),
+            Shot {
+                refs: vec![ShotRef::ShotAnchor(bad_frame_auto)],
+                ..shot("seg2", 120, "Dependent")
+            },
+        ],
+        clips: vec![
+            clip("c1", "seg1", VideoTrack::V1, 0, 0, 120),
+            clip("c2", "seg2", VideoTrack::V1, 120, 0, 120),
+        ],
+        edit_sources: vec![],
+        audio_tracks: vec![],
+        continuity: None,
+    };
+    let codes: Vec<&str> = tl.validate_detailed().iter().map(|i| i.code).collect();
+    assert!(codes.contains(&"auto_time_not_allowed_for_frame"), "{codes:?}");
+
+    // Cycle via ShotAnchor is rejected & broken cleanly, and upstream_closure tracks ShotAnchor edges.
+    tl.shots[1].refs = vec![ShotRef::ShotAnchor(anchor)];
+    assert_eq!(tl.upstream_closure("seg2"), vec!["seg1".to_owned()]);
+    tl.shots[0].refs.push(ShotRef::ShotAnchor(ShotAnchor {
+        key: "loop_back".into(),
+        from_shot: "seg2".into(),
+        take_id: None,
+        at: AnchorTime::Last,
+        mode: AnchorMode::Frame,
+        role: AnchorRole::WorldState,
+        description: String::new(),
+        resolved_sha256: None,
+        resolved_from_video_sha256: None,
+        added_by: AnchorAuthor::Qwen4,
+    }));
+    assert!(tl.schedule().is_err());
+    let broken = tl.break_cycles(None);
+    assert_eq!(broken.len(), 1);
+    assert!(tl.schedule().is_ok());
+
+    // Pure-Rust AudioDiagnostics detects silence, clipping, and speech energy spans.
+    let sr = 16_000u32;
+    let mut pcm = vec![0.0f32; sr as usize * 3];
+    // 0..1s: silence; 1..2s: -12 dB sine wave (speech energy); 2..3s: clipped signal
+    for i in sr as usize..sr as usize * 2 {
+        pcm[i] = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin();
+    }
+    for s in pcm.iter_mut().take(sr as usize * 3).skip(sr as usize * 2) {
+        *s = 1.0;
+    }
+    let diag = compute_audio_diagnostics_from_pcm(&pcm, &pcm, sr, 3.0);
+    assert!(diag.has_audio);
+    assert_eq!(diag.av_duration_delta_ms, 0);
+    assert_eq!(diag.clipping_samples, sr as u64);
+    assert!(!diag.silence_spans_s.is_empty());
+    assert!(!diag.speech_energy_spans_s.is_empty());
 }
