@@ -24,6 +24,11 @@ releases() {
   gh api --paginate "repos/$repo/releases?per_page=100" \
     --jq '.[] | {tag: .tag_name, draft, assets: [.assets[] | select(.state == "uploaded") | {name, sha256: ((.digest // "") | ltrimstr("sha256:"))}]}'
 }
+# look <release>: every release into $tmp/releases. GitHub allows two drafts with one tag, and files of both would count as one release's.
+look() {
+  releases > "$tmp/releases"
+  [ "$(jq -r --arg tag "$1" 'select(.tag == $tag) | .tag' "$tmp/releases" | wc -l)" -le 1 ] || fail "there are two releases '$1': remove the draft that isn't wanted, then start again"
+}
 # held <releases> <release>: "<file> <sha256>" for each file it holds.
 held() { jq -r --arg tag "$2" 'select(.tag == $tag) | .assets[] | "\(.name) \(.sha256)"' "$1"; }
 
@@ -83,7 +88,7 @@ plan() {
   case $set in linux-x86_64 | all) ;; *) fail "unknown set of kernels '$set'" ;; esac
   hash=$("$root/scripts/kernel-input-hash.sh"); [[ $hash =~ ^[0-9a-f]{64}$ ]] || fail "no hash of the kernels: '$hash'"
   hash12=${hash:0:12}; mkdir -p "$out"; : > "$out/copies.tsv"
-  releases > "$tmp/releases"
+  look "$release"
   codegen --missing-pins none --platform-set "$set" --expected-input-hash "$hash" | awk -F'\t' '{print $1 " " $4}' > "$tmp/needed"
   public=$(jq -r 'select(.draft | not) | .tag' "$tmp/releases")
   order=$(grep -E '^rc-' <<< "$public" || true; grep -E '^v[0-9]' <<< "$public" || true; grep -xF "kernel-blobs-$hash12" <<< "$public" || true)
@@ -105,7 +110,7 @@ plan() {
         add_from "$from" "$(rows "$tmp/$from/KERNEL-PINS-$hash12.toml")"
       elif [ "$from" = "$release" ] && [[ $(held "$tmp/releases" "$from") == *"KERNEL-PINS-$hash12.toml "* ]] && grep -qxF "$from" <<< "$public"; then
         # Programs may name its files already: none is replaced on a list that can't be read just now.
-        fail "$from is public and its list can't be trusted; nothing was changed"
+        fail "$from is public and the signature of its KERNEL-PINS-$hash12.toml can't be confirmed; nothing was changed. Start again. If it stays so, remove that list from $from, not the kernels, and start _build-kernels.yaml for $from: files with the right checksum are left as they are"
       fi
     done
     if [ -n "$units" ]; then
@@ -143,7 +148,7 @@ fill() {
       *) gh release create "$release" -R "$repo" --target "$SHA" --draft --prerelease --latest=false --title "$release" --notes "" ;;
     esac || gh release view "$release" -R "$repo" > /dev/null
   fi
-  releases > "$tmp/releases"
+  look "$release"
   while IFS=$'\t' read -r from asset sum; do
     there=$(held "$tmp/releases" "$release" | awk -v file="$asset" '$1 == file {print $2}')
     [ "$there" != "$sum" ] || continue
@@ -158,14 +163,19 @@ fill() {
     rm "$dir/$asset"
     echo "$asset, from $from" >&2
   done < "$out/copies.tsv"
+  # The signature first, with those before it, so the list that's there has one at any moment.
   cp "$out/kernel-pins.toml" "$tmp/$list"; jq -c . "$bundle" > "$tmp/$list.sigstore.jsonl"
-  gh release upload "$release" -R "$repo" --clobber "$tmp/$list.sigstore.jsonl" "$tmp/$list"
+  if [[ $(held "$tmp/releases" "$release") == *"$list.sigstore.jsonl "* ]]; then
+    gh release download "$release" -R "$repo" -p "$list.sigstore.jsonl" -O - > "$tmp/before"; cat "$tmp/before" >> "$tmp/$list.sigstore.jsonl"
+  fi
+  gh release upload "$release" -R "$repo" --clobber "$tmp/$list.sigstore.jsonl"
+  gh release upload "$release" -R "$repo" --clobber "$tmp/$list"
   check "$release" "$out/kernel-pins.toml"
 }
 
 check() {
   local release=$1 pins=$2 row asset sum n=0
-  releases > "$tmp/releases"; held "$tmp/releases" "$release" > "$tmp/held"
+  look "$release"; held "$tmp/releases" "$release" > "$tmp/held"
   while IFS='|' read -r _ _ _ _ _ asset sum; do
     grep -qxF "$asset $sum" "$tmp/held" || fail "$release lacks $asset with checksum $sum"
     grep -qxF "url = \"https://github.com/$repo/releases/download/$release/$asset\"" "$pins" || fail "$pins has $asset at another address than $release's"
