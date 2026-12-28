@@ -262,7 +262,8 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
         let lock = folder.lock()?;
         // A render asked for may still read what's set aside, as it was asked (a pickup from a take deleted since, a mention of a box deleted
         // since): while renders wait or go, nothing set aside goes, and the walk's end looks again (`opened`), so no purge fails a render.
-        let rendering = !lock.walk.asks.is_empty() || !lock.pending.is_empty();
+        // Nor while a run's files are on their way: one that came after its take was gone would be named by nothing, and stay.
+        let rendering = !lock.walk.asks.is_empty() || !lock.pending.is_empty() || !lock.walk.runs.is_empty();
         let gone: Vec<String> = match rendering {
             true => vec![],
             false => lock.assets.iter().filter(|(key, held)| set_aside(key) && ended(held)).map(|(key, _)| key.clone()).collect(),

@@ -79,6 +79,8 @@ mod chat_fit_tests;
 #[cfg(test)]
 mod chat_line_tests;
 #[cfg(test)]
+mod purge_tests;
+#[cfg(test)]
 mod soon_tests;
 #[cfg(test)]
 mod chat_work_tests;
@@ -6948,8 +6950,8 @@ impl Walk {
         }
     }
 
-    /// `version`, made under `key` of box `name`, which was deleted meanwhile, kept with that box for Undo. Refused if the box is back: it lands again.
-    fn keep_deleted(&self, key: &str, name: &str, kind: &str, version: &Version, away: impl Fn(&mut Lock)) -> Result<(), Error> {
+    /// `version`, made under `key` of box `name`, which was deleted meanwhile, kept with that box for Undo; whether it could be. Refused if the box is back: it lands again.
+    fn keep_deleted(&self, key: &str, name: &str, kind: &str, version: &Version, away: impl Fn(&mut Lock)) -> Result<bool, Error> {
         self.folder().act(|| {
             if !self.gone_since(key, name)? {
                 return Err(Error::new(Kind::Conflict, RENAMED, format!("{name} is back.")));
@@ -6957,12 +6959,13 @@ impl Walk {
             let id = self.folder().walk_now()?.pending.get(key).map(|pending| pending.box_id.clone()).unwrap_or_default();
             // An older Cozy sent it, and nothing says which box it was.
             if id.is_empty() {
-                return Ok(());
+                return Ok(false);
             }
             self.folder().update_lock(|lock| {
                 away(lock);
                 lock.list_deleted(name, &id, kind, version.clone());
-            })
+            })?;
+            Ok(true)
         })
     }
 
@@ -7002,14 +7005,18 @@ impl Walk {
 
     /// A job's asset was deleted, and it ended with nothing made: its row, and a line, say so.
     fn deleted(&self, job: &str, name: &str) {
-        self.say(Told::Said { message: deleted_why(name), name: Some(name.to_owned()) });
+        self.deleted_as(job, name, deleted_why(name));
+    }
+
+    fn deleted_as(&self, job: &str, name: &str, why: String) {
+        self.say(Told::Said { message: why.clone(), name: Some(name.to_owned()) });
         keep_job(
             self.folder(),
             self.project.jobs.ended(Job {
                 id: job.to_owned(),
                 asset: name.to_owned(),
                 state: JobState::Canceled,
-                why: Some(deleted_why(name)),
+                why: Some(why),
                 ..Job::default()
             }),
         );
@@ -9098,8 +9105,9 @@ impl Walk {
         let stopped = stopped || version.stopped();
         let selected = (!stopped && format::KINDS.contains(&kind.as_str())).then(|| version.main().cloned()).flatten();
         let Some(number) = self.record(Some(key), &name, &kind, version, noun, pending.approve() && !stopped && !run.cancel_requested, list_away)? else {
-            self.keep_deleted(key, &name, &pending.kind, &late, |lock| away.iter().for_each(|(sha256, machine, length, name, coming)| lock.away(sha256, machine, *length, name, *coming)))?;
-            self.deleted(pending.job_of(key), &name);
+            let kept = self.keep_deleted(key, &name, &pending.kind, &late, |lock| away.iter().for_each(|(sha256, machine, length, name, coming)| lock.away(sha256, machine, *length, name, *coming)))?;
+            let why = if kept { format!("{name} was deleted. What was finished by then comes back with it if you undo that") } else { deleted_why(&name) };
+            self.deleted_as(pending.job_of(key), &name, why);
             return Ok(None);
         };
         if coming {

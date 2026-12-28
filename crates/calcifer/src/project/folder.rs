@@ -1293,8 +1293,10 @@ impl Lock {
         let at = if stands { Some(key.clone()) } else { self.buried(name, id, |held| held.id == id).cloned() };
         let at = at.unwrap_or_else(|| (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key"));
         let held = self.assets.entry(at).or_insert_with(|| Asset { id: id.to_owned(), name: name.to_owned(), kind: kind.to_owned(), deleted_ms: Some(super::now_ms()), ..Default::default() });
-        let taken = held.on_record().any(|other| other.number == version.number && other.id != version.id);
-        let number = if version.number == 0 || taken { held.last_number() + 1 } else { version.number };
+        // Listed already, as Cozy stopped before the walk had noted it: the same take, by the number it got.
+        let listed = held.on_record().find(|other| other.id == version.id).map(|other| other.number);
+        let taken = held.on_record().any(|other| other.number == version.number);
+        let number = listed.unwrap_or_else(|| if version.number == 0 || taken { held.last_number() + 1 } else { version.number });
         held.numbered = held.numbered.max(number);
         held.list(Version { number, ..version });
         if stands {

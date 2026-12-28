@@ -1,0 +1,54 @@
+//! What a purge takes, and when, while something of its project is still being made.
+use serde_json::json;
+use sha2::Digest as _;
+
+use super::{Landed, RunStatus, Walk, assets, audit_tests::sample_run, chat_tests::make, folder, graph::name_key, now_ms, plain_tests, purge};
+
+/// A box is deleted as its take is made, and the take's file is still on its way here when Undo's time is over: the file goes too, whether the
+/// take was listed before that or after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_comes_after_undo_ended_goes_too() {
+    for listed_first in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let folder = &project.folder;
+        make(&api, &project, json!({"name": "Boat", "kind": "image", "exact": true})).await;
+        let key = super::new_key();
+        let box_id = folder.written().unwrap().get("Boat").unwrap().id.clone();
+        folder.update_walk(|walk| {
+            let version = folder::Version { id: key.clone(), number: 1, ..Default::default() };
+            walk.pending.insert(key.clone(), folder::Pending {
+                kind: "image".into(), job: String::new(), ask: String::new(), asset: "Boat".into(), version, run: 0, take: None, words: None,
+                target: folder::Target::default(), stopped: false, box_id,
+            });
+            walk.sent_as(&key, 42);
+        }).unwrap();
+        let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest("a boat")));
+        let mut run = sample_run(RunStatus::Completed, None);
+        run.output.push(serde_json::from_value(json!({
+            "id": "42/image", "name": "image", "index": 0, "rev": 1, "length": 6, "media_type": "image/png", "status": "completed", "sha256": digest,
+        })).unwrap());
+        let walk = Walk::new(&api, &project);
+        let deletes = || drop(assets::deleted(&api, &project, &project.id, "Boat").map_err(|refused| refused.0).unwrap());
+        if !listed_first { deletes() }
+        let coming = walk.land(&key, &run).unwrap();
+        folder.update_walk(|walk| drop(walk.pending.remove(&key))).unwrap();
+        assert_eq!(coming.is_some(), listed_first);
+        if listed_first { deletes() }
+        let deleted = || folder.lock().unwrap().assets.iter().filter(|(at, held)| at.starts_with(&name_key("Boat")) && held.holds()).count();
+        assert_eq!(deleted(), 1);
+
+        let late = now_ms() + purge::window_ms() + 1;
+        purge::purge(folder, late, &[]).unwrap();
+        assert_eq!(deleted(), 1, "its file is on its way");
+        let landing = root.path().join("landing.png");
+        std::fs::write(&landing, "a boat").unwrap();
+        let made = Landed { run_id: &run.id, run: 42, target: "org/pkg/fn", output: "image", index: 0, digest: &digest, measured: None };
+        let (file, ..) = super::landed(&project.root, &made, &landing).unwrap();
+        let file = file.unwrap();
+        walk.arrived(&run, coming).unwrap();
+        assert!(file.exists());
+        purge::purge(folder, late, &[]).unwrap();
+        assert!(!file.exists(), "listed first: {listed_first}");
+    }
+}
