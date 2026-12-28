@@ -10,7 +10,7 @@ const WAITS = "This mentions a box that isn't made yet. Your prompt is rewritten
  *  server saves it, for the model and by the basis the box has now, so nothing runs on a machine. `Rewrite 3` answers the third request. */
 async function open(page: Page, scratch: ScratchProjectHandle) {
   const asked: Array<Record<string, unknown>> = []
-  const state = { hold: false }
+  const state: { hold: boolean; chosen?: Record<string, unknown> } = { hold: false }
   let box = ""
   const patch = async (fields: object) =>
     expect(await page.evaluate(async ([url, body]) => (await fetch(url, { method: "PATCH", headers: { "content-type": "application/json" }, body })).status, [box, JSON.stringify({ fields })])).toBe(200)
@@ -26,7 +26,7 @@ async function open(page: Page, scratch: ScratchProjectHandle) {
     expect(basis && tool).toBeTruthy()
     // One that stands is answered as it is, unless it's to be written anew.
     if (!ask.force && fields?.enhanced?.[tool]?.basis === basis) return route.fulfill({ json: { status: "cached", model_key: tool } })
-    await patch({ enhanced: { ...fields?.enhanced, [tool]: { prompt: `Rewrite ${n}. A red lighthouse stands on black rock.`, active: true, basis, rewriter: "qwen4", rewriter_label: "Qwen 3.6" } } })
+    await patch({ enhanced: { ...fields?.enhanced, [tool]: { prompt: `Rewrite ${n}. A red lighthouse stands on black rock.`, active: true, basis, rewriter: "qwen4", rewriter_label: "Qwen 3.6", ...(state.chosen && { inferred_params: state.chosen }) } } })
     await route.fulfill({ json: { status: "enhanced" } }).catch(() => {})
   })
   await page.goto(`${scratch.url}/nodes/shot`)
@@ -41,7 +41,7 @@ async function open(page: Page, scratch: ScratchProjectHandle) {
     await focus.getByRole("button", { name: /^Model: / }).click()
     await focus.locator(`[data-tool-option="${tool}"]`).click()
   }
-  return { asked, state, patch, model, url: () => box, drawer, prompt, words, refresh, skip, badge: drawer.locator(".enhanced-drawer-badge") }
+  return { asked, state, patch, model, focus, url: () => box, drawer, prompt, words, refresh, skip, badge: drawer.locator(".enhanced-drawer-badge") }
 }
 
 const saved = (scratch: ScratchProjectHandle) => runCozy(["get", "shot"], scratch.projectDir)
@@ -226,6 +226,60 @@ test("a prompt that mentions a box that isn't made waits for it", async ({ page 
     runCozy(["apply", "-f", "-"], scratch.projectDir, `${filed(scratch, "Performer", "image", "color=c=teal:size=512x512")}  rev: "${rev}"\n`)
     await expect(words).toHaveText(/^Rewrite 1\./, { timeout: 8000 })
     await shots.snap(page, "made")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("H3 has only Quality and Turbo to set, and what the rewriter chose is read", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("h3-minimal", info)
+  const scratch = createScratchProject("h3_minimal")
+  try {
+    const words12 = "A barista greets a regular and hands over a latte. Twelve seconds, no sound."
+    const clip = filed(scratch, "Turn", "video", "testsrc=size=832x480:rate=24")
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}shot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: ""\n`)
+    const { state, patch, focus, drawer, prompt, words, skip, badge } = await open(page, scratch)
+    const names = focus.locator(".edit-parameters .ctl-name")
+    await expect(names).toHaveText(["Quality", "Turbo"], { useInnerText: true })
+    await expect(focus.getByText("Continue a video from its end")).toHaveCount(0)
+    await shots.snap(page, "empty")
+
+    // What was chosen stands in the drawer to be read, and nothing was written into the box for it.
+    state.chosen = { duration_s: 12, generate_audio: false, hear_source_audio: false }
+    await prompt.click()
+    await page.keyboard.type(words12)
+    await expect(words).toHaveText(/^Rewrite \d+\./)
+    const chips = drawer.locator("[data-inferred-param]")
+    await expect(chips).toHaveText(["12 s", "Audio off"])
+    expect(saved(scratch)).not.toMatch(/^ {4}(duration_s|generate_audio):/m)
+    await expect(focus.locator("[data-manual-overrides]")).toHaveCount(0)
+    await shots.snap(page, "chosen")
+
+    // No Steps with Turbo off.
+    await focus.getByRole("switch", { name: "Turbo" }).click()
+    await expect(names).toHaveText(["Quality", "Turbo"], { useInnerText: true })
+    await shots.snap(page, "turbo-off")
+
+    // Sent as it's written, nobody reads the twelve seconds: what it's made with stands there, by the box where it has a value of its own.
+    await skip.click()
+    await expect(badge).toHaveText("Off · 5 s long, with sound")
+    await shots.snap(page, "as-written")
+    await patch({ duration_s: 12 })
+    await expect(badge).toHaveText("Off · 12 s long, with sound")
+    await expect(focus.locator("[data-manual-overrides]")).toContainText("Manual overrides: 12 s")
+    await shots.snap(page, "own-value")
+    await focus.getByRole("button", { name: "Reset to Auto" }).click()
+    await expect(focus.locator("[data-manual-overrides]")).toHaveCount(0)
+    await expect(badge).toHaveText("Off · 5 s long, with sound")
+
+    // Its edit of a video, too.
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `cut:\n  kind: video\n  ${VIDEO_EDIT_TOOL}:\n    prompt: "Snow falls."\n    plate: <Turn>\n`)
+    await page.goto(`${scratch.url}/nodes/cut`)
+    await expect(page.locator('section.focus-viewport[data-focused-asset="cut"] .edit-parameters .ctl-name')).toHaveText(["Quality", "Turbo"], { useInnerText: true })
+    await shots.snap(page, "edit")
     health.assertClean("at the end")
   } finally {
     await page.close()
