@@ -52,6 +52,9 @@ pub fn total() -> i64 {
 /// The computer the machine runs on: physical memory, or less where a limit above the machine's
 /// own cgroups is (a container's, a unit's `MemoryMax`); never the limit the machine sets itself.
 pub fn computer() -> Option<u64> {
+    if let Some(ram) = pretended() {
+        return Some(ram);
+    }
     #[cfg(target_os = "linux")]
     return sys::computer();
     #[cfg(not(target_os = "linux"))]
@@ -120,6 +123,9 @@ pub fn stall() -> Stall {
 /// to) is sized from this, never from physical memory: past it the kernel kills. None when
 /// unreadable.
 pub fn limit() -> Option<u64> {
+    if let Some(ram) = pretended() {
+        return Some(ram);
+    }
     let physical = u64::try_from(total()).ok().filter(|&n| n > 0);
     physical.into_iter().chain(sys::limit()).min()
 }
@@ -127,7 +133,18 @@ pub fn limit() -> Option<u64> {
 /// The live budget: the tightest of the host's available memory and, on Linux, every cgroup
 /// on this process's path.
 pub fn read() -> HostMemory {
-    sys::read()
+    let mut now = sys::read();
+    if let Some(ram) = pretended() {
+        // What the program holds that takes up the rest isn't this computer's.
+        now.charged = (now.charged - (now.bound - ram as i64)).max(0);
+        now.bound = ram as i64;
+    }
+    now
+}
+
+/// THROWAWAY, for measuring in a container: the RAM of the computer that it's taken for, in bytes, from a file. Another program holds the rest.
+fn pretended() -> Option<u64> {
+    std::fs::read_to_string("/tmp/cozy-computer").ok()?.trim().parse().ok()
 }
 
 
