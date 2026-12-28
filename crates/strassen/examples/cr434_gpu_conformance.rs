@@ -9191,6 +9191,8 @@ fn case_16_fp8_nvfp4_lora(
         for row in 1..on {
             base_adv[row * ok] = 0.0625;
         }
+        // NVFP4 keeps the scale of the whole weight: no merged value gets larger than the weight's largest was.
+        base_adv[(on - 1) * ok + 2] = 1.0;
         let mut down_pos = vec![0.0_f32; ok];
         down_pos[1] = 1.0;
         let mut down_neg = vec![0.0_f32; ok];
