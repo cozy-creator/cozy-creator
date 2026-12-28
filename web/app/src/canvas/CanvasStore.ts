@@ -3692,6 +3692,7 @@ export class CanvasStore {
             character_look: also.characterLook,
             video_shot: also.videoShot,
             video_span: also.videoSpan,
+            video_makes: also.videoMakes,
             gpus: also.gpus,
             ...(also.asWritten ? { no_enhance: true } : {}),
             ...(also.agreed ? { agreed: also.agreed } : {}),

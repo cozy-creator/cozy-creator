@@ -151,6 +151,13 @@ const isValidShotIdString = (id: string): boolean =>
   SHOT_ID_RE.test(id) && !/^[0-9]+$/.test(id) && id.toLowerCase() !== "self"
 const validShotId = (id: unknown): id is string => typeof id === "string" && isValidShotIdString(id)
 
+/** Whether it's one shot and nothing else: that may be of any length, and is divided as it's rendered. */
+export const undivided = (plan: VideoPlanV2): boolean =>
+  plan.shots.length === 1 && plan.clips.length === 1 && !plan.edit_sources?.length && !plan.audio_tracks?.length && !plan.shots[0]?.keyframes?.length
+
+/** The shot that's too long to stand in `plan` as it is. */
+export const tooLong = (plan: VideoPlanV2): Shot | undefined => (undivided(plan) ? undefined : plan.shots.find((shot) => shot.frames > MAX_SHOT_FRAMES))
+
 export function validPlanV2(input: unknown): input is VideoPlanV2 {
   if (!input || typeof input !== "object") return false
   const p = input as VideoPlanV2
@@ -168,13 +175,14 @@ export function validPlanV2(input: unknown): input is VideoPlanV2 {
     return false
   }
   const shotsByKey = new Map<string, Shot>()
+  const longest = undivided(p) ? Infinity : MAX_SHOT_FRAMES
   for (const shot of p.shots) {
     if (
       !shot ||
       !validShotId(shot.id) ||
       !frame(shot.frames) ||
       shot.frames < 1 ||
-      shot.frames > MAX_SHOT_FRAMES ||
+      shot.frames > longest ||
       typeof shot.prompt !== "string"
     ) {
       return false
@@ -1103,7 +1111,7 @@ export function trimClip(
   const siblings = clipsForShot(plan, shot.id)
   const isSingleFullClip = siblings.length === 1 && orig.in === 0 && orig.out === shot.frames
   const carried = shot.continue_from?.carried_frames ?? 0
-  const maxShotLen = shot.continue_from ? MAX_SHOT_FRAMES - carried : MAX_DRAWN_SHOT_FRAMES
+  const maxShotLen = undivided(plan) ? Infinity : shot.continue_from ? MAX_SHOT_FRAMES - carried : MAX_DRAWN_SHOT_FRAMES
   const origEnd = orig.at + (orig.out - orig.in)
 
   const sameTrackOthers = plan.clips

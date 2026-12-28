@@ -33,6 +33,8 @@ export interface Also {
   readonly characterLook?: string
   readonly videoShot?: string
   readonly videoSpan?: string
+  /** The shots the person was told it makes. */
+  readonly videoMakes?: string[]
   readonly pickup?: Pickup
   readonly take?: string
   readonly on?: string

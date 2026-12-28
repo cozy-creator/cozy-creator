@@ -75,7 +75,6 @@ import {
   computeLaneLayout,
   DEFAULT_SHOT_FRAMES,
   digestOf,
-  findFirstUncoveredGap,
   findSnapFrame,
   formatDurationClean,
   isEditShot,
@@ -102,8 +101,8 @@ import {
   shotById,
   shotColorIndex,
   shotDisplayLabel,
+  tooLong,
   shotNameKey,
-  shotsNeedingRender,
   trimClip,
   type EditSourceClip,
   type FrameSelector,
@@ -114,6 +113,7 @@ import {
   type VideoPlanV2,
   type VideoTrack,
 } from "./videoPlan"
+import { videoButton } from "./renderButtons"
 import "./VideoTimeline.css"
 
 const FIELD = "video_timeline"
@@ -553,7 +553,6 @@ function TimelineWorkspace({
   }, [displayPlan.shots, films, blockedNode])
 
   const orphans = useMemo(() => orphanedFilms(displayPlan, films), [displayPlan, films])
-  const toRenderCount = useMemo(() => shotsNeedingRender(displayPlan, films).length, [displayPlan, films])
 
   const waitingMap = useMemo(
     () => waitingOnShots(displayPlan, graph, statusByShot),
@@ -655,6 +654,11 @@ function TimelineWorkspace({
           !(next.edit_sources?.length) &&
           !(next.audio_tracks?.length),
       )
+      const long = next && tooLong(next)
+      if (long) {
+        say(`${shotDisplayLabel(long)} is longer than 15 seconds, so it can only stand alone. Shorten it first, or render it: that divides it.`)
+        return false
+      }
       const persisted = isEmptyPayload ? null : next
       // Skip saving and never push a phantom client Undo step when the canonical plan is identical.
       if (canonicalPlanJson(persisted) === canonicalPlanJson(currentPersisted ?? null)) {
@@ -990,64 +994,18 @@ function TimelineWorkspace({
     }
   }
 
-  const uncoveredGap = useMemo(() => findFirstUncoveredGap(displayPlan), [displayPlan])
-  const missingShotPrompt = useMemo(
-    () => displayPlan.shots.some((s) => !s.prompt.trim()),
-    [displayPlan.shots],
-  )
   const hasTimelineContent = displayPlan.shots.length > 0 || (displayPlan.edit_sources?.length ?? 0) > 0
-  const canRenderVideo = !blockedNode && !cycle && !uncoveredGap && !missingShotPrompt && hasTimelineContent
-  const renderDisabledReason = cycle
-    ? "Resolve the red dependency loop before rendering the video."
-    : uncoveredGap
-      ? `Fill the empty gap (${timecode(uncoveredGap[0], fps)}–${timecode(uncoveredGap[1], fps)}) before rendering the full video.`
-      : missingShotPrompt
-        ? "Add a script to every shot before rendering the full video."
-        : null
-  const renderVideoLabel =
-    displayPlan.shots.length === 0
-      ? "Render video"
-      : toRenderCount === 0
-        ? "Assemble video"
-        : `Render video (${toRenderCount} ${toRenderCount === 1 ? "shot" : "shots"})`
-  const renderVideoTitle = renderDisabledReason
-    ? renderDisabledReason
-    : !hasTimelineContent
-      ? "Add a shot to render video"
-      : blockedNode
-        ? "Render in progress"
-        : toRenderCount === 0
-          ? "Assemble all rendered shots into the final video"
-          : `Render ${toRenderCount} ${toRenderCount === 1 ? "shot" : "shots"} and assemble the video`
+  const willMake = view.asset?.will_make
+  const wholeVideo = useMemo(() => videoButton(displayPlan, willMake), [displayPlan, willMake])
+  const canRenderVideo = !blockedNode && !wholeVideo.refused && hasTimelineContent
+  const renderVideoTitle = !hasTimelineContent ? "Add a shot to render video" : blockedNode ? "Render in progress" : wholeVideo.title
 
   const handleRenderVideo = () => {
-    if (cycle) {
-      say("Resolve the red dependency loop before rendering.")
-      return
-    }
-    if (uncoveredGap) {
-      say(`Fill the empty gap (${timecode(uncoveredGap[0], fps)}–${timecode(uncoveredGap[1], fps)}) before rendering video.`)
-      return
-    }
-    if (missingShotPrompt) {
-      say("Add a script to every shot before rendering video.")
-      return
-    }
-    if (!hasTimelineContent) {
-      say("Add at least one shot before rendering video.")
-      return
-    }
-    store.run(name)
+    if (wholeVideo.refused) say(wholeVideo.refused)
+    else store.run(name, { videoMakes: wholeVideo.makes })
   }
 
-  const handleRenderShot = (shotId: string) => {
-    if (cycle) {
-      say("Resolve the red dependency loop before rendering.")
-      return
-    }
-    // Single-shot rendering is always allowed even when there is a gap elsewhere on the timeline.
-    store.run(name, { videoShot: shotId })
-  }
+  const handleRenderShot = (shotId: string, makes?: string[]) => store.run(name, { videoShot: shotId, videoMakes: makes })
 
   const handleChooseFilm = (filmId: string) => {
     const projectId = store.projectId
@@ -1729,7 +1687,7 @@ function TimelineWorkspace({
             onClick={handleRenderVideo}
           >
             <Icon name="play" />
-            {renderVideoLabel}
+            {wholeVideo.label}
           </button>
           <button type="button" className="tb" onClick={() => handleAddShot()}>
             <Icon name="plus" />
@@ -1900,9 +1858,9 @@ function TimelineWorkspace({
           )}
         </div>
 
-        {hasTimelineContent && !canRenderVideo && !blockedNode && renderDisabledReason && (
+        {hasTimelineContent && !blockedNode && wholeVideo.refused && (
           <div className="tl-render-note" role="status">
-            <span>{renderDisabledReason}</span>
+            <span>{wholeVideo.refused}</span>
           </div>
         )}
 
@@ -1953,7 +1911,8 @@ function TimelineWorkspace({
             selectedShotId={selectedShot?.id ?? null}
             hoveredShotId={hoveredShotId}
             blastRadiusMode={blastRadiusMode}
-            canRender={!blockedNode && !cycle}
+            canRender={!blockedNode}
+            willMake={willMake}
             onSelectShot={(shotId) => {
               selectShotOnly(shotId)
               setFocusPromptOnSelect(false)
@@ -2347,7 +2306,8 @@ function TimelineWorkspace({
             graph={graph}
             status={statusByShot.get(selectedShot.id) ?? "draft"}
             waitingOn={waitingMap.get(selectedShot.id) ?? []}
-            canRender={!blockedNode && !cycle}
+            canRender={!blockedNode}
+            willMake={willMake}
             currentFrame={currentFrame}
             focusPrompt={focusPromptOnSelect}
             missingMentions={missingMentions}

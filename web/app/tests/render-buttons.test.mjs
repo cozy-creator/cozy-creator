@@ -1,0 +1,92 @@
+import assert from "node:assert/strict"
+import { existsSync, readFileSync } from "node:fs"
+import { registerHooks } from "node:module"
+import { dirname, resolve } from "node:path"
+import { describe, it } from "node:test"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+import ts from "typescript"
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+      const baseDir = dirname(fileURLToPath(context.parentURL))
+      for (const candidate of [
+        resolve(baseDir, `${specifier}.ts`),
+        resolve(baseDir, `${specifier}.tsx`),
+        resolve(baseDir, specifier, "index.ts"),
+      ]) {
+        if (existsSync(candidate)) {
+          return { url: pathToFileURL(candidate).href, shortCircuit: true }
+        }
+      }
+    }
+    return nextResolve(specifier, context)
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith(".json")) {
+      const source = `export default ${readFileSync(fileURLToPath(url), "utf8")};`
+      return { format: "module", source, shortCircuit: true }
+    }
+    if (url.endsWith(".ts") || url.endsWith(".tsx")) {
+      const raw = readFileSync(fileURLToPath(url), "utf8")
+      const { outputText } = ts.transpileModule(raw, {
+        compilerOptions: {
+          module: ts.ModuleKind.ESNext,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.ReactJSX,
+        },
+        fileName: fileURLToPath(url),
+      })
+      return { format: "module", source: outputText, shortCircuit: true }
+    }
+    return nextLoad(url, context)
+  },
+})
+
+const { shotButton, videoButton } = await import("../src/canvas/timeline/renderButtons.ts")
+const { tooLong, trimClip, validPlanV2 } = await import("../src/canvas/timeline/videoPlan.ts")
+
+const shot = (id, label, more = {}) => ({ id, label, frames: 120, prompt: `${label} in fog`, ...more })
+const plan = {
+  version: 2, fps: { num: 24, den: 1 }, frames: 360,
+  shots: [shot("seg1", "Harbour"), shot("seg2", "Street"), shot("seg3", "Window")],
+  clips: ["seg1", "seg2", "seg3"].map((id, n) => ({ id: `c${n}`, shot_id: id, track: "V1", at: 120 * n, in: 0, out: 120 })),
+}
+const gap = "Nothing is shown from 0:05 to 0:07."
+
+describe("What a render makes, said before it's paid (cl-1847)", () => {
+  it("says for the whole video how many shots Calcifer will make, and which", () => {
+    const will = (video) => ({ video, shots: {} })
+    assert.deepEqual(videoButton(plan, will({ shots: ["seg3", "seg1"] })), { label: "Render video (2 shots)", title: "Renders Window and Harbour, then puts the video together.", makes: ["seg3", "seg1"] })
+    assert.equal(videoButton(plan, will({ shots: ["seg1"] })).label, "Render video (1 shot)")
+    const none = videoButton(plan, will({ shots: [] }))
+    assert.deepEqual([none.label, none.makes, none.refused], ["Assemble video", [], undefined])
+    assert.deepEqual(videoButton(plan, will({ shots: ["seg1"], refused: gap })), { label: "Render video", title: gap, refused: gap, makes: ["seg1"] })
+  })
+
+  it("says for one shot which others go first, and which films are of earlier words then", () => {
+    const will = { video: { shots: [], refused: gap }, shots: { seg1: { shots: ["seg1"] }, seg2: { shots: ["seg1", "seg3", "seg2"] }, seg3: { shots: [], refused: "Window has no script yet." } } }
+    const alone = shotButton(plan, "seg1", will, true, ["Street"])
+    assert.deepEqual(alone, { label: "Regenerate shot", title: "Renders Harbour only. Street keeps its film, marked as made for earlier words.", makes: ["seg1"] }, "a gap elsewhere refuses nothing here")
+    const three = shotButton(plan, "seg2", will, false, [])
+    assert.deepEqual(three, { label: "Render 3 shots", title: "Street needs a picture of Harbour and Window, so those are rendered first.", makes: ["seg1", "seg3", "seg2"] })
+    assert.equal(shotButton(plan, "seg3", will, false, []).refused, "Window has no script yet.")
+    assert.ok(shotButton(plan, "seg9", will, false, []).refused, "one that Calcifer hasn't got yet isn't rendered on a guess")
+  })
+
+  it("names no number where the video goes the ordinary way", () => {
+    const one = { ...plan, shots: [plan.shots[0]], clips: [plan.clips[0]] }
+    assert.deepEqual(videoButton(one, null), { label: "Render video", title: "Render the video", refused: undefined })
+    assert.ok(videoButton({ ...one, shots: [{ ...one.shots[0], prompt: " " }] }, undefined).refused)
+  })
+
+  it("takes one long shot alone, and shortens it by what was pulled", () => {
+    const long = { ...plan, frames: 960, shots: [shot("seg1", "Harbour", { frames: 960 })], clips: [{ ...plan.clips[0], out: 960 }] }
+    assert.ok(validPlanV2(long) && !tooLong(long))
+    assert.equal(trimClip(long, "c0", "end", -48).plan.shots[0].frames, 912)
+    const beside = { ...long, frames: 1080, shots: [...long.shots, plan.shots[1]], clips: [...long.clips, { ...plan.clips[1], at: 960 }] }
+    assert.ok(!validPlanV2(beside))
+    assert.equal(tooLong(beside).id, "seg1")
+  })
+})
