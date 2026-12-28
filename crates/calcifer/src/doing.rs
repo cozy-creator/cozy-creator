@@ -1,20 +1,24 @@
 //! What Calcifer itself does that takes a while, a disk or a network (cl-1761; Paul, 12-26: "as a general rule, all operations should be
 //! shown in some sort of queue to the end-user"): a result coming home, files sent ahead, a project encrypted, Cozy's own update. Each is
 //! listed as a machine's downloads and installs are (`Operation`), with the machine it's about (`Machine::operations`), while it lasts.
-//! What a machine does itself, its Status lists.
+//! What a machine does itself, its Status lists. Some can be stopped (`Listed::stopped`).
 use std::{
     collections::{BTreeMap, VecDeque},
+    ops::Deref,
     path::PathBuf,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use ::api::calcifer::{Operation, OperationKind};
+use ::api::error::{Error, Kind};
+use axum::{extract::{Path as UrlPath, State}, http::StatusCode};
+use tokio::sync::Notify;
 
-use crate::{Calcifer, lock, project::Located};
+use crate::{Calcifer, api::{Api, Refusal}, lock, project::Located};
 
 /// How often the bytes of one are told while they move.
 const TOLD: Duration = Duration::from_secs(1);
@@ -32,31 +36,28 @@ struct Going {
     operation: Operation,
     seen: (String, VecDeque<(Instant, u64)>),
     told: Instant,
+    /// Told once somebody stops it.
+    stop: Arc<Notify>,
 }
 
 /// One of them, listed until this is dropped.
-pub(crate) struct Listed<'a> {
-    calcifer: &'a Calcifer,
+pub(crate) struct Listed<C: Deref<Target = Calcifer>> {
+    calcifer: C,
     id: u64,
 }
 
 impl Calcifer {
     /// `kind` of `subject` goes on with `machine` from now, `total` bytes of it to move (0: unknown).
-    pub(crate) fn listed(&self, machine: &str, project: Option<&Located>, kind: OperationKind, subject: &str, total: u64) -> Listed<'_> {
-        let id = self.doings.next.fetch_add(1, Ordering::Relaxed);
-        let operation = Operation {
-            id: format!("{kind} {id}"),
-            kind,
-            subject: subject.to_owned(),
-            display_label: subject.to_owned(),
-            bytes_total: total,
-            started_at_ms: crate::store::now_ms(),
-            ..Default::default()
-        };
-        let project = project.map(|project| (project.id.clone(), project.root.clone()));
-        lock(&self.doings.going).insert(id, Going { machine: machine.to_owned(), project, operation, seen: Default::default(), told: Instant::now() });
-        self.machine_changed();
-        Listed { calcifer: self, id }
+    pub(crate) fn listed(&self, machine: &str, project: Option<&Located>, kind: OperationKind, subject: &str, total: u64) -> Listed<&Self> {
+        Listed::of(self, machine, project, kind, subject, total)
+    }
+
+    /// Stops operation `id`. None: it's over. False: it can't be stopped.
+    pub(crate) fn stop_operation(&self, id: &str) -> Option<bool> {
+        let going = lock(&self.doings.going);
+        let one = going.values().find(|one| one.operation.id == id)?;
+        if one.operation.stops { one.stop.notify_one(); }
+        Some(one.operation.stops)
     }
 
     /// What Calcifer does with `machine` now, as a view of `projects` reads it. Another project's, or a locked one's, is its kind alone.
@@ -91,14 +92,33 @@ impl Calcifer {
     }
 }
 
-impl Listed<'_> {
+impl<C: Deref<Target = Calcifer>> Listed<C> {
+    /// `Calcifer::listed`, by one who holds Calcifer for as long as it lasts.
+    pub(crate) fn of(calcifer: C, machine: &str, project: Option<&Located>, kind: OperationKind, subject: &str, total: u64) -> Self {
+        let id = calcifer.doings.next.fetch_add(1, Ordering::Relaxed);
+        let operation = Operation {
+            id: format!("{kind} {id}"),
+            kind,
+            subject: subject.to_owned(),
+            display_label: subject.to_owned(),
+            bytes_total: total,
+            started_at_ms: crate::store::now_ms(),
+            ..Default::default()
+        };
+        let project = project.map(|project| (project.id.clone(), project.root.clone()));
+        lock(&calcifer.doings.going).insert(id, Going { machine: machine.to_owned(), project, operation, seen: Default::default(), told: Instant::now(), stop: Arc::default() });
+        calcifer.machine_changed();
+        Self { calcifer, id }
+    }
+
     /// `done` of its bytes have moved.
     pub(crate) fn moved(&self, done: u64) {
         let mut going = lock(&self.calcifer.doings.going);
         let Some(one) = going.get_mut(&self.id) else { return };
         one.operation.bytes_done = done;
         let now = Instant::now();
-        if now - one.told < TOLD {
+        // The first of them are told at once: more may be long in coming.
+        if !one.seen.1.is_empty() && now - one.told < TOLD {
             return;
         }
         one.told = now;
@@ -107,6 +127,31 @@ impl Listed<'_> {
         one.operation.eta_s = rate.filter(|_| one.operation.bytes_total > 0).map(|rate| (one.operation.bytes_total.saturating_sub(done) as f64 / rate).ceil() as i64);
         drop(going);
         self.calcifer.machine_changed();
+    }
+
+    /// It has `total` bytes to move, known only since it began.
+    pub(crate) fn sized(&self, total: u64) {
+        if let Some(one) = lock(&self.calcifer.doings.going).get_mut(&self.id) {
+            one.operation.bytes_total = total;
+        }
+        self.calcifer.machine_changed();
+    }
+
+    /// It can be stopped (`Calcifer::stop_operation`) for as long as what this returns is waited for, which ends then.
+    pub(crate) fn stopped(&self) -> impl Future<Output = ()> + use<C> where C: Clone {
+        let stop = lock(&self.calcifer.doings.going).get_mut(&self.id).map(|one| {
+            one.operation.stops = true;
+            one.stop.clone()
+        });
+        self.calcifer.machine_changed();
+        let waited = Waited { calcifer: self.calcifer.clone(), id: self.id };
+        async move {
+            let _waited = waited;
+            match stop {
+                Some(stop) => stop.notified().await,
+                None => std::future::pending().await,
+            }
+        }
     }
 
     /// Where it is now, in words.
@@ -118,10 +163,33 @@ impl Listed<'_> {
     }
 }
 
-impl Drop for Listed<'_> {
+/// Somebody waits for operation `id` to be stopped, until this is dropped.
+struct Waited<C: Deref<Target = Calcifer>> {
+    calcifer: C,
+    id: u64,
+}
+
+impl<C: Deref<Target = Calcifer>> Drop for Waited<C> {
+    fn drop(&mut self) {
+        if let Some(one) = lock(&self.calcifer.doings.going).get_mut(&self.id) {
+            one.operation.stops = false;
+        }
+        self.calcifer.machine_changed();
+    }
+}
+
+impl<C: Deref<Target = Calcifer>> Drop for Listed<C> {
     fn drop(&mut self) {
         lock(&self.calcifer.doings.going).remove(&self.id);
         self.calcifer.machine_changed();
+    }
+}
+
+/// `DELETE /v1/operations/{id}`: stops what Calcifer itself does, one of `Machine::operations` that `stops`. One that's over is no error.
+pub(crate) async fn stop(State(api): State<Arc<Api>>, UrlPath(id): UrlPath<String>) -> Result<StatusCode, Refusal> {
+    match api.calcifer.stop_operation(&id) {
+        Some(false) => Err(Refusal(Error::new(Kind::Conflict, "operation_goes_on", "This can't be stopped once it began."))),
+        _ => Ok(StatusCode::NO_CONTENT),
     }
 }
 
@@ -134,10 +202,12 @@ mod tests {
     fn what_goes_on_is_named_to_its_own_project_alone() {
         let dir = tempfile::tempdir().unwrap();
         let calcifer = Calcifer::open(dir.path()).unwrap();
-        let told = calcifer.machines_changed();
+        let mut told = calcifer.machines_changed();
         let listed = calcifer.listed("pod", Some(&Located::named("alpha", dir.path())), OperationKind::Send, "Files for hero", 100);
         assert!(told.has_changed().unwrap());
+        told.mark_unchanged();
         listed.moved(40);
+        assert!(told.has_changed().unwrap(), "its first bytes are told at once, however long the next take");
         let own = calcifer.operations_with("pod", &["alpha".into()]);
         assert_eq!((own.len(), own[0].display_label.as_str(), own[0].bytes_done, own[0].bytes_total, own[0].project.as_deref()), (1, "Files for hero", 40, 100, Some("alpha")));
         for projects in [vec![], vec!["beta".to_owned()]] {
@@ -146,6 +216,11 @@ mod tests {
             assert!(!serde_json::to_string(&theirs).unwrap().contains("alpha"));
         }
         assert!(calcifer.operations_with("local", &["alpha".into()]).is_empty());
+        let stopped = listed.stopped();
+        let now = || calcifer.operations_with("pod", &["alpha".into()]).remove(0);
+        assert_eq!((now().stops, calcifer.stop_operation(&now().id)), (true, Some(true)));
+        drop(stopped);
+        assert_eq!((now().stops, calcifer.stop_operation(&now().id)), (false, Some(false)), "nobody waits to be told any more");
         drop(listed);
         assert!(calcifer.operations_with("pod", &["alpha".into()]).is_empty());
     }

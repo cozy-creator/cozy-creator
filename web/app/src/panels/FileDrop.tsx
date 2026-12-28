@@ -1,4 +1,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react"
+import type { Client } from "../api/client"
+import { tookBack } from "../api/moving"
+import type { Outbox } from "../api/outbox"
 import { moveBytes } from "../api/upload"
 import { useConnection } from "../app/Connection"
 import { useReloadHold } from "../app/reload"
@@ -17,6 +20,17 @@ export interface Dropped {
 
 let nextId = 0
 
+/** Sends `file`, telling what changes of its row: null once a person stopped it, here or in the queue. Its digest, if it's sent. */
+export async function send(client: Client, file: File, signal: AbortSignal, change: (change: Partial<Dropped> | null) => void, projectId?: string, outbox?: Outbox): Promise<string | undefined> {
+  try {
+    const digest = await moveBytes(client, file, signal, (moving) => change({ moving }), (attempt) => change({ attempt: attempt || undefined }), projectId, outbox)
+    change({ digest, moving: undefined, attempt: undefined })
+    return digest
+  } catch (error) {
+    change(tookBack(error) ? null : { failed: error instanceof Error ? error.message : String(error), moving: undefined })
+  }
+}
+
 /** Files by what's dropped or chosen, sent by the one upload path as they arrive, whole or resuming. */
 export function useFiles(start: Dropped[] = [], projectId?: string) {
   const { client, outbox } = useConnection()
@@ -32,7 +46,8 @@ export function useFiles(start: Dropped[] = [], projectId?: string) {
     }
   }, [])
 
-  const patch = (id: number, change: Partial<Dropped>) => setFiles((now) => now.map((file) => (file.id === id ? { ...file, ...change } : file)))
+  const patch = (id: number, change: Partial<Dropped> | null) =>
+    setFiles((now) => (change ? now.map((file) => (file.id === id ? { ...file, ...change } : file)) : now.filter((file) => file.id !== id)))
 
   const add = (chosen: File[], onSent?: (file: Dropped) => void) => {
     const added = chosen.map((file) => ({ file, row: { id: ++nextId, name: file.name, size: file.size } as Dropped }))
@@ -40,21 +55,9 @@ export function useFiles(start: Dropped[] = [], projectId?: string) {
     for (const { file, row } of added) {
       const stop = new AbortController()
       stops.current.set(row.id, stop)
-      moveBytes(
-        client,
-        file,
-        stop.signal,
-        (moving) => patch(row.id, { moving }),
-        (attempt) => patch(row.id, { attempt: attempt || undefined }),
-        projectId,
-        outbox,
-      )
+      void send(client, file, stop.signal, (change) => patch(row.id, change), projectId, outbox)
         .then((digest) => {
-          patch(row.id, { digest, moving: undefined, attempt: undefined })
-          onSent?.({ ...row, digest })
-        })
-        .catch((error: unknown) => {
-          if (!stop.signal.aborted) patch(row.id, { failed: error instanceof Error ? error.message : String(error), moving: undefined })
+          if (digest) onSent?.({ ...row, digest })
         })
         .finally(() => stops.current.delete(row.id))
     }

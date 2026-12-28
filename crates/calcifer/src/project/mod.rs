@@ -86,6 +86,8 @@ mod chat_work_tests;
 mod copied_tests;
 #[cfg(test)]
 mod newer_tests;
+#[cfg(test)]
+mod link_tests;
 #[cfg(all(test, unix))]
 mod power_loss_tests;
 mod nodes;
@@ -4687,6 +4689,30 @@ fn stop_at_machines(api: &Arc<Api>, project: &Project, name: &str) {
 
 /// `source` kept as a file of the project, in the lock.
 async fn keep_file(folder: &Folder, source: &str) -> Result<folder::Kept, Refusal> {
+    keep_told(folder, source, &|_, _| {}, std::future::pending()).await
+}
+
+/// `keep_file` for somebody's project: a link's file has its row in the queue while it comes, and can be stopped there (cl-1761).
+async fn keep_for(api: &Api, project: &Project, source: &str) -> Result<folder::Kept, Refusal> {
+    if !folder::is_url(source) {
+        return keep_file(&project.folder, source).await;
+    }
+    let listed = api.calcifer.listed("local", Some(&project.located()), api::calcifer::OperationKind::Import, &file_in(source), 0);
+    let told = |done: u64, whole: Option<u64>| match whole {
+        Some(whole) => listed.sized(whole),
+        None => listed.moved(done),
+    };
+    keep_told(&project.folder, source, &told, listed.stopped()).await
+}
+
+/// What link `source` calls its file, else its host: never its query, which can hold a key.
+fn file_in(source: &str) -> String {
+    let rest = source.split_once("://").map_or(source, |(_, rest)| rest).split(['?', '#']).next().unwrap_or_default();
+    let host = rest.split('/').next().unwrap_or_default().rsplit('@').next().unwrap_or_default();
+    rest.rsplit('/').find(|part| !part.is_empty()).filter(|_| rest.contains('/')).filter(|part| !part.contains('@')).unwrap_or(host).to_owned()
+}
+
+async fn keep_told(folder: &Folder, source: &str, told: folder::Told<'_>, stopped: impl Future<Output = ()>) -> Result<folder::Kept, Refusal> {
     // A file of the project's by the start of its hash, as `status` shows it: what lifting a take out of its asset names.
     let whole = written_hash(source).and_then(|hex| match folder.lock().ok()?.matching(&hex).as_slice() {
         [file] => Some(file.sha256.clone()),
@@ -4694,7 +4720,10 @@ async fn keep_file(folder: &Folder, source: &str) -> Result<folder::Kept, Refusa
     });
     let source = whole.as_deref().unwrap_or(source);
     let mut kept = match held_name(source)? {
-        None => folder.import(source).await.map_err(|why| import_failed(source, why))?,
+        None => folder.import(source, told, stopped).await.map_err(|why| match why {
+            Some(why) => import_failed(source, why),
+            None => Refusal(Error::new(Kind::Conflict, "import_stopped", format!("The download of {} was stopped.", file_in(source)))),
+        })?,
         Some(digest) => match crate::runs::files::held_for(&folder.dir, &digest) {
             Some(at) => tokio::task::block_in_place(|| folder.take_held(&at, &digest.to_string())).map_err(|why| import_failed(source, why))?,
             None => {
@@ -4895,7 +4924,7 @@ async fn import(
             return Err(Refusal(format::name_taken(&doc, &wanted)));
         }
     }
-    let kept = keep_file(folder, &asked.source).await?;
+    let kept = keep_for(&api, &project, &asked.source).await?;
     let landing = (folder.path(&kept.file.path), kept.file.sha256.clone(), kept.field);
     // Its answer is kept with it, in its transaction (cl-885).
     let answer = folder.act(|| {

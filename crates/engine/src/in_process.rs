@@ -269,11 +269,11 @@ impl InProcessHost {
         Self::boot_local_telling(options, Arc::new(|_| {})).await
     }
 
-    /// The same. `downloads` is told, in words a person reads, what the machine downloads for its graphics card, at its start or
+    /// The same. `downloads` is told what the machine downloads for its graphics card, as it moves, at its start or
     /// later, and how far that is; None once it's over.
     pub async fn boot_local_telling(
         options: LocalBootOptions,
-        downloads: Arc<dyn Fn(Option<String>) + Send + Sync>,
+        downloads: Arc<dyn Fn(Option<crate::ForTheCard>) + Send + Sync>,
     ) -> io::Result<Arc<Self>> {
         let runtime = tokio::runtime::Handle::current();
         let LocalBootOptions {

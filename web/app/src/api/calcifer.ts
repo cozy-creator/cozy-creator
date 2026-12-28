@@ -2460,6 +2460,10 @@ ended_at_ms?: number | null,
  */
 used_ms?: number | null,
 /**
+ * It can be stopped (`DELETE /v1/operations/{id}`). One that runs wait on ends with them.
+ */
+stops?: boolean,
+/**
  * The runs waiting on it, by number: this computer's own runs, or those of `project`.
  */
 runs: Array<number>,
@@ -2493,7 +2497,7 @@ display_label?: string, };
 /**
  * What an operation does. Every kind has its row in the page (`KINDS`, `panels/machines/activity.ts`), which doesn't compile without it.
  */
-export type OperationKind = "download" | "install" | "remove" | "result" | "send" | "encrypt" | "decrypt" | "sync" | "publish" | "update" | "other";
+export type OperationKind = "download" | "install" | "remove" | "result" | "send" | "encrypt" | "decrypt" | "sync" | "publish" | "update" | "import" | "other";
 
 /**
  * `POST /v1/orgs/{org}/claim` (`{hub}`): the org is the caller's once a handle it lists shows

@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query"
 import { AnimatePresence, m, useIsPresent } from "framer-motion"
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { Link, useLocation } from "react-router-dom"
+import { moving } from "../../api/moving"
 import { machinesQuery, projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import type { Machine, Operation } from "../../api/calcifer"
@@ -10,13 +11,15 @@ import type { Project } from "../../types"
 import { Icon } from "../../ui/Icon"
 import { POPOVER_TRANSITION } from "../../ui/motion"
 import { say } from "../../ui/notes"
+import { useSignal } from "../../ui/signal"
 import { Bar, useNow } from "../common"
 import { ordinal } from "../format"
 import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
 import { Checks, Spec } from "./RenderHere"
-import { activeActivity, anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingGpus, doingOf, fetchesWords, fractionOf, gpuLabel, type GpuSegment, isTargetCanceling, KINDS, namedOf, onlyBrings, operationCancelTargets, operationName, operationWords, runCancelTarget, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeSummary, speculativeWords, waitingWords, waits, working } from "./activity"
+import { activeActivity, anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingGpus, doingOf, fetchesWords, fractionOf, gpuLabel, type GpuSegment, isTargetCanceling, KINDS, namedOf, onlyBrings, operationCancelTargets, operationName, operationWords, runCancelTarget, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeSummary, speculativeWords, waitingWords, waits, working, withFiles } from "./activity"
 import type { MachinesAsk } from "./Machines"
 import { useRemovalsTold } from "./removals"
+import { Stop } from "./Stop"
 import { called, endsWords, gpusWords, isMachineBusy, slowWords, stableName, stateWords } from "./words"
 import "./MachineTabs.css"
 
@@ -118,7 +121,7 @@ function Row({
       <li className="doing">
         <MarkOf mark="up" />
         <b>Starting up</b>
-        <span className="said">{doing.words}</span>
+        {doing.words && <span className="said">{doing.words}</span>}
       </li>
     )
   if (doing.kind === "hold")
@@ -184,6 +187,7 @@ function Row({
               ×
             </button>
           )}
+          <Stop operation={operation} />
         </span>
         {!opCanceling && fraction !== undefined && <Bar fraction={fraction} />}
         {(opCanceling || said) && <span className="said">{opCanceling ? "Canceling…" : said}</span>}
@@ -433,7 +437,9 @@ const selectMachineTabsProject = (state: Project) => ({
 export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: string) => string; projectId: string | null; readable: boolean; locked: boolean }) {
   const { client, stream } = useConnection()
   const location = useLocation()
-  const { data, isPending } = useQuery(machinesQuery(client))
+  const { data: list, isPending } = useQuery(machinesQuery(client))
+  const files = useSignal(moving)
+  const data = useMemo(() => list && { ...list, machines: list.machines.map((machine) => withFiles(machine, files)) }, [list, files])
   const { data: read } = useQuery({
     ...projectQuery(client, stream, projectId ?? ""),
     enabled: Boolean(projectId) && readable,

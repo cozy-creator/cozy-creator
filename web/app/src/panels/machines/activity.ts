@@ -4,7 +4,7 @@ import { useConnection } from "../../app/Connection"
 import type { ClientRun, Machine, Operation, OperationKind, Readied, Run } from "../../api/calcifer"
 import { incompleteFraction, leftWords, shown, span } from "../format"
 import { byteProgress, rateWords, runName as runLabel, settled, size, stageLine, target } from "../runs/words"
-import { holdWords } from "./words"
+import { fetchesToStart, holdWords } from "./words"
 
 /** One thing a machine is doing, or Calcifer with it: an operation (`KINDS`), a run, a run of another project or of the open one while it's
  *  locked (`own`; its state alone), a locked project's run (`locked`: Calcifer says nothing more of it, cl-1130), a run another computer
@@ -224,6 +224,7 @@ export const KINDS: Record<OperationKind, { mark: "download" | "upload" | "insta
   publish: { mark: "upload", word: "Publishing", nameless: "A package" },
   update: { mark: "install", word: "Update", nameless: "Cozy" },
   remove: { mark: "install", word: "Removed", nameless: "A model" },
+  import: { mark: "download", word: "File", nameless: "Another project's file" },
   other: { mark: "install", word: "Working", nameless: "This machine" },
 }
 
@@ -240,7 +241,8 @@ export function operationWords(operation: Operation): string {
   const { kind } = operation
   // One that's asked for by itself is for nobody else.
   const whom = operation.project || operation.unnamed ? ` · for ${waitersWords(operation)}` : ""
-  if (kind === "download") return fetchedWords(operation) + whom
+  // What no run waits for, as this computer's libraries, says what it's for.
+  if (kind === "download" && (whom || operation.runs.length)) return fetchedWords(operation) + whom
   if (kind === "install") return sentence(operation.stage || "installing") + whom
   const moved = operation.bytes_total || operation.bytes_done ? fetchedWords(operation) : ""
   return [moved, sentence(operation.stage ?? ""), kind === "send" && operation.subject ? "ahead of your render" : ""].filter(Boolean).join(" · ")
@@ -278,6 +280,10 @@ export const waits = (run: Run) => run.status === "queued" || run.machine_state 
  *  this computer's own runs and that project's (another project's it only counts, and one naming another shown project's isn't here). */
 export const ownActivity = (machine: Machine | undefined, project: string | null | undefined) =>
   [...(machine?.operations ?? []), ...(machine?.status?.activity ?? [])].filter((operation) => !operation.project || operation.project === project)
+
+/** `machine` with the `files` this page is sending, if it's this computer's (cl-1761): Calcifer doesn't know of them, and they're no other's. */
+export const withFiles = (machine: Machine, files: readonly Operation[]): Machine =>
+  machine.kind === "local" && files.length ? { ...machine, operations: [...(machine.operations ?? []), ...files] } : machine
 
 /** Active (user-initiated / non-speculative) installs and downloads visible to `project`. */
 export const activeActivity = (machine: Machine | undefined, project: string | null | undefined) =>
@@ -487,7 +493,7 @@ export const working = (run: Run, on?: Operation) => run.started_at_ms != null &
  *  `project`'s too while it's `locked` (cl-1099), whose installs and downloads aren't shown. */
 export function doingOf(machine: Machine, project: string | null, locked = false): Doing[] {
   const activity = activeActivity(machine, locked ? null : project)
-  const booting: Doing[] = machine.state === "booting" ? [{ kind: "boot", key: "boot", words: machine.boot ?? "booting" }] : []
+  const booting: Doing[] = machine.state === "booting" ? [{ kind: "boot", key: "boot", words: fetchesToStart(machine) ? "" : (machine.boot ?? "booting") }] : []
   const operations: Doing[] = [...activity]
     .sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
     .map((operation) => ({ kind: "operation", key: operation.id, operation }))

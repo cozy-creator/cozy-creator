@@ -1908,6 +1908,8 @@ pub enum OperationKind {
     Publish,
     /// This computer's Cozy.
     Update,
+    /// A file comes into a project from a link.
+    Import,
     /// What a newer machine or Cozy does and this one has no word for.
     #[default]
     #[serde(other)]
@@ -1939,6 +1941,7 @@ impl std::fmt::Display for OperationKind {
             Self::Sync => "sync",
             Self::Publish => "publication",
             Self::Update => "update",
+            Self::Import => "import",
             Self::Other => "operation",
         })
     }
@@ -1986,6 +1989,9 @@ pub struct Operation {
     /// When a run last read the model that was removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_ms: Option<i64>,
+    /// It can be stopped (`DELETE /v1/operations/{id}`). One that runs wait on ends with them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stops: bool,
     /// The runs waiting on it, by number: this computer's own runs, or those of `project`.
     #[serde(default)]
     pub runs: Vec<u64>,
