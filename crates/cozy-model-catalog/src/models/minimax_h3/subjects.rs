@@ -63,13 +63,18 @@ fn unmarked(line: &str) -> &str {
     line.trim_start_matches([' ', '\t', '-', '*'])
 }
 
+/// Whether a definition line is about something else than a person: it begins with the tag of, say, a sound (`<Tape> is the voice of …`).
+fn of_something_else<'a>(line: &str, mut pictures: impl Iterator<Item = &'a String>) -> bool {
+    line.starts_with('<') && !line.starts_with("<Subject ") && !pictures.any(|picture| line.starts_with(picture.as_str()))
+}
+
 /// The number a rewrite's own `subject_definitions:` give each person, told by the pictures (`people[i]`) its line names. The scene is
 /// told with these numbers, in whatever order the rewriter chose. `None` unless everybody has one of their own.
 pub fn numbers(text: &str, people: &[Vec<String>]) -> Option<Vec<usize>> {
     let (definitions, _) = split_first_section(text.trim().strip_prefix("subject_definitions:")?);
     let mut numbers = vec![None; people.len()];
     let mut others = Vec::new();
-    for line in definitions.lines().map(unmarked) {
+    for line in definitions.lines().map(unmarked).filter(|line| !of_something_else(line, people.iter().flatten())) {
         let first = subjects_in(line).next();
         let leads = first.filter(|&n| line.starts_with(&subject(n)));
         let mut named = (0..people.len()).filter(|&i| people[i].iter().any(|picture| line.contains(picture.as_str())));
@@ -98,7 +103,8 @@ pub fn render(text: &str, definitions: &[String], faces: &[usize]) -> String {
 }
 
 /// Replaces the `subject_definitions:` line of each person in `definitions`, by number, with Cozy's own, and strikes out every other
-/// line that names one of their pictures. The rest stays, also a line that only mentions them (`<Voice> is the voice of <Subject 1>`).
+/// line about a person that names one of their pictures. The rest stays, also a line that only mentions them (`<Voice> is the voice of
+/// <Subject 1>`).
 pub fn render_with_pictures(
     text: &str,
     definitions: &[(usize, String)],
@@ -117,7 +123,8 @@ pub fn render_with_pictures(
                 let line = unmarked(line);
                 !line.is_empty()
                     && !definitions.iter().any(|(n, _)| line.starts_with(&subject(*n)))
-                    && !character_pictures.iter().any(|picture| line.contains(picture.as_str()))
+                    && (of_something_else(line, character_pictures.iter())
+                        || !character_pictures.iter().any(|picture| line.contains(picture.as_str())))
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -218,7 +225,7 @@ mod tests {
         let told = |lines: &str| numbers(&format!("subject_definitions:\n{lines}\n\nsummary:\nWave."), &people);
         assert_eq!(told("<Subject 1> from <Picture 4> and <Picture 5>\n- <Subject 2> from <Picture 3>\nThe man in <Picture 1> and <Picture 2> is <Subject 3>."), Some(vec![3, 2, 1]));
         // Somebody from a plain picture comes first; a voice is no second line for its person.
-        assert_eq!(told("<Subject 1> is the man in <Photo>.\n<Subject 2> from <Picture 1>, friend of <Subject 1>\n<Subject 3> from <Picture 3>\n<Subject 4> from <Picture 4>\n<Voice> is the voice of <Subject 2>."), Some(vec![2, 3, 4]));
+        assert_eq!(told("<Subject 1> is the man in <Photo>.\n<Subject 2> from <Picture 1>, friend of <Subject 1>\n<Subject 3> from <Picture 3>\n<Subject 4> from <Picture 4>\n<Voice> is the voice of <Subject 2>.\n<Tape> is the voice of <Picture 1> and <Picture 2>, heard by <Subject 3>."), Some(vec![2, 3, 4]));
         for unclear in [
             "<Subject 1> from <Picture 1>\n<Subject 2> from <Picture 3>",
             "<Subject 1> from <Picture 1> and <Picture 3>\n<Subject 2> from <Picture 4>",
@@ -234,7 +241,7 @@ mod tests {
 
     #[test]
     fn definitions_are_replaced_and_a_shared_retention_line_never_dresses_a_face() {
-        let text = "subject_definitions:\nThe woman in <Picture 1> and <Picture 4> is <Subject 1>.\n<Subject 2> from <Picture 2> and <Picture 3>\n<Audio 1> is the voice of <Subject 1>.\nsummary:\nWave.";
+        let text = "subject_definitions:\nThe woman in <Picture 1> and <Picture 4> is <Subject 1>.\n<Subject 2> from <Picture 2> and <Picture 3>\n<Audio 1> is the voice of <Subject 1>.\n<Audio 2> is the voice of <Picture 2> and <Picture 3>.\n<Picture 2> has the red coat.\nsummary:\nWave.";
         let result = render_with_pictures(
             text,
             &[(1, "<Subject 1> approved".into()), (2, "<Subject 2> approved".into())],
@@ -248,7 +255,7 @@ mod tests {
         );
         assert_eq!(
             result,
-            "subject_definitions:\n<Subject 1> approved\n<Subject 2> approved\n<Audio 1> is the voice of <Subject 1>.\n\nsummary:\nWave."
+            "subject_definitions:\n<Subject 1> approved\n<Subject 2> approved\n<Audio 1> is the voice of <Subject 1>.\n<Audio 2> is the voice of <Picture 2> and <Picture 3>.\n\nsummary:\nWave."
         );
 
         // Single-subject face-only retention line is rewritten safely.
