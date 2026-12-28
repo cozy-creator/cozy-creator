@@ -47,7 +47,7 @@ pub trait ReclaimHook: Send + Sync + 'static {
         0
     }
 
-    /// Lets go of what it keeps in page-locked RAM while it's idle, and says how many bytes that were. It mustn't reserve any.
+    /// Lets go of what it keeps in page-locked RAM while it's idle, and says how many bytes that was. What it reserves meanwhile may only be [spare](crate::PinnedHostReservation::set_spare).
     fn reclaim_ram(&self) -> usize {
         0
     }

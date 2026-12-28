@@ -213,7 +213,7 @@ impl PinnedHostBudget {
     }
 
     /// What counts towards the limit. What is used is read first: what's freed meanwhile then counts once too often, not once too little.
-    fn counted_bytes(&self) -> usize {
+    pub fn counted_bytes(&self) -> usize {
         let used = self.used_bytes();
         used.saturating_sub(self.spare_bytes())
     }
@@ -414,6 +414,7 @@ pub fn global_pinned_host_budget() -> &'static Arc<PinnedHostBudget> {
     BUDGET.get_or_init(|| {
         let limit = compute_host_cache_limit_bytes(detect_total_host_ram_bytes(), None);
         let budget = PinnedHostBudget::with_limit(limit);
+        #[cfg(feature = "cuda")]
         let _ = budget.frees_idle.set(crate::manager::idle_models_give_ram);
         budget
     })
