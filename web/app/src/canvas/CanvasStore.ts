@@ -135,6 +135,7 @@ import {
   addOnsOn,
   comingOff,
   goingOn,
+  hiddenFieldsClearedOnSwitch,
   holdsPictures,
   migratePromptField,
   readsBox,
@@ -5429,7 +5430,9 @@ export class CanvasStore {
     const label = toTool ? toolName(toTool) : isAutoTool(tool) ? "Auto" : tool.split(/[/\\]/).at(-1)
     const edit = this.step(`Switched ${key} to ${label}`, [key])
     const currentFields: Record<string, unknown> = valuesOf(rec)
-    const sendFields: Record<string, JsonValue> = {}
+    const sendFields: Record<string, JsonValue> = {
+      ...hiddenFieldsClearedOnSwitch(currentFields, fromTool, toTool),
+    }
     if (toTool) {
       for (const [field, value] of Object.entries(startingFields(toTool))) {
         if (currentFields[field] == null) sendFields[field] = value as JsonValue

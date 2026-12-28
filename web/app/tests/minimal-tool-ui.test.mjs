@@ -333,7 +333,7 @@ describe("cl-1844: toolchange never copies hidden fields across tool switches", 
   })
 })
 
-describe("cl-1844: Reset to Auto records an undoable ASCII-UUID step and handles non-ASCII node names", () => {
+describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", () => {
   let vite
   let CanvasStore
   let resetHiddenOverrides
@@ -355,8 +355,7 @@ describe("cl-1844: Reset to Auto records an undoable ASCII-UUID step and handles
   const tick = () => new Promise((done) => setImmediate(done))
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-  it("allocates a fresh ASCII UUID Cozy-Edit header, records an Undo step, and restores overrides on Undo (even for non-ASCII & comma node names)", async () => {
-    const nodeName = "café_日本語_shot,1"
+  function createStoreHarness(nodeName, initialTool, initialFields, tools = [H3_GENERATE, H3_EDIT, LTX_GENERATE]) {
     const queue = []
     const patched = []
     const undone = []
@@ -365,12 +364,16 @@ describe("cl-1844: Reset to Auto records an undoable ASCII-UUID step and handles
       patchAsset: (_project, name, body, write) =>
         new Promise((resolve) => {
           patched.push({ name, body: structuredClone(body), write: { ...write } })
+          const merged = { ...initialFields, ...(body.fields ?? {}) }
+          for (const [k, v] of Object.entries(merged)) {
+            if (v === null) delete merged[k]
+          }
           resolve({
             name,
             etag: `e${patched.length + 1}`,
             was: `e${patched.length}`,
             heads: [`h${patched.length + 1}`],
-            fields: { prompt: "Rain on neon streets", quality: "standard", turbo: true },
+            fields: merged,
           })
         }),
       undo: (_project, target, write) =>
@@ -384,7 +387,35 @@ describe("cl-1844: Reset to Auto records an undoable ASCII-UUID step and handles
     const store = new CanvasStore(client, { add: (action) => queue.push(action), edits: () => [] }, "p")
     store.attach(new Proxy({}, { get: () => () => undefined }))
     store.ports = { ...store.ports, readAgain() {}, onFirstRead() {} }
+    store.tools.set(new Map(tools.map((t) => [t.id, t])))
     store.applyCanvas({ [nodeName]: { x: 0, y: 0 } })
+    store.applyState({
+      id: "p",
+      name: "p",
+      assets: [
+        {
+          name: nodeName,
+          kind: "video",
+          tool: initialTool,
+          etag: "e1",
+          versions: 0,
+          prefixes: [],
+          takes: [],
+          making: [],
+          fields: structuredClone(initialFields),
+        },
+      ],
+      queue: [],
+      entities: [],
+      heads: ["h1"],
+      seq: 1,
+    })
+
+    return { store, queue, patched, undone }
+  }
+
+  it("allocates a fresh ASCII UUID Cozy-Edit header, records an Undo step, and restores overrides on Undo (even for non-ASCII & comma node names)", async () => {
+    const nodeName = "café_日本語_shot,1"
     const initialFields = {
       prompt: "Rain on neon streets",
       quality: "standard",
@@ -393,27 +424,7 @@ describe("cl-1844: Reset to Auto records an undoable ASCII-UUID step and handles
       generate_audio: false,
       hear_source_audio: true,
     }
-    store.applyState({
-      id: "p",
-      name: "p",
-      assets: [
-        {
-          name: nodeName,
-          kind: "video",
-          tool: H3_GENERATE.id,
-          etag: "e1",
-          versions: 0,
-          prefixes: [],
-          takes: [],
-          making: [],
-          fields: initialFields,
-        },
-      ],
-      queue: [],
-      entities: [],
-      heads: ["h1"],
-      seq: 1,
-    })
+    const { store, queue, patched, undone } = createStoreHarness(nodeName, H3_GENERATE.id, initialFields)
 
     const overrides = collectHiddenInferableOverrides(H3_GENERATE.fields, initialFields)
     assert.deepEqual(
@@ -483,5 +494,159 @@ describe("cl-1844: Reset to Auto records an undoable ASCII-UUID step and handles
     const secondEdit = queue.shift().edit
     assert.match(secondEdit, UUID_RE)
     assert.notEqual(secondEdit, firstEdit)
+  })
+
+  it("CanvasStore.setTool: LTX 2.5 (duration_s: 12) -> MiniMax H3 sends duration_s: null, leaves zero hidden override pill, and Undo restores both", async () => {
+    const nodeName = "shot_1"
+    const initialFields = {
+      prompt: "Rain on neon streets",
+      duration_s: 12,
+      aspect_ratio: "9:16",
+    }
+    const { store, queue, patched, undone } = createStoreHarness(nodeName, LTX_GENERATE.id, initialFields)
+
+    store.setTool(nodeName, H3_GENERATE.id)
+
+    assert.equal(queue.length, 1)
+    const switchAction = queue.shift()
+    assert.match(switchAction.edit, UUID_RE)
+
+    // Optimistic state switches to MiniMax H3 with duration_s removed and prompt/aspect_ratio intact.
+    const rec = store.get(nodeName)
+    assert.equal(rec?.asset?.tool, H3_GENERATE.id)
+    assert.equal("duration_s" in (rec?.asset?.fields ?? {}), false)
+    assert.equal(store.valueOf(nodeName, "duration_s"), undefined)
+    assert.equal(store.valueOf(nodeName, "prompt"), "Rain on neon streets")
+    assert.equal(store.valueOf(nodeName, "aspect_ratio"), "9:16")
+    assert.deepEqual(collectHiddenInferableOverrides(H3_GENERATE.fields, rec?.asset?.fields), [])
+
+    // PATCH payload explicitly sends duration_s: null so Calcifer's written.with_tool removes it.
+    const patchRes = await switchAction.send(nodeName, { once: "k1", action: "a1", edit: switchAction.edit })
+    switchAction.done(patchRes, 2)
+    await tick()
+    assert.equal(patched.length, 1)
+    assert.equal(patched[0].body.tool, H3_GENERATE.id)
+    assert.deepEqual(patched[0].body.fields, { duration_s: null })
+    assert.equal(store.get(nodeName)?.asset?.tool, H3_GENERATE.id)
+    assert.equal(store.valueOf(nodeName, "duration_s"), undefined)
+
+    // Undo restores LTX 2.5 and duration_s: 12 cleanly.
+    store.undo()
+    assert.equal(store.get(nodeName)?.asset?.tool, LTX_GENERATE.id)
+    assert.equal(store.valueOf(nodeName, "duration_s"), 12)
+    assert.equal(store.valueOf(nodeName, "prompt"), "Rain on neon streets")
+    assert.equal(store.valueOf(nodeName, "aspect_ratio"), "9:16")
+    assert.equal(queue.length, 1)
+    const undoAction = queue.shift()
+    const undoRes = await undoAction.send("u1", "a2", 3)
+    undoAction.done(undoRes, 3)
+    await tick()
+    assert.equal(undone.length, 1)
+    assert.deepEqual(undone[0].target, { edit: switchAction.edit })
+  })
+
+  it("CanvasStore.setTool: MiniMax H3 -> MiniMax H3 Edit / LTX 2.5 / cozy/auto clears all 4 hidden fields while preserving prompt & shared fields, and Undo restores", async () => {
+    const nodeName = "shot_h3"
+    const initialFields = {
+      prompt: "Rain on neon streets",
+      quality: "full",
+      turbo: false,
+      aspect_ratio: "9:16",
+      duration_s: 12,
+      generate_audio: false,
+      hear_source_audio: true,
+      steps: 30,
+      edit_frame: { x: 0, y: 0, w: 1, h: 1 },
+    }
+
+    for (const [targetId, targetTool] of [
+      [H3_EDIT.id, H3_EDIT],
+      [LTX_GENERATE.id, LTX_GENERATE],
+      ["cozy/auto", undefined],
+    ]) {
+      const { store, queue, patched, undone } = createStoreHarness(nodeName, H3_GENERATE.id, initialFields)
+
+      store.setTool(nodeName, targetId)
+
+      assert.equal(queue.length, 1)
+      const switchAction = queue.shift()
+
+      // Optimistic state removes all 4 hidden fields and preserves prompt + non-hidden/OWN fields.
+      const fields = store.get(nodeName)?.asset?.fields ?? {}
+      assert.equal(store.get(nodeName)?.asset?.tool, targetId)
+      for (const hiddenKey of ["duration_s", "generate_audio", "hear_source_audio", "steps"]) {
+        assert.equal(hiddenKey in fields, false, `${targetId} must not retain hidden key ${hiddenKey}`)
+        assert.equal(store.valueOf(nodeName, hiddenKey), undefined)
+      }
+      assert.equal(store.valueOf(nodeName, "prompt"), "Rain on neon streets")
+      assert.equal(store.valueOf(nodeName, "quality"), "full")
+      assert.equal(store.valueOf(nodeName, "turbo"), false)
+      assert.equal(store.valueOf(nodeName, "aspect_ratio"), "9:16")
+      assert.deepEqual(store.valueOf(nodeName, "edit_frame"), { x: 0, y: 0, w: 1, h: 1 })
+      if (targetTool) {
+        assert.deepEqual(collectHiddenInferableOverrides(targetTool.fields, fields), [])
+      }
+
+      // PATCH payload clears all 4 hidden keys with explicit nulls.
+      const patchRes = await switchAction.send(nodeName, { once: "k1", action: "a1", edit: switchAction.edit })
+      switchAction.done(patchRes, 2)
+      await tick()
+      assert.equal(patched.length, 1)
+      assert.equal(patched[0].body.tool, targetId)
+      assert.deepEqual(patched[0].body.fields, {
+        duration_s: null,
+        generate_audio: null,
+        hear_source_audio: null,
+        steps: null,
+      })
+
+      // Undo restores MiniMax H3 and all 4 hidden fields.
+      store.undo()
+      assert.equal(store.get(nodeName)?.asset?.tool, H3_GENERATE.id)
+      assert.equal(store.valueOf(nodeName, "duration_s"), 12)
+      assert.equal(store.valueOf(nodeName, "generate_audio"), false)
+      assert.equal(store.valueOf(nodeName, "hear_source_audio"), true)
+      assert.equal(store.valueOf(nodeName, "steps"), 30)
+      assert.equal(queue.length, 1)
+      const undoAction = queue.shift()
+      const undoRes = await undoAction.send("u1", "a2", 3)
+      undoAction.done(undoRes, 3)
+      await tick()
+      assert.equal(undone.length, 1)
+      assert.deepEqual(undone[0].target, { edit: switchAction.edit })
+    }
+  })
+
+  it("CanvasStore.setTool clears hidden fields before prompt migration so migrated prompts still win", async () => {
+    const nodeName = "shot_legacy"
+    const initialFields = {
+      instructions: "A quiet mountain lake at dawn",
+      duration_s: 12,
+      aspect_ratio: "16:9",
+    }
+    const { store, queue, patched } = createStoreHarness(nodeName, LTX_GENERATE.id, initialFields)
+
+    store.setTool(nodeName, H3_GENERATE.id)
+
+    assert.equal(store.valueOf(nodeName, "prompt"), "A quiet mountain lake at dawn")
+    assert.equal(store.valueOf(nodeName, "duration_s"), undefined)
+    assert.equal(store.valueOf(nodeName, "instructions"), undefined)
+
+    assert.equal(queue.length, 1)
+    const switchAction = queue.shift()
+    const patchRes = await switchAction.send(nodeName, { once: "k1", action: "a1", edit: switchAction.edit })
+    switchAction.done(patchRes, 2)
+    await tick()
+
+    assert.equal(patched.length, 1)
+    assert.deepEqual(patched[0].body.fields, {
+      duration_s: null,
+      instructions: null,
+      prompt: "A quiet mountain lake at dawn",
+    })
+    assert.equal(store.valueOf(nodeName, "prompt"), "A quiet mountain lake at dawn")
+    assert.equal(store.valueOf(nodeName, "duration_s"), undefined)
+    assert.equal(store.valueOf(nodeName, "instructions"), undefined)
+    assert.deepEqual(collectHiddenInferableOverrides(H3_GENERATE.fields, store.get(nodeName)?.asset?.fields), [])
   })
 })
