@@ -12,6 +12,7 @@ use crate::video::decode_audio_file_stereo_f32;
 
 fn make_av_clip(path: &Path, video_pattern: &str, freq_hz: Option<u32>, seconds: u32) -> Result<()> {
     let filename = ffmpeg_file_arg(path)?;
+    let sep = if video_pattern.contains('=') { ':' } else { '=' };
     let mut args: Vec<OsString> = vec![
         "-nostdin".into(),
         "-loglevel".into(),
@@ -20,7 +21,7 @@ fn make_av_clip(path: &Path, video_pattern: &str, freq_hz: Option<u32>, seconds:
         "-f".into(),
         "lavfi".into(),
         "-i".into(),
-        format!("{video_pattern}:s=128x72:r=24:d={seconds}").into(),
+        format!("{video_pattern}{sep}s=128x72:r=24:d={seconds}").into(),
     ];
     if let Some(hz) = freq_hz {
         args.extend(
