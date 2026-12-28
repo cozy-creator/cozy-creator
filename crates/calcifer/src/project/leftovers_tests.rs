@@ -74,7 +74,7 @@ async fn a_file_that_undo_brings_back_is_no_leftover() {
     server.abort();
 
     // An edit that only a newer Cozy can read may name any.
-    let newer = super::super::db::OpRow { uid: "newer".into(), id: 900, at_ms: now_ms(), by: r#"{"via": "page"}"#.into(), words: "Painted it".into(), edits: "[]".into(), changes: r#"[{"kind": "painted", "name": "Cut"}]"#.into(), undone: None };
+    let newer = super::super::db::OpRow { uid: "newer".into(), id: 900, at_ms: now_ms(), by: r#"{"via": "page"}"#.into(), words: "Painted it".into(), edits: "[]".into(), changes: r#"[{"kind": "painted", "name": "Cut"}]"#.into(), undone: None, scope: String::new() };
     folder.act(|| folder.write_ops(vec![newer], vec![])).unwrap();
     assert_eq!(left().unwrap_err().code, "project_newer");
 
@@ -85,6 +85,50 @@ async fn a_file_that_undo_brings_back_is_no_leftover() {
     named.add("prompt", &Value::String(folder::hex_of(&first)[..12].to_owned()));
     named.add("character", &json!({"looks": [{"takes": [{"face": second}]}]}));
     assert!(!named.has(&first) && named.has(&second), "only an approval names a file by its beginning");
+}
+
+/// Cut's film was changed more than 200 edits ago, all of them another box's: only Cut's own Undo, in Focus, still puts the first film back, so
+/// it's no leftover. Once Cut has had as many edits of its own, none does any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_only_its_boxs_own_undo_brings_back_is_no_leftover() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let folder = &project.folder;
+    let ((first, at), (second, _)) = (film(&project, "the first film"), film(&project, "the second film"));
+    let made = made_by_a_run(&first, "the first film");
+    let left = || found(&project, &made).unwrap().unwrap().len();
+    make(&api, &project, json!({"name": "Cut", "exact": true, "kind": "video", "fields": {}})).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
+    let routes = super::super::routes(&api).with_state(api.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let http = reqwest::Client::new();
+    let says = async |name: &str, fields: Value| {
+        let answer = http.patch(format!("{base}/assets/{name}")).json(&json!({"fields": fields})).send().await.unwrap();
+        assert!(answer.status().is_success(), "{}", answer.text().await.unwrap());
+    };
+    let shows = |film: &str, frames: u32| json!({"video_timeline": {"version": 1, "fps": {"num": 24, "den": 1}, "frames": frames, "source": {"at": 0, "in": 0, "out": frames, "take_id": null, "sha256": film}, "generate": []}});
+    says("Cut", shows(&first, 48)).await;
+    says("Cut", shows(&second, 48)).await;
+    for n in 0..205 {
+        says("Slogan", json!({"text": format!("Open late {n}")})).await;
+    }
+    assert_eq!(left(), 0);
+    let id = folder.written().unwrap().get("Cut").unwrap().id.clone();
+    let steps = async |way: &str, scope: &str| {
+        let answer = http.post(format!("{base}/history/{way}")).json(&json!({"scope": scope})).send().await.unwrap();
+        assert!(answer.status().is_success(), "{}", answer.text().await.unwrap());
+    };
+    let source = || folder.written().unwrap().get("Cut").unwrap().get("video_timeline").map(|timeline| timeline["source"]["sha256"].clone());
+    steps("undo", &format!("node:{id}")).await;
+    assert_eq!((source(), at.exists()), (Some(json!(first)), true));
+    steps("redo", &format!("node:{id}")).await;
+    assert_eq!((source(), left()), (Some(json!(second)), 0));
+    for n in 0..205 {
+        says("Cut", shows(&second, 49 + n)).await;
+    }
+    assert_eq!(left(), 1, "no Undo reaches it");
+    server.abort();
 }
 
 /// A lock that comes while the films are read waits for that, and ends it: nothing is deleted.
