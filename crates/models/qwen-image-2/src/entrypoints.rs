@@ -13,8 +13,6 @@ use cozy_model_catalog::models::qwen_image_2::{
 use qwen_lm::qwen3_vl;
 use serde::{Deserialize, Serialize};
 use strassen::Error;
-use strassen::adapter::InferenceProfile;
-use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen_components::vae::{
     QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, mount_qwen_image_vae_fp16,
@@ -23,17 +21,18 @@ use strassen_components::vae::{
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, aspect_ratio_mismatches, is_pure_outpaint,
-    outpaint_paste_allowed, settle_pure_outpaint,
+    settle_pure_outpaint,
 };
-use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
+use strassen_media::edit_preserve::SourceImage;
 use strassen_media::image::rgba8_to_rgb8;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
 use strassen_model::diffusion::{
-    ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
+    ImageDitEditFinish, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
     compress_staged_ref_latents, compute_aspect_snapped_size, concat_optional_tensors,
-    encode_image_dit_prompt, finish_rgba8_webp_output, import_rope_pair, log_spatial_prune_stats,
-    prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
-    resize_rgba8_and_white_rgb8, validate_text_hidden_seq,
+    encode_image_dit_prompt, finish_image_dit_edit_rgba8, finish_rgba8_webp_output,
+    import_rope_pair, log_spatial_prune_stats, prepare_staged_image_references,
+    reference_conditioned_torch_cpu_noise, resize_rgba8_and_white_rgb8,
+    resolve_dense_attention_with_outliers, validate_text_hidden_seq,
 };
 use strassen_model::geometry::{EXTENSION_TRIES, keep_extension, validate_megapixels};
 use strassen_model::staged_media::take_edit_references;
@@ -42,12 +41,11 @@ use strassen_model::prepare::positive_steps;
 use strassen_model::{
     BoundaryOverrides, BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints,
     ImageCanvasSpec, ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary,
-    ImageDitRequestInput, ImageDitResolvedLayout, InPlaceEditSnapback, ModelError, PDD_SLOT,
-    PddPlan, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck, TextEncodeRefMedia,
-    TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx, catalog_edit_frame,
-    detect_outlier_qk_norm_layers, image_dit_package, maybe_apply_in_place_edit_snapback_rgba8,
-    plan_image_dit_geometry, resolve_prepared_or, vae_slot_mount,
-    validate_compressed_ref_grids_and_offset,
+    ImageDitRequestInput, ImageDitResolvedLayout, ModelError, OUTLIER_QK_LAYERS_RESOURCE_KEY,
+    PDD_SLOT, PddPlan, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
+    TextEncodeRefMedia, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
+    catalog_edit_frame, detect_outlier_qk_norm_layers, image_dit_package, plan_image_dit_geometry,
+    resolve_prepared_or, vae_slot_mount, validate_compressed_ref_grids_and_offset,
 };
 
 use crate::model::{
@@ -67,7 +65,6 @@ pub const QWEN2_UPSCALE_MAX_EXTRA_REFERENCES: usize = QWEN2_MAX_REFERENCES - 1;
 const DIT_SLOT: &str = "model";
 const VAE_SLOT: &str = "vae";
 const TE_SLOT: &str = "text_encoder";
-const QWEN2_OUTLIER_QK_LAYERS_RESOURCE_KEY: &str = "qwen_image_2.outlier_qk_layers";
 
 const QWEN2_MAX_PIXELS: u64 = 16 * 1024 * 1024;
 const QWEN2_REFERENCE_MIN_PIXELS: u64 = 65_536;
@@ -476,37 +473,6 @@ enum Qwen2DenoiseOutcome<'r> {
     },
 }
 
-/// Inspect `transformer_blocks.{i}.attn.{norm_q,norm_k}.weight` via
-/// [`CheckpointWeightStore::read_f32`] and [`strassen::adapter::has_outlier_key_gain`] to find
-/// every block whose Q or K RMSNorm gain carries an outlier channel
-/// (`max(|w|) >= KEY_GAIN_CREST * rms(w)`), always including block `0`.
-///
-/// On `Qwen/Qwen-Image-2.1`, block 19 (`norm_q[73] = 6.469`, `norm_k[73] = 6.438`, `3.54× RMS`)
-/// is automatically detected alongside block 0 so default `Int8Mma` attention routes blocks
-/// `[0, 19]` to lossless 16-bit exact SDPA while blocks `1..18, 20..31` stay on `Int8Mma`.
-pub fn detect_qwen2_outlier_qk_layers(
-    store: &CheckpointWeightStore,
-    slot: &str,
-    num_layers: usize,
-) -> Vec<usize> {
-    detect_outlier_qk_norm_layers(
-        store,
-        slot,
-        "transformer_blocks",
-        num_layers,
-        &["norm_q", "norm_k"],
-        true,
-    )
-}
-
-fn resolve_qwen2_attention(req: &Request<'_>) -> DenseAttention {
-    let base = req.dense_attention();
-    match req.host_resource::<Vec<usize>>(QWEN2_OUTLIER_QK_LAYERS_RESOURCE_KEY) {
-        Some(layers) => base.with_outlier_layers(layers.iter().copied()),
-        None => base,
-    }
-}
-
 /// The picture from `latent` on. The pass over prompt and references, and each step, are one computation where the card
 /// can hold it with all keys and values. If there's no plan for that, or memory runs out in it, they run block by
 /// block, as does a picture that was paused so (`by_block`): its keys and values may be less exact.
@@ -581,7 +547,7 @@ async fn denoise_whole<'r>(
 
     let t_denoise0 = std::time::Instant::now();
     req.stage(STAGE_DENOISING);
-    let attention = resolve_qwen2_attention(req);
+    let attention = resolve_dense_attention_with_outliers(req);
     let cond = (&cos_target, &sin_target, &prefix_kv);
     let outcome = req
         .sample_resumable(latent, start_step, &sampler, &cond, |ops, x, st, (ct, st_r, kv)| {
@@ -733,7 +699,7 @@ async fn denoise_by_block<'r>(
     // Keys and values of a block in BF16 take twice what its rows do, stored in FP8 as much.
     let rows_bytes = joint.prefix_len as u64 * cfg.hidden_dim() * 2;
     let layer_bytes = if policy.kv_storage_dtype == KvStorageDType::Bf16 { 2 * rows_bytes } else { rows_bytes };
-    let attention = resolve_qwen2_attention(req);
+    let attention = resolve_dense_attention_with_outliers(req);
     let mut most = u64::MAX;
     if policy.kv_policy == KvResidencyPolicy::Auto {
         let segments = &joint.token_metadata.prefix_segments;
@@ -1370,61 +1336,35 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
     .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::vae_postprocess".into(), detail: e.to_string() })?;
     let (out_w, out_h) = (decoded.width, decoded.height);
     let mut rgba = decoded.into_rgba8();
-    let interior_preserve_post = !layout.upscale
-        && is_pure_outpaint(
-            layout.edit_frame,
-            &layout.effective_prompt,
-            layout.references.len(),
-        );
     if layout.upscale {
         // The model decodes transparency of its own; an upscale keeps its picture's outline.
         let picture = req.staged_image(&layout.references[0].artifact_id)?;
         let picture = req.open_image(&picture).await?;
         let (width, height) = (picture.width() as usize, picture.height() as usize);
         keep_outline(&mut rgba, (out_w as usize, out_h as usize), &picture.to_rgba8()?, (width, height))?;
-    } else if interior_preserve_post {
-        if let (Some(mask), Some(canvas), Some(frame), Some(source)) = (
+    } else {
+        let finish = ImageDitEditFinish::for_layout(
+            layout,
             outpaint_mask.as_deref(),
             edit_source.as_ref(),
-            layout.edit_frame.as_ref(),
-            layout.references.first(),
-        ) {
-            let paste = if source.src_width > 0 && source.src_height > 0 {
-                outpaint_paste_allowed(
-                    Some(mask),
-                    frame,
-                    source.src_width,
-                    source.src_height,
-                    out_w,
-                    out_h,
-                )
-            } else {
-                true
-            };
-            if paste {
-                paste_original_rgba8(&mut rgba, canvas, mask, true)
-                    .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::paste_original".into(), detail: e.to_string() })?;
-            }
-            if !keep_extension(req, &rgba8_to_rgb8(&rgba), canvas, mask, attempt + 1 >= EXTENSION_TRIES, "qwen-image-2")? {
-                return Ok(None);
-            }
+            layout.references.len(),
+            (out_w, out_h),
+            QWEN2_OUTPAINT_BLEND,
+            "qwen-image-2",
+        );
+        (rgba, _, _) = finish_image_dit_edit_rgba8(req, rgba, out_w, out_h, finish).await?;
+        if let (Some(mask), Some(canvas)) = (finish.outpaint_mask, finish.edit_source)
+            && !keep_extension(
+                req,
+                &rgba8_to_rgb8(&rgba),
+                canvas,
+                mask,
+                attempt + 1 >= EXTENSION_TRIES,
+                "qwen-image-2",
+            )?
+        {
+            return Ok(None);
         }
-    } else {
-        rgba = maybe_apply_in_place_edit_snapback_rgba8(
-            req,
-            rgba,
-            out_w,
-            out_h,
-            InPlaceEditSnapback {
-                has_edit_target: layout.has_edit_target,
-                upscale: layout.upscale,
-                interior_preserve: interior_preserve_post,
-                edit_frame: layout.edit_frame,
-                primary_ref_artifact_id: layout.references.first().map(|r| r.artifact_id.as_str()),
-                model_label: "qwen-image-2",
-            },
-        )
-        .await?;
     }
 
     tracing::info!(
@@ -1775,7 +1715,15 @@ fn qwen_image_vae_mount() -> CustomSlotMountFn {
             .get(DIT_SLOT)
             .and_then(|v| serde_json::from_value::<QwenImage2Config>(v.clone()).ok())
             .map_or_else(|| QwenImage2Config::base_21().num_layers, |c| c.num_layers);
-        let outlier_layers = detect_qwen2_outlier_qk_layers(store, DIT_SLOT, num_layers);
+        let outlier_layers = detect_outlier_qk_norm_layers(
+            store,
+            DIT_SLOT,
+            "transformer_blocks",
+            "attn",
+            num_layers,
+            &["norm_q", "norm_k"],
+            true,
+        );
         if outlier_layers.len() > 1 {
             tracing::info!(
                 ?outlier_layers,
@@ -1783,7 +1731,7 @@ fn qwen_image_vae_mount() -> CustomSlotMountFn {
             );
         }
         resources.insert(
-            QWEN2_OUTLIER_QK_LAYERS_RESOURCE_KEY.to_owned(),
+            OUTLIER_QK_LAYERS_RESOURCE_KEY.to_owned(),
             Arc::new(outlier_layers),
         );
         Ok(())
@@ -1832,6 +1780,7 @@ mod tests {
     use serde_json::json;
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
     use strassen::author::CheckpointWeightStore;
+    use strassen_media::edit_frame::outpaint_paste_allowed;
     use strassen::engine::Engine;
     use strassen::exec::WeightByteSource;
     use strassen::yield_gate::StepYieldGate;
@@ -3970,7 +3919,15 @@ mod tests {
                 .insert_bf16(DIT_SLOT, format!("transformer_blocks.{layer}.attn.norm_k.weight"), [hd], &nk)
                 .unwrap();
         }
-        let detected = detect_qwen2_outlier_qk_layers(&store, DIT_SLOT, cfg.num_layers);
+        let detected = detect_outlier_qk_norm_layers(
+            &store,
+            DIT_SLOT,
+            "transformer_blocks",
+            "attn",
+            cfg.num_layers,
+            &["norm_q", "norm_k"],
+            true,
+        );
         assert_eq!(detected, vec![0, 19]);
 
         // Single-sided outliers (norm_q-only OR norm_k-only) must also be detected.
@@ -3991,7 +3948,18 @@ mod tests {
                 .insert_bf16(DIT_SLOT, format!("transformer_blocks.{layer}.attn.norm_k.weight"), [hd], &nk)
                 .unwrap();
         }
-        assert_eq!(detect_qwen2_outlier_qk_layers(&single_sided, DIT_SLOT, 4), vec![0, 1, 3]);
+        assert_eq!(
+            detect_outlier_qk_norm_layers(
+                &single_sided,
+                DIT_SLOT,
+                "transformer_blocks",
+                "attn",
+                4,
+                &["norm_q", "norm_k"],
+                true,
+            ),
+            vec![0, 1, 3]
+        );
 
         // 2. Verify graph-level precision AND CUDA plan kernel choice across all 32 blocks under
         //    default `Int8Mma` (`Quality` + `Int8ConvRot`) on both `Sm89` and `Sm120`:

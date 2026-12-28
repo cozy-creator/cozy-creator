@@ -9,8 +9,11 @@
 
 #![forbid(unsafe_code)]
 
-use strassen::author::{ProbeWeightResolver, WeightResolver, derive_manifest_from_graph};
+#[cfg(test)]
+use strassen::author::WeightResolver;
+use strassen::author::{ProbeWeightResolver, derive_manifest_from_graph};
 use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
+#[cfg(test)]
 use strassen::exec::OpGraph;
 use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
@@ -510,12 +513,10 @@ pub fn flux3_klein_cached_step_pair<'g>(
     }
 }
 
-fn record_manifest_graph(cfg: &Flux3KleinConfig, resolver: &dyn WeightResolver) -> Result<OpGraph> {
-    record_graph(cfg, resolver, [1, 1, 1])
-}
-
-/// One step with that many image, text and reference tokens.
-fn record_graph(cfg: &Flux3KleinConfig, resolver: &dyn WeightResolver, [img, txt, refs]: [usize; 3]) -> Result<OpGraph> {
+fn klein_step_input_descs(
+    cfg: &Flux3KleinConfig,
+    [img, txt, refs]: [usize; 3],
+) -> Vec<(&'static str, TensorDesc)> {
     let half_hd = cfg.head_dim / 2;
     let mut descs = vec![
         ("latent", TensorDesc::contiguous(vec![img, cfg.in_channels], DType::Bf16)),
@@ -531,6 +532,18 @@ fn record_graph(cfg: &Flux3KleinConfig, resolver: &dyn WeightResolver, [img, txt
     if refs > 0 {
         descs.push(("ref_latents", TensorDesc::contiguous(vec![refs, cfg.cond_in_channels], DType::Bf16)));
     }
+    descs
+}
+
+#[cfg(test)]
+fn record_manifest_graph(cfg: &Flux3KleinConfig, resolver: &dyn WeightResolver) -> Result<OpGraph> {
+    record_graph(cfg, resolver, [1, 1, 1])
+}
+
+/// One step with that many image, text and reference tokens.
+#[cfg(test)]
+fn record_graph(cfg: &Flux3KleinConfig, resolver: &dyn WeightResolver, counts: [usize; 3]) -> Result<OpGraph> {
+    let descs = klein_step_input_descs(cfg, counts);
     Ops::record(&descs, resolver, |ops, ins| {
         let (t_target, ref_lat) = if cfg.flow_map { (Some(ins[6]), ins.get(7).copied()) } else { (None, ins.get(6).copied()) };
         flux3_klein_forward(ops, cfg, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], t_target, ref_lat, &DenseAttention::default())
@@ -542,8 +555,12 @@ pub fn derive_manifest_from_author_forward(
     cfg: &Flux3KleinConfig,
 ) -> strassen::Result<WeightManifest> {
     cfg.validate()?;
-    let graph = record_manifest_graph(cfg, &ProbeWeightResolver)
-        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+    let descs = klein_step_input_descs(cfg, [1, 1, 1]);
+    let graph = Ops::record(&descs, &ProbeWeightResolver, |ops, ins| {
+        let (t_target, ref_lat) = if cfg.flow_map { (Some(ins[6]), ins.get(7).copied()) } else { (None, ins.get(6).copied()) };
+        flux3_klein_forward(ops, cfg, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], t_target, ref_lat, &DenseAttention::default())
+    })
+    .map_err(|e| strassen::Error::Config(e.to_string()))?;
     derive_manifest_from_graph(&graph, is_quantizable_block_linear)
         .map_err(|e| strassen::Error::Config(e.to_string()))
 }
