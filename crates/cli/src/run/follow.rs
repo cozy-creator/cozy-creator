@@ -1110,6 +1110,9 @@ pub(crate) fn said(progress: &Progress) -> String {
             let _ = write!(text, " {}", output::bytes(done));
         }
     }
+    if !progress.waiting_on.is_empty() && progress.to_fetch > 0 {
+        let _ = write!(text, " {}", output::byte_progress(progress.fetched, progress.to_fetch, "/"));
+    }
     let (last, steady) = (progress.step_ms, progress.step_steady_ms);
     let _ = match (last > 0.0, progress.completed, steady > 0.0) {
         (false, ..) => Ok(()),

@@ -1028,6 +1028,12 @@ pub struct Progress {
     /// installs first: its box and row say it waits and link there, and show no bytes of their own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
+    /// The bytes those downloads have fetched of what they have to, together (0: nobody knows yet), for who follows only the run: a
+    /// terminal. The page's rows say each download's own.
+    #[serde(default)]
+    pub fetched: u64,
+    #[serde(default)]
+    pub to_fetch: u64,
 }
 
 impl Progress {

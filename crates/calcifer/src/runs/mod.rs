@@ -2499,6 +2499,13 @@ pub(crate) mod tests {
                 let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
                 assert_eq!((rewrite.machine.as_deref(), rewrite.pinned), (Some("rental"), true));
                 assert_eq!(waits(&run, "waiting for its prompt to be rewritten").await["status"], "queued");
+                // What its rewriter downloads is said there, and no longer once it's here; another run's download isn't.
+                let download = |runs: &str, done: u64| ::api::machine::Operation { id: format!("download {runs}"), kind: "download".into(), subject: "openuncensored/qwen4".into(),
+                    bytes_done: done, bytes_total: 40_000_000_000, runs: vec![runs.to_owned()], ..Default::default() };
+                api.calcifer.observe_downloads("rental", &[download(rewrite.id.as_str(), 12_100_000_000), download("another", 0)]);
+                waits(&run, "waiting for its prompt to be rewritten, downloading qwen4: 12GB of 40GB").await;
+                api.calcifer.observe_downloads("rental", &[download("another", 0)]);
+                waits(&run, "waiting for its prompt to be rewritten").await;
                 let again = ask().await;
                 assert_eq!((again["run"]["id"].as_str(), &again["replay"]), (Some(run.as_str()), &true.into()));
 
