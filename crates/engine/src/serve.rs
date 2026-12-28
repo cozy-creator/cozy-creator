@@ -531,6 +531,7 @@ fn run_machine(
                 socket = %socket_path.display(),
                 server = %client.welcome().server_version,
                 heartbeat_ms = client.welcome().heartbeat_interval_ms,
+                vram_share_mib = ?client.vram_share_bytes().map(|b| b >> 20),
                 idle_vram_release_secs = ?idle_vram_release_secs,
                 idle_exit_secs = ?idle_exit_secs,
                 "connected to external GPU lease arbiter"

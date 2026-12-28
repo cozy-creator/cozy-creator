@@ -1180,6 +1180,8 @@ pub(crate) struct NodeScheduler {
     active_external_lease: Arc<RwLock<Option<ExternalGpuLease>>>,
     /// True once an external GPU lease arbiter (`--gpu-arbiter-socket`) has been attached.
     arbiter_attached: Arc<AtomicBool>,
+    /// Latest tenant VRAM share (bytes) from `Welcome.vram_share_bytes` (0 = unset / legacy).
+    arbiter_vram_share_bytes: Arc<AtomicU64>,
     /// The lease is being given back, and nothing new starts under it.
     lease_asked_back: Arc<AtomicBool>,
     idle_tracker: Arc<Mutex<IdleTracker>>,
@@ -1224,6 +1226,7 @@ impl NodeScheduler {
         let active_external_lease: Arc<RwLock<Option<ExternalGpuLease>>> =
             Arc::new(RwLock::new(None));
         let arbiter_attached = Arc::new(AtomicBool::new(false));
+        let arbiter_vram_share_bytes = Arc::new(AtomicU64::new(0));
         let lease_asked_back = Arc::new(AtomicBool::new(false));
         let idle_tracker = Arc::new(Mutex::new(IdleTracker {
             active_or_waiting: 0,
@@ -1264,6 +1267,7 @@ impl NodeScheduler {
             wake: Arc::clone(&wake),
             preemption_hook: Arc::clone(&preemption_hook),
             active_external_lease: Arc::clone(&active_external_lease),
+            arbiter_vram_share_bytes: Arc::clone(&arbiter_vram_share_bytes),
             lease_asked_back: Arc::clone(&lease_asked_back),
             idle_tracker: Arc::clone(&idle_tracker),
             arbiter: None,
@@ -1312,6 +1316,7 @@ impl NodeScheduler {
             preemption_hook,
             active_external_lease,
             arbiter_attached,
+            arbiter_vram_share_bytes,
             lease_asked_back,
             idle_tracker,
             arbiter_client: Mutex::new(None),
@@ -1349,6 +1354,8 @@ impl NodeScheduler {
         });
         let client = ArbiterClient::connect(config, hooks)?;
         self.arbiter_attached.store(true, Ordering::Release);
+        self.arbiter_vram_share_bytes
+            .store(client.vram_share_bytes().unwrap_or(0), Ordering::Release);
         *self.arbiter_client.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&client));
         let _ = self.inbox.send(InboxMsg::AttachArbiter(Arc::clone(&client)));
         self.caught_up();
@@ -1357,6 +1364,19 @@ impl NodeScheduler {
 
     pub(crate) fn has_arbiter(&self) -> bool {
         self.arbiter_attached.load(Ordering::Acquire)
+    }
+
+    /// Stable tenant VRAM share (bytes) advertised in `ServerMsg::Welcome.vram_share_bytes`
+    /// (`None` when standalone or connected to an older arbiter that omits the field).
+    pub(crate) fn arbiter_vram_share_bytes(&self) -> Option<u64> {
+        let bytes = self.arbiter_vram_share_bytes.load(Ordering::Acquire);
+        (bytes > 0).then_some(bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_arbiter_vram_share_for_test(&self, share: Option<u64>) {
+        self.arbiter_vram_share_bytes
+            .store(share.unwrap_or(0), Ordering::Release);
     }
 
     #[cfg(test)]
@@ -1973,6 +1993,7 @@ struct Reactor {
     wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>>,
     active_external_lease: Arc<RwLock<Option<ExternalGpuLease>>>,
+    arbiter_vram_share_bytes: Arc<AtomicU64>,
     /// The lease is being given back, and nothing new starts under it.
     lease_asked_back: Arc<AtomicBool>,
     idle_tracker: Arc<Mutex<IdleTracker>>,
@@ -2252,6 +2273,7 @@ impl Reactor {
         if self.arbiter_disconnected_reason.is_some() || arbiter.is_disconnected() {
             return;
         }
+        let vram_share_bytes = arbiter.vram_share_bytes();
         // A lease that's too small for everybody who waits is given back for one that is asked for the most urgent of them. If this one was
         // asked for that very job, a larger one can't be had, and the job ends.
         if self.core.held_external_lease_insufficient_for_waiting()
@@ -2259,7 +2281,12 @@ impl Reactor {
             && !self.upgrade_in_flight
             && self.lease_acquire_in_flight.is_none()
         {
-            let (Some(lease), Some((target, ..))) = (self.core.external_lease.as_ref(), self.core.external_lease_request_spec()) else { return };
+            let (Some(lease), Some((target, ..))) = (
+                self.core.external_lease.as_ref(),
+                self.core.external_lease_request_spec(vram_share_bytes),
+            ) else {
+                return;
+            };
             if self.lease_asked_for != Some(target) {
                 self.upgrade_in_flight = true;
                 arbiter.request_lease_upgrade(lease.lease_id.clone());
@@ -2278,7 +2305,7 @@ impl Reactor {
             return;
         }
         let Some((target_job_id, min_vram_bytes, ideal_vram_bytes, gpu_count, priority)) =
-            self.core.external_lease_request_spec()
+            self.core.external_lease_request_spec(vram_share_bytes)
         else {
             return;
         };
@@ -2961,6 +2988,13 @@ impl Reactor {
                 }
                 InboxMsg::ArbiterReconnected => {
                     self.arbiter_disconnected_reason = None;
+                    self.arbiter_vram_share_bytes.store(
+                        self.arbiter
+                            .as_ref()
+                            .and_then(|a| a.vram_share_bytes())
+                            .unwrap_or(0),
+                        Ordering::Release,
+                    );
                     self.maybe_request_external_lease();
                 }
                 InboxMsg::Replay { from_seq, reply } => {
@@ -8251,6 +8285,7 @@ mod tests {
                     protocol_version: 1,
                     server_version: "mock-arbiter/1".into(),
                     heartbeat_interval_ms: 40,
+                    vram_share_bytes: None,
                 },
             )
             .unwrap();
@@ -8517,6 +8552,7 @@ mod tests {
                     protocol_version: 1,
                     server_version: "mock-arbiter/1".into(),
                     heartbeat_interval_ms: 60_000,
+                    vram_share_bytes: None,
                 },
             )
             .unwrap();
@@ -8710,6 +8746,7 @@ mod tests {
                     protocol_version: 1,
                     server_version: "mock/1".into(),
                     heartbeat_interval_ms: 60_000,
+                    vram_share_bytes: None,
                 },
             )
             .unwrap();
@@ -8914,6 +8951,7 @@ mod tests {
                             protocol_version: 1,
                             server_version: "mock/1".into(),
                             heartbeat_interval_ms: 60_000,
+                            vram_share_bytes: None,
                         },
                     )
                     .unwrap();
@@ -8946,6 +8984,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/2".into(),
                         heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -9047,6 +9086,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -9110,6 +9150,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -9220,6 +9261,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -9318,6 +9360,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -9419,6 +9462,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -9560,6 +9604,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -9667,6 +9712,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -9813,7 +9859,7 @@ mod tests {
                     let _ = tell.send(msg.clone());
                     match &msg {
                         ClientMsg::Hello { .. } => {
-                            write_frame(&mut stream, &ServerMsg::Welcome { protocol_version: 1, server_version: "mock/1".into(), heartbeat_interval_ms: 60_000 }).unwrap();
+                            write_frame(&mut stream, &ServerMsg::Welcome { protocol_version: 1, server_version: "mock/1".into(), heartbeat_interval_ms: 60_000, vram_share_bytes: None }).unwrap();
                             *now.lock().unwrap() = Some(stream.try_clone().unwrap());
                         }
                         ClientMsg::AcquireLease { request_id, min_vram_bytes, .. } => {
