@@ -14,9 +14,9 @@ name = "tell"
 accelerator = false
 tool = { label = "Tell" }
 [functions.request]
-fields = [{ name = "text", type = "str", wire = "required" }]
+fields = [{ name = "words", type = "str", wire = "required" }]
 [functions.result]
-fields = [{ name = "text", type = "str" }]
+fields = [{ name = "words", type = "str" }]
 ''')
 o = h.cozy("package", "build", d, "--json"); check("the package builds", o.code == 0, o); shutil.copy(d / "manifest.json", d / "interface.json")
 from playwright.sync_api import sync_playwright
@@ -32,7 +32,8 @@ with sync_playwright() as pw:
     page.goto(p.cozy("open", "--json").json()["url"]); ready()
     ask = {"package": "journeys/ends", "version": "0.1.0", "path": str(d / "module.wasm"), "interface_path": str(d / "interface.json")}
     o = page.evaluate("async (ask) => { const r = await fetch('/v1/packages/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ask) }); return [r.status, await r.text()] }", ask); check("the package installs", o[0] < 300, o)
-    o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input='line_1:\n  kind: text\n  journeys/ends/tell:\n    text: "A lighthouse at dusk"\n', text=True, capture_output=True); check("its box", o.returncode == 0, o)
+    o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input='line_1:\n  kind: text\n  journeys/ends/tell:\n    words: "A lighthouse at dusk"\n', text=True, capture_output=True); check("its box", o.returncode == 0, o)
+    if o.returncode: finish()
     page.reload(); ready(); url = page.url.split("?")[0].rstrip("/")
     def focus():
         page.goto(f"{url}/nodes/line_1"); f = page.locator("section.focus-viewport"); f.wait_for(); page.wait_for_timeout(3000); return f
