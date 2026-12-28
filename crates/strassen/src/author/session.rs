@@ -1474,6 +1474,9 @@ impl AuthorSession {
         let changed = fit.choose(limits, state, |layers| self.backend.make_ram_for_experts(layers));
         if changed {
             self.keep_experts(limits);
+        } else if !self.expert_fit.resident {
+            // A model that starts with a long text is streamed from the beginning, without a change.
+            self.backend.stream_through_ram(&self.expert_fit.layers);
         }
         Ok(changed)
     }
