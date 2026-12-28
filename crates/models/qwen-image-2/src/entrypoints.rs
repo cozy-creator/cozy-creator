@@ -1401,12 +1401,10 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
             } else {
                 true
             };
-            paste_original_rgba8(&mut rgba, canvas, mask, paste).map_err(|e| {
-                AuthorError::InvalidOp {
-                    op: "qwen_image_2::paste_original".into(),
-                    detail: e.to_string(),
-                }
-            })?;
+            if paste {
+                paste_original_rgba8(&mut rgba, canvas, mask, true)
+                    .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::paste_original".into(), detail: e.to_string() })?;
+            }
             if !keep_extension(req, &rgba8_to_rgb8(&rgba), canvas, mask, attempt + 1 >= EXTENSION_TRIES, "qwen-image-2")? {
                 return Ok(None);
             }
@@ -3477,9 +3475,9 @@ mod tests {
         let mut small_layout_1 = (*layout_1).clone();
         small_layout_1.width = 128;
         small_layout_1.height = 128;
-        let prep_1 = prepare_image_reference_rgba(
-            &green_rgba,
-            (sw, sh),
+        let pure_outpaint = |rgba: &[u8], size: (u32, u32)| prepare_image_reference_rgba(
+            rgba,
+            size,
             0,
             &small_layout_1,
             Some(pure_frame),
@@ -3503,8 +3501,13 @@ mod tests {
             },
         )
         .unwrap();
+        let prep_1 = pure_outpaint(&green_rgba, (sw, sh));
         assert!(prep_1.outpaint_mask.is_some());
         assert!(prep_1.edit_source.is_some());
+        // An original that is enlarged by more than 1.25 isn't pasted back, but the check of the added sides needs its canvas, too.
+        let enlarged = pure_outpaint(&green_rgba[..50 * 80 * 4], (50, 80));
+        assert!(!outpaint_paste_allowed(enlarged.outpaint_mask.as_deref(), &pure_frame, 50, 80, 128, 128));
+        assert!(enlarged.edit_source.is_some());
         // Rightmost column in outpaint margin is solid white (`[255, 255, 255, 255]`).
         let right_px = &prep_1.rgba[(64 * 128 + 127) * 4..(64 * 128 + 127) * 4 + 4];
         assert_eq!(right_px, &[255, 255, 255, 255]);

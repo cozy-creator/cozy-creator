@@ -737,12 +737,10 @@ async fn run_ideogram_entrypoint<'r>(
             eff_w,
             eff_h,
         );
-        paste_original_rgba8(&mut rgba_full, canvas, mask, paste).map_err(|e| {
-            AuthorError::InvalidOp {
-                op: "ideogram_4_6::paste_original".into(),
-                detail: e.to_string(),
-            }
-        })?;
+        if paste {
+            paste_original_rgba8(&mut rgba_full, canvas, mask, true)
+                .map_err(|e| AuthorError::InvalidOp { op: "ideogram_4_6::paste_original".into(), detail: e.to_string() })?;
+        }
         rgba_full
     } else if should_apply_in_place_edit_snapback(
         layout.common.has_edit_target,
@@ -1376,7 +1374,9 @@ mod tests {
             let plain = EditSize { shown: (w, h), framed: false, shape: None, megapixels: None, exact: None };
             for megapixels in [None, Some(0.5), Some(1.0), Some(2.0), Some(4.0), Some(16.0)] {
                 for size in [EditSize { megapixels, ..plain }, EditSize { megapixels, shape: Some((w, h)), ..plain }, EditSize { megapixels, framed: true, ..plain }, EditSize { exact: Some((w, h)), ..plain }] {
-                    let ((cw, ch), _) = size.canvas_and_output().unwrap();
+                    let ((cw, ch), output) = size.canvas_and_output().unwrap();
+                    // The original is pasted back from its canvas, so an extension has to come out at that size.
+                    assert!(!size.framed || output == (cw, ch), "{w}x{h} at {megapixels:?} is painted at {cw}x{ch} and comes back at {output:?}");
                     assert_eq!(snap_reference_size(cw, ch), (cw, ch), "{w}x{h} at {megapixels:?} is painted at {cw}x{ch}, which no reference can be");
                     let apart = f64::from(cw) * f64::from(h) / (f64::from(ch) * f64::from(w)) - 1.0;
                     assert!(apart.abs() < 32.0 / f64::from(cw.min(ch)) + 0.01, "{w}x{h} at {megapixels:?} is painted at {cw}x{ch}");
