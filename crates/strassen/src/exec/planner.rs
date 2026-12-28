@@ -315,7 +315,7 @@ fn value_byte_lens(graph: &OpGraph) -> Result<BTreeMap<ValId, u64>, PlanError> {
 }
 
 /// How often a tight step whose results may take their operands' places is packed, at 10 ms for a step of 3,000 values.
-const PACKED_AGAIN: usize = 6;
+const PACKED_AGAIN: usize = 5;
 
 fn allocate_arena_from_byte_lens(
     graph: &OpGraph,
@@ -597,6 +597,7 @@ fn allocate_arena_from_byte_lens(
 
     // 3. Best-fit interval coloring in 1D checked byte space.
     let mut slices = place(&items, base_va, align_bytes)?;
+    let by_size = items.clone();
     if pack_again {
         // Among values of about the same size, those that live longest first: short ones between them leave holes.
         let mut others = items.clone();
@@ -607,23 +608,24 @@ fn allocate_arena_from_byte_lens(
         }
     }
     if over_operands {
-        // From the end of the step to its start: what is joined from large values finds its place first, and they lie around it.
-        // Then the largest of what found no room below the most that is held at once gets its place before all others, a few times.
-        // H3's 15 s by a clip of 15 s take 5.0 GiB that way instead of 5.9 (cr-732).
-        let mut order = items.clone();
-        order.sort_by_key(|item| std::cmp::Reverse((item.first_def, item.len)));
+        // From the end of the step to its start: what is joined from large values finds its place first, and they lie around it. Or
+        // by size again. Then the largest of what found no room below the most that is held at once gets its place before all
+        // others, a few times. H3's 15 s by a clip of 15 s take 5.0 GiB that way instead of 5.9 (cr-732).
         let held = most_held(&items, graph.nodes.len());
-        for _ in 0..PACKED_AGAIN {
-            let packed = place(&order, base_va, align_bytes)?;
-            let highest = highest_end(&packed)?;
-            let above = (0..order.len()).filter(|&at| packed[at].offset + packed[at].len > held);
-            let largest = above.max_by_key(|&at| (order[at].len, std::cmp::Reverse(at)));
-            if highest < highest_end(&slices)? {
-                (items, slices) = (order.clone(), packed);
+        let mut from_the_end = items.clone();
+        from_the_end.sort_by_key(|item| std::cmp::Reverse((item.first_def, item.len)));
+        for mut order in [from_the_end, by_size] {
+            for _ in 0..PACKED_AGAIN {
+                let packed = place(&order, base_va, align_bytes)?;
+                let above = (0..order.len()).filter(|&at| packed[at].offset + packed[at].len > held);
+                let largest = above.max_by_key(|&at| (order[at].len, std::cmp::Reverse(at)));
+                if highest_end(&packed)? < highest_end(&slices)? {
+                    (items, slices) = (order.clone(), packed);
+                }
+                let Some(largest) = largest else { break };
+                let first = order.remove(largest);
+                order.insert(0, first);
             }
-            let Some(largest) = largest else { break };
-            let first = order.remove(largest);
-            order.insert(0, first);
         }
     }
     let mut value_slices: BTreeMap<ValId, ArenaSlice> = BTreeMap::new();
