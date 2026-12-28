@@ -949,6 +949,37 @@ pub(super) fn assemble_timeline(
     folder.keep(&movie)
 }
 
+/// Recover a pending single-interval (`video_span` / `video_shot`) run that was already in flight
+/// across a restart or upgrade: splice its generated clip back into the frozen timeline and keep
+/// ONLY the assembled film, never the raw intermediate clip.
+pub(super) fn finish_interval(
+    folder: &Folder,
+    value: &Value,
+    span: &str,
+    edit: PathBuf,
+) -> Result<String, Error> {
+    let draft = parse(value)?.ok_or_else(|| bad("Missing frozen timeline."))?;
+    let shot = resolve_target_shot(&draft, span)
+        .ok_or_else(|| bad(format!("Timeline has no shot `{span}`.")))?;
+    let goes = h3_goes();
+    let assembly = draft.compile_assembly(&goes).map_err(bad)?;
+    if assembly.required_shots.len() != 1 || assembly.required_shots[0] != shot.id {
+        return Err(bad(
+            "Single shot run cannot assemble a multi-shot timeline.",
+        ));
+    }
+    let prepared = prepare_assembly(folder, &assembly)?;
+    let mut shots = BTreeMap::new();
+    shots.insert(
+        shot.id.clone(),
+        ShotMedia {
+            path: edit,
+            content_offset_frames: 0,
+        },
+    );
+    assemble_timeline(folder, &prepared, &shots)
+}
+
 /// Decide latent fast-path vs. video fallback handoff for a `continue_from` shot (`cl-1845` §4.1).
 pub(super) struct PickupHandoff {
     pub wire_pickup: Value,

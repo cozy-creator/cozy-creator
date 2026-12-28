@@ -369,7 +369,7 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
         let (api, project, _) = plain_tests::stage(root.path()).await;
         // Connect an in-process `FakeMachine` for `"rental"` so `host.holding` observes remote
         // `stays` latents (`Reach::There("rental")`) cleanly on Wave 1 pickup!
-        let _told = vault::locking_tests::silent_machine(&api, "rental", root.path().join("rental.key")).await;
+        let told = vault::locking_tests::silent_machine(&api, "rental", root.path().join("rental.key")).await;
 
         let master_mp4 = root.path().join("master.mp4");
         let cu_mp4 = root.path().join("cu.mp4");
@@ -419,49 +419,43 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
         assert!(applied.errors.is_empty(), "{applied:?}");
 
         let store = api.projects.store(&api, &project.id).await.unwrap();
-        let complete_run = |run_num: u64, src_file: &std::path::Path| {
-            let run = store.run_by_number(run_num).unwrap().unwrap();
-            let id = run.id.as_str();
+        let complete_run = async |run_num: u64, src_file: &std::path::Path| {
+            let run = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
+                        panic!("timeline render failed before run {run_num} accepted: {}", error.message);
+                    }
+                    if let Some(run) = store.run_by_number(run_num).unwrap()
+                        && run.state == crate::store::State::Accepted
+                    {
+                        return run;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("run {run_num} was never accepted by FakeMachine"));
+            let bytes = std::fs::read(src_file).unwrap();
             let digest = super::folder::hash(src_file).unwrap();
+            told.made.lock().unwrap().insert(
+                (run.sent_id().as_str().to_owned(), "video".to_owned()),
+                bytes.clone().into(),
+            );
             let product = json!({
                 "output": "video", "index": 0, "rev": 1,
-                "length": src_file.metadata().unwrap().len(),
+                "length": bytes.len(),
                 "digest": digest, "media_type": "video/mp4"
             });
-            store.mark_sent(id, "rental").unwrap();
-            store
-                .accept(
-                    id,
-                    "rental",
-                    &serde_json::from_value(json!({"id": id, "number": run_num, "state": "running"})).unwrap(),
-                )
-                .unwrap();
-            store
+            let events = store
                 .settle(
-                    id,
+                    run.id.as_str(),
                     &serde_json::from_value(json!({"status": "succeeded", "outputs": [product]})).unwrap(),
                     1,
                 )
                 .unwrap();
-            let dest = super::landing(&project.root).join(format!("{run_num}-video.mp4"));
-            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            std::fs::copy(src_file, &dest).unwrap();
-            let landed = Landed {
-                run_id: &run.id,
-                run: run.number,
-                target: &run.target,
-                output: "video",
-                index: 0,
-                digest: &digest,
-                measured: None,
-            };
-            let (kept, ..) = super::landed(&project.root, &landed, &dest).unwrap();
-            store.exported(id, "video", 0, 1, &kept.unwrap(), Default::default()).unwrap();
-            let ended = api.calcifer.record(&store.run(id).unwrap().unwrap()).unwrap();
-            api.calcifer.publish(
-                &run.id,
-                vec![api::calcifer::Event::Completed { sequence_number: 1, run: ended }],
-            );
+            assert!(!events.is_empty(), "expected settle events for accepted run {run_num}");
+            api.calcifer.publish(&run.id, events);
+            api.calcifer.wake(&run.id);
         };
 
         let wait_for_runs = async |expected: usize| {
@@ -498,7 +492,7 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
             master_payload["prompt"].to_string().contains("Wide diner establishing shot"),
             "Wave 0 must run `master`, got {master_payload}"
         );
-        complete_run(1, &master_mp4);
+        complete_run(1, &master_mp4).await;
 
         // Wave 1: BOTH `cu_open` and `broll_rain` dispatch concurrently!
         wait_for_runs(3).await;
@@ -509,9 +503,9 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
             if is_cu {
                 // Verify `<master:last>` resolved to a staged keyframe PNG and `<master:2.0s>` to an inline ref!
                 assert!(p["keyframes"].as_array().is_some_and(|k| k.len() == 1), "{p}");
-                complete_run(num, &cu_mp4);
+                complete_run(num, &cu_mp4).await;
             } else {
-                complete_run(num, &broll_mp4);
+                complete_run(num, &broll_mp4).await;
             }
         }
 
@@ -550,7 +544,7 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
         let run4 = store.run_by_number(4).unwrap().unwrap();
         let p4: Value = serde_json::from_str(run4.spec.payload.as_ref().unwrap().get()).unwrap();
         assert!(p4["prompt"].to_string().contains("Close-up"), "expected cu_open regen, got {p4}");
-        complete_run(4, &cu_mp4);
+        complete_run(4, &cu_mp4).await;
 
         tokio::time::timeout(Duration::from_secs(60), async {
             while project.folder.lock().unwrap().asset("Movie").map_or(0, |a| a.versions.len()) < 2 {
@@ -576,15 +570,15 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
             .await
             .unwrap_or_else(|refused| panic!("{:?}", refused.0));
         wait_for_runs(5).await;
-        complete_run(5, &master_mp4);
+        complete_run(5, &master_mp4).await;
         wait_for_runs(7).await;
         for num in [6u64, 7u64] {
             let r = store.run_by_number(num).unwrap().unwrap();
             let p: Value = serde_json::from_str(r.spec.payload.as_ref().unwrap().get()).unwrap();
             if p["prompt"].to_string().contains("Close-up") {
-                complete_run(num, &cu_mp4);
+                complete_run(num, &cu_mp4).await;
             } else {
-                complete_run(num, &broll_mp4);
+                complete_run(num, &broll_mp4).await;
             }
         }
         tokio::time::timeout(Duration::from_secs(60), async {
@@ -637,7 +631,7 @@ fn remote_stays_latents_register_in_lock_and_enable_wave1_latent_pickup() {
         let (api, project, _) = plain_tests::stage(root.path()).await;
         // Connect an in-process `FakeMachine` for `"rental"` so `host.holding` observes remote
         // `stays` latents (`Reach::There("rental")`) cleanly on Wave 1 pickup!
-        let _told = vault::locking_tests::silent_machine(&api, "rental", root.path().join("rental.key")).await;
+        let told = vault::locking_tests::silent_machine(&api, "rental", root.path().join("rental.key")).await;
 
         let shot1_mp4 = root.path().join("shot1.mp4");
         let shot2_mp4 = root.path().join("shot2.mp4");
@@ -712,14 +706,33 @@ fn remote_stays_latents_register_in_lock_and_enable_wave1_latent_pickup() {
 
         // Wave 0 (`s1`): settle with local `video` AND remote `latents` (`stays: true`, NOT downloaded locally).
         wait_for_runs(1).await;
-        let run1 = store.run_by_number(1).unwrap().unwrap();
+        let run1 = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
+                    panic!("timeline render failed before run 1 accepted: {}", error.message);
+                }
+                if let Some(run) = store.run_by_number(1).unwrap()
+                    && run.state == crate::store::State::Accepted
+                {
+                    return run;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("run 1 was never accepted by FakeMachine");
         let id1 = run1.id.as_str();
+        let vid1_bytes = std::fs::read(&shot1_mp4).unwrap();
         let vid1_sha = super::folder::hash(&shot1_mp4).unwrap();
+        told.made.lock().unwrap().insert(
+            (run1.sent_id().as_str().to_owned(), "video".to_owned()),
+            vid1_bytes.clone().into(),
+        );
         let latents_bytes = b"remote-h3-tail-latents";
         let latents_sha = api::ids::Digest::of(latents_bytes).to_string();
         let vid1_prod = json!({
             "output": "video", "index": 0, "rev": 1,
-            "length": shot1_mp4.metadata().unwrap().len(),
+            "length": vid1_bytes.len(),
             "digest": vid1_sha, "media_type": "video/mp4"
         });
         let lat1_prod = json!({
@@ -727,44 +740,22 @@ fn remote_stays_latents_register_in_lock_and_enable_wave1_latent_pickup() {
             "length": latents_bytes.len(),
             "digest": latents_sha, "media_type": "application/octet-stream"
         });
-        let _ = store.mark_sent(id1, "rental");
-        let _ = store.accept(
-            id1,
-            "rental",
-            &serde_json::from_value(json!({"id": id1, "number": 1, "state": "running"})).unwrap(),
-        );
-        store
+        let events1 = store
             .settle(
                 id1,
                 &serde_json::from_value(json!({"status": "succeeded", "outputs": [vid1_prod, lat1_prod]})).unwrap(),
                 1,
             )
             .unwrap();
-        let dest1 = super::landing(&project.root).join("1-video.mp4");
-        std::fs::create_dir_all(dest1.parent().unwrap()).unwrap();
-        std::fs::copy(&shot1_mp4, &dest1).unwrap();
-        let landed1 = Landed {
-            run_id: &run1.id,
-            run: run1.number,
-            target: &run1.target,
-            output: "video",
-            index: 0,
-            digest: &vid1_sha,
-            measured: None,
-        };
-        let (kept1, ..) = super::landed(&project.root, &landed1, &dest1).unwrap();
-        store.exported(id1, "video", 0, 1, &kept1.unwrap(), Default::default()).unwrap();
-        api.calcifer.note_stays(&run1.id).unwrap();
+        assert!(!events1.is_empty(), "expected settle events for accepted run 1");
         let ended1 = api.calcifer.record(&store.run(id1).unwrap().unwrap()).unwrap();
         assert!(
             ended1.output.iter().any(|o| o.name == "latents" && o.stays && o.path.is_none()),
             "expected remote stays latents output without local path: {:?}",
             ended1.output
         );
-        api.calcifer.publish(
-            &run1.id,
-            vec![api::calcifer::Event::Completed { sequence_number: 1, run: ended1 }],
-        );
+        api.calcifer.publish(&run1.id, events1);
+        api.calcifer.wake(&run1.id);
 
         // Wave 1 (`s2`): must dispatch using the remote `latents` handle registered via `lock.away`!
         wait_for_runs(2).await;
@@ -797,44 +788,43 @@ fn remote_stays_latents_register_in_lock_and_enable_wave1_latent_pickup() {
         );
 
         // Complete Wave 1 (`s2`).
+        let run2 = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
+                    panic!("timeline render failed before run 2 accepted: {}", error.message);
+                }
+                if let Some(run) = store.run_by_number(2).unwrap()
+                    && run.state == crate::store::State::Accepted
+                {
+                    return run;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("run 2 was never accepted by FakeMachine");
         let id2 = run2.id.as_str();
+        let vid2_bytes = std::fs::read(&shot2_mp4).unwrap();
         let vid2_sha = super::folder::hash(&shot2_mp4).unwrap();
+        told.made.lock().unwrap().insert(
+            (run2.sent_id().as_str().to_owned(), "video".to_owned()),
+            vid2_bytes.clone().into(),
+        );
         let vid2_prod = json!({
             "output": "video", "index": 0, "rev": 1,
-            "length": shot2_mp4.metadata().unwrap().len(),
+            "length": vid2_bytes.len(),
             "digest": vid2_sha, "media_type": "video/mp4"
         });
-        let _ = store.mark_sent(id2, "rental");
-        let _ = store.accept(
-            id2,
-            "rental",
-            &serde_json::from_value(json!({"id": id2, "number": 2, "state": "running"})).unwrap(),
-        );
-        store
+        let events2 = store
             .settle(
                 id2,
                 &serde_json::from_value(json!({"status": "succeeded", "outputs": [vid2_prod]})).unwrap(),
                 1,
             )
             .unwrap();
-        let dest2 = super::landing(&project.root).join("2-video.mp4");
-        std::fs::copy(&shot2_mp4, &dest2).unwrap();
-        let landed2 = Landed {
-            run_id: &run2.id,
-            run: run2.number,
-            target: &run2.target,
-            output: "video",
-            index: 0,
-            digest: &vid2_sha,
-            measured: None,
-        };
-        let (kept2, ..) = super::landed(&project.root, &landed2, &dest2).unwrap();
-        store.exported(id2, "video", 0, 1, &kept2.unwrap(), Default::default()).unwrap();
-        let ended2 = api.calcifer.record(&store.run(id2).unwrap().unwrap()).unwrap();
-        api.calcifer.publish(
-            &run2.id,
-            vec![api::calcifer::Event::Completed { sequence_number: 1, run: ended2 }],
-        );
+        assert!(!events2.is_empty(), "expected settle events for accepted run 2");
+        api.calcifer.publish(&run2.id, events2);
+        api.calcifer.wake(&run2.id);
 
         tokio::time::timeout(Duration::from_secs(60), async {
             while project.folder.lock().unwrap().asset("Film").map_or(0, |a| a.versions.len()) < 1 {
@@ -925,7 +915,7 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
         model_frames: 124,
         content_offset_frames: 0,
         latents_carry_frames: 56,
-        input_digest: "sha256:0".into(),
+        input_digest: format!("sha256:{}", "0".repeat(64)),
         seed: None,
     };
 
@@ -1091,7 +1081,7 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
                 model_frames: 120,
                 content_offset_frames: 0,
                 latents_carry_frames: 0,
-                input_digest: "sha256:0".into(),
+                input_digest: format!("sha256:{}", "0".repeat(64)),
                 seed: None,
             });
             let asm2 = tl_audio.compile_assembly(&goes).unwrap();
@@ -1152,7 +1142,7 @@ fn continue_from_falls_back_to_video_pickup_when_latents_rental_ends() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = plain_tests::stage(root.path()).await;
-        let _told_a = vault::locking_tests::silent_machine(
+        let told_a = vault::locking_tests::silent_machine(
             &api,
             "rental-a",
             root.path().join("rental-a.key"),
@@ -1251,14 +1241,33 @@ fn continue_from_falls_back_to_video_pickup_when_latents_rental_ends() {
             .unwrap_or_else(|refused| panic!("{:?}", refused.0));
 
         wait_for_runs(1).await;
-        let run1 = store.run_by_number(1).unwrap().unwrap();
+        let run1 = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
+                    panic!("timeline render failed before run 1 accepted: {}", error.message);
+                }
+                if let Some(run) = store.run_by_number(1).unwrap()
+                    && run.state == crate::store::State::Accepted
+                {
+                    return run;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("run 1 was never accepted by FakeMachine");
         let id1 = run1.id.as_str();
+        let vid1_bytes = std::fs::read(&shot1_mp4).unwrap();
         let vid1_sha = super::folder::hash(&shot1_mp4).unwrap();
+        told_a.made.lock().unwrap().insert(
+            (run1.sent_id().as_str().to_owned(), "video".to_owned()),
+            vid1_bytes.clone().into(),
+        );
         let latents_bytes = b"remote-h3-tail-latents-on-rental-a";
         let latents_sha = api::ids::Digest::of(latents_bytes).to_string();
         let vid1_prod = json!({
             "output": "video", "index": 0, "rev": 1,
-            "length": shot1_mp4.metadata().unwrap().len(),
+            "length": vid1_bytes.len(),
             "digest": vid1_sha, "media_type": "video/mp4"
         });
         let lat1_prod = json!({
@@ -1266,84 +1275,59 @@ fn continue_from_falls_back_to_video_pickup_when_latents_rental_ends() {
             "length": latents_bytes.len(),
             "digest": latents_sha, "media_type": "application/octet-stream"
         });
-        let _ = store.mark_sent(id1, "rental-a");
-        let _ = store.accept(
-            id1,
-            "rental-a",
-            &serde_json::from_value(json!({"id": id1, "number": 1, "state": "running"})).unwrap(),
-        );
-        store
+        let events1 = store
             .settle(
                 id1,
                 &serde_json::from_value(json!({"status": "succeeded", "outputs": [vid1_prod, lat1_prod]})).unwrap(),
                 1,
             )
             .unwrap();
-        let dest1 = super::landing(&project.root).join("1-video.mp4");
-        std::fs::create_dir_all(dest1.parent().unwrap()).unwrap();
-        std::fs::copy(&shot1_mp4, &dest1).unwrap();
-        let landed1 = Landed {
-            run_id: &run1.id,
-            run: run1.number,
-            target: &run1.target,
-            output: "video",
-            index: 0,
-            digest: &vid1_sha,
-            measured: None,
-        };
-        let (kept1, ..) = super::landed(&project.root, &landed1, &dest1).unwrap();
-        store.exported(id1, "video", 0, 1, &kept1.unwrap(), Default::default()).unwrap();
-        api.calcifer.note_stays(&run1.id).unwrap();
-        let ended1 = api.calcifer.record(&store.run(id1).unwrap().unwrap()).unwrap();
-        api.calcifer.publish(
-            &run1.id,
-            vec![api::calcifer::Event::Completed { sequence_number: 1, run: ended1 }],
-        );
+        assert!(!events1.is_empty(), "expected settle events for accepted run 1");
+        api.calcifer.publish(&run1.id, events1);
+        api.calcifer.wake(&run1.id);
 
         // Wave 1 on `rental-a` picks up the live remote latents.
         wait_for_runs(2).await;
-        let run2 = store.run_by_number(2).unwrap().unwrap();
+        let run2 = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
+                    panic!("timeline render failed before run 2 accepted: {}", error.message);
+                }
+                if let Some(run) = store.run_by_number(2).unwrap()
+                    && run.state == crate::store::State::Accepted
+                {
+                    return run;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("run 2 was never accepted by FakeMachine");
         let p2: Value = serde_json::from_str(run2.spec.payload.as_ref().unwrap().get()).unwrap();
         assert_eq!(p2["pickup"]["take"]["latents"], json!(latents_sha), "{p2}");
 
         let id2 = run2.id.as_str();
+        let vid2_bytes = std::fs::read(&shot2_unjoined_mp4).unwrap();
         let vid2_sha = super::folder::hash(&shot2_unjoined_mp4).unwrap();
+        told_a.made.lock().unwrap().insert(
+            (run2.sent_id().as_str().to_owned(), "video".to_owned()),
+            vid2_bytes.clone().into(),
+        );
         let vid2_prod = json!({
             "output": "video", "index": 0, "rev": 1,
-            "length": shot2_unjoined_mp4.metadata().unwrap().len(),
+            "length": vid2_bytes.len(),
             "digest": vid2_sha, "media_type": "video/mp4"
         });
-        let _ = store.mark_sent(id2, "rental-a");
-        let _ = store.accept(
-            id2,
-            "rental-a",
-            &serde_json::from_value(json!({"id": id2, "number": 2, "state": "running"})).unwrap(),
-        );
-        store
+        let events2 = store
             .settle(
                 id2,
                 &serde_json::from_value(json!({"status": "succeeded", "outputs": [vid2_prod]})).unwrap(),
                 1,
             )
             .unwrap();
-        let dest2 = super::landing(&project.root).join("2-video.mp4");
-        std::fs::copy(&shot2_unjoined_mp4, &dest2).unwrap();
-        let landed2 = Landed {
-            run_id: &run2.id,
-            run: run2.number,
-            target: &run2.target,
-            output: "video",
-            index: 0,
-            digest: &vid2_sha,
-            measured: None,
-        };
-        let (kept2, ..) = super::landed(&project.root, &landed2, &dest2).unwrap();
-        store.exported(id2, "video", 0, 1, &kept2.unwrap(), Default::default()).unwrap();
-        let ended2 = api.calcifer.record(&store.run(id2).unwrap().unwrap()).unwrap();
-        api.calcifer.publish(
-            &run2.id,
-            vec![api::calcifer::Event::Completed { sequence_number: 1, run: ended2 }],
-        );
+        assert!(!events2.is_empty(), "expected settle events for accepted run 2");
+        api.calcifer.publish(&run2.id, events2);
+        api.calcifer.wake(&run2.id);
 
         tokio::time::timeout(Duration::from_secs(60), async {
             while project.folder.lock().unwrap().asset("Film").map_or(0, |a| a.versions.len()) < 1 {

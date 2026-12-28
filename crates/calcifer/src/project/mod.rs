@@ -9919,7 +9919,24 @@ impl Walk {
         // Every file the run saved, by its output's name (a list's items as `<name>-<n>`).
         let (mut saved, mut stayed, mut coming, mut away) = (Files::new(), Files::new(), false, vec![]);
         let mut metadata = folder::Metadata::new();
-        for output in &run.output {
+        let interval = pending.interval();
+        if let Some(span) = interval {
+            if pending.stopped || run.cancel_requested {
+                return Err(Error::new(Kind::Validation, CANCELED, "The interval render was canceled before assembly."));
+            }
+            let draft = version.fields.as_ref().and_then(|fields| fields.get(format::VIDEO_TIMELINE))
+                .ok_or_else(|| Error::new(Kind::Validation, "video_span", "Missing frozen source timeline."))?;
+            let _access = vault::admit_work_blocking(&self.project)?.here();
+            let video = run.output.iter().find(|file| file.name == "video" && file.index <= 1).and_then(|file| file.path.as_ref());
+            let video = video.map(|path| vault::resolve_path(path)).transpose()?.filter(|file| file.is_file())
+                .ok_or_else(|| Error::new(Kind::Unavailable, "video_span", "The generated interval was not delivered locally."))?;
+            let row = self.films(&name, "putting the new part into the film");
+            let digest = video_timeline::finish_interval(folder, draft, span, video)?;
+            drop(row);
+            (version.seams, version.shot) = (None, None);
+            saved.insert("video".to_owned(), digest);
+        }
+        for output in run.output.iter().filter(|_| interval.is_none()) {
             // The first of a list goes by its name, so a reader that takes one takes it.
             let file = match output.index {
                 0 | 1 => output.name.clone(),
@@ -10456,7 +10473,7 @@ impl Walk {
             if key.map_or_else(|| Ok(self.gone(name)), |key| self.gone_since(key, name))? {
                 return Ok(false);
             }
-            if version.fields.as_ref().is_some_and(|fields| fields.contains_key("video_span"))
+            if version.fields.as_ref().is_some_and(|fields| fields.contains_key("video_span") || fields.contains_key("video_shot"))
                 && let Some(key) = key
                 && self.folder().walk_now()?.pending.get(key).is_none_or(|pending| pending.stopped)
             {
