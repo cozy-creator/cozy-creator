@@ -45,6 +45,12 @@ pub struct InferableParamSpec {
     /// Whether `max` is a strict upper bound (`<` rather than `<=`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub max_exclusive: bool,
+    /// Optional base upper bound prior to conditional tightening (`extra.max_when`).
+    /// When a conditional cap tightens `max` below `clamp_from_max`, values in
+    /// `(max, clamp_from_max]` clamp down to `max` instead of falling back to the default,
+    /// while values above `clamp_from_max` are still rejected as hallucinations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamp_from_max: Option<f64>,
     /// Optional minimum width/height ratio for `"aspect_ratio"` fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_ratio: Option<f64>,
@@ -119,11 +125,48 @@ impl InferableParamSpec {
             min_exclusive,
             max,
             max_exclusive,
+            clamp_from_max: None,
             min_ratio,
             max_ratio,
             allowed_ratios,
             default,
         })
+    }
+
+    /// Build an [`InferableParamSpec`] from a declared `cozy.package/1` [`Field`], applying any
+    /// active conditional upper bounds (`extra.max_when`) evaluated against `raw_inputs` (falling
+    /// back to sibling field defaults).
+    pub fn from_interface_field_for_inputs(
+        callable: &Callable,
+        name: &str,
+        field: &Field,
+        raw_inputs: &Map<String, Value>,
+    ) -> Option<Self> {
+        let mut spec = Self::from_interface_field(name, field)?;
+        let base_max = spec.max;
+        let base_max_exclusive = spec.max_exclusive;
+        for rule in field.max_when() {
+            if !rule.max.is_finite() {
+                continue;
+            }
+            let peer_val = peer_field_value(callable, raw_inputs, &rule.when.field);
+            if rule.when.holds(peer_val) {
+                let tightens = spec
+                    .max
+                    .is_none_or(|hi| rule.max < hi || (rule.max == hi && spec.max_exclusive));
+                if tightens {
+                    spec.max = Some(rule.max);
+                    spec.max_exclusive = false;
+                }
+            }
+        }
+        if let (Some(base), Some(tight)) = (base_max, spec.max)
+            && tight < base
+            && !base_max_exclusive
+        {
+            spec.clamp_from_max = Some(base);
+        }
+        Some(spec)
     }
 
     /// Format a compact single-line structural specification for the Qwen-4 system addendum.
@@ -208,6 +251,25 @@ pub fn still_fits<'a>(callable: &Callable, names: impl IntoIterator<Item = &'a S
     })
 }
 
+fn peer_field_value<'a>(
+    callable: &'a Callable,
+    raw_inputs: &'a Map<String, Value>,
+    field_name: &str,
+) -> &'a Value {
+    let peer = callable.field(field_name);
+    raw_inputs
+        .get(field_name)
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            peer.and_then(|p| {
+                p.aliases()
+                    .find_map(|alias| raw_inputs.get(alias).filter(|v| !v.is_null()))
+            })
+        })
+        .or_else(|| peer.and_then(|p| p.default.as_ref()))
+        .unwrap_or(&Value::Null)
+}
+
 /// Collect all declared `extra.inferable` parameters on `callable` that are NOT present in
 /// `explicit_fields` and whose applicability guards hold.
 ///
@@ -253,7 +315,12 @@ pub fn collect_inferable_params(
                 continue;
             }
         }
-        out.extend(InferableParamSpec::from_interface_field(&field.name, field));
+        out.extend(InferableParamSpec::from_interface_field_for_inputs(
+            callable,
+            &field.name,
+            field,
+            raw_inputs,
+        ));
     }
     out
 }
@@ -365,11 +432,20 @@ pub fn sanitize_param_value_with_policy(
                     let below = spec
                         .min
                         .is_some_and(|lo| if spec.min_exclusive { n <= lo } else { n < lo });
-                    let above = spec
-                        .max
-                        .is_some_and(|hi| if spec.max_exclusive { n >= hi } else { n > hi });
-                    if below || above {
+                    if below {
                         return None;
+                    }
+                    if let Some(hi) = spec.max {
+                        let above = if spec.max_exclusive { n >= hi } else { n > hi };
+                        if above {
+                            if !spec.max_exclusive
+                                && spec.clamp_from_max.is_some_and(|base| n <= base)
+                            {
+                                n = hi;
+                            } else {
+                                return None;
+                            }
+                        }
                     }
                 }
                 BoundsPolicy::Clamp => {
@@ -401,11 +477,20 @@ pub fn sanitize_param_value_with_policy(
                     let below = spec
                         .min
                         .is_some_and(|lo| if spec.min_exclusive { n <= lo } else { n < lo });
-                    let above = spec
-                        .max
-                        .is_some_and(|hi| if spec.max_exclusive { n >= hi } else { n > hi });
-                    if below || above {
+                    if below {
                         return None;
+                    }
+                    if let Some(hi) = spec.max {
+                        let above = if spec.max_exclusive { n >= hi } else { n > hi };
+                        if above {
+                            if !spec.max_exclusive
+                                && spec.clamp_from_max.is_some_and(|base| n <= base)
+                            {
+                                n = hi;
+                            } else {
+                                return None;
+                            }
+                        }
                     }
                 }
                 BoundsPolicy::Clamp => {
@@ -531,6 +616,7 @@ pub fn sanitize_tool_param_value(
         min_exclusive: false,
         max: full_field.and_then(|f| f.max),
         max_exclusive: false,
+        clamp_from_max: None,
         min_ratio: None,
         max_ratio: None,
         allowed_ratios: Vec::new(),
@@ -555,6 +641,7 @@ mod tests {
             min_exclusive: false,
             max: Some(15.0),
             max_exclusive: false,
+            clamp_from_max: None,
             min_ratio: None,
             max_ratio: None,
             allowed_ratios: vec![],
@@ -589,6 +676,7 @@ mod tests {
             min_exclusive: false,
             max: None,
             max_exclusive: false,
+            clamp_from_max: None,
             min_ratio: None,
             max_ratio: None,
             allowed_ratios: vec![],
@@ -612,6 +700,7 @@ mod tests {
             min_exclusive: false,
             max: None,
             max_exclusive: false,
+            clamp_from_max: None,
             min_ratio: None,
             max_ratio: None,
             allowed_ratios: vec![],
@@ -643,6 +732,7 @@ mod tests {
             min_exclusive: false,
             max: None,
             max_exclusive: false,
+            clamp_from_max: None,
             min_ratio: Some(0.0625),
             max_ratio: Some(16.0),
             allowed_ratios: vec![],
@@ -671,6 +761,7 @@ mod tests {
             min_exclusive: false,
             max: None,
             max_exclusive: false,
+            clamp_from_max: None,
             min_ratio: None,
             max_ratio: None,
             allowed_ratios: vec![],
@@ -799,5 +890,56 @@ mod tests {
         assert_eq!(offered(generate, json!({"prompt": "rain on a tin roof"})), ["duration_s"]);
         assert!(offered(generate, json!({"prompt": "rain on a tin roof", "duration_s": 8.0})).is_empty());
         assert!(offered(generate, json!({"prompt": "rain on a tin roof", "duration": 8.0})).is_empty());
+    }
+
+    #[test]
+    fn ltx_2_5_1080p_caps_and_clamps_inferred_duration_s() {
+        let iface = crate::builtins::find("ltx-2.5").unwrap().interface();
+        let generate = iface.callables.iter().find(|c| c.name == "generate").unwrap();
+
+        // At default/720p resolution, duration_s stays uncapped at 1..=20.
+        for raw in [
+            json!({"prompt": "a 16-second tracking shot"}),
+            json!({"prompt": "a 16-second tracking shot", "resolution": "720p"}),
+            json!({"prompt": "a 16-second tracking shot", "resolution": "540p"}),
+        ] {
+            let map = raw.as_object().unwrap();
+            let specs = collect_inferable_params(generate, map, &collect_explicit_fields(map));
+            assert_eq!(specs.len(), 1);
+            let spec = &specs[0];
+            assert_eq!(spec.name, "duration_s");
+            assert_eq!(spec.max, Some(20.0));
+            assert_eq!(spec.clamp_from_max, None);
+            assert!(spec.format_prompt_line().contains("range 1..=20"));
+            assert_eq!(sanitize_param_value(&json!(16.0), spec), Some(json!(16.0)));
+            assert_eq!(sanitize_param_value(&json!(21.0), spec), None);
+        }
+
+        // At 1080p, `InferableParamSpec` advertises `range 1..=12` to Qwen-4 AND clamps
+        // inferred values in `(12, 20]` cleanly to `12.0` (preventing `InvalidInput` crashes
+        // while `duration_s` is hidden), while still rejecting hallucinations `> 20` or `< 1`.
+        let raw_1080p = json!({"prompt": "a 16-second tracking shot", "resolution": "1080p"});
+        let map_1080p = raw_1080p.as_object().unwrap();
+        let specs_1080p =
+            collect_inferable_params(generate, map_1080p, &collect_explicit_fields(map_1080p));
+        assert_eq!(specs_1080p.len(), 1);
+        let spec_1080p = &specs_1080p[0];
+        assert_eq!(spec_1080p.name, "duration_s");
+        assert_eq!(spec_1080p.max, Some(12.0));
+        assert_eq!(spec_1080p.clamp_from_max, Some(20.0));
+        assert!(spec_1080p.format_prompt_line().contains("range 1..=12"));
+        assert_eq!(sanitize_param_value(&json!(10.0), spec_1080p), Some(json!(10.0)));
+        assert_eq!(sanitize_param_value(&json!(12.0), spec_1080p), Some(json!(12.0)));
+        assert_eq!(sanitize_param_value(&json!(16.0), spec_1080p), Some(json!(12.0)));
+        assert_eq!(sanitize_param_value(&json!(20.0), spec_1080p), Some(json!(12.0)));
+        assert_eq!(sanitize_param_value(&json!(20.1), spec_1080p), None);
+        assert_eq!(sanitize_param_value(&json!(0.5), spec_1080p), None);
+
+        // Explicit user `duration_s=16` at 1080p is NOT inferred, preserving package validation error.
+        assert!(offered(
+            generate,
+            json!({"prompt": "a 16-second tracking shot", "resolution": "1080p", "duration_s": 16.0})
+        )
+        .is_empty());
     }
 }

@@ -735,6 +735,7 @@ pub fn auto_tool(kind: &str) -> Tool {
                 label: "Duration".to_owned(),
                 auto: true,
                 hidden: true,
+                inferable: true,
                 min: Some(1.0),
                 max: Some(20.0),
                 step: Some(1.0),
@@ -750,6 +751,7 @@ pub fn auto_tool(kind: &str) -> Tool {
                 label: "Duration".to_owned(),
                 auto: true,
                 hidden: true,
+                inferable: true,
                 min: Some(1.0),
                 max: Some(120.0),
                 step: Some(1.0),
@@ -846,6 +848,7 @@ pub fn auto_tool_unified() -> Tool {
             label: "Duration".to_owned(),
             auto: true,
             hidden: true,
+            inferable: true,
             min: Some(1.0),
             max: Some(120.0),
             step: Some(1.0),
@@ -1858,13 +1861,13 @@ mod tests {
         assert_eq!(vid.makes, "video");
         assert_eq!(main_text(&vid.fields).map(|f| f.field.as_str()), Some("prompt"));
         assert!(vid.fields.iter().any(|f| f.field == "aspect_ratio"));
-        assert!(vid.fields.iter().any(|f| f.field == "duration" && f.hidden));
+        assert!(vid.fields.iter().any(|f| f.field == "duration" && f.hidden && f.inferable));
         assert!(!vid.fields.iter().any(|f| f.field == "megapixels"));
 
         let aud = auto_tool("audio");
         assert_eq!(aud.id, AUTO);
         assert_eq!(aud.makes, "audio");
-        assert!(aud.fields.iter().any(|f| f.field == "duration" && f.hidden));
+        assert!(aud.fields.iter().any(|f| f.field == "duration" && f.hidden && f.inferable));
         assert!(!aud.fields.iter().any(|f| f.field == "aspect_ratio"));
     }
 
@@ -1921,14 +1924,14 @@ mod tests {
                 "unified cozy/auto must expose {field}"
             );
         }
-        assert!(unified.fields.iter().any(|f| f.field == "duration" && f.hidden));
+        assert!(unified.fields.iter().any(|f| f.field == "duration" && f.hidden && f.inferable));
         assert!(unified.kind_fields.contains_key("image"));
         assert!(unified.kind_fields.contains_key("video"));
         assert!(unified.kind_fields.contains_key("audio"));
         assert!(unified.kind_fields["image"].iter().any(|f| f.field == "megapixels"));
         assert!(!unified.kind_fields["image"].iter().any(|f| f.field == "duration"));
-        assert!(unified.kind_fields["video"].iter().any(|f| f.field == "duration" && f.max == Some(20.0) && f.hidden));
-        assert!(unified.kind_fields["audio"].iter().any(|f| f.field == "duration" && f.max == Some(120.0) && f.hidden));
+        assert!(unified.kind_fields["video"].iter().any(|f| f.field == "duration" && f.max == Some(20.0) && f.hidden && f.inferable));
+        assert!(unified.kind_fields["audio"].iter().any(|f| f.field == "duration" && f.max == Some(120.0) && f.hidden && f.inferable));
         assert!(!unified.kind_fields["audio"].iter().any(|f| f.field == "aspect_ratio"));
     }
 

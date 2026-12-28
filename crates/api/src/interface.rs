@@ -927,6 +927,16 @@ pub struct When {
     pub values: Vec<Value>,
 }
 
+/// Conditional numeric upper bound (`extra.max_when`): tightens the effective upper bound of a
+/// numeric field while `when` holds against a sibling field (e.g. LTX 2.5 `duration_s <= 12` at
+/// `1080p`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaxWhen {
+    #[serde(flatten)]
+    pub when: When,
+    pub max: f64,
+}
+
 impl When {
     /// Whether it holds while its field is `value`: truthy as Python reads it, or one of its values.
     pub fn holds(&self, value: &Value) -> bool {
@@ -963,6 +973,14 @@ impl Field {
     /// Its `When`, if it has one.
     pub fn when(&self) -> Option<When> {
         serde_json::from_value(self.extra.get("when")?.clone()).ok()
+    }
+
+    /// Conditional numeric upper bounds (`extra.max_when`), if any.
+    pub fn max_when(&self) -> Vec<MaxWhen> {
+        self.extra
+            .get("max_when")
+            .and_then(|v| serde_json::from_value::<Vec<MaxWhen>>(v.clone()).ok())
+            .unwrap_or_default()
     }
 
     /// Declared wire aliases for this field (`extra.aliases`), if any.
