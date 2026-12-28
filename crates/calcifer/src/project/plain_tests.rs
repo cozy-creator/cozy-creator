@@ -453,6 +453,9 @@ fn speculative_enhance_queues_on_busy_machine_and_promotes_on_render_cl1855() {
                 "checkpoint": "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1"
             }
         });
+        if enhance_row.machine.is_none() {
+            store.place(enhance_row.id.as_str(), "rental").unwrap();
+        }
         store.mark_sent(enhance_row.id.as_str(), "rental").unwrap();
         store
             .accept(
@@ -461,14 +464,10 @@ fn speculative_enhance_queues_on_busy_machine_and_promotes_on_render_cl1855() {
                 &v1::RunState { id: enhance_row.id.to_string(), number: 2, state: "running".into(), ..Default::default() },
             )
             .unwrap();
-        store
+        let events = store
             .settle(enhance_row.id.as_str(), &serde_json::from_value(outcome).unwrap(), 1)
             .unwrap();
-        let ended = api.calcifer.record(&store.run(enhance_row.id.as_str()).unwrap().unwrap()).unwrap();
-        api.calcifer.publish(
-            &enhance_row.id,
-            vec![api::calcifer::Event::Completed { sequence_number: 1, run: ended }],
-        );
+        api.calcifer.publish(&enhance_row.id, events);
 
         let spec_res = tokio::time::timeout(Duration::from_secs(15), spec_task).await.unwrap().unwrap().unwrap().0;
         let ref_res = tokio::time::timeout(Duration::from_secs(15), refresh_task).await.unwrap().unwrap().unwrap().0;

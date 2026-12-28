@@ -2332,7 +2332,6 @@ impl Engine {
         self.with_journal_coalesced(|j| j.fetched(id, from, to))
     }
     /// See `Journal::set_width`.
-    /// See `Journal::set_width`.
     pub(crate) fn set_width(&self, id: &str, width: u32) -> io::Result<()> {
         let key = self.run_key(id);
         if let Some(((), waiters)) = self.run_table.mutate(&key, |live| {

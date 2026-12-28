@@ -30,7 +30,7 @@ use super::host_budget::{HostRamBudget, SharedHostWeightPool, SharedSlabLease};
 use super::leases::{WorkerLeaseOwner, WorkerLeaseTable};
 use super::types::{
     Command as CoreCommand, Event as CoreEvent, FreeMemory, GpuDeviceInfo, GpuState, GpuStatusOverlay,
-    JobSpec, PairwiseTopology, Tick,
+    JobSpec, PairwiseTopology, Priority, Tick,
 };
 use crate::device_executor::{self, DeviceExecutor};
 use crate::sealed_vault::{RootKey, RunKey};

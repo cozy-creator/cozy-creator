@@ -845,11 +845,8 @@ export class Client {
   }
 
   /** Cancels any active queued or running speculative prompt enhancement for this box (`cl-1855`). */
-  cancelEnhanceAsset(id: string, name: string): Promise<void> {
-    return this.write(
-      "DELETE",
-      `${project(id)}/assets/${encodeURIComponent(name)}/enhance`,
-    )
+  async cancelEnhanceAsset(id: string, name: string, once?: AbortSignal): Promise<void> {
+    await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/enhance`, { method: "DELETE" }, { once })
   }
 
   /** Crops an image asset (`POST /v1/projects/{id}/assets/{name}/crop`) to normalized `[0..1]` source coordinates and creates a new version. */
