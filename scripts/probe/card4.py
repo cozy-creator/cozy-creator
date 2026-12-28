@@ -24,12 +24,15 @@ def doing(): return "; ".join(f"{a['kind']} {a.get('display_label') or a['subjec
 def held(): return {m["repository"]: round(m["total_bytes"] / 1e9, 1) for m in local().get("models") or [] if m["total_bytes"] > 5e7}
 def box(name, tool, prompt): run("apply", "-f", "-", stdin=json.dumps({name: {"kind": "image", "rewriter": "off", tool: {"prompt": prompt}}}))
 def runs(): return (json.loads(run("run", "ls", "--all", "--limit", "0", "--json") or "{}")).get("runs") or []
-def side(which):
+def side(which, first=True):
     """A home, a Calcifer and a project of its own for each of the two; the models are the same ones (they come once: a rental's traffic costs)."""
     global cozy, proj, HOME; HOME = f"/home/person/{which}"; env["HOME"] = HOME; Path(HOME, ".cozy").mkdir(parents=True, exist_ok=True); Path(HOME, ".cozy/config.toml").write_text('[machine]\nvisible_devices = "0"\nstore = "/home/person/store"\n'); cozy = f"/srv/way/cozy-{which}"; proj = out / f"harbour-{which}"
-    run("new", proj, "--unencrypted", "--no-open", "--json", cwd=None); run("machine", "use", "local"); say(f"== A. {which}:", run("--version").strip(), "| what runs:", os.readlink(f"/proc/{holder()['pid']}/exe"), f"| {free():.1f} GB free")
+    if first: run("new", proj, "--unencrypted", "--no-open", "--json", cwd=None)
+    run("machine", "use", "local"); say(f"== A. {which}:", run("--version").strip(), "| what runs:", os.readlink(f"/proc/{holder()['pid']}/exe"), f"| {free():.1f} GB free")
     if which == "mine": run("config", "set", "machine.models_budget", "500GB")
-    t = time.time(); k = calcifer("sidecars/provision", {}); say("  kernels:", k.get("status"), f"{time.time() - t:.0f} s"); box("sea", TOOL, "a wooden sailing boat leaves the harbour at dawn, gulls over its mast"); box("wide", WIDE, "a wide view of the harbour at dawn")
+    t = time.time(); k = calcifer("sidecars/provision", {}); say("  kernels:", k.get("status"), f"{time.time() - t:.0f} s")
+    if not first: return
+    box("sea", TOOL, "a wooden sailing boat leaves the harbour at dawn, gulls over its mast"); box("wide", WIDE, "a wide view of the harbour at dawn")
 def stop():
     try: pid = holder()["pid"]; os.kill(pid, signal.SIGTERM)
     except Exception as e: return say("nothing to stop", e)
@@ -48,11 +51,17 @@ def render(name, seed):
     files = sorted((proj / "files").glob("*.*"), key=lambda f: f.stat().st_mtime); digest = hashlib.sha256(files[-1].read_bytes()).hexdigest()[:12] if files and not o.returncode else "-"
     say(f"  {name} seed {seed}: exit {o.returncode}, {took:.1f} s, run {r.get('execution_ms') or r.get('duration_ms') or '?'} ms, {digest}, card {card()}, {taken():.1f} GB of models"); return o, took, digest
 def words(o): return re.sub(r"\s+", " ", (o.stdout + o.stderr))[-900:]
-seen = {}
-for which in ("rc", "mine"):
-    side(which); seen[which] = [render(name, seed)[1:] for name, seed in (("sea", 1), ("sea", 2), ("wide", 1), ("sea", 3), ("wide", 2), ("sea", 4))]
-    if which == "rc": stop()
-for (a, b), what in zip(zip(seen["rc"], seen["mine"]), ("sea 1", "sea 2", "wide 1", "sea 3", "wide 2", "sea 4")): say(f"A. {what}: rc {a[0]:.1f} s, mine {b[0]:.1f} s,", "the same picture" if a[1] == b[1] and a[1] != "-" else f"ANOTHER picture {a[1]} {b[1]}")
+# The models come first, and count for neither. Then both in turns, each time started anew, each seed once for each: a kept result is no speed.
+side("rc"); say("  the models come:"); render("sea", 100); render("wide", 100); stop(); seen = {"rc": {}, "mine": {}}
+for turn in (1, 2):
+    for which in ("rc", "mine"):
+        side(which, turn == 1 and which == "mine")
+        for name, seed in (("sea", 1), ("sea", 2), ("wide", 1), ("wide", 2), ("sea", 3)): seen[which][name, seed + 10 * turn] = render(name, seed + 10 * turn)[1:]
+        if (which, turn) != ("mine", 2): stop()
+for of, a in seen["rc"].items():
+    b = seen["mine"][of]; say(f"A. {of[0]} {of[1]}: rc {a[0]:.1f} s, mine {b[0]:.1f} s,", "the same picture" if a[1] == b[1] and a[1] != "-" else f"ANOTHER picture {a[1]} {b[1]}")
+for name in ("sea", "wide"):
+    for which in ("rc", "mine"): say(f"A. {name}, all of {which}: {sorted(round(t[0], 1) for of, t in seen[which].items() if of[0] == name)}")
 have = held(); say("== B. held:", have, f"{taken():.1f} GB")
 flux = sum(v for k, v in have.items() if "flux" in k or "klein" in k); rest = taken() - flux; budget = 28 ; say(f"flux and its own {flux:.1f}, the rest {rest:.1f}: the budget is {budget} GB")
 o, *_ = render("wide", 3); run("model", "uninstall", next(k for k in have if "flux-3" in k)); say("  FLUX.3 removed:", held(), f"{taken():.1f} GB"); run("config", "set", "machine.models_budget", f"{budget}GB"); time.sleep(4)
