@@ -860,6 +860,11 @@ export type Cut = { cut: string, path: string, fps: number, cut_at_ms?: number |
 without?: Array<string>, };
 
 /**
+ * `POST /v1/projects/{id}/leftovers/delete`: these of them, by their sha256, for good. Answered with the `Leftovers` that went.
+ */
+export type DeleteLeftovers = { files: Array<string>, };
+
+/**
  * `GET /v1/projects/{id}/deleted`: what was deleted and can still come back, newest first (cl-1860).
  */
 export type Deleted = { items: Array<DeletedItem>, };
@@ -1556,6 +1561,16 @@ name: string, path: string, used_at_ms: number,
  * Its runs are being made, or asked and not yet sent.
  */
 busy?: boolean, };
+
+/**
+ * One of them: its path in the project, what it is, and the run that made it.
+ */
+export type Leftover = { path: string, sha256: string, media_type: string, bytes: number, made_at_ms: number, run: string, };
+
+/**
+ * `GET /v1/projects/{id}/leftovers`: files that the project's renders made and nothing in it uses any more, the newest first.
+ */
+export type Leftovers = { files: Array<Leftover>, bytes: number, };
 
 /**
  * One named leg of a stage, and its time.

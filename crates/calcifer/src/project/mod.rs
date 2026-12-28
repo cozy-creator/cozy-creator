@@ -30,6 +30,7 @@ pub(crate) mod format;
 mod guess;
 pub(crate) mod graph;
 mod history;
+pub(crate) mod leftovers;
 pub(crate) mod purge;
 
 #[cfg(test)]
@@ -413,6 +414,8 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/machines", put(machines))
         .route("/v1/projects/{id}/appearance", put(appearance))
         .route("/v1/projects/{id}/reclaim", post(reclaim))
+        .route("/v1/projects/{id}/leftovers", get(leftovers::list))
+        .route("/v1/projects/{id}/leftovers/delete", post(leftovers::delete))
         .route("/v1/projects/{id}/warnings/{warning}", delete(dismiss))
         .route("/v1/projects/{id}/assets", post(assets::create))
         .route("/v1/projects/{id}/copies", post(assets::copy))

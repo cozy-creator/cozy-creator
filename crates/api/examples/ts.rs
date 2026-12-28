@@ -69,6 +69,8 @@ fn main() {
     v.visit::<calcifer::RunQuote>();
     v.visit::<calcifer::RentalSkus>();
     v.visit::<project::Projects>();
+    v.visit::<project::Leftovers>();
+    v.visit::<project::DeleteLeftovers>();
     v.visit::<project::Open>();
     v.visit::<project::Opened>();
     v.visit::<project::Address>();
