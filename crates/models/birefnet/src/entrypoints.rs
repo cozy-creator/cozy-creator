@@ -8,8 +8,6 @@ use cozy_model_catalog::models::birefnet::{
     RemoveBackgroundInput, RemoveBackgroundInputFields, RemoveBackgroundMode, SPEC as BIREFNET_SPEC,
 };
 use cozy_plugin_spec::{ImageFormat, ModelInputs as _};
-use strassen::adapter::ModelWorkload;
-use strassen::author::encode_f32_slice;
 use strassen::prelude::*;
 use strassen_media::image::RgbImage;
 use strassen_media::mask::{
@@ -103,10 +101,8 @@ async fn remove_background(
     let s = cfg.input_size;
     let nchw = preprocess_rgb_imagenet(&rgb_img, s, cfg.imagenet_mean, cfg.imagenet_std)
         .map_err(AuthorError::Strassen)?;
-    let input_ht = HostTensor::from_raw(
-        TensorDesc::new(vec![1, 3, s, s], DType::Bf16, Layout::Nchw),
-        encode_f32_slice(&nchw, DType::Bf16)?,
-    )?;
+    let input_ht =
+        HostTensor::from_f32_as(&nchw, [1, 3, s, s], DType::Bf16)?.with_layout(Layout::Nchw);
 
     req.check_cancelled()?;
     req.stage("segmenting");

@@ -19,10 +19,11 @@ use strassen_media::edit_frame::{
     aspect_ratio_mismatches, crop_unpadded_overlap_rgb8, overlap_patches,
     plan_unpadded_overlap_placement, prepare_edit_frame_with_options,
 };
-use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
+use strassen_media::edit_preserve::SourceImage;
 use strassen_model::diffusion::{
-    FlowOutpaintDevice, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
-    encode_image_dit_prompt, prepare_flow_outpaint_from_host,
+    FlowOutpaintDevice, ImageDitEditFinish, OriginalInExtension, apply_flow_outpaint_velocity,
+    attach_flow_outpaint_tables, encode_image_dit_prompt, finish_image_dit_edit_rgb8,
+    prepare_flow_outpaint_from_host,
 };
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, ImageDitPrepareSummary, TypedEntrypointPackage, WarmSessionKeySpec,
@@ -33,9 +34,8 @@ use strassen_model::{
     FlowOutpaintHost, InPlaceEditSnapback, ModelError, ResolvedImageRef, Result as ModelResult,
     StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck, TextEncodeRequest,
     TypedPrepareCtx, WeightSlots, checked_grid_area, detect_component_quant_lane,
-    estimate_reference_tokens, expect_flow_outpaint_host,
-    maybe_apply_in_place_edit_snapback_rgb8, prefetch_checkpoint_needs, reference_conditioned_seed,
-    stage_image_references, validate_compressed_ref_grids_and_offset,
+    estimate_reference_tokens, expect_flow_outpaint_host, prefetch_checkpoint_needs,
+    reference_conditioned_seed, stage_image_references, validate_compressed_ref_grids_and_offset,
 };
 use tensorfs::store::Checkpoint;
 
@@ -1115,18 +1115,25 @@ pub(crate) async fn decode_and_finish_h3_image(
     .map_err(|e| e.into_author_error(spec.decode_op_name))?;
 
     let (out_w, out_h) = (chunk.width as u32, chunk.height as u32);
-    let rgb = if let (Some(src), Some(mask)) = (raw_edit_source, outpaint_mask) {
-        let mut rgba = strassen_media::image::rgb8_to_rgba8(&chunk.data);
-        paste_original_rgba8(&mut rgba, src, mask, spec.outpaint_paste)
-            .map_err(|e| invalid_op("paste_original_rgba8", e))?;
-        let rgb = strassen_media::image::rgba8_to_rgb8(&rgba);
-        if !keep_extension(req, &rgb, src, mask, spec.last_try, spec.snapback.model_label)? {
-            return Ok(None);
-        }
-        rgb
-    } else {
-        maybe_apply_in_place_edit_snapback_rgb8(req, chunk.data, out_w, out_h, spec.snapback).await?
-    };
+    let rgb = finish_image_dit_edit_rgb8(
+        req,
+        chunk.data,
+        out_w,
+        out_h,
+        ImageDitEditFinish {
+            outpaint_mask,
+            edit_source: raw_edit_source,
+            original: if spec.outpaint_paste { OriginalInExtension::PastedBack } else { OriginalInExtension::ColourMatched },
+            crop_box: None,
+            snapback: spec.snapback,
+        },
+    )
+    .await?;
+    if let (Some(src), Some(mask)) = (raw_edit_source, outpaint_mask)
+        && !keep_extension(req, &rgb, src, mask, spec.last_try, spec.snapback.model_label)?
+    {
+        return Ok(None);
+    }
     if req.tap_enabled() {
         let sample: Vec<f32> = rgb.iter().take(4096).map(|&b| f32::from(b) / 255.0).collect();
         req.tap_host_f32(spec.output_tap_name, None, vec![out_h as usize, out_w as usize, 3], &sample);

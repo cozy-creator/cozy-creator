@@ -236,7 +236,7 @@ pub fn decode_boundary_request(
 /// Resolve all staged media references IN PLACE on an already-decoded [`PreparedBoundaryState`]
 /// — **zero** JSON re-parsing, preserving `cr-359` `UnresolvedStagedMedia` refusal even against
 /// poisoned [`StagedInputs`] (`cr-455`).
-pub fn resolve_boundary_staged(
+pub(crate) fn resolve_boundary_staged(
     state: &mut PreparedBoundaryState,
     staged: &StagedInputs,
 ) -> Result<()> {
@@ -261,9 +261,9 @@ mod tests {
     use strassen::{Engine, SmArch};
 
     use super::*;
+    use crate::staged_media::staged_media_digest;
     use crate::{
         EntrypointPrepareHints, HostAuthorSession, LocalRunHarness, TypedEntrypointPackage,
-        staged_media_digest,
     };
 
     #[derive(Debug, PartialEq, ModelInputs)]
