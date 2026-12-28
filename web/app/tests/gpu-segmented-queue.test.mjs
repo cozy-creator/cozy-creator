@@ -547,6 +547,13 @@ describe("this computer's own operations (cl-1761)", () => {
     assert.match(operationWords(own({ id: "d", kind: "download", project: "harbour", runs: [3], names: ["KEY-3"] })), /for run KEY-3$/)
   })
 
+  it("says how much of an Edit's film is done, where no bytes move", () => {
+    const film = own({ id: "edit 1", kind: "edit", display_label: "harbour", project: "harbour", share: 0.4, eta_s: 12 })
+    assert.equal(operationWords(film), "40% · 12s left")
+    assert.equal(operationWords({ ...film, share: 0.999, eta_s: undefined }), "99%")
+    assert.equal(operationWords(own({ id: "edit of another 0", kind: "edit", unnamed: 1 })), "")
+  })
+
   it("lists a file this page sends while it's sent, and stops it", async () => {
     const { listed, moving, stopMoving } = await import("../src/api/moving.ts")
     const { withFiles } = await import("../src/panels/machines/activity.ts")

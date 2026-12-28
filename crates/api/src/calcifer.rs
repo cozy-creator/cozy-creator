@@ -1908,8 +1908,10 @@ pub enum OperationKind {
     Publish,
     /// This computer's Cozy.
     Update,
-    /// A file comes into a project from a link.
+    /// A file comes into a project, from a link or the Hub.
     Import,
+    /// An Edit's film is put together on this computer.
+    Edit,
     /// What a newer machine or Cozy does and this one has no word for.
     #[default]
     #[serde(other)]
@@ -1942,6 +1944,7 @@ impl std::fmt::Display for OperationKind {
             Self::Publish => "publication",
             Self::Update => "update",
             Self::Import => "import",
+            Self::Edit => "edit",
             Self::Other => "operation",
         })
     }
@@ -1982,6 +1985,9 @@ pub struct Operation {
     /// The seconds its bytes still take at that rate, as its machine says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_s: Option<i64>,
+    /// How much of it is done, 0 to 1, where that's not said in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<f64>,
     pub started_at_ms: i64,
     /// When it was over (`MachineStatus::finished`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { machinesQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import type { ClientRun, Machine, Operation, OperationKind, Readied, Run } from "../../api/calcifer"
-import { incompleteFraction, leftWords, shown, span } from "../format"
+import { incompleteFraction, leftWords, percentOf, shown, span } from "../format"
 import { byteProgress, rateWords, runName as runLabel, settled, size, stageLine, target } from "../runs/words"
 import { fetchesToStart, holdWords } from "./words"
 
@@ -213,7 +213,7 @@ export const packageWords = (pkg: string) => shown(pkg).replace(/^local\//, "")
 
 /** Every kind of operation in its row (cl-1761): its mark, its word, and what it's called to one who may not know what it's about. A kind
  *  that `OperationKind` gets has none until it's here, which the compiler says. */
-export const KINDS: Record<OperationKind, { mark: "download" | "upload" | "install"; word: string; nameless: string }> = {
+export const KINDS: Record<OperationKind, { mark: "download" | "upload" | "install" | "work"; word: string; nameless: string }> = {
   download: { mark: "download", word: "Download", nameless: "A model" },
   install: { mark: "install", word: "Install", nameless: "A package" },
   result: { mark: "download", word: "Result", nameless: "Another project's result" },
@@ -225,6 +225,7 @@ export const KINDS: Record<OperationKind, { mark: "download" | "upload" | "insta
   update: { mark: "install", word: "Update", nameless: "Cozy" },
   remove: { mark: "install", word: "Removed", nameless: "A model" },
   import: { mark: "download", word: "File", nameless: "Another project's file" },
+  edit: { mark: "work", word: "Video", nameless: "Another project's video" },
   other: { mark: "install", word: "Working", nameless: "This machine" },
 }
 
@@ -244,7 +245,8 @@ export function operationWords(operation: Operation): string {
   // What no run waits for, as this computer's libraries, says what it's for.
   if (kind === "download" && (whom || operation.runs.length)) return fetchedWords(operation) + whom
   if (kind === "install") return sentence(operation.stage || "installing") + whom
-  const moved = operation.bytes_total || operation.bytes_done ? fetchedWords(operation) : ""
+  const share = operation.share == null ? "" : [`${percentOf(operation.share)}%`, operation.eta_s ? leftWords(operation.eta_s) : ""].filter(Boolean).join(" · ")
+  const moved = share || (operation.bytes_total || operation.bytes_done ? fetchedWords(operation) : "")
   return [moved, sentence(operation.stage ?? ""), kind === "send" && operation.subject ? "ahead of your render" : ""].filter(Boolean).join(" · ")
 }
 
@@ -626,7 +628,7 @@ export function fetchedWords(operation: Operation): string {
   return parts.join(" · ")
 }
 
-export const fractionOf = (operation: Operation) => incompleteFraction(operation.bytes_done, operation.bytes_total)
+export const fractionOf = (operation: Operation) => operation.share != null ? incompleteFraction(operation.share, 1) : incompleteFraction(operation.bytes_done, operation.bytes_total)
 
 /** What `run` waits on, kept by the machines' stream: a box says it while it waits. */
 export function useWaitsOn(run: Run | undefined): Operation | undefined {

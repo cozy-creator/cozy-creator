@@ -501,9 +501,9 @@ impl Host {
         self.api.calcifer.bring(sha256, machine).await
     }
 
-    /// One file of `project` from `hub`, when it holds it. Err: why not.
-    pub(super) async fn pull_one(&self, project: &super::Project, hub: &str, file: super::folder::File) -> Result<(), String> {
-        super::remote::pull_one(&self.api, project, hub, file).await
+    /// One file of `project`, a take of box `name`, from `hub`, when it holds it. Err: why not.
+    pub(super) async fn pull_one(&self, project: &super::Project, hub: &str, file: super::folder::File, name: &str) -> Result<(), String> {
+        super::remote::pull_one(&self.api, project, hub, file, name).await
     }
 
     /// Cancels run `number` on `machine` if it has not begun.

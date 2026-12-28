@@ -2157,7 +2157,7 @@ impl Machines {
         Some(wire::Operation {
             id:operation.id.clone(),kind:wire::OperationKind::of(&operation.kind),subject:operation.subject.clone(),release:operation.release.clone(),
             components:operation.components.clone(),lane:operation.lane.clone(),stage:operation.stage.clone(),bytes_done:operation.bytes_done,bytes_total:operation.bytes_total,
-            bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,
+            bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,share:None,
             started_at_ms:operation.started_at_unix_ms,ended_at_ms:Some(operation.ended_at_unix_ms).filter(|at|*at>0),used_ms:Some(operation.used_ms).filter(|at|*at>0),stops:false,runs,names,unnamed,project,speculative,label,display_label,
         })
     }

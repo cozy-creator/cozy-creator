@@ -129,6 +129,17 @@ impl<C: Deref<Target = Calcifer>> Listed<C> {
         self.calcifer.machine_changed();
     }
 
+    /// `done` of it is done, 0 to 1, where no bytes move.
+    pub(crate) fn share(&self, done: f64) {
+        if let Some(one) = lock(&self.calcifer.doings.going).get_mut(&self.id) {
+            let took = (crate::store::now_ms() - one.operation.started_at_ms) as f64 / 1000.0;
+            one.operation.share = Some(done.clamp(0.0, 1.0));
+            // Its first moments say nothing of the rest.
+            one.operation.eta_s = (took >= 2.0 && done > 0.0).then(|| (took * (1.0 - done).max(0.0) / done).ceil() as i64);
+        }
+        self.calcifer.machine_changed();
+    }
+
     /// It has `total` bytes to move, known only since it began.
     pub(crate) fn sized(&self, total: u64) {
         if let Some(one) = lock(&self.calcifer.doings.going).get_mut(&self.id) {
@@ -223,5 +234,8 @@ mod tests {
         assert_eq!((now().stops, calcifer.stop_operation(&now().id)), (false, Some(false)), "nobody waits to be told any more");
         drop(listed);
         assert!(calcifer.operations_with("pod", &["alpha".into()]).is_empty());
+        let film = calcifer.listed("local", Some(&Located::named("alpha", dir.path())), OperationKind::Edit, "harbour", 0);
+        film.share(0.4);
+        assert_eq!((calcifer.operations_with("local", &["alpha".into()])[0].share, calcifer.operations_with("local", &[])[0].share), (Some(0.4), None));
     }
 }
