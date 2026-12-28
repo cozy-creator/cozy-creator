@@ -397,13 +397,14 @@ fn one_shot_alone_is_made_and_no_shot_is_made_twice() {
         let one = |shot: &str| json!({"names": ["Movie"], "video_shot": shot, "on": ["rental"]});
         let told = async |of: &str| film.asks(Method::GET, "assets/Movie", json!({})).await["asset"]["will_make"][of].clone();
         assert_eq!(told("shots").await["s3"], json!({"shots": ["s1", "s3"]}), "what the page says before it's paid");
-        assert!(told("video").await["refused"].as_str().is_some_and(|why| why.contains("no video clip")));
+        assert!(told("video").await["refused"].as_str().is_some_and(|why| why.contains("nothing on the timeline from 10 s to 11.7 s")));
         let render = async |ask: Value| super::render(&film.api, &film.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0);
         render(one("s3")).await.unwrap();
         film.makes(1).await;
         film.makes(2).await;
         film.is_over().await;
         assert_eq!((film.runs().await, film.takes(), film.films("s3").len(), film.versions().len()), (2, [1, 0], 1, 0));
+        assert!(film.project.folder.lock().unwrap().asset("Movie").unwrap().films.iter().all(|film| film.seed.is_some()), "nobody can make a film again without its seed");
 
         // The gap closed: two renders asked one after the other make the one shot that's missing once.
         film.changes(|plan| {

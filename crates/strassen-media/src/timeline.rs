@@ -766,8 +766,9 @@ fn v1_segment_texts(seg: &Segment) -> Vec<&str> {
 
 /// Format a legacy v1 span or divided segment into a canonical v2 shot prompt without losing any
 /// authored text from `same` (`look`, `people`, `place`, `light`, `camera`, `sound`, `music`) or
-/// per-segment fields (`prompt`, `ends`, `in_picture`, `place_in_picture`), matching the ordering
-/// and audio section labels used by `api::calcifer::goes` and MiniMax-H3 (`cl-1845`).
+/// per-segment fields (`prompt`, `ends`), matching the ordering and audio section labels used by
+/// `api::calcifer::goes` and MiniMax-H3 (`cl-1845`). Who's in the picture as a part ends was never told
+/// to H3: Qwen4 notes it to find a picture of who comes back.
 fn format_v1_prompt(
     same: Option<&Same>,
     all_parts: &[Segment],
@@ -790,21 +791,9 @@ fn format_v1_prompt(
         .filter(|s| !s.is_empty());
     let cur_part = part_idx.and_then(|i| all_parts.get(i));
     let cur_ends = cur_part.map(|p| p.ends.trim()).filter(|s| !s.is_empty());
-    let cur_in_picture: Option<Vec<&str>> = cur_part.and_then(|p| {
-        p.in_picture.as_ref().map(|list| {
-            list.iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-    });
-    let cur_place_in_picture = cur_part.and_then(|p| p.place_in_picture);
-
     if !has_same
         && prev_ends.is_none()
         && cur_ends.is_none()
-        && cur_in_picture.as_ref().is_none_or(Vec::is_empty)
-        && cur_place_in_picture.is_none()
     {
         return raw_prompt.to_owned();
     }
@@ -849,25 +838,6 @@ fn format_v1_prompt(
     }
     if let Some(ends) = cur_ends {
         body.push(v1_sentence(ends));
-    }
-    let framing = match (cur_in_picture.as_deref(), cur_place_in_picture) {
-        (Some(names), Some(true)) if !names.is_empty() => {
-            Some(format!("In frame at end: {}; place in picture.", names.join(", ")))
-        }
-        (Some(names), Some(false)) if !names.is_empty() => {
-            Some(format!("In frame at end: {}; place out of picture.", names.join(", ")))
-        }
-        (Some(names), None) if !names.is_empty() => {
-            Some(format!("In frame at end: {}.", names.join(", ")))
-        }
-        (Some([]), Some(true)) | (None, Some(true)) => Some("Place in picture at end.".to_owned()),
-        (Some([]), Some(false)) | (None, Some(false)) => {
-            Some("Place out of picture at end.".to_owned())
-        }
-        _ => None,
-    };
-    if let Some(note) = framing {
-        body.push(note);
     }
 
     let mut out = body.join(" ");
