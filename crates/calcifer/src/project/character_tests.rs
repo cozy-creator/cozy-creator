@@ -31,7 +31,7 @@ async fn character_take_survives_source_edit_and_stale_patch() {
         walk.pending.insert(key.clone(), folder::Pending {
             kind:"image".into(), job:key.clone(), ask:plan.ask.id.clone(), asset:"Actor".into(),
             version:folder::Version { id:key.clone(), number:1, fields:Some(fields), ..Default::default() },
-            run:42, take:Some(Box::new(request)), words:None, target:folder::Target::default(), stopped:false,
+            run:42, take:Some(Box::new(request)), words:None, target:folder::Target::default(), stopped:false, box_id:String::new(),
         });
     }).unwrap();
     // The sources change while the job is running. The version must still land with what it saw.

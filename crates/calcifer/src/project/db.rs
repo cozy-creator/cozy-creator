@@ -443,6 +443,7 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
     conn.execute_batch(super::journal::DRAFTS).map_err(e)?;
     conn.execute_batch(super::journal::PLACEMENTS).map_err(e)?;
     conn.execute_batch(super::journal::RETRIES).map_err(e)?;
+    conn.execute_batch(super::journal::CAME_FROM).map_err(e)?;
     conn.execute_batch(super::journal::WORDS).map_err(e)?;
     conn.execute_batch(super::journal::ROUTES).map_err(e)?;
     conn.execute_batch(super::journal::RESPONSES).map_err(e)?;

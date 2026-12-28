@@ -204,6 +204,12 @@ pub struct BrowsedPackage {
     /// Whether this Hub release carries a `.wasm` package artifact (false for legacy Python packages).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wasm: bool,
+    /// The Cozy that every release of it needs, if this one isn't: `Cozy 0.31.0 or newer`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub needs_cozy: String,
+    /// Whether installing it updates Cozy first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub updates_cozy: bool,
 }
 
 /// `GET /v1/tools/browse`: a page of the Hub's packages that make media.
@@ -272,6 +278,17 @@ pub struct InstalledPackage {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct InstalledPackages {
     pub packages: Vec<InstalledPackage>,
+}
+
+/// `POST /v1/packages/install`'s answer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
+pub enum InstallAnswer {
+    /// Every release of it needs a newer Cozy (cl-978), so this run (`cozy/update`) updates Cozy to `cozy`, which restarts, and installs it then.
+    Updating { cozy: String, run: super::Run },
+    Installed(InstalledPackage),
 }
 
 /// `POST /v1/packages/install`: install a `.wasm` package from a local path, inline base64 module, or TensorHub release.

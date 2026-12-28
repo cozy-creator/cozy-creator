@@ -547,7 +547,15 @@ builtin?: boolean,
 /**
  * Whether this Hub release carries a `.wasm` package artifact (false for legacy Python packages).
  */
-wasm?: boolean, };
+wasm?: boolean,
+/**
+ * The Cozy that every release of it needs, if this one isn't: `Cozy 0.31.0 or newer`.
+ */
+needs_cozy?: string,
+/**
+ * Whether installing it updates Cozy first.
+ */
+updates_cozy?: boolean, };
 
 /**
  * Who made a change to a project: the page (`client` names its tab), the CLI, a chat box of the project (`client` is its name), or another client of the API.
@@ -825,6 +833,11 @@ moves?: { [key in string]: Card }, placed?: { [key in string]: number }, };
  * files the same files by hash. `<self…>` in its words is the copy, a mention of a box copied with it names that box's copy, and any other is unchanged.
  */
 export type CopyOf = { from: string, at?: Card | null, };
+
+/**
+ * `cozy/update`'s result.
+ */
+export type CozyUpdated = { from: string, to: string, installed?: InstalledPackage | null, };
 
 /**
  * A `cozy/cut` asset's film at the project's root (`GET /v1/projects/{id}/cuts/{cut}`; its timeline
@@ -1243,6 +1256,11 @@ already?: boolean,
  * Each of its `moves` another wrote since, left as it is: its row now (null: none).
  */
 kept?: { [key in string]: Card | null }, };
+
+/**
+ * `POST /v1/packages/install`'s answer.
+ */
+export type InstallAnswer = { cozy: string, run: Run, } | InstalledPackage;
 
 /**
  * `POST /v1/packages/install`: install a `.wasm` package from a local path, inline base64 module, or TensorHub release.

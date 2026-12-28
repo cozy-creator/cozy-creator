@@ -58,6 +58,9 @@ const EXECUTION_CODES = new Set([
   "media_failed",
   "cuda_kernels_unavailable",
 ])
+/** A render that wasn't sent: its prompt couldn't be rewritten into its model's form (`calcifer::enhance::UNWRITTEN`). */
+export const UNWRITTEN = "prompt_unwritten"
+export const AS_WRITTEN = "Send my prompt as I wrote it"
 const NON_RETRYABLE_KINDS = new Set(["usage", "validation", "not_found", "credential", "forbidden", "conflict"])
 
 const MISSING_WEIGHTS_RE =
@@ -268,7 +271,7 @@ export function formatRenderFailure(name: string, failure: ErrorBody): Formatted
         remedy,
         technical: meta.detail ? copy : undefined,
         copy,
-        retryable: !NON_RETRYABLE_KINDS.has(failure.kind) && failure.code !== "version_canceled" && failure.code !== "version_failed",
+        retryable: failure.code === UNWRITTEN || !NON_RETRYABLE_KINDS.has(failure.kind) && failure.code !== "version_canceled" && failure.code !== "version_failed",
       }
     }
   }

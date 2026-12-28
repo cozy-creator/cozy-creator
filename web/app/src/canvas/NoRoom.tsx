@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { AS_WRITTEN } from "../ui/errorCopy"
 import { useCallback, useState } from "react"
 import type { NoRoom, Rented } from "../api/calcifer"
 import { ApiError } from "../api/client"
@@ -77,7 +78,7 @@ export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
           </button>
           {held.rewriter && (
             <button type="button" className="tb canvas-control" title={`This render goes without ${held.rewriter}. The next one asks for it again.`} onClick={() => store.sendAsWritten(name)}>
-              Send my prompt as I wrote it
+              {AS_WRITTEN}
             </button>
           )}
         </div>

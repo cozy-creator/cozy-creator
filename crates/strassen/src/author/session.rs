@@ -3462,7 +3462,7 @@ mod tests {
         assert_eq!(session.plan_cache_misses(), 1);
     }
 
-    /// A decoder that has tiles is refused, and takes smaller ones. Only who says that it has nothing smaller goes in parts.
+    /// Whoever doesn't say so is refused, and takes the smaller way it has.
     #[test]
     fn a_network_goes_in_parts_only_where_its_caller_says_so() {
         use crate::exec::parts::tests::{Size, graph};

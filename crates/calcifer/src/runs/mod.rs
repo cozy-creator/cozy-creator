@@ -147,7 +147,7 @@ async fn priced_scoped(api: &Arc<Api>, key: Option<&str>, mut ask: RunRequest) -
     }
     let bound = match prepare(api, "quote", &ask, For::Quote).await? {
         Prepared::Run { submit, .. } => submit,
-        Prepared::Install(_) | Prepared::Cozy(..) => unreachable!("a published target installs nothing first"),
+        Prepared::Install(_) => unreachable!("a published target installs nothing first"),
     };
     if !matches!(bound.on, On::New(_)) {
         return Ok(None);
@@ -365,14 +365,6 @@ async fn request_inner(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool,
             let mut notes: Vec<Note> = updating(api, &run, ask.project.is_some()).await.into_iter().collect();
             if let Some(note) = auto_note {
                 notes.insert(0, note);
-            }
-            Ok(Submitted { run, replay: false, notes, preparing: true })
-        }
-        // The run waits behind cozy's own update: its client follows it, then asks again (cl-978).
-        Prepared::Cozy(run, note) => {
-            let mut notes = vec![note];
-            if let Some(auto) = auto_note {
-                notes.insert(0, auto);
             }
             Ok(Submitted { run, replay: false, notes, preparing: true })
         }
@@ -1105,8 +1097,6 @@ enum Prepared {
     Run { submit: SubmitRun, notes: Vec<Note>, offers: Vec<Vec<crate::placement::Offer>>, unwritten: Option<Unwritten> },
     /// Local code's install, still running.
     Install(api::calcifer::Run),
-    /// cozy's own update for the release the run takes (cl-978), and the line it says.
-    Cozy(api::calcifer::Run, Note),
 }
 
 /// What a client following `run` before its ask goes again is told, when it is its machine's update to this cozy's minor or the open RC.
@@ -1206,15 +1196,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let resolved = match purpose {
         For::Run => Box::pin(target::resolve(api, &hub, &ask.target, ask.code.as_ref(), &on, given)).await?,
         For::Quote | For::Estimate(_) => Box::pin(target::foreseen(api, &hub, &ask.target, ask.code.as_ref(), &on)).await?,
-    };
-    // cozy updates itself first for a release only a newer cozy's line runs (cl-978); a quote or an estimate says so.
-    let cozy = match &resolved {
-        Resolved::Release { cozy: Some(wanted), .. } if purpose == For::Run => {
-            let (run, note) = crate::cozy::update(api, wanted).await?;
-            return Ok(Prepared::Cozy(run, note));
-        }
-        Resolved::Release { cozy: Some(wanted), .. } => Some(Note { level: NoteLevel::Info, message: wanted.said() }),
-        _ => None,
     };
     let (package, function, interface, release, summary, has_wasm, card_doc) = {
         let Resolved::Release { package, function, card, wasm, .. } = &resolved;
@@ -1465,7 +1446,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         return Ok(Prepared::Install(update));
     }
     notes.extend(resolved.moved(api, &submit.on));
-    notes.extend(cozy);
     Ok(Prepared::Run { submit, notes, offers, unwritten })
 }
 
@@ -2536,6 +2516,36 @@ pub(crate) mod tests {
         });
     }
 
+    /// Of a model that reads its prompt in a form of its own, a run whose rewriter gave no usable answer isn't sent, and says what can be done
+    /// (cl-1819). One of a rewriter that failed is, with the words as typed.
+    #[test]
+    fn a_run_says_that_its_prompt_isnt_in_its_models_form() {
+        deep(async {
+            for refused in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+                api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+                let body = serde_json::json!({"target": "ideogram-4-6/image", "on": ["rental"], "input": {"prompt": "a poster"}});
+                let answer = reqwest::Client::new().post(format!("{base}/v1/projects/{id}/runs/submit")).header("idempotency-key", "poster").json(&body).send().await.unwrap();
+                let said = answer.json::<serde_json::Value>().await.unwrap();
+                let run = said["run"]["id"].as_str().unwrap_or_else(|| panic!("{said}")).to_owned();
+                up(&api, dir.path(), "rental");
+                let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
+                let (code, why) = if refused { ("request_refused", "Qwen-4 gave no usable answer, twice: it only repeats the request.") } else { ("invalid_input", "the graphics card had no room for the whole answer") };
+                api.calcifer.ended_here(&rewrite.id, Err(::api::error::Error::new(::api::error::Kind::Unavailable, code, why)));
+                let ended = run_that(&api, &id, "goes or ends", |row| row.id.as_str() == run && matches!(row.state, crate::store::State::Accepted | crate::store::State::Settled)).await;
+                match refused {
+                    true => {
+                        let reason = api.calcifer.record(&ended).unwrap().reason.unwrap();
+                        assert_eq!((&*reason.code, &*reason.message), ("prompt_unwritten", "The prompt couldn't be rewritten for Ideogram 4.6. Qwen-4 gave no usable answer, twice: it only repeats the request. Run it again, or with --no-enhance to send your prompt as you wrote it."));
+                    }
+                    false => assert_eq!((ended.state, sent_prompt(&ended)), (crate::store::State::Accepted, "a poster".into())),
+                }
+                api.down().await.unwrap();
+            }
+        });
+    }
+
     /// `Target::rewrites` is what a run does that says nothing of a rewriter, for each function of Cozy's own that a prompt alone runs.
     #[test]
     fn a_target_says_whether_a_run_of_it_is_rewritten() {
@@ -3197,9 +3207,58 @@ pub(crate) mod tests {
                 if boxed {
                     let deleted = reqwest::Client::new().delete(format!("{}/v1/projects/{}/assets/Walk", shot.base, shot.id)).header("idempotency-key", "gone").send().await.unwrap();
                     assert!(deleted.status().is_success(), "{}", deleted.text().await.unwrap());
-                    crate::project::purge::past_undo(&root);
+                    crate::project::purge::past_undo(&root).await;
                     assert_eq!(here(&["a still", "film 4", "film 5", "latents 5"]), []);
                 }
+                shot.api.down().await.unwrap();
+            }
+        });
+    }
+
+    /// A box is deleted while its last segment is made. The film it ends with is that box's: it's back with Undo, whenever that is, and gone with
+    /// the box if nobody wants it back. A new box of its name doesn't get it.
+    #[test]
+    fn a_film_that_ends_after_its_box_was_deleted_goes_and_comes_back_with_it() {
+        deep(async {
+            for (undone, another) in [(None, false), (None, true), (Some("before"), false), (Some("after"), false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let shot = Shooting::begun_by(dir.path(), false, true, &[]).await;
+                for n in 1..=4 {
+                    shot.makes(n, &shot.sent(n, n as u32).await, &[]);
+                }
+                let fifth = shot.sent(5, 5).await;
+                let root = crate::project::vault::resolve_path(crate::project::of_landing(&shot.row().out_dir).unwrap()).unwrap();
+                // What a person put there themselves is no run's.
+                std::fs::write(root.join("files").join("film of mine.txt"), "my film").unwrap();
+                let http = reqwest::Client::new();
+                let at = format!("{}/v1/projects/{}", shot.base, shot.id);
+                let sent = async |ask: reqwest::RequestBuilder, key: &str| {
+                    let answer = ask.header("idempotency-key", key).send().await.unwrap();
+                    assert!(answer.status().is_success(), "{key}: {}", answer.text().await.unwrap());
+                };
+                sent(http.delete(format!("{at}/assets/Walk")), "gone").await;
+                if another {
+                    let new = serde_json::json!({"name": "Walk", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A crow.", "duration_s": 5}});
+                    sent(http.post(format!("{at}/assets")).json(&new), "another").await;
+                }
+                if undone == Some("before") { sent(http.post(format!("{at}/history/undo")), "back").await; }
+                // Its machine had made it before it heard of that.
+                if shot.row().state != crate::store::State::Settled { shot.makes(5, &fifth, &[]); }
+                run_that(&shot.api, &shot.id, "ends", |row| row.id == shot.run && row.state == crate::store::State::Settled).await;
+                let film = shot.api.calcifer.record(&shot.row()).unwrap().output.iter().find(|output| output.name == "video").and_then(|output| output.sha256.as_ref()).unwrap().to_string();
+                let film = (1..=5).map(|n| format!("film {n}")).find(|text| Shooting::hash(text) == film).unwrap();
+                if undone == Some("after") {
+                    // Not before the project has taken it.
+                    let taken = async { while traces(&root.join("files"), &root, &[film.as_str()]).is_empty() || crate::project::purge::renders(&root) { tokio::time::sleep(std::time::Duration::from_millis(20)).await } };
+                    tokio::time::timeout(std::time::Duration::from_secs(60), taken).await.expect("the film lands");
+                    sent(http.post(format!("{at}/history/undo")), "back").await;
+                }
+                crate::project::purge::past_undo(&root).await;
+                let left = traces(&root.join("files"), &root, &["film ", "latents "]);
+                let films: Vec<_> = left.iter().filter(|(_, path)| std::fs::read_to_string(path).unwrap() == film).collect();
+                assert_eq!(films.len(), usize::from(undone.is_some()), "{undone:?}, another {another}: {left:?}");
+                assert!(undone.is_some() || left.iter().all(|(_, path)| path.ends_with("film of mine.txt")), "another {another}: {left:?}");
+                assert_eq!(std::fs::read_to_string(root.join("files").join("film of mine.txt")).unwrap(), "my film");
                 shot.api.down().await.unwrap();
             }
         });

@@ -294,6 +294,8 @@ async fn wait_canceled(cancel: Option<&mut watch::Receiver<bool>>) {
 
 /// The code of what a stop of Calcifer cut off: it didn't fail, and what asked for it asks again after the start.
 pub(crate) const STOPPING: &str = "calcifer_stopping";
+/// A function's own no to what it was asked (`strassen::AuthorError::REFUSED`).
+pub(crate) const REFUSED: &str = "request_refused";
 /// A rewrite made ahead isn't sent now: it's left for the Render.
 pub(crate) const DEFERRED: &str = "speculative_deferred";
 
@@ -366,12 +368,12 @@ impl Asked {
                 unsent.metadata = missed.and_then(|missed| serde_json::to_value(missed).ok());
                 return Err(unsent);
             }
-            let said = self.run.reason.map(|reason| reason.message);
-            return Err(Error::new(
-                Kind::Unavailable,
-                "vlm_run_failed",
-                said.unwrap_or_else(|| "VLM run failed on machine.".to_owned()),
-            ));
+            let (code, said) = match self.run.reason {
+                Some(reason) if reason.code == REFUSED => (REFUSED, reason.message),
+                Some(reason) => ("vlm_run_failed", reason.message),
+                None => ("vlm_run_failed", "VLM run failed on machine.".to_owned()),
+            };
+            return Err(Error::new(Kind::Unavailable, code, said));
         }
         Ok(self.run)
     }
