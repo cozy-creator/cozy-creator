@@ -97,6 +97,26 @@ fn v1_to_v2_upgrade_covers_source_multi_span_segments_and_long_splits() {
     }
     v2_long.validate().expect("split long v1 validates as v2");
 
+    // Legacy >362-frame v1 span over `source` chunks into <=362-frame edit shots cleanly.
+    let v1_long_edit = json!({
+        "version": 1,
+        "fps": { "num": 24, "den": 1 },
+        "frames": 720,
+        "source": { "at": 0, "in": 0, "out": 720, "sha256": sha('b') },
+        "generate": [
+            { "id": "edit_long", "start": 0, "end": 720, "cut": true, "prompt": "Replace outfit" }
+        ]
+    });
+    let v2_long_edit = Timeline::from_value(&v1_long_edit).expect("long edit v1 upgrades");
+    assert_eq!(v2_long_edit.shots.len(), 2);
+    assert_eq!(
+        v2_long_edit.shots.iter().map(|s| s.frames).collect::<Vec<_>>(),
+        vec![362, 358]
+    );
+    assert!(v2_long_edit.shots.iter().all(|s| s.edit_mode == Some(ShotEditMode::VfxEdit)));
+    assert!(v2_long_edit.shots.iter().all(|s| s.continue_from.is_none()));
+    v2_long_edit.validate().expect("chunked long edit v1 validates as v2");
+
     // Malformed v1 draft (overlapping spans) is still refused.
     let bad = json!({
         "version": 1,
@@ -445,15 +465,97 @@ fn h3_frame_plan_guards_short_shots_and_pickup_rounding_down_across_every_frame_
         for f in 1..=(362 - carry) {
             let plan = ShotFramePlan::for_continued(f, carry, &H3_DEFAULT_GOES).unwrap();
             let dur_s = plan.wire_duration_s(24).unwrap();
+            assert!(
+                (5.0..=15.0).contains(&dur_s),
+                "carry={carry} F={f} dur_s={dur_s} must satisfy GenerateInput 5.0..=15.0"
+            );
             let sampled = pickup_sample_frames(dur_s, carry);
             assert_eq!(sampled, plan.total_model_frames, "carry={carry} F={f}");
             let new_frames = sampled - carry;
+            assert_eq!(new_frames, plan.new_model_frames, "carry={carry} F={f}");
             assert!(
-                new_frames >= f && sampled >= 124 && sampled <= 362,
+                new_frames >= f && new_frames >= 119 && sampled >= 124 && sampled <= 362,
                 "carry={carry} F={f} sampled={sampled} new={new_frames}"
             );
         }
     }
+}
+
+#[test]
+fn duplicate_shot_ids_and_edit_shot_constraints_are_validated_without_panicking() {
+    // Exact duplicate shot IDs must report `duplicate_shot_id` cleanly without panicking in `schedule()`.
+    let exact_dup = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 240,
+        shots: vec![shot("s1", 120, "First"), shot("s1", 120, "Duplicate")],
+        clips: vec![clip("c1", "s1", VideoTrack::V1, 0, 0, 120)],
+        edit_sources: vec![],
+        audio_tracks: vec![],
+    };
+    let exact_codes: Vec<&str> = exact_dup.validate_detailed().iter().map(|i| i.code).collect();
+    assert!(exact_codes.contains(&"duplicate_shot_id"), "{exact_codes:?}");
+    let _ = exact_dup.schedule();
+
+    // Case / separator-colliding shot IDs must also report `duplicate_shot_id` cleanly without panicking.
+    let case_dup = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 240,
+        shots: vec![
+            shot("Hero_Shot", 120, "First"),
+            Shot {
+                continue_from: Some(ContinueFrom {
+                    shot_id: "Hero_Shot".into(),
+                    carried_frames: 22,
+                    out_frame: None,
+                }),
+                ..shot("hero-shot", 120, "Colliding")
+            },
+        ],
+        clips: vec![clip("c1", "Hero_Shot", VideoTrack::V1, 0, 0, 120)],
+        edit_sources: vec![],
+        audio_tracks: vec![],
+    };
+    let case_codes: Vec<&str> = case_dup.validate_detailed().iter().map(|i| i.code).collect();
+    assert!(case_codes.contains(&"duplicate_shot_id"), "{case_codes:?}");
+    let _ = case_dup.schedule();
+
+    // Edit shot with keyframes and sliced V1 clip `[10, 110)` on a 120-frame edit shot must both be rejected.
+    let bad_edit = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 240,
+        shots: vec![Shot {
+            edit_mode: Some(ShotEditMode::VfxEdit),
+            keyframes: vec![ShotKeyframe {
+                image: sha('a'),
+                at_s: 1.0,
+            }],
+            ..shot("ed1", 120, "Swap jacket")
+        }],
+        clips: vec![clip("c1", "ed1", VideoTrack::V1, 0, 10, 110)],
+        edit_sources: vec![EditSourceClip {
+            id: "es1".into(),
+            at: 0,
+            start: 0,
+            end: 240,
+            take_id: None,
+            sha256: sha('e'),
+            source_mention: None,
+            retain_audio: true,
+        }],
+        audio_tracks: vec![],
+    };
+    let edit_codes: Vec<&str> = bad_edit.validate_detailed().iter().map(|i| i.code).collect();
+    assert!(
+        edit_codes.contains(&"edit_shot_cannot_use_keyframes"),
+        "{edit_codes:?}"
+    );
+    assert!(
+        edit_codes.contains(&"edit_shot_clip_not_full_shot"),
+        "{edit_codes:?}"
+    );
 }
 
 #[test]

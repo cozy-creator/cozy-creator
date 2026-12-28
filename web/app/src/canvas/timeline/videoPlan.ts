@@ -153,8 +153,9 @@ const SHOT_ID_RE = /^[A-Za-z0-9_-]+$/
 const VALID_CARRIED = new Set([22, 39, 56])
 const frame = (n: number) => Number.isInteger(n) && n >= 0 && n <= 2_147_483_647
 const nameKey = (s: string) => s.replace(/[_-]/g, " ").trim().split(/\s+/).join(" ").toLowerCase()
-const validShotId = (id: unknown): id is string =>
-  typeof id === "string" && SHOT_ID_RE.test(id) && !/^[0-9]+$/.test(id) && id.toLowerCase() !== "self"
+const isValidShotIdString = (id: string): boolean =>
+  SHOT_ID_RE.test(id) && !/^[0-9]+$/.test(id) && id.toLowerCase() !== "self"
+const validShotId = (id: unknown): id is string => typeof id === "string" && isValidShotIdString(id)
 
 export function validPlanV1(input: unknown): input is VideoPlanV1 {
   if (!input || typeof input !== "object") return false
@@ -349,6 +350,50 @@ export function validPlan(input: unknown): input is AnyVideoPlan {
   return validPlanV2(input) || validPlanV1(input)
 }
 
+export type SavedPlanMode =
+  | { kind: "empty" }
+  | { kind: "invalid" }
+  | { kind: "readonly_v2"; plan: VideoPlanV2 }
+  | { kind: "editable_v1"; plan: VideoPlanV1 }
+
+/**
+ * Classify a saved `video_timeline` draft for the legacy v1 strip editor.
+ * Canonical v2 timelines MUST stay read-only until `cl-1847` ships the multi-track v2 editor
+ * so edits in the v1 strip can never overwrite v2 tracks, refs, keyframes, or shot takes.
+ */
+export function classifySavedPlan(saved: unknown): SavedPlanMode {
+  if (saved == null) return { kind: "empty" }
+  if (validPlanV2(saved)) return { kind: "readonly_v2", plan: saved }
+  if (validPlanV1(saved)) return { kind: "editable_v1", plan: saved }
+  return { kind: "invalid" }
+}
+
+/** Match Rust `H3_DEFAULT_GOES.ends(frames, continues)` (24 fps, `17n + 5`, max 362, carries 22). */
+function h3Ends(frames: number, continues: boolean): number[] {
+  const step = 17
+  const offset = 5
+  const maxFrames = 362
+  const carries = 22
+  const added = Math.floor((maxFrames - carries) / step) * step // 340
+  const firstOffset = continues ? 0 : offset
+  const firstMost = continues ? added : maxFrames
+  const count = 1 + Math.ceil(Math.max(0, frames - firstMost) / added)
+  const ends: number[] = []
+  let end = 0
+  for (let left = count; left >= 2; left -= 1) {
+    const segOffset = end === 0 ? firstOffset : 0
+    const segMost = end === 0 ? firstMost : added
+    const rest = frames - end
+    const least = Math.ceil(Math.max(0, rest - (left - 1) * added - segOffset) / step)
+    const even = Math.floor((Math.max(0, Math.floor(rest / left) - segOffset) + Math.floor(step / 2)) / step)
+    const maxSteps = Math.floor((segMost - segOffset) / step)
+    end += Math.min(Math.max(even, least), maxSteps) * step + segOffset
+    ends.push(end)
+  }
+  ends.push(frames)
+  return ends
+}
+
 /** Upgrade a v1 plan to canonical v2 in memory (v2 plans pass through unchanged). */
 export function upgradePlan(plan: AnyVideoPlan): VideoPlanV2 {
   if (plan.version === 2) return plan
@@ -368,34 +413,106 @@ export function upgradePlan(plan: AnyVideoPlan): VideoPlanV2 {
   const srcStart = plan.source?.at ?? -1
   const srcEnd = plan.source ? plan.source.at + (plan.source.out - plan.source.in) : -1
   const sorted = [...plan.generate].sort((a, b) => a.start - b.start)
+
+  const usedShotKeys = new Set<string>()
+  const allocShotId = (raw: string): string => {
+    const base = isValidShotIdString(raw) ? raw : `shot_${raw.replace(/[^A-Za-z0-9_-]/g, "_")}`
+    let candidate = base
+    let n = 2
+    while (usedShotKeys.has(nameKey(candidate))) {
+      candidate = `${base}_${n}`
+      n += 1
+    }
+    usedShotKeys.add(nameKey(candidate))
+    return candidate
+  }
+
   const shots: Shot[] = []
   const clips: TimelineClip[] = []
   let prevGen: { id: string; end: number; frames: number } | undefined
   for (const span of sorted) {
     const len = span.end - span.start
-    const id = validShotId(span.id) ? span.id : `shot_${span.id}`
     const insideSource = plan.source != null && span.start >= srcStart && span.end <= srcEnd
     const overlapsSource = plan.source != null && span.start < srcEnd && span.end > srcStart
-    const continue_from: ContinueFrom | undefined =
-      !span.cut && !overlapsSource && prevGen && prevGen.end === span.start && prevGen.frames >= 22 && len <= 340
-        ? { shot_id: prevGen.id, carried_frames: 22 }
-        : undefined
-    shots.push({
-      id,
-      frames: len,
-      prompt: span.prompt,
-      ...(continue_from ? { continue_from } : {}),
-      ...(insideSource ? { edit_mode: "vfx_edit" as const } : {}),
-    })
-    clips.push({
-      id: `clip-${id}`,
-      shot_id: id,
-      track: "V1",
-      at: span.start,
-      in: 0,
-      out: len,
-    })
-    prevGen = overlapsSource ? undefined : { id, end: span.end, frames: len }
+
+    if (len <= 362) {
+      const id = allocShotId(span.id)
+      const continue_from: ContinueFrom | undefined =
+        !span.cut && !overlapsSource && prevGen && prevGen.end === span.start && prevGen.frames >= 22 && len <= 340
+          ? { shot_id: prevGen.id, carried_frames: 22 }
+          : undefined
+      shots.push({
+        id,
+        frames: len,
+        prompt: span.prompt,
+        ...(continue_from ? { continue_from } : {}),
+        ...(insideSource ? { edit_mode: "vfx_edit" as const } : {}),
+      })
+      clips.push({
+        id: `clip-${id}`,
+        shot_id: id,
+        track: "V1",
+        at: span.start,
+        in: 0,
+        out: len,
+      })
+      prevGen = overlapsSource ? undefined : { id, end: span.end, frames: len }
+    } else if (overlapsSource) {
+      let offset = 0
+      let part = 1
+      while (offset < len) {
+        const chunkLen = Math.min(len - offset, 362)
+        const chunkStart = span.start + offset
+        const chunkEnd = chunkStart + chunkLen
+        const chunkInside = plan.source != null && chunkStart >= srcStart && chunkEnd <= srcEnd
+        const id = allocShotId(`${span.id}__p${part}`)
+        shots.push({
+          id,
+          frames: chunkLen,
+          prompt: span.prompt,
+          ...(chunkInside ? { edit_mode: "vfx_edit" as const } : {}),
+        })
+        clips.push({
+          id: `clip-${id}`,
+          shot_id: id,
+          track: "V1",
+          at: chunkStart,
+          in: 0,
+          out: chunkLen,
+        })
+        offset += chunkLen
+        part += 1
+      }
+      prevGen = undefined
+    } else {
+      const continuesFirst = Boolean(!span.cut && prevGen && prevGen.end === span.start && prevGen.frames >= 22)
+      const ends = h3Ends(len, continuesFirst)
+      let from = 0
+      let chainPrev = continuesFirst ? prevGen?.id : undefined
+      for (let idx = 0; idx < ends.length; idx += 1) {
+        const to = ends[idx]
+        const chunkLen = to - from
+        const id = allocShotId(`${span.id}__p${idx + 1}`)
+        const continue_from: ContinueFrom | undefined = chainPrev ? { shot_id: chainPrev, carried_frames: 22 } : undefined
+        shots.push({
+          id,
+          frames: chunkLen,
+          prompt: span.prompt,
+          ...(continue_from ? { continue_from } : {}),
+        })
+        clips.push({
+          id: `clip-${id}`,
+          shot_id: id,
+          track: "V1",
+          at: span.start + from,
+          in: 0,
+          out: chunkLen,
+        })
+        chainPrev = id
+        prevGen = { id, end: span.start + to, frames: chunkLen }
+        from = to
+      }
+    }
   }
   return {
     version: 2,
@@ -407,7 +524,7 @@ export function upgradePlan(plan: AnyVideoPlan): VideoPlanV2 {
   }
 }
 
-/** Project a v2 plan onto the legacy v1 view shape for the pre-`cl-1847` strip editor. */
+/** Project a v2 plan onto the legacy v1 view shape (read-only projection; never write back to v2). */
 export function planAsV1View(plan: AnyVideoPlan): VideoPlanV1 {
   if (plan.version === 1) {
     return { ...plan, generate: [...plan.generate].sort((a, b) => a.start - b.start) }
@@ -423,13 +540,17 @@ export function planAsV1View(plan: AnyVideoPlan): VideoPlanV1 {
         sha256: firstSrc.sha256,
       }
     : undefined
+  const seenIds = new Set<string>()
   const generate: GenerationSpan[] = plan.clips
     .filter((c) => (c.track ?? "V1") === "V1")
     .sort((a, b) => a.at - b.at)
     .map((c) => {
       const shot = shotMap.get(nameKey(c.shot_id))
+      const baseId = shot?.id ?? c.shot_id
+      const id = seenIds.has(baseId) ? c.id : baseId
+      seenIds.add(id)
       return {
-        id: shot?.id ?? c.shot_id,
+        id,
         start: c.at,
         end: c.at + (c.out - c.in),
         cut: !shot?.continue_from,

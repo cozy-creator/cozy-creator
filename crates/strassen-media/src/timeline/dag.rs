@@ -243,16 +243,15 @@ impl Timeline {
             wave = next_wave;
         }
 
-        if order.len() == self.shots.len() {
+        if order.len() == in_degree.len() {
             return Ok(Schedule { waves, edges, order });
         }
 
         // Exact elementary cycle extraction among unplaced nodes.
-        let unplaced: BTreeSet<String> = self
-            .shots
-            .iter()
-            .map(|s| s.id.clone())
-            .filter(|id| !placed.contains(id))
+        let unplaced: BTreeSet<String> = in_degree
+            .keys()
+            .filter(|id| !placed.contains(*id))
+            .cloned()
             .collect();
 
         // Start from the unplaced node with minimum sort_key. Walk upstream/downstream restricted
@@ -266,23 +265,33 @@ impl Timeline {
             }
         }
         for preds in upstream_unplaced.values_mut() {
-            preds.sort_by(|a, b| sort_keys[a].cmp(&sort_keys[b]));
+            preds.sort_by(|a, b| sort_keys.get(a).cmp(&sort_keys.get(b)));
         }
 
-        let start = unplaced
+        let Some(start) = unplaced
             .iter()
-            .min_by(|a, b| sort_keys[*a].cmp(&sort_keys[*b]))
-            .expect("at least one unplaced shot")
-            .clone();
+            .min_by(|a, b| sort_keys.get(*a).cmp(&sort_keys.get(*b)))
+            .cloned()
+        else {
+            return Ok(Schedule { waves, edges, order });
+        };
 
         let mut stack = vec![start];
         let cycle_shots = loop {
-            let cur = stack.last().expect("stack non-empty");
-            let prev = upstream_unplaced
+            let Some(cur) = stack.last() else {
+                break Vec::new();
+            };
+            let Some(prev) = upstream_unplaced
                 .get(cur)
                 .and_then(|preds| preds.first())
-                .expect("every unplaced node in Kahn remainder has an unplaced predecessor")
-                .clone();
+                .cloned()
+            else {
+                let mut forward: Vec<String> = stack.into_iter().rev().collect();
+                if let Some(first) = forward.first().cloned() {
+                    forward.push(first);
+                }
+                break forward;
+            };
             if let Some(pos) = stack.iter().position(|n| n == &prev) {
                 // `stack` walked backwards (`to -> from`), so reverse `stack[pos..]` to get
                 // forward dependency direction `[s_0 -> s_1 -> ... -> s_0]`.

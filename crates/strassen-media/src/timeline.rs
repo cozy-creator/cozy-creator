@@ -717,7 +717,7 @@ impl TimelineV1 {
             }
 
             let span_len = span.end - span.start;
-            if span_len <= MAX_SHOT_FRAMES_H3 || overlaps_source {
+            if span_len <= MAX_SHOT_FRAMES_H3 {
                 let shot_id = alloc_shot_id(&span.id);
                 let continue_from = if !span.cut && !overlaps_source {
                     prev_gen
@@ -764,6 +764,50 @@ impl TimelineV1 {
                     audio_gain_db: None,
                 });
                 prev_gen = (!overlaps_source).then_some((shot_id, span.end, span_len));
+            } else if overlaps_source {
+                // Legacy `> 362`-frame v1 span over `source`: chunk into `<= 362`-frame edit shots
+                // (matching `examples/shot-planner/src/plan.rs::build_edit_shot_chunks`).
+                let mut offset = 0u32;
+                let mut part = 1usize;
+                while offset < span_len {
+                    let len = (span_len - offset).min(MAX_SHOT_FRAMES_H3);
+                    let chunk_start = span.start + offset;
+                    let chunk_end = chunk_start + len;
+                    let chunk_inside = source_bounds
+                        .is_some_and(|(s_start, s_end)| chunk_start >= s_start && chunk_end <= s_end);
+                    let shot_id = alloc_shot_id(&format!("{}__p{part}", span.id));
+                    shots.push(Shot {
+                        id: shot_id.clone(),
+                        label: None,
+                        color: None,
+                        frames: len,
+                        prompt: span.prompt.clone(),
+                        continue_from: None,
+                        refs: Vec::new(),
+                        keyframes: Vec::new(),
+                        edit_mode: chunk_inside.then_some(ShotEditMode::VfxEdit),
+                        hear_source_audio: None,
+                        generate_audio: None,
+                        seed: None,
+                        quality: None,
+                        turbo: None,
+                        take: None,
+                        take_history: Vec::new(),
+                    });
+                    clips.push(Clip {
+                        id: format!("clip-{shot_id}"),
+                        shot_id: shot_id.clone(),
+                        track: VideoTrack::V1,
+                        at: chunk_start,
+                        start: 0,
+                        end: len,
+                        audio_mode: None,
+                        audio_gain_db: None,
+                    });
+                    offset += len;
+                    part += 1;
+                }
+                prev_gen = None;
             } else {
                 // Legacy un-divided `> 362`-frame v1 draft span: split along H3 cadence into chained `<= 362` shots.
                 let continues_first = !span.cut
@@ -1341,19 +1385,37 @@ impl Timeline {
             let skey = name_key(&shot.id);
             let is_edit_shot = shot_inside_edit_source.contains(&skey);
             if is_edit_shot {
-                if let Some(v1_list) = edit_shot_v1_clips.get(&skey)
-                    && v1_list.len() > 1
-                {
-                    issues.push(TimelineIssue::new(
-                        format!("shots[{si}]"),
-                        "edit_shot_multiple_clips",
-                        format!(
-                            "Edit shot `{}` has {} V1 clips; an edit shot must stay frame-locked 1:1 to a single Edit Source window.",
-                            shot.id,
-                            v1_list.len()
-                        ),
-                        Some("Use separate edit shots for distinct source intervals.".into()),
-                    ));
+                if let Some(v1_list) = edit_shot_v1_clips.get(&skey) {
+                    if v1_list.len() > 1 {
+                        issues.push(TimelineIssue::new(
+                            format!("shots[{si}]"),
+                            "edit_shot_multiple_clips",
+                            format!(
+                                "Edit shot `{}` has {} V1 clips; an edit shot must stay frame-locked 1:1 to a single Edit Source window.",
+                                shot.id,
+                                v1_list.len()
+                            ),
+                            Some("Use separate edit shots for distinct source intervals.".into()),
+                        ));
+                    }
+                    for &ci in v1_list {
+                        let clip = &self.clips[ci];
+                        if clip.start != 0 || clip.end != shot.frames {
+                            issues.push(TimelineIssue::new(
+                                format!("clips[{ci}]"),
+                                "edit_shot_clip_not_full_shot",
+                                format!(
+                                    "Edit shot `{}` V1 clip `{}` slice [{}, {}) must match the full shot [0, {}) 1:1 with the Edit Source window.",
+                                    shot.id, clip.id, clip.start, clip.end, shot.frames
+                                ),
+                                Some(format!(
+                                    "Set `clips[{ci}].in = 0`, `clips[{ci}].out = {}`, and `shots[{si}].frames = {}`.",
+                                    clip.len(),
+                                    clip.len()
+                                )),
+                            ));
+                        }
+                    }
                 }
                 if shot_outside_edit_source.contains(&skey) {
                     issues.push(TimelineIssue::new(
@@ -1383,6 +1445,17 @@ impl Timeline {
                         "edit_shot_cannot_continue",
                         format!("Edit shot `{}` cannot set `continue_from`.", shot.id),
                         Some("Remove `continue_from` on this edit shot.".into()),
+                    ));
+                }
+                if !shot.keyframes.is_empty() {
+                    issues.push(TimelineIssue::new(
+                        format!("shots[{si}].keyframes"),
+                        "edit_shot_cannot_use_keyframes",
+                        format!(
+                            "Edit shot `{}` cannot set `keyframes`; `minimax-h3/edit` follows the source plate directly.",
+                            shot.id
+                        ),
+                        Some("Remove `keyframes` on this edit shot or place a Generate shot on V2.".into()),
                     ));
                 }
             } else if shot.edit_mode.is_some() {
@@ -1781,8 +1854,9 @@ impl Timeline {
             }
         }
 
-        // 7. DAG acyclicity
-        if let Err(cycle) = self.schedule() {
+        // 7. DAG acyclicity (skip when duplicate shot IDs exist to avoid aliasing distinct shots)
+        let has_duplicate_shot_ids = issues.iter().any(|i| i.code == "duplicate_shot_id");
+        if !has_duplicate_shot_ids && let Err(cycle) = self.schedule() {
             let chain = cycle.cycle_shots.join(" -> ");
             let remedy = cycle.suggested_break.as_ref().map(|edge| {
                 format!(

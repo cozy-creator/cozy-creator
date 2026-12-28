@@ -367,13 +367,9 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = plain_tests::stage(root.path()).await;
-        let machines = api.calcifer.maintenance_store();
-        machines
-            .put_machine(&MachineRow {
-                state: api::calcifer::MachineState::Ready,
-                ..machines.machine("rental").unwrap().unwrap()
-            })
-            .unwrap();
+        // Connect an in-process `FakeMachine` for `"rental"` so `host.holding` observes remote
+        // `stays` latents (`Reach::There("rental")`) cleanly on Wave 1 pickup!
+        let _told = vault::locking_tests::silent_machine(&api, "rental", root.path().join("rental.key")).await;
 
         let master_mp4 = root.path().join("master.mp4");
         let cu_mp4 = root.path().join("cu.mp4");
@@ -571,6 +567,566 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
             4,
             "cached master & broll_rain must NOT re-run on isolated cu_open regen"
         );
+
+        // Now regenerate upstream `master` via `video_shot: "master"`:
+        // Wave 0 re-renders `master` (#5), clears `master` from `forced`, and Wave 1 re-renders
+        // `cu_open` & `broll_rain` (#6, #7) hashing `master`'s real new video_sha256 (NOT "pending:...").
+        let regen_master = json!({"names": ["Movie"], "video_shot": "master", "on": ["rental"]});
+        super::render(&api, &project.id, serde_json::from_value(regen_master).unwrap())
+            .await
+            .unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        wait_for_runs(5).await;
+        complete_run(5, &master_mp4);
+        wait_for_runs(7).await;
+        for num in [6u64, 7u64] {
+            let r = store.run_by_number(num).unwrap().unwrap();
+            let p: Value = serde_json::from_str(r.spec.payload.as_ref().unwrap().get()).unwrap();
+            if p["prompt"].to_string().contains("Close-up") {
+                complete_run(num, &cu_mp4);
+            } else {
+                complete_run(num, &broll_mp4);
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while project.folder.lock().unwrap().asset("Movie").map_or(0, |a| a.versions.len()) < 3 {
+                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
+                    panic!("master regen failed: {}", error.message);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // A follow-up full render MUST execute 0 GPU runs (all 3 shots fresh — proving `forced` was
+        // cleared between waves so downstream takes did not persist `"pending:..."` digests!).
+        let followup = json!({"names": ["Movie"], "on": ["rental"]});
+        super::render(&api, &project.id, serde_json::from_value(followup).unwrap())
+            .await
+            .unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while project.folder.lock().unwrap().asset("Movie").map_or(0, |a| a.versions.len()) < 4 {
+                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
+                    panic!("followup render failed: {}", error.message);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len(),
+            7,
+            "follow-up full render after upstream `--video-shot master` must hit 100% cache (0 GPU runs)"
+        );
+        api.down().await.unwrap();
+    });
+}
+
+/// Remote `latents` (`stays: true`) returned by a remote GPU run in Wave 0 MUST be registered via
+/// `lock.away(...)` into `lock.files` so Wave 1 `continue_from` picks up the remote latent handle,
+/// `check_media` passes, and follow-up renders recognize Wave 0 & Wave 1 as fresh.
+#[test]
+fn remote_stays_latents_register_in_lock_and_enable_wave1_latent_pickup() {
+    if !strassen_media::ffmpeg_available() || !strassen_media::ffprobe_available() {
+        eprintln!("Skipping remote stays latents test, requires ffmpeg and ffprobe.");
+        return;
+    }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        // Connect an in-process `FakeMachine` for `"rental"` so `host.holding` observes remote
+        // `stays` latents (`Reach::There("rental")`) cleanly on Wave 1 pickup!
+        let _told = vault::locking_tests::silent_machine(&api, "rental", root.path().join("rental.key")).await;
+
+        let shot1_mp4 = root.path().join("shot1.mp4");
+        let shot2_mp4 = root.path().join("shot2.mp4");
+        // 124 frames @ 24fps (~5.17s) so `shot1.frames == 124 == model_frames` for latent fast-path!
+        let make_frames = |at: &std::path::Path, pattern: &str, frames: u32| {
+            let source = format!("{pattern}s=128x72:r=24");
+            let made = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v", "error", "-f", "lavfi", "-i", &source,
+                    "-frames:v", &frames.to_string(),
+                    "-pix_fmt", "yuv420p", "-c:v", "libx264", "-threads", "1",
+                ])
+                .arg(at)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        };
+        make_frames(&shot1_mp4, "testsrc2=", 124);
+        make_frames(&shot2_mp4, "color=c=blue:", 120);
+
+        let timeline = json!({
+            "version": 2,
+            "fps": { "num": 24, "den": 1 },
+            "frames": 244,
+            "shots": [
+                { "id": "s1", "frames": 124, "prompt": "Opening dolly across the pier." },
+                {
+                    "id": "s2",
+                    "frames": 120,
+                    "prompt": "Camera rises to the lighthouse.",
+                    "continue_from": { "shot_id": "s1", "carried_frames": 22 }
+                }
+            ],
+            "clips": [
+                { "id": "c1", "shot_id": "s1", "track": "V1", "at": 0,   "in": 0, "out": 124 },
+                { "id": "c2", "shot_id": "s2", "track": "V1", "at": 124, "in": 0, "out": 120 }
+            ]
+        });
+        let nodes = json!({"nodes": {"Film": {"kind": "video", "video_timeline": timeline}}});
+        let applied = apply::apply(
+            State(api.clone()),
+            Path(project.id.clone()),
+            Ok(Bytes::from(nodes.to_string())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(applied.errors.is_empty(), "{applied:?}");
+
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let wait_for_runs = async |expected: usize| {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
+                        panic!("timeline render failed: {}", error.message);
+                    }
+                    let count = store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len();
+                    if count >= expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+
+        let ask = json!({"names": ["Film"], "on": ["rental"]});
+        super::render(&api, &project.id, serde_json::from_value(ask).unwrap())
+            .await
+            .unwrap_or_else(|refused| panic!("{:?}", refused.0));
+
+        // Wave 0 (`s1`): settle with local `video` AND remote `latents` (`stays: true`, NOT downloaded locally).
+        wait_for_runs(1).await;
+        let run1 = store.run_by_number(1).unwrap().unwrap();
+        let id1 = run1.id.as_str();
+        let vid1_sha = super::folder::hash(&shot1_mp4).unwrap();
+        let latents_bytes = b"remote-h3-tail-latents";
+        let latents_sha = api::ids::Digest::of(latents_bytes).to_string();
+        let vid1_prod = json!({
+            "output": "video", "index": 0, "rev": 1,
+            "length": shot1_mp4.metadata().unwrap().len(),
+            "digest": vid1_sha, "media_type": "video/mp4"
+        });
+        let lat1_prod = json!({
+            "output": "latents", "index": 0, "rev": 1,
+            "length": latents_bytes.len(),
+            "digest": latents_sha, "media_type": "application/octet-stream"
+        });
+        let _ = store.mark_sent(id1, "rental");
+        let _ = store.accept(
+            id1,
+            "rental",
+            &serde_json::from_value(json!({"id": id1, "number": 1, "state": "running"})).unwrap(),
+        );
+        store
+            .settle(
+                id1,
+                &serde_json::from_value(json!({"status": "succeeded", "outputs": [vid1_prod, lat1_prod]})).unwrap(),
+                1,
+            )
+            .unwrap();
+        let dest1 = super::landing(&project.root).join("1-video.mp4");
+        std::fs::create_dir_all(dest1.parent().unwrap()).unwrap();
+        std::fs::copy(&shot1_mp4, &dest1).unwrap();
+        let landed1 = Landed {
+            run_id: &run1.id,
+            run: run1.number,
+            target: &run1.target,
+            output: "video",
+            index: 0,
+            digest: &vid1_sha,
+            measured: None,
+        };
+        let (kept1, ..) = super::landed(&project.root, &landed1, &dest1).unwrap();
+        store.exported(id1, "video", 0, 1, &kept1.unwrap(), Default::default()).unwrap();
+        api.calcifer.note_stays(&run1.id).unwrap();
+        let ended1 = api.calcifer.record(&store.run(id1).unwrap().unwrap()).unwrap();
+        assert!(
+            ended1.output.iter().any(|o| o.name == "latents" && o.stays && o.path.is_none()),
+            "expected remote stays latents output without local path: {:?}",
+            ended1.output
+        );
+        api.calcifer.publish(
+            &run1.id,
+            vec![api::calcifer::Event::Completed { sequence_number: 1, run: ended1 }],
+        );
+
+        // Wave 1 (`s2`): must dispatch using the remote `latents` handle registered via `lock.away`!
+        wait_for_runs(2).await;
+        {
+            let lock = project.folder.lock().unwrap();
+            let away_latents = lock
+                .files
+                .get(&latents_sha)
+                .expect("remote stays latents must be registered in lock.files via lock.away");
+            assert_eq!(away_latents.machine, "rental");
+            assert!(!away_latents.here);
+            assert_eq!(away_latents.length, latents_bytes.len() as u64);
+        }
+        let run2 = store.run_by_number(2).unwrap().unwrap();
+        let p2: Value = serde_json::from_str(run2.spec.payload.as_ref().unwrap().get()).unwrap();
+        assert_eq!(
+            p2["pickup"]["take"]["latents"],
+            json!(latents_sha),
+            "Wave 1 must use latent fast-path with remote latents sha: {p2}"
+        );
+        assert!(
+            run2.spec.inputs.iter().any(|inp| inp.digest == latents_sha),
+            "tools::files_in must stage/hold remote latents input: {:?}",
+            run2.spec.inputs
+        );
+        let dur2 = p2["duration_s"].as_f64().unwrap();
+        assert!(
+            (5.0..=15.0).contains(&dur2),
+            "continued shot duration_s must satisfy H3 5.0..=15.0, got {dur2}"
+        );
+
+        // Complete Wave 1 (`s2`).
+        let id2 = run2.id.as_str();
+        let vid2_sha = super::folder::hash(&shot2_mp4).unwrap();
+        let vid2_prod = json!({
+            "output": "video", "index": 0, "rev": 1,
+            "length": shot2_mp4.metadata().unwrap().len(),
+            "digest": vid2_sha, "media_type": "video/mp4"
+        });
+        let _ = store.mark_sent(id2, "rental");
+        let _ = store.accept(
+            id2,
+            "rental",
+            &serde_json::from_value(json!({"id": id2, "number": 2, "state": "running"})).unwrap(),
+        );
+        store
+            .settle(
+                id2,
+                &serde_json::from_value(json!({"status": "succeeded", "outputs": [vid2_prod]})).unwrap(),
+                1,
+            )
+            .unwrap();
+        let dest2 = super::landing(&project.root).join("2-video.mp4");
+        std::fs::copy(&shot2_mp4, &dest2).unwrap();
+        let landed2 = Landed {
+            run_id: &run2.id,
+            run: run2.number,
+            target: &run2.target,
+            output: "video",
+            index: 0,
+            digest: &vid2_sha,
+            measured: None,
+        };
+        let (kept2, ..) = super::landed(&project.root, &landed2, &dest2).unwrap();
+        store.exported(id2, "video", 0, 1, &kept2.unwrap(), Default::default()).unwrap();
+        let ended2 = api.calcifer.record(&store.run(id2).unwrap().unwrap()).unwrap();
+        api.calcifer.publish(
+            &run2.id,
+            vec![api::calcifer::Event::Completed { sequence_number: 1, run: ended2 }],
+        );
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while project.folder.lock().unwrap().asset("Film").map_or(0, |a| a.versions.len()) < 1 {
+                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
+                    panic!("render failed: {}", error.message);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Persisted v2 timeline with remote `latents_sha256` MUST pass `check_media` (not bricked on future edits!).
+        let saved_raw = project
+            .folder
+            .written()
+            .unwrap()
+            .get("Film")
+            .unwrap()
+            .get(super::format::VIDEO_TIMELINE)
+            .unwrap()
+            .clone();
+        let saved_tl = super::video_timeline::parse(&saved_raw).unwrap().unwrap();
+        assert_eq!(
+            saved_tl.shot("s1").unwrap().take.as_ref().and_then(|t| t.latents_sha256.as_deref()),
+            Some(latents_sha.as_str())
+        );
+        let lock = project.folder.lock().unwrap();
+        super::video_timeline::check_media(&lock, &saved_tl)
+            .expect("check_media must succeed for persisted remote stays latents");
+        drop(lock);
+
+        // Follow-up full render MUST hit 100% cache (0 new GPU runs).
+        let ask_again = json!({"names": ["Film"], "on": ["rental"]});
+        super::render(&api, &project.id, serde_json::from_value(ask_again).unwrap())
+            .await
+            .unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while project.folder.lock().unwrap().asset("Film").map_or(0, |a| a.versions.len()) < 2 {
+                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
+                    panic!("followup render failed: {}", error.message);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len(),
+            2,
+            "follow-up render with remote stays latents must reuse both cached takes (0 GPU runs)"
+        );
+        api.down().await.unwrap();
+    });
+}
+
+/// Unit invariants for H3 wire handoff (`latents_carry_frames == cf.carried_frames`), pinned canvas
+/// keyframe resolution (`stand[j].files`), and pre-sliced per-shot audio omitting `began_s`.
+#[test]
+fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
+    use strassen_media::timeline::{ContinueFrom, Shot, ShotTake};
+
+    let make_shot = |id: &str, frames: u32| Shot {
+        id: id.into(),
+        label: None,
+        color: None,
+        frames,
+        prompt: "p".into(),
+        continue_from: None,
+        refs: vec![],
+        keyframes: vec![],
+        edit_mode: None,
+        hear_source_audio: None,
+        generate_audio: None,
+        seed: None,
+        quality: None,
+        turbo: None,
+        take: None,
+        take_history: vec![],
+    };
+    let prev_shot = make_shot("s1", 124);
+    let next_shot = make_shot("s2", 120);
+    let prev_take = ShotTake {
+        take_id: "t1".into(),
+        run_id: None,
+        video_sha256: format!("sha256:{}", "a".repeat(64)),
+        latents_sha256: Some(format!("sha256:{}", "b".repeat(64))),
+        model_frames: 124,
+        content_offset_frames: 0,
+        latents_carry_frames: 56,
+        input_digest: "sha256:0".into(),
+        seed: None,
+    };
+
+    // Carry mismatch (56 exported != 22 requested) MUST fall back to video pickup (never latent fast-path).
+    let cf_22 = ContinueFrom {
+        shot_id: "s1".into(),
+        carried_frames: 22,
+        out_frame: None,
+    };
+    let mismatch = super::video_timeline::resolve_pickup_handoff(&prev_shot, &prev_take, &cf_22, &next_shot).unwrap();
+    assert_eq!(mismatch.wire_pickup["take"]["file"], json!(prev_take.video_sha256));
+    assert!(mismatch.wire_pickup["take"].get("latents").is_none());
+    assert_eq!(mismatch.expected_content_offset, 124);
+
+    // Exact carry match (56 == 56) takes the latent fast-path with offset 0.
+    let cf_56 = ContinueFrom {
+        shot_id: "s1".into(),
+        carried_frames: 56,
+        out_frame: None,
+    };
+    let exact = super::video_timeline::resolve_pickup_handoff(&prev_shot, &prev_take, &cf_56, &next_shot).unwrap();
+    assert_eq!(exact.wire_pickup["take"]["latents"], json!(prev_take.latents_sha256));
+    assert_eq!(exact.expected_content_offset, 0);
+
+    // Pinned canvas asset (`stand[j].files`) overrides `latest_succeeded` in `resolve_canvas_keyframe_image`.
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let png1 = root.path().join("v1.png");
+        let png2 = root.path().join("v2.png");
+        let bytes1 = strassen_media::encode_png_rgb(&[255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0], 2, 2).unwrap();
+        let bytes2 = strassen_media::encode_png_rgb(&[0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255], 2, 2).unwrap();
+        std::fs::write(&png1, &bytes1).unwrap();
+        std::fs::write(&png2, &bytes2).unwrap();
+        let sha1 = project.folder.keep(&png1).unwrap();
+        let sha2 = project.folder.keep(&png2).unwrap();
+
+        let made = json!({"name": "Hero", "exact": true, "kind": "image"});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        project
+            .folder
+            .update_lock(|lock| {
+                let held = lock.asset_mut("Hero", "image");
+                held.versions.push(Version {
+                    number: 1,
+                    files: [("image".to_owned(), sha1.clone())].into(),
+                    ..Default::default()
+                });
+                held.versions.push(Version {
+                    number: 2,
+                    files: [("image".to_owned(), sha2.clone())].into(),
+                    ..Default::default()
+                });
+            })
+            .unwrap();
+        // Select/pin Hero to version 1 while version 2 is latest_succeeded!
+        project
+            .folder
+            .edit(|written| written.selected_version("Hero", 1, Some("hero-v1"), &sha1))
+            .unwrap();
+
+        let tl = super::video_timeline::parse(&json!({
+            "version": 2,
+            "fps": { "num": 24, "den": 1 },
+            "frames": 124,
+            "shots": [{
+                "id": "s1",
+                "frames": 124,
+                "prompt": "Portrait shot.",
+                "keyframes": [{ "image": "<Hero>", "at_s": 0.0 }]
+            }],
+            "clips": [{ "id": "c1", "shot_id": "s1", "track": "V1", "at": 0, "in": 0, "out": 124 }]
+        }))
+        .unwrap()
+        .unwrap();
+        let goes = super::video_timeline::h3_goes();
+        let assembly = tl.compile_assembly(&goes).unwrap();
+        let prepared = super::video_timeline::prepare_assembly(&project.folder, &assembly).unwrap();
+        let asking = super::Asking::of(&api, &project.folder).unwrap();
+        let lock = project.folder.lock().unwrap();
+        let frame_plan = *assembly.shot_plans.get("s1").unwrap();
+        let inputs = super::video_timeline::prepare_shot_inputs(
+            &project.folder,
+            api.machines.hubs.home(),
+            &tl,
+            &assembly,
+            &prepared,
+            tl.shot("s1").unwrap(),
+            frame_plan,
+            &serde_json::Map::new(),
+            &asking.doc,
+            &lock,
+            &asking.stand,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            inputs.first_frame.as_deref(),
+            Some(sha1.as_str()),
+            "keyframe resolution must prefer pinned v1 (`stand[j].files`) over latest v2"
+        );
+        drop(lock);
+
+        // Verify pre-sliced per-shot audio on a `continue_from` shot omits `began_s` and pads
+        // leading silence when `ov_start > shot_start_s`.
+        if strassen_media::ffmpeg_available() && strassen_media::ffprobe_available() {
+            let song_wav = root.path().join("song.wav");
+            let made = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+                    "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                ])
+                .arg(&song_wav)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            let song_sha = project.folder.keep(&song_wav).unwrap();
+            let s1_vid = root.path().join("s1.mp4");
+            filmed(&s1_vid, "color=c=black:", 5);
+            let s1_sha = project.folder.keep(&s1_vid).unwrap();
+
+            let mut tl_audio = super::video_timeline::parse(&json!({
+                "version": 2,
+                "fps": { "num": 24, "den": 1 },
+                "frames": 240,
+                "shots": [
+                    { "id": "s1", "frames": 120, "prompt": "Shot 1." },
+                    {
+                        "id": "s2",
+                        "frames": 120,
+                        "prompt": "Shot 2.",
+                        "continue_from": { "shot_id": "s1", "carried_frames": 22 }
+                    }
+                ],
+                "clips": [
+                    { "id": "c1", "shot_id": "s1", "track": "V1", "at": 0,   "in": 0, "out": 120 },
+                    { "id": "c2", "shot_id": "s2", "track": "V1", "at": 120, "in": 0, "out": 120 }
+                ],
+                "audio_tracks": [{
+                    "id": "music",
+                    "lane": 0,
+                    "at": 144,
+                    "in_s": 0.0,
+                    "out_s": 6.0,
+                    "sha256": song_sha,
+                    "feed_to_model": true
+                }]
+            }))
+            .unwrap()
+            .unwrap();
+            tl_audio.shot_mut("s1").unwrap().take = Some(ShotTake {
+                take_id: "t1".into(),
+                run_id: None,
+                video_sha256: s1_sha,
+                latents_sha256: None,
+                model_frames: 120,
+                content_offset_frames: 0,
+                latents_carry_frames: 0,
+                input_digest: "sha256:0".into(),
+                seed: None,
+            });
+            let asm2 = tl_audio.compile_assembly(&goes).unwrap();
+            let prep2 = super::video_timeline::prepare_assembly(&project.folder, &asm2).unwrap();
+            let lock2 = project.folder.lock().unwrap();
+            let fp2 = *asm2.shot_plans.get("s2").unwrap();
+            let inp2 = super::video_timeline::prepare_shot_inputs(
+                &project.folder,
+                api.machines.hubs.home(),
+                &tl_audio,
+                &asm2,
+                &prep2,
+                tl_audio.shot("s2").unwrap(),
+                fp2,
+                &serde_json::Map::new(),
+                &asking.doc,
+                &lock2,
+                &asking.stand,
+                None,
+            )
+            .unwrap();
+            let audio_ref = inp2
+                .extra_prompt_refs
+                .iter()
+                .find(|r| r.get("type").and_then(Value::as_str) == Some("audio"))
+                .expect("expected sliced audio reference for s2");
+            assert!(
+                audio_ref.get("began_s").is_none(),
+                "pre-sliced per-shot WAV on continue_from must NOT set began_s: {audio_ref}"
+            );
+            let (_, wav_path) = inp2
+                .extra_clips
+                .iter()
+                .find(|(sha, _)| Some(sha.as_str()) == audio_ref.get("file").and_then(Value::as_str))
+                .expect("expected materialized WAV clip");
+            // WAV size for 5.0 s (1.0 s leading silence + 4.0 s audio) @ 48 kHz 16-bit stereo = 960,000 B + 44 B
+            let wav_len = std::fs::metadata(wav_path).unwrap().len();
+            assert!(
+                wav_len >= 950_000,
+                "expected 1.0 s leading silence + 4.0 s audio (~960 KB WAV), got {wav_len} bytes"
+            );
+        }
         api.down().await.unwrap();
     });
 }
