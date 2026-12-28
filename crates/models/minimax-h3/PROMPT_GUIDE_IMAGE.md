@@ -23,8 +23,8 @@ Stay **strictly grounded** in what is visible in the attached pictures plus only
 
 ### Stage 1 — `<Picture N>` → `<Subject M>` Source Definitions
 - Inspect all attached pictures first. Cite **every** attached picture explicitly (`<Picture 1>`, `<Picture 2>`, ...) — never drop any `<Picture N>` label, and never emit an unbound `<Subject M>`.
-- When `<Picture 1>` has `role: "edit"`, bind `<Picture 1>` first as `<Subject 1>` (the base image being edited) with brief factual grounding cues, and bind donor/reference pictures as `<Subject 2>`, `<Subject 3>`, ...
-- If multiple pictures depict the **same** person or object from different angles, bind them together into ONE subject (e.g., `The person shown in <Picture 2> and <Picture 3> is <Subject 2>.`) so the model does not duplicate them — without imposing count constraints that conflict with the user's prompt.
+- When `<Picture 1>` has `role: "edit"`, it is the picture being edited: introduce it as `<Picture 1>` with brief factual grounding cues, never as a `<Subject M>`. Bind the reference pictures from `<Subject 1>` on (e.g., `The person shown in <Picture 2> is <Subject 1>. The person shown in <Picture 3> is <Subject 2>.`). Without an edited picture, binding starts with `<Picture 1>`.
+- If multiple pictures depict the **same** person or object from different angles, bind them together into ONE subject (e.g., `The person shown in <Picture 2> and <Picture 3> is <Subject 1>.`) so the model does not duplicate them — without imposing count constraints that conflict with the user's prompt.
 
 ### Stage 2 — Target Overview & Preservation Relationships
 - State the target image directly (`The target image shows...`). When editing `<Picture 1>`, state the requested change(s) and preserve everything the user left untouched — never lock an attribute the user asked to change.

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::HostTensor;
 use crate::author::llm::{
     AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES, CachedPrefixEntry, Drafted, LlmPrefixCache, LlmPrefixQuery,
-    LmBucketKey, LmRoomKey, ModelState, RecordedLmGraph,
+    LmBucketKey, LmRoomKey, ModelState, RecordedLmGraph, SavedLater,
 };
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{
@@ -650,6 +650,7 @@ pub struct AuthorSession {
     plan_cache_hits: u64,
     plan_cache_misses: u64,
     pub(super) llm_prefix_cache: LlmPrefixCache,
+    saved_later: Vec<SavedLater>,
     recorded_lm_graphs: HashMap<LmBucketKey, Arc<RecordedLmGraph>>,
     pub(crate) expert_fit: ExpertFit,
     /// How many tokens a conversation can have here, by the model that reads it (`llm::room_of`).
@@ -989,6 +990,7 @@ impl AuthorSession {
             plan_cache_hits: 0,
             plan_cache_misses: 0,
             llm_prefix_cache: LlmPrefixCache::new(DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES),
+            saved_later: Vec::new(),
             recorded_lm_graphs: HashMap::new(),
             expert_fit: ExpertFit::default(),
             lm_rooms: HashMap::new(),
@@ -1386,7 +1388,8 @@ impl AuthorSession {
         let current = fit.weights == self.weights_revision_pair();
         let counted = |it: bool| fixed || (current && it);
         let stays = fit.layers.is_empty() || fit.resident;
-        let step = counted(stays && fit.seen.contains(&step));
+        let owed = !fixed && self.backend.tensor_store().host_ram_budget().owed_bytes().0 > 0;
+        let step = counted(stays && fit.seen.contains(&step)) && !(owed && fit.slots.is_some());
         ExpertFitted { step, due: !fixed && fit.is_due(), draft_head: counted(fit.draft_head) }
     }
 
@@ -1438,11 +1441,23 @@ impl AuthorSession {
             };
             self.expert_fit.count(graph, step, draft_head);
         }
-        let fit = &mut self.expert_fit;
-        if fit.layers.is_empty() {
+        if self.expert_fit.layers.is_empty() {
             return Ok(false);
         }
+        self.give_back_idle();
+        let owed = self.backend.tensor_store().host_ram_budget().owed_bytes();
+        let fit = &mut self.expert_fit;
         (fit.within_answer, fit.grows) = (only_due, more);
+        if owed.0 > 0 && fit.resident {
+            return Ok(self.give_back_experts(limits, state, owed));
+        }
+        if more > 0
+            && owed.0 == 0
+            && let Some(layers) = fit.gave_back
+            && self.backend.experts_may_return(&fit.layers[..layers])
+        {
+            fit.take_back();
+        }
         if fit.can_come_back(limits, state) {
             let idle = self.backend.tensor_store().resident_tensor_bytes().saturating_sub(kept);
             fit.count_copies(self.backend.expert_bytes_copied(&fit.layers), idle);
@@ -1454,6 +1469,67 @@ impl AuthorSession {
             self.keep_experts(limits);
         }
         Ok(changed)
+    }
+
+    /// What nothing that runs needs leaves RAM while other programs [need it](varena::PinnedHostBudget::owe): experts that wait
+    /// to come back, saved chats, the one read longest ago first, and results and merged weights that can be made again.
+    pub(super) fn give_back_idle(&mut self) {
+        // Whether they were saved, failed or were stopped.
+        if self.saved_later.extract_if(.., |message| message.alive.strong_count() == 0).count() > 0 {
+            self.note_earlier_points();
+        }
+        let ram = Arc::clone(self.backend.tensor_store().host_ram_budget());
+        let owed = || ram.owed_bytes().0;
+        let asked = owed();
+        if asked == 0 {
+            return;
+        }
+        let before = self.backend.expert_bytes_in_ram();
+        self.backend.drop_waiting_experts();
+        ram.gave_back((before - self.backend.expert_bytes_in_ram()) as usize);
+        // The ranks of a gang make a result together and go on from the same saved chat, so none may lose either by itself.
+        if self.backend.process_group().is_none() {
+            let before = self.backend.tensor_store().host_ram_tier_bytes();
+            // An earlier point that is free after this graph counts as given back, so that no other chat's only one goes for it. What
+            // others have to have doesn't wait.
+            let (bytes, needed) = ram.owed_bytes();
+            let soon_free = if needed == 0 { self.backend.tensor_store().earlier_points_in_use() } else { 0 };
+            let forgotten = self.backend.forget_saved(bytes as u64, (bytes as u64).saturating_sub(soon_free));
+            if forgotten + soon_free > 0 {
+                tracing::info!(bytes, needed, forgotten, soon_free, "saved chats make way in RAM for other programs");
+            }
+            // Nothing of a chat that lost some of its state is of use.
+            let store = self.backend.tensor_store();
+            let lost = self.llm_prefix_cache.take_lost(|saved| store.has(saved));
+            self.release_saved(&lost);
+            self.note_earlier_points();
+            ram.gave_back((before - self.backend.tensor_store().host_ram_tier_bytes() + soon_free) as usize);
+            let mut results = self.reusable_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let (freed, dropped) = results.evict_unborrowed_bytes(owed(), false);
+            drop((results, dropped));
+            ram.gave_back(freed);
+        }
+        ram.gave_back(self.backend.give_ram(owed() as u64) as usize);
+        // The allocator keeps freed memory for a while, and the engine looks at what the process holds.
+        if owed() < asked {
+            platform::heap::give_back();
+        }
+    }
+
+    /// Experts leave RAM, as other programs need it. True if that changes how they're kept.
+    fn give_back_experts(&mut self, limits: ExpertLimits, state: u64, (owed, needed): (usize, usize)) -> bool {
+        let before = self.backend.expert_bytes_in_ram();
+        let changed = self.expert_fit.give_back(limits, state, (owed as u64, needed as u64), |layers| self.backend.has_ram_for_experts(layers));
+        if changed {
+            self.keep_experts(limits);
+            let given = before.saturating_sub(self.backend.expert_bytes_in_ram());
+            tracing::info!(owed, needed, given, "experts leave RAM, as other programs need it");
+            self.backend.tensor_store().host_ram_budget().gave_back(given as usize);
+            if !self.expert_fit.resident {
+                varena::runs_slow_down();
+            }
+        }
+        changed
     }
 
     /// Experts and blocks leave the card before any of these tensors of the running requests, but not before a saved chat's.
@@ -1558,6 +1634,21 @@ impl AuthorSession {
         let max_bytes = if budget > 0 { budget / 2 } else { u64::MAX };
         let evicted = self.llm_prefix_cache.insert(entry, max_bytes);
         self.release_saved(&evicted);
+        self.note_earlier_points();
+    }
+
+    /// See [`crate::author::facade::RequestHost::llm_prefix_saved_at`].
+    pub(crate) fn will_be_saved(&mut self, message: LlmPrefixQuery, end: usize) -> Arc<()> {
+        let alive = Arc::new(());
+        self.saved_later.push(SavedLater { message, end, alive: Arc::downgrade(&alive) });
+        self.note_earlier_points();
+        alive
+    }
+
+    /// Of a chat that has been saved again since, the earlier point leaves RAM before another chat's only one.
+    fn note_earlier_points(&mut self) {
+        let earlier = self.llm_prefix_cache.only_in_earlier_points(&self.saved_later);
+        self.backend.tensor_store_and_engine_mut().0.set_earlier_points(earlier);
     }
 
     /// For what a [`CachedPrefixEntry`] of `tokens` tokens keeps, before it's stored.
@@ -2139,6 +2230,8 @@ impl AuthorSession {
         drafted: Drafted<'_>,
         parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
+        self.give_back_idle();
+        self.backend.tensor_store().host_ram_budget().next_graph();
         let planned = self.plan_cache.entries.contains_key(&self.executable_key(graph));
         let mut attentions = match planned && next.is_none() {
             true => BTreeSet::new(),
@@ -2526,6 +2619,10 @@ impl AuthorSession {
         if self.spec.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
+        // What this passes by is where RAM is given back.
+        if self.backend.tensor_store().host_ram_budget().owed_bytes().0 > 0 {
+            return Ok(None);
+        }
         self.sync_store_if_mutated();
         let out =
             self.backend.try_replay_warm_decode_graph(fingerprint, host_inputs, direct_handles)?;
@@ -2844,6 +2941,25 @@ mod tests {
             assert_eq!(session.tensor_store().is_in_host_ram_tier(&chat).unwrap(), !stay);
             assert_eq!(session.stats().pinned_weights_evicted_total > 0, stay, "blocks left instead");
         }
+    }
+
+    #[test]
+    fn the_saved_chat_used_longest_ago_leaves_ram_that_other_programs_need() {
+        let (mut session, [graph, _], [_, least]) = eight_blocks();
+        let ram = varena::PinnedHostBudget::with_limit(1 << 30);
+        session.backend_mut().set_host_ram_tier_budget(Arc::clone(&ram));
+        session.backend_mut().config_mut().oom_limit_bytes = Some(least + BLOCK);
+        let state = graph.value_desc(graph.inputs[0]).unwrap().clone();
+        let chats = [(); 3].map(|()| session.import_tensor(state.clone(), &vec![0; BLOCK as usize]).unwrap());
+        for saved in &chats[..2] {
+            session.retain_saved(saved, 10).unwrap();
+            session.release_tensor(saved).unwrap();
+        }
+        assert_eq!(word(&mut session, &graph, &chats[2..], 0).1, 2);
+        ram.owe(1, 0);
+        assert_eq!(word(&mut session, &graph, &chats[2..], 0).1, 1);
+        let kept = [0, 1, 2].map(|chat: usize| session.tensor_store().has(&chats[chat]));
+        assert_eq!((kept, ram.owed_bytes()), ([false, true, true], (0, 0)));
     }
 
     /// A model and its draft head take turns beside a saved chat. The head reads only a block, and the others left for the room that the

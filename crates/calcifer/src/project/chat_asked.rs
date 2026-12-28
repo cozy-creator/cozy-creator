@@ -218,6 +218,10 @@ impl Walk {
         let boxes: Vec<String> = doc.assets.iter().map(|asset| asset.name.clone()).collect();
         let line = chat::line(held, last).0;
         let own: String = line.iter().filter_map(|(version, _)| chat::own_words(version)).collect::<Vec<_>>().join("\n");
+        // With nothing but pastes they asked for nothing themselves, whatever a model would make of that (cl-1816).
+        if own.replace(chat::PASTED, "").trim().is_empty() {
+            return Ok(vec![Asked::No; takes.len()]);
+        }
         let called = Names::new(&own, &line, history::named_by_chats(self.folder()), &boxes);
         let goes: Vec<&str> = takes.iter().map(|takes| takes.name.as_str()).collect();
         let said = shown(self.folder(), &lock, &line, &boxes, &goes, &called);

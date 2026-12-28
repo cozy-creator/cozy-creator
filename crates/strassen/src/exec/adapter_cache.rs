@@ -353,7 +353,7 @@ impl BakedWeightCache {
         let grown = inner.stats.max_bytes.saturating_add(grow);
         if grow == 0
             || inner.dynamic_host_ceiling.is_none_or(|c| grown > c)
-            || !varena::live_host_admission_allows(grow)
+            || !varena::global_pinned_host_budget().may_return(grow)
         {
             return room;
         }
@@ -365,7 +365,7 @@ impl BakedWeightCache {
     #[cfg(feature = "cuda")]
     pub(crate) fn admits(&self, bytes: usize) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.dynamic_host_ceiling.is_none() || varena::live_host_admission_allows(bytes)
+        inner.dynamic_host_ceiling.is_none() || varena::global_pinned_host_budget().may_return(bytes)
     }
 
     /// Drops entries that nobody reads, the longest unread first, until `bytes` are free. They can be made again. Returns how many went.

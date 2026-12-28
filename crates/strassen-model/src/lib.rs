@@ -78,7 +78,7 @@ pub use crate::boundary::{
 };
 pub use crate::entrypoint_pkg::{
     CompanionSlotSpec, CustomSlotMountFn, EntrypointMountPlan, EntrypointPrepareHints,
-    EntrypointSlotMount, ImageDitPrepareSummary, MountPlanFn, PrepareMeta,
+    EntrypointSlotMount, HeldAdapters, ImageDitPrepareSummary, MountPlanFn, PrepareMeta,
     ResolveRequestAdaptersFn, ResolvedRequestAdapters, SlotConfigExtractFn, SlotMountKind,
     StagedMediaRegistration, StagedVideoRegistration, TypedEntrypointPackage, TypedPrepareFn,
     WarmSessionKeySpec, resolve_vae_checkpoint_component, slot_config_extractor, vae_slot_mount,

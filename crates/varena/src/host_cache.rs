@@ -4,8 +4,8 @@
 //! live `MemAvailable` / cgroup headroom via [`crate::ledger::host`].
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::ledger::host as host_ledger;
 
@@ -116,11 +116,27 @@ pub fn live_host_ram_suffices() -> bool {
     host_ledger::admission(&host_ledger::budget()) >= 0
 }
 
+/// RAM that other programs need back.
+#[derive(Debug, Default)]
+struct Owed {
+    bytes: usize,
+    needed: usize,
+    /// A graph has run since it was asked for.
+    waited: bool,
+}
+
+/// So much more than it takes has to be free before anything returns to RAM that was given back: what other programs take and give
+/// all the time shouldn't move it.
+const BEYOND_A_RETURN: usize = 1 << 30;
+
 /// Atomic byte-budget tracker for pinned host memory.
 #[derive(Debug)]
 pub struct PinnedHostBudget {
     limit_bytes: AtomicUsize,
     used_bytes: AtomicUsize,
+    owed: Mutex<Owed>,
+    /// Some was given back, and nothing could return since.
+    given: AtomicBool,
 }
 
 /// RAII reservation crediting `bytes` back to [`PinnedHostBudget`] on drop.
@@ -153,7 +169,59 @@ impl PinnedHostBudget {
         Arc::new(Self {
             limit_bytes: AtomicUsize::new(limit_bytes),
             used_bytes: AtomicUsize::new(0),
+            owed: Mutex::default(),
+            given: AtomicBool::new(false),
         })
+    }
+
+    fn owed(&self) -> MutexGuard<'_, Owed> {
+        self.owed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Other programs should have `bytes` of the RAM held here, and have to have `needed` of them. What is held gives it back
+    /// between two graphs. Each ask replaces the one before.
+    pub fn owe(&self, bytes: usize, needed: usize) {
+        *self.owed() = Owed { bytes: bytes.max(needed), needed, waited: false };
+    }
+
+    /// What is still to be given back, and how much of it even where a run gets many times slower.
+    pub fn owed_bytes(&self) -> (usize, usize) {
+        let owed = self.owed();
+        (owed.bytes, owed.needed)
+    }
+
+    /// Counts what was given back for it.
+    pub fn gave_back(&self, bytes: usize) {
+        if bytes > 0 {
+            self.given.store(true, Ordering::Release);
+        }
+        let mut owed = self.owed();
+        owed.bytes = owed.bytes.saturating_sub(bytes);
+        owed.needed = owed.needed.saturating_sub(bytes);
+    }
+
+    /// Whether the computer has room for `bytes` of what a run can do without and would take again by itself, as experts and merged
+    /// weights. After anything was given back it has to be [`BEYOND_A_RETURN`] more, once.
+    pub fn may_return(&self, bytes: usize) -> bool {
+        self.may_return_to(host_ledger::admission(&host_ledger::budget()), bytes)
+    }
+
+    fn may_return_to(&self, admission_bytes: i64, bytes: usize) -> bool {
+        let beyond = if self.given.load(Ordering::Acquire) { BEYOND_A_RETURN } else { 0 };
+        let found = bytes == 0 || host_admission_allows(admission_bytes, bytes.saturating_add(beyond));
+        if found && bytes > 0 {
+            self.given.store(false, Ordering::Release);
+        }
+        found
+    }
+
+    /// A graph begins. Once a whole one has gone by with an ask, it's void: everything held had its turn. Whoever asked sees what
+    /// came back by what is held, and asks again.
+    pub fn next_graph(&self) {
+        let mut owed = self.owed();
+        if std::mem::replace(&mut owed.waited, true) {
+            *owed = Owed::default();
+        }
     }
 
     #[inline]
@@ -234,6 +302,22 @@ impl PinnedHostBudget {
     }
 }
 
+type Told = Arc<dyn Fn() + Send + Sync>;
+static WHEN_SLOWER: Mutex<Option<Told>> = Mutex::new(None);
+
+/// `told` is called whenever [`runs_slow_down`]; the latest replaces any earlier.
+pub fn when_runs_slow_down(told: Option<Told>) {
+    *WHEN_SLOWER.lock().unwrap_or_else(PoisonError::into_inner) = told;
+}
+
+/// What runs gave RAM back that it needs to be fast.
+pub fn runs_slow_down() {
+    let told = WHEN_SLOWER.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(told) = told {
+        told();
+    }
+}
+
 /// Process-wide default [`PinnedHostBudget`] sized to `min(70% RAM, RAM - os_floor)`.
 pub fn global_pinned_host_budget() -> &'static Arc<PinnedHostBudget> {
     static BUDGET: OnceLock<Arc<PinnedHostBudget>> = OnceLock::new();
@@ -255,6 +339,34 @@ mod tests {
         for (ram, reserve) in [(32, 8), (64, 16), (128, 16)] {
             assert_eq!(most_pinned_bytes(Some(ram * GIB)) as u64, (ram - reserve) * GIB * 70 / 100, "{ram} GiB");
         }
+    }
+
+    #[test]
+    fn what_others_need_is_owed_until_it_is_given_back_or_a_whole_graph_went_by() {
+        let budget = PinnedHostBudget::with_limit(8 * MIB);
+        budget.owe(5 * MIB, 3 * MIB);
+        budget.gave_back(2 * MIB);
+        assert_eq!(budget.owed_bytes(), (3 * MIB, MIB));
+        budget.next_graph();
+        assert_eq!(budget.owed_bytes(), (3 * MIB, MIB), "within the first one");
+        budget.next_graph();
+        assert_eq!(budget.owed_bytes(), (0, 0));
+        budget.owe(MIB, 0);
+        budget.next_graph();
+        budget.gave_back(5 * MIB);
+        assert_eq!(budget.owed_bytes(), (0, 0));
+    }
+
+    #[test]
+    fn what_was_given_back_returns_once_there_is_a_gib_more_than_it_takes() {
+        let budget = PinnedHostBudget::with_limit(8 * MIB);
+        let returns = |free: usize, bytes: usize| budget.may_return_to((free * MIB) as i64, bytes * MIB);
+        assert!(returns(300, 300) && !returns(299, 300), "nothing was given back yet");
+        budget.gave_back(0);
+        assert!(returns(300, 300));
+        budget.gave_back(300 * MIB);
+        assert!(!returns(300, 300) && !returns(1323, 300) && returns(1324, 300));
+        assert!(returns(100, 100), "the next one needs no more than itself");
     }
 
     #[test]
