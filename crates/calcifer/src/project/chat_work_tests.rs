@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Project, RunStatus, Terms, Walk, begin, chat::{self, Did, Turn}, chat_line, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
-    folder::{Lock, Version}, functions, graph::parts, made_new, migrate_tests::build_test_api, plain_tests::{first_run, rental}, planned,
+    folder::{Lock, Version, WalkFile}, functions, graph::parts, made_new, migrate_tests::build_test_api, plain_tests::{first_run, rental}, planned,
 };
 use super::vault::locking_tests::{VAULT_TEST_SERIAL, lapsed_and_opened, open_test_vault};
 use crate::{api::{Api, follow_tests}, rentals::RenderOrder, store::{RunJournal as _, State as Sent}, vlm::{ChatRequest, VlmBackend, complete_chat}};
@@ -158,16 +158,22 @@ impl Chat {
         turn.calls.iter().map(|call| turn.did[&call.id].clone()).collect()
     }
 
-    async fn till(&self, come: impl Fn(&Self) -> bool) {
-        let waits = async {
-            while !come(self) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(120), waits).await.unwrap_or_else(|_| {
-            let did: Vec<_> = (1..=self.n).map(|n| self.turn(&id_of(n))).map(|turn| (turn.did, turn.ended)).collect();
-            panic!("{:?}\n{did:#?}", self.project.folder.walk_now().unwrap().walk.works)
-        });
+    /// Waits until `come`. Else it says which wait of the test that was, and what the project was doing.
+    #[track_caller]
+    fn till(&self, come: impl Fn(&Self) -> bool) -> impl Future<Output = ()> {
+        let at = std::panic::Location::caller();
+        async move {
+            let waits = async {
+                while !come(self) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(120), waits).await.unwrap_or_else(|_| {
+                let did: Vec<_> = (1..=self.n).map(|n| self.turn(&id_of(n))).map(|turn| (turn.did, turn.ended)).collect();
+                let WalkFile { walk, pending, .. } = self.project.folder.walk_now().unwrap();
+                panic!("{at}: {:?}\n{did:#?}\nqueued: {:?}\non their way: {pending:?}\nthe walk: {}", walk.works, walk.asks, json!(self.project.jobs.board()));
+            });
+        }
     }
 
     /// Run `number` is canceled.
