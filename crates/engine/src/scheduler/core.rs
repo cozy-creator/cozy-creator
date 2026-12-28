@@ -810,28 +810,6 @@ impl Core {
                     }
                 }
             }
-            Event::PromoteJob { job_id, priority } => {
-                let mut changed = false;
-                if let Some(entry) = self.queued.get_mut(&job_id) {
-                    if priority > entry.spec.priority {
-                        entry.spec.priority = priority;
-                        changed = true;
-                    }
-                } else if let Some(paused) = self.paused.get_mut(&job_id) {
-                    if priority > paused.spec.priority {
-                        paused.spec.priority = priority;
-                        changed = true;
-                    }
-                } else if let Some(run) = self.running.get_mut(&job_id) {
-                    if priority > run.spec.priority {
-                        run.spec.priority = priority;
-                        changed = true;
-                    }
-                }
-                if changed {
-                    self.pump(at, &mut cmds);
-                }
-            }
             Event::JobProgress { job_id, gpu, phase, step_ms, remaining_ms } => {
                 let is_rank0 = self
                     .running
@@ -4172,46 +4150,5 @@ mod tests {
         let cmds = c.apply(Tick(20), Event::SubmitJob(job(2, Priority::Interactive, "qwen4", vec![1])));
         assert!(cmds.is_empty(), "non-yieldable job must never receive YieldWorkerJob: {cmds:?}");
         assert!(!c.is_job_yielding(JobId(1)));
-    }
-
-    #[test]
-    fn promote_job_raises_queued_batch_ahead_of_other_batch_and_never_demotes() {
-        let mut c = boot(1, PairwiseTopology::SingleGpu, 48, 128);
-        // Active render holds GPU 0 (non-yieldable so it finishes first).
-        let mut render = job(1, Priority::Normal, "h3", vec![1]);
-        render.yieldable = false;
-        assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(render))), vec![JobId(1)]);
-
-        // Two speculative Batch jobs queue behind the active render (2 arrived before 3).
-        assert!(c.apply(Tick(12), Event::SubmitJob(job(2, Priority::Batch, "qwen4-a", vec![1]))).is_empty());
-        assert!(c.apply(Tick(13), Event::SubmitJob(job(3, Priority::Batch, "qwen4-b", vec![1]))).is_empty());
-
-        // Render coalesces onto job 3 and promotes Batch -> Normal; demotion back to Batch is ignored.
-        assert!(c.apply(Tick(14), Event::PromoteJob { job_id: JobId(3), priority: Priority::Normal }).is_empty());
-        assert!(c.apply(Tick(15), Event::PromoteJob { job_id: JobId(3), priority: Priority::Batch }).is_empty());
-        assert_eq!(c.queued[&JobId(3)].spec.priority, Priority::Normal);
-
-        // Once the render finishes, promoted job 3 dispatches BEFORE earlier Batch job 2.
-        let after_render = c.apply(Tick(20), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
-        assert_eq!(dispatched(&after_render), vec![JobId(3)]);
-
-        // Promoting an Interactive job while a yieldable Normal job runs triggers cooperative yield.
-        let mut c2 = boot(1, PairwiseTopology::SingleGpu, 48, 128);
-        let mut yieldable_render = job(10, Priority::Normal, "h3", vec![1]);
-        yieldable_render.total_steps = Some(20);
-        assert_eq!(dispatched(&c2.apply(Tick(10), Event::SubmitJob(yieldable_render))), vec![JobId(10)]);
-        let _ = c2.apply(
-            Tick(12),
-            Event::JobProgress {
-                job_id: JobId(10),
-                gpu: gpu(0),
-                phase: StagePhase::Denoise,
-                step_ms: Some(1_000),
-                remaining_ms: Some(18_000),
-            },
-        );
-        assert!(c2.apply(Tick(14), Event::SubmitJob(job(11, Priority::Batch, "qwen4", vec![1]))).is_empty());
-        let promoted = c2.apply(Tick(15), Event::PromoteJob { job_id: JobId(11), priority: Priority::Interactive });
-        assert!(promoted.iter().any(|x| matches!(x, Command::YieldWorkerJob { job_id: JobId(10), .. })), "Interactive promotion must yield lower-priority render: {promoted:?}");
     }
 }

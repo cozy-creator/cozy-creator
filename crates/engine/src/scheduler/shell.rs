@@ -30,7 +30,7 @@ use super::host_budget::{HostRamBudget, SharedHostWeightPool, SharedSlabLease};
 use super::leases::{WorkerLeaseOwner, WorkerLeaseTable};
 use super::types::{
     Command as CoreCommand, Event as CoreEvent, FreeMemory, GpuDeviceInfo, GpuState, GpuStatusOverlay,
-    JobSpec, PairwiseTopology, Priority, Tick,
+    JobSpec, PairwiseTopology, Tick,
 };
 use crate::device_executor::{self, DeviceExecutor};
 use crate::sealed_vault::{RootKey, RunKey};
@@ -1239,13 +1239,6 @@ impl NodeScheduler {
         let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::CancelJob {
             job_id,
             reason: reason.into(),
-        }));
-    }
-
-    pub(crate) fn promote_job(&self, job_id: JobId, priority: Priority) {
-        let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::PromoteJob {
-            job_id,
-            priority,
         }));
     }
 

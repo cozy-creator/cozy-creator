@@ -4350,17 +4350,6 @@ impl Journal {
         .map(drop)
     }
 
-    /// Monotonically raises the priority of an unsettled run (`cl-1855`).
-    pub(crate) fn promote_priority(&mut self, id: &str, priority: api::machine::Priority) -> io::Result<Execution> {
-        self.stands(id, None, |record| {
-            let changed = !record.state.terminal() && priority > record.invocation.priority;
-            if changed {
-                record.invocation.priority = priority;
-            }
-            Ok(changed)
-        })
-    }
-
     /// Its weights downloaded from `from` to `to` (Unix ms) while it waited on them (`access::meter`).
     pub(crate) fn fetched(&mut self, id: &str, from: u64, to: u64) -> io::Result<()> {
         self.update(id, |record| {

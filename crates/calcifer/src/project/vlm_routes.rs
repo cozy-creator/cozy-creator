@@ -875,6 +875,11 @@ pub(super) async fn enhance_asset(
             cancel,
             turn,
             phase: Some(phase_cb),
+            box_label: Some(crate::enhance::BoxLabel {
+                box_id: box_id.clone(),
+                box_name: canonical_name.clone(),
+                generation: Some(claim.generation),
+            }),
             ..Default::default()
         };
         let outcome = tokio::select! {
@@ -889,12 +894,31 @@ pub(super) async fn enhance_asset(
         (outcome, Some(claim.guard))
     } else {
         api.enhancer.cancel_box_if_different(&project.id, &box_id, &cache_key);
+        let phase_enhancer = api.enhancer.clone();
+        let phase_project = project.id.clone();
+        let phase_box = box_id.clone();
+        let phase_key = cache_key.clone();
+        let phase_cb: crate::enhance::PhaseCallback = Arc::new(move |next_phase, machine| {
+            phase_enhancer.update_speculative_phase_for_key(
+                &phase_project,
+                &phase_box,
+                &phase_key,
+                next_phase,
+                machine,
+            );
+        });
         let place = Place {
             project: Some(project.id.clone()),
             on: asked.on,
             hub,
             priority: ::api::machine::Priority::Interactive,
             cancel,
+            phase: Some(phase_cb),
+            box_label: Some(crate::enhance::BoxLabel {
+                box_id: box_id.clone(),
+                box_name: canonical_name.clone(),
+                generation: None,
+            }),
             ..Default::default()
         };
         let outcome = Box::pin(api.enhancer.rewritten(&api, rewriting, place, asked.force, false))
@@ -905,6 +929,10 @@ pub(super) async fn enhance_asset(
 
     match outcome {
         EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
+        EnhanceOutcome::Canceled => Ok(Json(json!({
+            "status": "canceled",
+            "model_key": model_key,
+        }))),
         EnhanceOutcome::Skipped { note, .. } => Ok(Json(json!({
             "status": "skipped",
             "model_key": model_key,

@@ -39,11 +39,10 @@ pub(crate) struct Call {
     pub application: String,
 }
 
-/// One GPU run tracked in `Service::submitted_gpu_jobs`: its scheduler submission, last priority
-/// forwarded to `NodeScheduler`, and whether cancellation has been forwarded (`cl-1599`, `cl-1855`).
+/// One GPU run tracked in `Service::submitted_gpu_jobs`: its scheduler submission and whether its
+/// cancellation has already been forwarded to `NodeScheduler` (`cl-1599`).
 struct TrackedGpuJob {
     sent: crate::gpu_service::Submitted,
-    sent_priority: api::machine::Priority,
     cancel_forwarded: bool,
 }
 
@@ -1052,21 +1051,19 @@ impl Service {
         };
         // The first error of this pass, which goes on past it: a run that can't be written holds up no other.
         let mut failed: Option<io::Error> = None;
-        // Forward cancellations once, reconcile missed priority promotions, and forget each
-        // submitted run that ended, or that left the scheduler's queue unclaimed: its claim wasn't
-        // written, so it goes again once the journal takes writes.
+        // Forward cancellations once, and forget each submitted run that ended, or that left the scheduler's queue unclaimed:
+        // its claim wasn't written, so it goes again once the journal takes writes.
         {
-            let tracked: Vec<(RunKey, crate::gpu_service::Submitted, api::machine::Priority, bool)> = self
+            let tracked: Vec<(RunKey, crate::gpu_service::Submitted, bool)> = self
                 .submitted_gpu_jobs
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|(key, entry)| (key.clone(), entry.sent.clone(), entry.sent_priority, entry.cancel_forwarded))
+                .map(|(key, entry)| (key.clone(), entry.sent.clone(), entry.cancel_forwarded))
                 .collect();
             let mut to_remove = Vec::new();
             let mut canceled = Vec::new();
-            let mut promoted = Vec::new();
-            for (key, sent, sent_priority, cancel_forwarded) in tracked {
+            for (key, sent, cancel_forwarded) in tracked {
                 // Before its record is read: a claim is written before the run leaves the queue.
                 let left = sent.left();
                 // An ended one's record may be only in its project's folder, which isn't asked here.
@@ -1077,11 +1074,6 @@ impl Service {
                         if !cancel_forwarded && rec.cancel_actor.is_some() && rec.pending_completion.is_none() {
                             pool.scheduler().cancel_job(sent.job, "canceled");
                             canceled.push(key.clone());
-                        }
-                        let current_priority = rec.invocation.priority();
-                        if !rec.state.terminal() && current_priority > sent_priority {
-                            pool.scheduler().promote_job(sent.job, current_priority);
-                            promoted.push((key.clone(), current_priority));
                         }
                         if rec.state.terminal() {
                             to_remove.push(key);
@@ -1102,16 +1094,11 @@ impl Service {
                     Err(_) => {}
                 }
             }
-            if !canceled.is_empty() || !promoted.is_empty() || !to_remove.is_empty() {
+            if !canceled.is_empty() || !to_remove.is_empty() {
                 let mut map = self.submitted_gpu_jobs.lock().unwrap();
                 for key in canceled {
                     if let Some(entry) = map.get_mut(&key) {
                         entry.cancel_forwarded = true;
-                    }
-                }
-                for (key, next_priority) in promoted {
-                    if let Some(entry) = map.get_mut(&key) {
-                        entry.sent_priority = entry.sent_priority.max(next_priority);
                     }
                 }
                 for key in to_remove {
@@ -1269,40 +1256,8 @@ impl Service {
                         && !gpu_fenced
                         && cpu_active()? <= self.parallelism
                     {
-                        if !root {
-                            self.report_child_gpu_wait(&pool, &scope, &record);
-                        }
                         if let Some(sent) = self.submit_gpu(&pool, &record, calls.clone())? {
-                            let job = sent.job;
-                            let submitted_priority = record.invocation.priority();
-                            self.submitted_gpu_jobs.lock().unwrap().insert(
-                                key.clone(),
-                                TrackedGpuJob {
-                                    sent,
-                                    sent_priority: submitted_priority,
-                                    cancel_forwarded: false,
-                                },
-                            );
-                            // Reconcile immediately in case `Engine::promote_priority` ran while
-                            // `submit_gpu` was executing (before `key` was inserted above, `cl-1855`).
-                            if let Ok(latest) = self.engine.get(&record.id) {
-                                if !latest.state.terminal() {
-                                    let latest_priority = latest.invocation.priority();
-                                    let should_promote = {
-                                        let mut map = self.submitted_gpu_jobs.lock().unwrap();
-                                        match map.get_mut(&key) {
-                                            Some(entry) if latest_priority > entry.sent_priority => {
-                                                entry.sent_priority = latest_priority;
-                                                true
-                                            }
-                                            _ => false,
-                                        }
-                                    };
-                                    if should_promote {
-                                        pool.scheduler().promote_job(job, latest_priority);
-                                    }
-                                }
-                            }
+                            self.submitted_gpu_jobs.lock().unwrap().insert(key.clone(), TrackedGpuJob { sent, cancel_forwarded: false });
                             self.went(&key, &record);
                             // Still track as waiting in case NodeScheduler queued it behind active work.
                             left_waiting.push((key.clone(), record.clone()));
@@ -1464,7 +1419,7 @@ impl Service {
         let function = api::interface::entrypoint(&held.record.interface, &run.entrypoint);
         function.map_or(Ok(0), |function| self.engine.files_size(&record.id, function, &run.input, &run.inputs))
     }
-    /// The runs holding this machine's GPUs, each with its job.
+    /// The runs holding this machine's GPUs, each as what was asked (a call's root), with its job there.
     fn on_gpus(&self, pool: &Pool) -> Vec<(Option<String>, Execution, Option<crate::scheduler::JobId>)> {
         let asked = |key: &RunKey| {
             crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || {
@@ -1473,122 +1428,6 @@ impl Service {
             })
         };
         pool.gpu_holders().into_iter().filter_map(|(key, job)| Some((key.scope.clone(), asked(&key).ok()?, job))).collect()
-    }
-
-    /// Selects the visible holder `request_id` for a child `gpu: wait` frame, gated by
-    /// `crate::others::read_between` so another actor's or private project's run ID is never leaked.
-    fn child_gpu_wait_behind(
-        scope: &Option<String>,
-        record: &Execution,
-        root_id: &str,
-        holders: &[(Option<String>, Execution)],
-    ) -> String {
-        holders
-            .iter()
-            .find(|(hscope, holder)| {
-                hscope == scope
-                    && holder.id != root_id
-                    && crate::others::read_between(record, holder) != Read::No
-                    && holder
-                        .submission
-                        .as_ref()
-                        .is_some_and(|s| !crate::ahead::hidden(&s.request_id))
-            })
-            .and_then(|(_, holder)| holder.submission.as_ref().map(|s| s.request_id.clone()))
-            .unwrap_or_default()
-    }
-
-    /// Emits a `gpu: { state: "wait", .. }` frame on a child GPU run's root strictly BEFORE
-    /// `submit_gpu` when live GPUs are actually saturated (`idle_live_gpus < width`) by other runs
-    /// so parent orchestrators (e.g. `_/prompt-enhancer/enhance`) surface queued-for-GPU status
-    /// cleanly and any immediate or later `gpu: grant` is strictly sequenced after `wait` (`cl-1855`).
-    fn report_child_gpu_wait(
-        &self,
-        pool: &Pool,
-        scope: &Option<String>,
-        record: &Execution,
-    ) {
-        let root_id = if record.invocation.root.is_empty() {
-            record.invocation.parent.as_str()
-        } else {
-            record.invocation.root.as_str()
-        };
-        if root_id.is_empty() {
-            return;
-        }
-        let width = record
-            .invocation
-            .widths
-            .first()
-            .copied()
-            .unwrap_or(record.invocation.degree)
-            .max(1);
-        let live_gpus: Vec<_> = pool
-            .scheduler()
-            .gpu_occupancy()
-            .into_iter()
-            .filter(|gpu| !gpu.out_of_service)
-            .collect();
-        let idle_live_gpus = live_gpus.iter().filter(|gpu| !gpu.busy).count() as u32;
-        if idle_live_gpus >= width {
-            return;
-        }
-        let mut seen_keys = HashSet::new();
-        let mut holders = Vec::new();
-        for gpu in live_gpus.into_iter().filter(|gpu| gpu.busy) {
-            let Some(run_key) = gpu.run_key else { continue };
-            if !seen_keys.insert(run_key.clone()) {
-                continue;
-            }
-            let root_exec = crate::sealed_vault::within_scope_opt(run_key.scope.as_deref(), || {
-                let run = self.engine.get(&run_key.id)?;
-                if run.invocation.root.is_empty() {
-                    Ok(run)
-                } else {
-                    self.engine.get(&run.invocation.root)
-                }
-            });
-            if let Ok(holder) = root_exec {
-                holders.push((run_key.scope, holder));
-            }
-        }
-        // Only emit if another root actually holds at least one busy GPU.
-        if !holders
-            .iter()
-            .any(|(hscope, holder)| !(hscope == scope && holder.id == root_id))
-        {
-            return;
-        }
-        let behind = Self::child_gpu_wait_behind(scope, record, root_id, &holders);
-        let _ = self.engine.append_gpu(
-            root_id,
-            &serde_json::json!({ "gpu": { "state": "wait", "width": width, "behind": behind } }),
-        );
-    }
-
-    /// Forwards priority promotions (`Batch` -> `Normal` / `Interactive`) to `NodeScheduler` for
-    /// any tracked GPU jobs in `keys` (`cl-1855`).
-    pub(crate) fn promote_gpu_jobs(&self, keys: &[RunKey], priority: api::machine::Priority) {
-        let Some(pool) = self.pool() else {
-            return;
-        };
-        let jobs: Vec<crate::scheduler::JobId> = {
-            let mut map = self.submitted_gpu_jobs.lock().unwrap();
-            keys.iter()
-                .filter_map(|key| {
-                    let entry = map.get_mut(key)?;
-                    if priority > entry.sent_priority {
-                        entry.sent_priority = priority;
-                        Some(entry.sent.job)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
-        for job in jobs {
-            pool.scheduler().promote_job(job, priority);
-        }
     }
     /// What GPU run `record` waits for: those holding the GPUs that pause for it, else those that end first.
     pub(crate) fn gpu_wait(&self, scope: &Option<String>, record: &Execution, held: &[(&Option<String>, &Execution, bool)]) -> String {
@@ -1835,146 +1674,5 @@ mod tests {
                 assert_eq!(service.waits.lock().unwrap()[&key].1, says);
             });
         }
-    }
-
-    #[test]
-    fn child_gpu_wait_behind_gates_cross_actor_and_cross_project_visibility() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = crate::storage::open(&dir.path().join("store")).unwrap();
-        let service = Service::open(&dir.path().join("engine"), &dir.path().join("generations"), 1, store).unwrap();
-        *service.stopped.lock().unwrap() = true;
-        service.engine.notify_activity();
-        service.dispatch_thread.lock().unwrap().take().unwrap().join().unwrap();
-
-        let accepting = crate::journal::Accepting {
-            id: "seed",
-            digest: "sha256:seed",
-            invocation: Default::default(),
-            objects: &[],
-            spec: b"{}",
-        };
-        let (base, _) = service
-            .engine
-            .accept_runs("alice", vec![accepting], false)
-            .unwrap()
-            .remove(0)
-            .unwrap();
-        let mk = |id: &str, actor: &str, req: &str, project: Option<&str>| {
-            let mut exec = base.clone();
-            exec.id = id.into();
-            exec.invocation.local_private = project.map(|p| api::machine::LocalPrivateStorage {
-                project_id: p.into(),
-                generation: 1,
-                view_root: dir.path().join(p),
-                ordinary: true,
-            });
-            exec.submission = Some(crate::journal::SubmissionContext {
-                actor: actor.into(),
-                request_id: req.into(),
-                ..Default::default()
-            });
-            exec
-        };
-
-        let child_alice = mk("100", "alice", "child-1", None);
-        let holder_bob = mk("2", "bob", "bob-secret-run", None);
-        let holder_alice = mk("3", "alice", "alice-render-1", None);
-        let holder_alice_private = mk("4", "alice", "alice-priv-1", Some("proj-a"));
-
-        // Shared non-private machine: another actor's raw request_id MUST NOT leak.
-        assert_eq!(
-            Service::child_gpu_wait_behind(&None, &child_alice, "1", &[(None, holder_bob.clone())]),
-            ""
-        );
-        // Same actor non-private holder is visible.
-        assert_eq!(
-            Service::child_gpu_wait_behind(&None, &child_alice, "1", &[(None, holder_bob), (None, holder_alice)]),
-            "alice-render-1"
-        );
-        // Non-private child cannot see private project holder.
-        assert_eq!(
-            Service::child_gpu_wait_behind(&None, &child_alice, "1", &[(None, holder_alice_private.clone())]),
-            ""
-        );
-        // Same-project private child CAN see same-project holder, not another project's holder.
-        let child_proj_a = mk("101", "alice", "child-a", Some("proj-a"));
-        let child_proj_b = mk("102", "alice", "child-b", Some("proj-b"));
-        assert_eq!(
-            Service::child_gpu_wait_behind(&None, &child_proj_a, "10", &[(None, holder_alice_private.clone())]),
-            "alice-priv-1"
-        );
-        assert_eq!(
-            Service::child_gpu_wait_behind(&None, &child_proj_b, "11", &[(None, holder_alice_private)]),
-            ""
-        );
-    }
-
-    #[test]
-    fn promote_priority_clamps_concurrently_accepted_child_to_promoted_root_priority() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = crate::storage::open(&dir.path().join("store")).unwrap();
-        let service = Service::open(&dir.path().join("engine"), &dir.path().join("generations"), 1, store).unwrap();
-        *service.stopped.lock().unwrap() = true;
-        service.engine.notify_activity();
-        service.dispatch_thread.lock().unwrap().take().unwrap().join().unwrap();
-
-        let root_inv = crate::journal::Invocation {
-            priority: api::machine::Priority::Batch,
-            ..Default::default()
-        };
-        let accepting = crate::journal::Accepting {
-            id: "root-batch",
-            digest: "sha256:root",
-            invocation: root_inv,
-            objects: &[],
-            spec: b"{}",
-        };
-        let (stale_root, _) = service
-            .engine
-            .accept_runs("actor", vec![accepting], false)
-            .unwrap()
-            .remove(0)
-            .unwrap();
-        assert_eq!(stale_root.invocation.priority, api::machine::Priority::Batch);
-
-        // Child 1 is accepted BEFORE root promotion; promote_priority must raise it.
-        let child1_inv = crate::journal::Invocation {
-            parent: stale_root.id.clone(),
-            priority: api::machine::Priority::Batch,
-            ..Default::default()
-        };
-        let (child1, _) = service
-            .engine
-            .accept_child("actor", "child-1", "sha256:c1", child1_inv, &stale_root, None)
-            .unwrap();
-        assert_eq!(child1.invocation.priority, api::machine::Priority::Batch);
-
-        let (promoted_root, keys) = service
-            .engine
-            .promote_priority(Some("actor"), "root-batch", api::machine::Priority::Normal)
-            .unwrap();
-        assert_eq!(promoted_root.invocation.priority, api::machine::Priority::Normal);
-        assert!(keys.iter().any(|k| k.id == child1.id));
-        assert_eq!(
-            service.engine.get(&child1.id).unwrap().invocation.priority,
-            api::machine::Priority::Normal
-        );
-
-        // Child 2 is accepted AFTER root promotion using the STALE `stale_root` snapshot and
-        // `Priority::Batch`: `RunTable::accept` MUST clamp it to `Priority::Normal`.
-        let child2_inv = crate::journal::Invocation {
-            parent: stale_root.id.clone(),
-            priority: api::machine::Priority::Batch,
-            ..Default::default()
-        };
-        let (child2, _) = service
-            .engine
-            .accept_child("actor", "child-2", "sha256:c2", child2_inv, &stale_root, None)
-            .unwrap();
-        assert_eq!(
-            child2.invocation.priority,
-            api::machine::Priority::Normal,
-            "concurrently spawned child must inherit promoted root priority"
-        );
     }
 }

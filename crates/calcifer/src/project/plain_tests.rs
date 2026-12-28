@@ -255,7 +255,7 @@ pub(super) fn has_qwen4(api: &Api) {
 
 /// A rewrite made while its prompt is typed queues at `Priority::Batch` (`Flex`) even when the
 /// machine is busy running a render, supersedes cleanly on further edits so at most 1 speculative
-/// run exists per box, and promotes to `Priority::Normal` when Render coalesces onto it (`cl-1855`).
+/// run exists per box, and yields to Render/Refresh via withdraw-and-reask or coalesce (`cl-1855`).
 #[test]
 fn a_rewrite_made_ahead_goes_as_a_renders_does() {
     deep(async {
@@ -317,9 +317,10 @@ fn a_rewrite_made_ahead_goes_as_a_renders_does() {
     });
 }
 
-/// Busy-machine queueing, priority promotion on Render, and zero-ready-machine no-auto-rent (`cl-1855`).
+/// Busy-machine queueing, Machine Queue display (box name + waiting state + Cancel), withdraw-and-reask
+/// on Refresh/Render, and zero-ready-machine no-auto-rent (`cl-1855`).
 #[test]
-fn speculative_enhance_queues_on_busy_machine_and_promotes_on_render_cl1855() {
+fn speculative_enhance_queues_on_busy_machine_and_withdraws_on_refresh_cl1855() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = stage(root.path()).await;
@@ -393,28 +394,69 @@ fn speculative_enhance_queues_on_busy_machine_and_promotes_on_render_cl1855() {
             .await
         });
 
-        let wait_enhance_run = async || {
+        let wait_enhance_run = async |want_priority: Priority| {
             loop {
                 let (rows, ..) = store.runs(&RunFilter { limit: 10, ..Default::default() }).unwrap();
-                if let Some(row) = rows.into_iter().find(|r| r.target.contains("prompt-enhancer/enhance")) {
+                if let Some(row) = rows.into_iter().find(|r| {
+                    r.target.contains("prompt-enhancer/enhance") && r.spec.priority == want_priority
+                }) {
                     return row;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        let enhance_row = tokio::time::timeout(Duration::from_secs(30), wait_enhance_run())
+        let batch_row = tokio::time::timeout(Duration::from_secs(30), wait_enhance_run(Priority::Batch))
             .await
             .expect("speculative enhance must queue on busy ready machine");
-        assert_eq!(enhance_row.spec.priority, Priority::Batch, "speculative enhance must queue at Priority::Batch");
+        assert_eq!(batch_row.spec.priority, Priority::Batch, "speculative enhance must queue at Priority::Batch");
 
-        // Box's live status must show `queued` with `Qwen-4` label!
+        // Wait until `began` registers run metadata and box live status shows `queued` + `Qwen-4`.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while api.enhancer.run_display_label(&batch_row.id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("run metadata must register box label");
         let state = super::model::of(&api, &project).await.unwrap().state(&project, true);
         let shot = state.assets.iter().find(|a| a.name == "Shot").unwrap();
         let enhancing = shot.enhancing.as_ref().expect("box must expose live enhancing status while queued");
         assert_eq!(enhancing.phase, "queued");
         assert_eq!(enhancing.rewriter_label, "Qwen-4");
 
-        // 4. Explicit Refresh (Interactive) coalesces onto the same Batch run and promotes it!
+        // Machine Queue must show the queued speculative row with box name `"Shot"` and `state == "queued"`,
+        // even if the degree-0 orchestrator is accepted on CPU (`state: "running"`, no GPU grant yet).
+        let mut frame = api.machines.live_frame("rental").unwrap();
+        frame.runs.push(v1::RunState {
+            id: batch_row.id.to_string(),
+            number: 2,
+            state: "running".into(),
+            ..Default::default()
+        });
+        api.machines.stream_test_frame("rental", frame);
+        let listed = api.machines.list(&[project.id.clone()]).unwrap();
+        let rental_pic = listed.iter().find(|m| m.name == "rental").unwrap();
+        let queued_live = rental_pic
+            .status
+            .as_ref()
+            .unwrap()
+            .runs
+            .iter()
+            .find(|r| r.id == batch_row.id.as_str())
+            .expect("queued speculative rewrite must appear in Machine Queue");
+        assert_eq!(queued_live.state, "queued", "orchestrator waiting on GPU must display as queued, not running");
+        assert!(
+            queued_live
+                .run
+                .as_ref()
+                .unwrap()
+                .display_label
+                .contains("Shot"),
+            "Machine Queue row must name the box: {:?}",
+            queued_live.run.as_ref().unwrap().display_label
+        );
+
+        // 4. Explicit Refresh (Interactive) withdraws the waiting Batch run and asks again at Interactive!
         let api_ref = api.clone();
         let proj_id2 = project.id.clone();
         let refresh_task = tokio::spawn(async move {
@@ -426,24 +468,33 @@ fn speculative_enhance_queues_on_busy_machine_and_promotes_on_render_cl1855() {
             .await
         });
 
-        let promoted = async {
-            loop {
-                let row = store.run(enhance_row.id.as_str()).unwrap().unwrap();
-                if row.spec.priority == Priority::Interactive {
-                    return row;
-                }
+        let interactive_row = tokio::time::timeout(Duration::from_secs(15), wait_enhance_run(Priority::Interactive))
+            .await
+            .expect("Refresh while Batch is waiting must withdraw Batch and submit an Interactive run");
+        assert_ne!(interactive_row.id, batch_row.id);
+
+        // The withdrawn Batch run must be canceled and hidden immediately from Machine Queue!
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !store.run(batch_row.id.as_str()).unwrap().unwrap().cancel_requested {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        };
-        let promoted_row = tokio::time::timeout(Duration::from_secs(15), promoted)
-            .await
-            .expect("coalescing Refresh must promote queued Batch run to Interactive");
-        assert_eq!(promoted_row.id, enhance_row.id, "must coalesce onto the exact same run");
-        let (all_rows, ..) = store.runs(&RunFilter { limit: 10, ..Default::default() }).unwrap();
-        let enhance_count = all_rows.iter().filter(|r| r.target.contains("prompt-enhancer/enhance")).count();
-        assert_eq!(enhance_count, 1, "zero duplicate enhance runs on coalesce");
+        })
+        .await
+        .expect("withdrawn Batch run must be canceled promptly");
+        let listed_after = api.machines.list(&[project.id.clone()]).unwrap();
+        let rental_after = listed_after.iter().find(|m| m.name == "rental").unwrap();
+        assert!(
+            !rental_after
+                .status
+                .as_ref()
+                .unwrap()
+                .runs
+                .iter()
+                .any(|r| r.id == batch_row.id.as_str()),
+            "withdrawn Batch row must disappear cleanly from Machine Queue"
+        );
 
-        // Complete the enhanced run and verify both callers receive the enhanced prompt.
+        // Complete the Interactive replacement run and verify both callers receive the single answer.
         let outcome = json!({
             "status": "succeeded",
             "result": {
@@ -453,21 +504,21 @@ fn speculative_enhance_queues_on_busy_machine_and_promotes_on_render_cl1855() {
                 "checkpoint": "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1"
             }
         });
-        if enhance_row.machine.is_none() {
-            store.place(enhance_row.id.as_str(), "rental").unwrap();
+        if interactive_row.machine.is_none() {
+            store.place(interactive_row.id.as_str(), "rental").unwrap();
         }
-        store.mark_sent(enhance_row.id.as_str(), "rental").unwrap();
+        store.mark_sent(interactive_row.id.as_str(), "rental").unwrap();
         store
             .accept(
-                enhance_row.id.as_str(),
+                interactive_row.id.as_str(),
                 "rental",
-                &v1::RunState { id: enhance_row.id.to_string(), number: 2, state: "running".into(), ..Default::default() },
+                &v1::RunState { id: interactive_row.id.to_string(), number: 3, state: "running".into(), ..Default::default() },
             )
             .unwrap();
         let events = store
-            .settle(enhance_row.id.as_str(), &serde_json::from_value(outcome).unwrap(), 1)
+            .settle(interactive_row.id.as_str(), &serde_json::from_value(outcome).unwrap(), 1)
             .unwrap();
-        api.calcifer.publish(&enhance_row.id, events);
+        api.calcifer.publish(&interactive_row.id, events);
 
         let spec_res = tokio::time::timeout(Duration::from_secs(15), spec_task).await.unwrap().unwrap().unwrap().0;
         let ref_res = tokio::time::timeout(Duration::from_secs(15), refresh_task).await.unwrap().unwrap().unwrap().0;
@@ -477,6 +528,68 @@ fn speculative_enhance_queues_on_busy_machine_and_promotes_on_render_cl1855() {
             ref_res["prompt"],
             json!("A rain-slicked neon street at midnight, cinematic 35mm.")
         );
+
+        // 5. Machine Queue Cancel (`api::cancel`) on a queued speculative run clears BOTH the
+        // Machine Queue row AND the box's live `enhancing` status with calm `"canceled"` status.
+        let patch_body = json!({"fields": {"prompt": "A quiet foggy harbor at dawn."}}).to_string();
+        assets::patch(State(api.clone()), Path((project.id.clone(), "Shot".into())), Ok(Bytes::from(patch_body)))
+            .await
+            .unwrap();
+        let api_spec2 = api.clone();
+        let proj_id3 = project.id.clone();
+        let spec_task2 = tokio::spawn(async move {
+            super::vlm_routes::enhance_asset(
+                State(api_spec2),
+                Path((proj_id3, "Shot".into())),
+                Ok(Bytes::from(json!({"mode": "qwen4", "on": ["rental"], "speculative": true}).to_string())),
+            )
+            .await
+        });
+        let batch_row2 = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let (rows, ..) = store.runs(&RunFilter { limit: 10, ..Default::default() }).unwrap();
+                if let Some(row) = rows.into_iter().find(|r| {
+                    r.target.contains("prompt-enhancer/enhance")
+                        && r.spec.priority == Priority::Batch
+                        && r.id != batch_row.id
+                }) {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("second speculative enhance must queue");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while api.enhancer.run_display_label(&batch_row2.id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Cancel directly via Machine Queue's run-cancel API!
+        let _ = crate::api::cancel(
+            State(api.clone()),
+            Path(crate::api::RunPath::for_project(
+                project.id.clone(),
+                batch_row2.id.to_string(),
+            )),
+        )
+        .await
+        .unwrap();
+        let state_canceled = super::model::of(&api, &project).await.unwrap().state(&project, true);
+        let shot_canceled = state_canceled.assets.iter().find(|a| a.name == "Shot").unwrap();
+        assert!(
+            shot_canceled.enhancing.is_none(),
+            "Machine Queue Cancel must clear box enhancing status immediately"
+        );
+        let spec_res2 = tokio::time::timeout(Duration::from_secs(15), spec_task2).await.unwrap().unwrap().unwrap().0;
+        assert!(
+            matches!(spec_res2["status"].as_str(), Some("superseded" | "canceled")),
+            "Machine Queue Cancel must not flash skipped warning: {spec_res2}"
+        );
+
         api.down().await.unwrap();
     });
 }

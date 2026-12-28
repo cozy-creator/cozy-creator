@@ -307,8 +307,6 @@ struct CalciferRunGuard {
     api: Arc<Api>,
     id: RunId,
     ended: bool,
-    /// Priority handle owning any speculative per-box turn, released AFTER cancel runs (`cl-1855`).
-    priority_handle: Option<Arc<crate::enhance::PriorityHandle>>,
     /// Given up after its run is canceled.
     _turn: Option<crate::enhance::Turn>,
 }
@@ -321,9 +319,6 @@ impl Drop for CalciferRunGuard {
         {
             tracing::warn!(run = %self.id, "canceling VLM run after caller dropped stream: {err}");
         }
-        if let Some(handle) = self.priority_handle.take() {
-            handle.release_turn();
-        }
     }
 }
 
@@ -335,6 +330,8 @@ struct Asked {
     tail: broadcast::Receiver<(RunId, Event)>,
     stop: watch::Receiver<bool>,
     cancel: Option<watch::Receiver<bool>>,
+    withdraw: Option<watch::Receiver<bool>>,
+    stage: Option<Arc<crate::enhance::StageControl>>,
     phase: Option<crate::enhance::PhaseCallback>,
     started_busy: bool,
 }
@@ -351,11 +348,37 @@ impl Asked {
                 cb(next, machine);
             }
         };
+        let mark_computing = |stage: &Option<Arc<crate::enhance::StageControl>>| -> Result<(), Error> {
+            if let Some(stage) = stage
+                && !stage.mark_computing()
+            {
+                return Err(Error::new(
+                    Kind::Conflict,
+                    crate::enhance::WITHDRAWN,
+                    "Speculative enhancement was withdrawn for a higher-priority request.",
+                ));
+            }
+            Ok(())
+        };
         while !is_terminal_status(self.run.status) {
             let received = tokio::select! {
-                received = self.tail.recv() => received,
+                biased;
                 () = wait_canceled(Some(&mut self.stop)) => return Err(stopping()),
-                () = wait_canceled(self.cancel.as_mut()) => return Err(Error::new(Kind::Conflict, "canceled", "VLM request was canceled.")),
+                () = wait_canceled(self.withdraw.as_mut()) => {
+                    return Err(Error::new(
+                        Kind::Conflict,
+                        crate::enhance::WITHDRAWN,
+                        "Speculative enhancement was withdrawn for a higher-priority request.",
+                    ));
+                }
+                () = wait_canceled(self.cancel.as_mut()) => {
+                    return Err(Error::new(
+                        Kind::Conflict,
+                        crate::enhance::CANCELED,
+                        "VLM request was canceled.",
+                    ));
+                }
+                received = self.tail.recv() => received,
             };
             match received {
                 Ok((
@@ -379,6 +402,7 @@ impl Asked {
                 }
                 Ok((id, Event::Waiting { reason, gpus, .. })) if id == self.guard.id => {
                     if reason.is_empty() {
+                        mark_computing(&self.stage)?;
                         had_gpu_wait = false;
                         self.started_busy = false;
                         report_phase(
@@ -396,6 +420,7 @@ impl Asked {
                     }
                 }
                 Ok((id, Event::Progress { .. } | Event::OutputDelta { .. })) if id == self.guard.id => {
+                    mark_computing(&self.stage)?;
                     had_gpu_wait = false;
                     self.started_busy = false;
                     report_phase(
@@ -410,6 +435,7 @@ impl Asked {
                         had_gpu_wait = true;
                         report_phase(&self.phase, crate::enhance::SpeculativePhase::Queued, machine);
                     } else if run.gpu_width.is_some() || (!self.started_busy && !had_gpu_wait) {
+                        mark_computing(&self.stage)?;
                         report_phase(&self.phase, crate::enhance::SpeculativePhase::Enhancing, machine);
                     }
                     self.run = run;
@@ -422,6 +448,13 @@ impl Asked {
             }
         }
         self.guard.ended = true;
+        if self.run.status == Status::Canceled {
+            return Err(Error::new(
+                Kind::Conflict,
+                crate::enhance::CANCELED,
+                "VLM request was canceled.",
+            ));
+        }
         if self.run.status != Status::Completed {
             let missed = self.guard.api.machines.never_came(&self.run);
             // Lost with a machine that takes nothing any more, it's asked again elsewhere. On one that stays it failed: its engine starts anew each
@@ -749,8 +782,9 @@ pub(crate) async fn run_call(
         in_line,
         turn,
         began,
-        priority_handle,
+        stage,
         phase,
+        box_label: _,
     } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
@@ -776,7 +810,7 @@ pub(crate) async fn run_call(
             cancel,
             in_line,
             turn,
-            priority_handle,
+            stage,
             phase,
         )
         .await?;
@@ -855,19 +889,6 @@ async fn ask_calcifer_run(
 /// What the key of each run begins with that Calcifer asks for by itself.
 pub(crate) const OWN_KEY: &str = "vlm-";
 
-/// Computes effective `allow_rent` for an internal VLM/enhancer run: only lifts `allow_rent`
-/// when a `Priority::Batch` speculative request was live-promoted above `Batch` before submission,
-/// never overriding an explicit `allow_rent: false` on normal/interactive callers (`cl-1855`).
-fn resolve_internal_allow_rent(
-    initial_priority: ::api::machine::Priority,
-    effective_priority: ::api::machine::Priority,
-    allow_rent: bool,
-) -> bool {
-    let promoted_from_batch = initial_priority == ::api::machine::Priority::Batch
-        && effective_priority > ::api::machine::Priority::Batch;
-    allow_rent || promoted_from_batch
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn submit_internal_run(
     api: &Arc<Api>,
@@ -886,13 +907,10 @@ async fn submit_internal_run(
     mut cancel: Option<watch::Receiver<bool>>,
     mut in_line: Option<oneshot::Sender<()>>,
     turn: Option<crate::enhance::Turn>,
-    priority_handle: Option<Arc<crate::enhance::PriorityHandle>>,
+    stage: Option<Arc<crate::enhance::StageControl>>,
     phase: Option<crate::enhance::PhaseCallback>,
 ) -> Result<Asked, Error> {
-    let effective_priority = priority_handle
-        .as_ref()
-        .map_or(priority, |handle| handle.current().max(priority));
-    let allow_rent = resolve_internal_allow_rent(priority, effective_priority, allow_rent);
+    let withdraw = stage.as_ref().map(|s| s.subscribe_withdraw());
     let mut effective_on: Vec<On> = if allow_rent {
         on.to_vec()
     } else {
@@ -901,7 +919,7 @@ async fn submit_internal_run(
             .cloned()
             .collect()
     };
-    if effective_priority == ::api::machine::Priority::Batch {
+    if priority == ::api::machine::Priority::Batch {
         // Owner decision (2026-12-28, cl-1855): speculative prompt enhancements MUST NEVER rent a
         // new GPU (`allow_rent: false`), and instead of refusing when GPUs are busy, queue cleanly
         // onto ready machines at `Priority::Batch` (`Flex`) behind active renders (preferring idle
@@ -932,11 +950,11 @@ async fn submit_internal_run(
         agreed: if allow_rent { agreed.cloned() } else { None },
         no_enhance: true,
         plain,
-        ahead: effective_priority == ::api::machine::Priority::Batch,
+        ahead: priority == ::api::machine::Priority::Batch,
         // Send speculative enhancements at true `Priority::Batch` (`Flex`) so they never preempt
-        // or delay active renders; if Render (`Normal`) or Refresh (`Interactive`) coalesces onto
-        // this in-flight run, `PriorityHandle::promote` raises it live (`cl-1855`).
-        priority: effective_priority,
+        // or delay active renders; if Render (`Normal`) or Refresh (`Interactive`) arrives while
+        // still queued, Calcifer withdraws the waiting Batch run and re-asks immediately (`cl-1855`).
+        priority,
         ..Default::default()
     };
 
@@ -947,10 +965,17 @@ async fn submit_internal_run(
         if *stop.borrow() {
             return Err(stopping());
         }
+        if withdraw.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(Error::new(
+                Kind::Conflict,
+                crate::enhance::WITHDRAWN,
+                "Speculative enhancement was withdrawn for a higher-priority request.",
+            ));
+        }
         if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
             return Err(Error::new(
                 Kind::Conflict,
-                "canceled",
+                crate::enhance::CANCELED,
                 "VLM request was canceled.",
             ));
         }
@@ -963,12 +988,7 @@ async fn submit_internal_run(
         getrandom::fill(&mut nonce).expect("OS provides randomness");
         let key = format!("{OWN_KEY}{}", hex::encode(nonce));
         // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
-        let (owner, ask, turn, handle_for_task) = (
-            api.clone(),
-            ask.clone(),
-            turn.clone(),
-            priority_handle.clone(),
-        );
+        let (owner, ask, turn) = (api.clone(), ask.clone(), turn.clone());
         let submitting = async move {
             let submitted = crate::runs::request_vlm(&owner, &key, ask, placed).await?;
             #[cfg(test)]
@@ -981,7 +1001,6 @@ async fn submit_internal_run(
                 id: submitted.run.id.clone(),
                 ended: submitted.preparing,
                 api: owner,
-                priority_handle: (!submitted.preparing).then_some(handle_for_task).flatten(),
                 _turn: turn,
             };
             Ok::<_, Error>((submitted, guard))
@@ -992,9 +1011,6 @@ async fn submit_internal_run(
         drop(in_line.take());
         match prepare_state.on_submitted(submitted.preparing) {
             PrepareStep::Ready => {
-                if let Some(handle) = &priority_handle {
-                    handle.attach_run(api.clone(), submitted.run.id.clone(), effective_priority);
-                }
                 let machine = submitted.run.machine.as_deref();
                 let busy_now = machine.is_some_and(|m| {
                     let canonical = api.calcifer.machine_name_now(m);
@@ -1008,8 +1024,19 @@ async fn submit_internal_run(
                     .waiting
                     .as_deref()
                     .is_some_and(|w| !w.is_empty());
+                let queued_initially = busy_now || waiting || machine.is_none();
+                if !queued_initially
+                    && let Some(stage) = &stage
+                    && !stage.mark_computing()
+                {
+                    return Err(Error::new(
+                        Kind::Conflict,
+                        crate::enhance::WITHDRAWN,
+                        "Speculative enhancement was withdrawn for a higher-priority request.",
+                    ));
+                }
                 if let Some(cb) = &phase {
-                    let initial = if busy_now || waiting || machine.is_none() {
+                    let initial = if queued_initially {
                         crate::enhance::SpeculativePhase::Queued
                     } else {
                         crate::enhance::SpeculativePhase::Enhancing
@@ -1060,6 +1087,8 @@ async fn submit_internal_run(
         tail,
         stop,
         cancel,
+        withdraw,
+        stage,
         phase,
         started_busy,
     })
@@ -1527,26 +1556,5 @@ mod tests {
         );
         let absent = json!({"texts": ["Done."]});
         assert_eq!(extract_qwen_finish_reason(Some(&absent)), None);
-    }
-
-    #[test]
-    fn resolve_internal_allow_rent_preserves_false_for_non_batch_callers() {
-        use ::api::machine::Priority;
-
-        // Explicit `allow_rent: false` on Interactive/Normal callers (e.g. ChatRequest) MUST remain false.
-        assert!(!resolve_internal_allow_rent(Priority::Interactive, Priority::Interactive, false));
-        assert!(!resolve_internal_allow_rent(Priority::Normal, Priority::Normal, false));
-        assert!(!resolve_internal_allow_rent(Priority::Normal, Priority::Interactive, false));
-
-        // Unpromoted Batch stays no-rent.
-        assert!(!resolve_internal_allow_rent(Priority::Batch, Priority::Batch, false));
-
-        // Batch live-promoted to Normal (Render) or Interactive (Refresh) lifts allow_rent.
-        assert!(resolve_internal_allow_rent(Priority::Batch, Priority::Normal, false));
-        assert!(resolve_internal_allow_rent(Priority::Batch, Priority::Interactive, false));
-
-        // Explicit `allow_rent: true` is always honored.
-        assert!(resolve_internal_allow_rent(Priority::Interactive, Priority::Interactive, true));
-        assert!(resolve_internal_allow_rent(Priority::Batch, Priority::Batch, true));
     }
 }

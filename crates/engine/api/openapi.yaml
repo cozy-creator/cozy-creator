@@ -492,26 +492,6 @@ paths:
         '200':
           description: Its state
           content: {application/json: {schema: {$ref: '#/components/schemas/RunState'}}}
-  /v1/runs/{id}/priority:
-    post:
-      summary: >-
-        Monotonically raises the scheduling priority of a queued or active run and any active/queued descendant
-        GPU jobs (cl-1855). Non-owner peers are capped at normal.
-      operationId: promotePriority
-      parameters: [{name: id, in: path, description: The run id, required: true, schema: {type: string}}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [priority]
-              properties:
-                priority: {type: string, enum: [batch, normal, interactive]}
-      responses:
-        '200':
-          description: Its state
-          content: {application/json: {schema: {$ref: '#/components/schemas/RunState'}}}
   /v1/runs/{id}/artifacts:
     delete:
       summary: >-

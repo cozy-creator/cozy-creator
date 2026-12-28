@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { useEffect, useRef } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { Link, useLocation } from "react-router-dom"
 import type { ClientRun, LiveRun, Machine, MachineStatus, Operation, Run } from "../../api/calcifer"
 import { moving } from "../../api/moving"
@@ -7,11 +7,12 @@ import { projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useProjectReadable, useTo } from "../../app/project"
 import { Icon } from "../../ui/Icon"
+import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
 import { Bar, Section, useNow } from "../common"
 import { ago, diskBytes, ordinal, shown } from "../format"
 import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
-import { activeActivity, anchorOf, clientFraction, clientFrom, clientFunction, clientWords, fetchesWords, fractionOf, gpuLabel, KINDS, namedOf, onlyBrings, operationName, operationWords, resolvedRunGpus, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeWords, waitersWords, waitingWords, waitsOnOf, withFiles } from "./activity"
+import { activeActivity, anchorOf, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, fetchesWords, fractionOf, gpuLabel, KINDS, namedOf, onlyBrings, operationName, operationWords, resolvedRunGpus, runCancelTarget, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeWords, waitersWords, waitingWords, waitsOnOf, withFiles } from "./activity"
 import { cleared, fetchAgain, stillGone } from "./removals"
 import { Stop } from "./Stop"
 
@@ -80,7 +81,25 @@ function OperationRow({ operation, boxes }: { operation: Operation; boxes: Map<n
   )
 }
 
-function RunRow({ held, activity, project, boxes, now, rowGpus }: { held: LiveRun; activity: Operation[]; project: string | null; boxes: Map<number, string>; now: number; rowGpus: number[] }) {
+function RunRow({
+  held,
+  activity,
+  project,
+  boxes,
+  now,
+  rowGpus,
+  cancelingKeys,
+  onCancel,
+}: {
+  held: LiveRun
+  activity: Operation[]
+  project: string | null
+  boxes: Map<number, string>
+  now: number
+  rowGpus: number[]
+  cancelingKeys: ReadonlySet<string>
+  onCancel: (target: CancelTarget) => void
+}) {
   const to = useTo()
   const run: Run | null | undefined = held.run
   const state = held.state
@@ -102,7 +121,8 @@ function RunRow({ held, activity, project, boxes, now, rowGpus }: { held: LiveRu
   const waited = namedOf(activity, run, on)
   const fraction = run.progress?.done_fraction
   const waiting = held.waiting || run.waiting
-  const canceling = Boolean(run.cancel_requested && !settled(run))
+  const cancelTarget = runCancelTarget(run)
+  const canceling = Boolean(!settled(run) && (run.cancel_requested || (cancelTarget && cancelingKeys.has(cancelTarget.key))))
   const said = run.status === "canceled"
     ? "Canceled"
     : canceling
@@ -129,6 +149,21 @@ function RunRow({ held, activity, project, boxes, now, rowGpus }: { held: LiveRu
       <span className="row-end">
         <GpuTag gpus={!waited.length ? rowGpus : undefined} />
         <span className="kind">{run.project_id ? `Run ${runLabel(run)}` : "Job"}</span>
+        {cancelTarget && !canceling && (
+          <button
+            type="button"
+            className="row-cancel"
+            aria-label="Cancel run"
+            title="Cancel"
+            onClick={(event) => {
+              event.preventDefault()
+              event.stopPropagation()
+              onCancel(cancelTarget)
+            }}
+          >
+            ×
+          </button>
+        )}
       </span>
       {going && !on && !canceling && fraction != null && <Bar fraction={fraction} />}
       {!canceling && run.status !== "canceled" && waited.length ? (
@@ -220,6 +255,58 @@ export function Queue({ machine: listed, status }: { machine: Machine; status?: 
   const others = [...(status?.others ?? [])].sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running)))
   const speculative = speculativeOf(machine, activeProject, !readable)
   const now = useNow(runs.some((held) => held.run && !settled(held.run)) || others.length > 0)
+  const [cancelingKeys, setCancelingKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const inFlightCancels = useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    setCancelingKeys((prev) => {
+      if (prev.size === 0) return prev
+      const liveUncanceled = new Set<string>()
+      for (const held of status?.runs ?? []) {
+        const run = held.run
+        if (!run || settled(run) || run.cancel_requested) continue
+        const target = runCancelTarget(run)
+        if (target) liveUncanceled.add(target.key)
+      }
+      let changed = false
+      const next = new Set<string>()
+      for (const key of prev) {
+        if (inFlightCancels.current.has(key) || liveUncanceled.has(key)) next.add(key)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [status?.runs])
+
+  const cancelRun = useCallback(
+    (cancelTarget: CancelTarget) => {
+      if (inFlightCancels.current.has(cancelTarget.key)) return
+      inFlightCancels.current.add(cancelTarget.key)
+      setCancelingKeys((prev) => {
+        const next = new Set(prev)
+        next.add(cancelTarget.key)
+        return next
+      })
+      const req =
+        cancelTarget.project !== null
+          ? client.cancelRun({ project: cancelTarget.project, run: cancelTarget.run })
+          : client.cancelJob(cancelTarget.run)
+      void req
+        .catch((reason) => {
+          say(`Couldn't cancel ${cancelTarget.label}`, reason)
+          setCancelingKeys((prev) => {
+            const next = new Set(prev)
+            next.delete(cancelTarget.key)
+            return next
+          })
+        })
+        .finally(() => {
+          inFlightCancels.current.delete(cancelTarget.key)
+        })
+    },
+    [client],
+  )
+
   const items: QueueItem[] = [
     ...operations.map((operation): QueueItem => ({ kind: "operation", key: operation.id, operation })),
     ...runs.map((held, at): QueueItem => ({ kind: "run", key: held.id || `locked ${at}`, held })),
@@ -231,7 +318,19 @@ export function Queue({ machine: listed, status }: { machine: Machine; status?: 
     if (item.kind === "operation") return <OperationRow key={item.key} operation={item.operation} boxes={boxes} />
     const rowGpus = queueItemGpus(item, machine)
     if (item.kind === "run")
-      return <RunRow key={item.key} held={item.held} activity={activity} project={activeProject} boxes={boxes} now={now} rowGpus={rowGpus} />
+      return (
+        <RunRow
+          key={item.key}
+          held={item.held}
+          activity={activity}
+          project={activeProject}
+          boxes={boxes}
+          now={now}
+          rowGpus={rowGpus}
+          cancelingKeys={cancelingKeys}
+          onCancel={cancelRun}
+        />
+      )
     return <ClientRow key={item.key} other={item.other} now={now} rowGpus={rowGpus} />
   }
   return (

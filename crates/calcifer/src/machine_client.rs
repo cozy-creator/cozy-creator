@@ -1056,25 +1056,6 @@ impl Machine {
         json(self.send(|| self.request(Method::POST, path::CANCEL, &[id])).await?).await
     }
 
-    /// Monotonically raises the priority of a queued/active run (`POST /v1/runs/{id}/priority`).
-    /// Tolerates `404` for older engines that do not yet expose this endpoint, while surfacing
-    /// `404 run_not_found` so callers do not treat a pre-admission race as delivered (`cl-1855`).
-    pub(crate) async fn promote_priority(
-        &self,
-        id: &str,
-        priority: api::machine::Priority,
-    ) -> Result<Option<RunState>, Error> {
-        let body = api::machine::PriorityUpdate { priority };
-        match self
-            .send(|| self.request(Method::POST, path::PRIORITY, &[id]).json(&body))
-            .await
-        {
-            Ok(resp) => json(resp).await.map(Some),
-            Err(Error::Refused { status: 404, error }) if error.code != "run_not_found" => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
     /// Immediately purges a terminal run's artifacts, input/output blobs, staging/scratch, and
     /// journal rows on the machine, and one it doesn't know too. A `404` is an engine that can't.
     pub(crate) async fn purge_artifacts(&self, id: &str) -> Result<(), Error> {

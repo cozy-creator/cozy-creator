@@ -678,6 +678,10 @@ pub(crate) struct RunPath {
     run: Option<String>,
 }
 impl RunPath {
+    #[cfg(test)]
+    pub(crate) fn for_project(project: impl Into<String>, run: impl Into<String>) -> Self {
+        Self { id: project.into(), run: Some(run.into()) }
+    }
     pub(crate) fn project(&self) -> Option<&str> { self.run.as_ref().map(|_| self.id.as_str()) }
     pub(crate) fn key(&self) -> &str { self.run.as_deref().unwrap_or(&self.id) }
 }
@@ -860,6 +864,7 @@ pub(crate) async fn cancel(
         return Ok((StatusCode::OK, Json(api.calcifer.record(&row)?)));
     }
     let run = api.calcifer.cancel(&row.id)?;
+    api.enhancer.cancel_by_run(&row.id);
     let run =
         run.ok_or_else(|| refuse(Kind::NotFound, "run_not_found", format!("There's no run {key}.")))?;
     Ok((StatusCode::ACCEPTED, Json(run)))
@@ -1510,7 +1515,6 @@ pub(crate) mod follow_tests {
                 &tokio::sync::Notify::new(),
                 false,
                 state.into(),
-                row.spec.priority,
             )
             .await;
         if let Err(stop) = followed {
@@ -1527,47 +1531,6 @@ pub(crate) mod follow_tests {
         attempt(&calcifer, &id, &[(true, "Hm."), (false, "The fox is quick")], None).await;
         assert!(!calcifer.live(&id).is_empty());
         assert!(calcifer.maintenance_store().words(id.as_str()).unwrap().1.is_empty());
-    }
-
-    /// A priority promotion written to SQLite while `deliver()`'s `admit` was in flight must be
-    /// reconciled immediately on entering `follow()`, without waiting for a `wake` notification (`cl-1855`).
-    #[tokio::test]
-    async fn follow_reconciles_priority_promoted_during_deliver_window() {
-        let dir = tempfile::tempdir().unwrap();
-        let calcifer = Calcifer::open(dir.path()).unwrap();
-        let id = accept_test_run(&calcifer, dir.path(), 7, "k-promote-window");
-        calcifer.promote_priority(&id, v1::Priority::Interactive);
-        let row = calcifer.run_store(id.as_str()).unwrap().run(id.as_str()).unwrap().unwrap();
-        let machine = row.machine.clone().unwrap();
-        let fake = Arc::new(FakeMachine::new(&machine));
-        let link = Link::from_machine(fake.clone());
-        let events = futures_util::stream::iter([Ok(v1::RunEvent {
-            sequence: 1,
-            at_ms: 1,
-            event: v1::Event::Outcome(v1::Outcome {
-                status: "succeeded".into(),
-                ..Default::default()
-            }),
-        })]);
-        // Pass `sent_priority = Batch` (what `deliver()` sent before promotion landed in SQLite).
-        calcifer
-            .follow(
-                &row,
-                &machine,
-                events,
-                &link,
-                &tokio::sync::Notify::new(),
-                false,
-                "queued".into(),
-                v1::Priority::Batch,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            *fake.told.promoted.lock().unwrap(),
-            vec![(row.sent_id().as_str().to_owned(), v1::Priority::Interactive)],
-            "follow() must immediately forward promotions missed during deliver()"
-        );
     }
 
     fn make_follow(

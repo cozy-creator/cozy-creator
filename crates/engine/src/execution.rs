@@ -2345,60 +2345,6 @@ impl Engine {
         }
         self.with_journal_coalesced(|j| j.set_width(id, width))
     }
-
-    /// Monotonically raises priority on public run `id` and all active/queued descendant runs
-    /// (`cl-1855`). Returns the updated root record and every `RunKey` in the promoted subtree so
-    /// `Service` can forward `Event::PromoteJob` to `NodeScheduler`.
-    pub(crate) fn promote_priority(
-        &self,
-        actor: Option<&str>,
-        id: &str,
-        priority: api::machine::Priority,
-    ) -> io::Result<(Execution, Vec<RunKey>)> {
-        let scope = self.current_vault_scope();
-        let stored = crate::journal::stored_id(crate::private_io::current().as_ref(), id);
-        let root = if let Some(live) = self.run_table.get_public(scope.as_deref(), actor, &stored) {
-            live
-        } else {
-            self.get_public(actor, id)?
-        };
-        let root_key = RunKey::new(scope, &root.id);
-        let project_id = root
-            .invocation
-            .local_private
-            .as_ref()
-            .map(|p| p.project_id.clone());
-        let mut any_changed = false;
-        let mut root_updated: Option<Execution> = None;
-
-        // Top-level roots stay authoritative in SQLite rather than `run_table.runs`; update the
-        // journal first so we know whether the root is still active before recording its floor.
-        let record_root_floor = if !self.run_table.contains(&root_key) && !root.state.terminal() {
-            let before = root.invocation.priority;
-            let rec = self.with_journal_coalesced(|j| j.promote_priority(&root.id, priority))?;
-            any_changed |= rec.invocation.priority > before;
-            let non_terminal = !rec.state.terminal();
-            root_updated = Some(rec);
-            non_terminal
-        } else {
-            false
-        };
-
-        let (promoted_keys, table_root, table_changed) = self.run_table.promote_subtree(
-            &root_key,
-            project_id,
-            priority,
-            record_root_floor,
-        );
-        any_changed |= table_changed;
-        if let Some(rec) = table_root {
-            root_updated = Some(rec);
-        }
-        if any_changed {
-            self.notify_activity();
-        }
-        Ok((root_updated.unwrap_or(root), promoted_keys))
-    }
     /// See `Journal::needs`.
     pub(crate) fn needs(&self, id: &str, account: crate::journal::Account) -> io::Result<()> {
         let key = self.run_key(id);

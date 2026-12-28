@@ -8162,6 +8162,11 @@ impl Walk {
                                 hub: target.hub.clone(),
                                 cancel,
                                 in_line: Some(in_line),
+                                box_label: Some(crate::enhance::BoxLabel {
+                                    box_id: asset.id.clone(),
+                                    box_name: name.clone(),
+                                    generation: None,
+                                }),
                                 ..Default::default()
                             };
                             let mut rewrite = Box::pin(api.enhancer.enhance(&api, prompt(), place, false, false));
@@ -8207,7 +8212,7 @@ impl Walk {
                                     enhance_note = Some(note);
                                 }
                                 Ok(crate::enhance::EnhanceOutcome::Unwritten(error)) => return Err(error),
-                                Ok(crate::enhance::EnhanceOutcome::Off) => {}
+                                Ok(crate::enhance::EnhanceOutcome::Off | crate::enhance::EnhanceOutcome::Canceled) => {}
                                 // Cut off by Calcifer's stop: the take stays in the queue, for the next one to send (cl-1628).
                                 Err(_) => std::future::pending().await,
                             }

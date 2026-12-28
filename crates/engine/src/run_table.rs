@@ -460,9 +460,6 @@ struct RunTableInner {
     memo_cache: HashMap<(Option<String>, String, String), MemoEntry>,
     /// Fast in-memory preparation lookup keyed by `(vault_scope, resource_actor, preparation_id)`.
     preparations: HashMap<(Option<String>, String, String), PreparationEntry>,
-    /// Highest promoted priority for active roots stored in SQLite (not `runs`) so concurrently
-    /// accepted children atomically inherit promoted priorities (`cl-1855`).
-    promoted_priorities: HashMap<RunKey, (Option<String>, api::machine::Priority)>,
 }
 
 /// In-memory authority for active runs, ephemeral child calls, completion waiters, and fast
@@ -545,31 +542,6 @@ impl RunTable {
                     io::ErrorKind::AlreadyExists,
                     "This run ID is already in use by a different request. Start a new run instead.",
                 ));
-            }
-        }
-
-        // Atomically clamp child priority against any live parent/root promotion so a concurrent
-        // `Engine::promote_priority` cannot leave a newly accepted child stranded at `Batch` (`cl-1855`).
-        if let Some(parent) = parent {
-            invocation.priority = invocation.priority.max(parent.invocation.priority);
-            let parent_key = RunKey::new(scope.clone(), &parent.id);
-            if let Some(live_parent) = inner.runs.get(&parent_key) {
-                invocation.priority = invocation.priority.max(live_parent.record.invocation.priority);
-            }
-            if let Some(&(_, promoted)) = inner.promoted_priorities.get(&parent_key) {
-                invocation.priority = invocation.priority.max(promoted);
-            }
-            let root_id = if parent.invocation.root.is_empty() {
-                parent.id.as_str()
-            } else {
-                parent.invocation.root.as_str()
-            };
-            let root_key = RunKey::new(scope.clone(), root_id);
-            if let Some(live_root) = inner.runs.get(&root_key) {
-                invocation.priority = invocation.priority.max(live_root.record.invocation.priority);
-            }
-            if let Some(&(_, promoted)) = inner.promoted_priorities.get(&root_key) {
-                invocation.priority = invocation.priority.max(promoted);
             }
         }
 
@@ -865,66 +837,6 @@ impl RunTable {
             .collect()
     }
 
-    /// Monotonically raises priority across `root_key` and all in-memory descendants under one
-    /// lock, recording a floor for SQLite-backed roots so concurrently accepted children inherit
-    /// the promoted priority in [`Self::accept`] (`cl-1855`).
-    pub(crate) fn promote_subtree(
-        &self,
-        root_key: &RunKey,
-        project_id: Option<String>,
-        priority: api::machine::Priority,
-        record_root_floor: bool,
-    ) -> (Vec<RunKey>, Option<Execution>, bool) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if record_root_floor {
-            let entry = inner
-                .promoted_priorities
-                .entry(root_key.clone())
-                .or_insert_with(|| (project_id, priority));
-            if priority > entry.1 {
-                entry.1 = priority;
-            }
-        }
-        let mut promoted_keys = Vec::new();
-        let mut queue = VecDeque::from([root_key.clone()]);
-        let mut seen = HashSet::from([root_key.clone()]);
-        let mut root_updated: Option<Execution> = None;
-        let mut any_changed = false;
-
-        while let Some(key) = queue.pop_front() {
-            promoted_keys.push(key.clone());
-            if let Some(children) = inner.children_by_parent.get(&key) {
-                for child_id in children {
-                    let child_key = RunKey::new(root_key.scope.clone(), child_id);
-                    if seen.insert(child_key.clone()) {
-                        queue.push_back(child_key);
-                    }
-                }
-            }
-            if let Some(live) = inner.runs.get_mut(&key) {
-                let changed = !live.record.state.terminal() && priority > live.record.invocation.priority;
-                if changed {
-                    live.record.invocation.priority = priority;
-                    live.record.revision = live
-                        .record
-                        .revision
-                        .max(live.record.revision_ceiling)
-                        .saturating_add(1);
-                    live.record.revision_ceiling = if live.record.observed() {
-                        live.record.revision.saturating_add(crate::journal::REVISION_WINDOW)
-                    } else {
-                        live.record.revision
-                    };
-                    any_changed = true;
-                }
-                if key == *root_key {
-                    root_updated = Some(live.record.clone());
-                }
-            }
-        }
-        (promoted_keys, root_updated, any_changed)
-    }
-
     /// Direct child IDs (finished or unfinished) of `parent_key`.
     pub(crate) fn all_child_ids(&self, parent_key: &RunKey) -> Vec<String> {
         self.inner
@@ -1104,8 +1016,8 @@ impl RunTable {
         entry.1
     }
 
-    /// Drop in-memory caches (`call_events`, `measurements`, `log_seqs`, `promoted_priorities`)
-    /// for a completed top-level run whose async ops have already been flushed to SQLite.
+    /// Drop in-memory caches (`call_events`, `measurements`, `log_seqs`) for a completed top-level
+    /// run whose async ops have already been flushed to SQLite.
     pub(crate) fn evict_flushed_top_level(&self, key: &RunKey) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.runs.contains_key(key) {
@@ -1114,7 +1026,6 @@ impl RunTable {
         inner.call_events.remove(key);
         inner.measurements.remove(key);
         inner.log_seqs.remove(key);
-        inner.promoted_priorities.remove(key);
     }
 
     pub(crate) fn append_call_event(
@@ -1355,7 +1266,6 @@ impl RunTable {
                     inner.call_events.remove(&ck);
                     inner.log_seqs.remove(&ck);
                     inner.children_by_parent.remove(&ck);
-                    inner.promoted_priorities.remove(&ck);
                     removed_direct.insert(cid.clone());
                     pruned.push(cid);
                 }
@@ -1406,7 +1316,6 @@ impl RunTable {
         inner.call_events.remove(key);
         inner.log_seqs.remove(key);
         inner.children_by_parent.remove(key);
-        inner.promoted_priorities.remove(key);
         if let Some(removed) = inner.runs.remove(key) {
             if let Some(sub) = removed.record.submission.as_ref() {
                 let stored = crate::journal::stored_id(
@@ -1469,9 +1378,6 @@ impl RunTable {
         inner
             .log_seqs
             .retain(|_, (pid, _)| pid.as_deref() != Some(project_id));
-        inner
-            .promoted_priorities
-            .retain(|_, (pid, _)| pid.as_deref() != Some(project_id));
         let actor_prefix = format!("local-private:{}:{project_id}:", project_id.len());
         inner.memo_cache.retain(|(_, actor, _), entry| {
             entry.project_id.as_deref() != Some(project_id) && !actor.starts_with(&actor_prefix)
@@ -1511,9 +1417,6 @@ impl RunTable {
             .log_seqs
             .retain(|k, _| k.scope.as_deref() != Some(vault_scope));
         inner
-            .promoted_priorities
-            .retain(|k, _| k.scope.as_deref() != Some(vault_scope));
-        inner
             .memo_cache
             .retain(|(sc, _, _), _| sc.as_deref() != Some(vault_scope));
         inner
@@ -1532,7 +1435,6 @@ impl RunTable {
         inner.call_events.clear();
         inner.measurements.clear();
         inner.log_seqs.clear();
-        inner.promoted_priorities.clear();
         inner.memo_cache.clear();
         inner.preparations.clear();
     }

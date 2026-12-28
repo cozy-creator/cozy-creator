@@ -1901,28 +1901,6 @@ impl Calcifer {
         }
     }
 
-    /// Monotonically raises the priority of unsettled run `id` (e.g. `Batch` -> `Normal` when a
-    /// Render coalesces onto a queued speculative enhancement, or `Batch` -> `Interactive` on
-    /// explicit Refresh, `cl-1855`). Updates Calcifer's durable spec and forwards the promotion
-    /// to the machine if already sent/accepted.
-    pub(crate) fn promote_priority(self: &Arc<Self>, id: &RunId, priority: v1::Priority) {
-        let changed = self
-            .with_run_store(id.as_str(), |store| store.promote_priority(id.as_str(), priority))
-            .unwrap_or(false);
-        if changed {
-            self.wake(id);
-        }
-        let sent = self
-            .with_run_store(id.as_str(), |store| store.run(id.as_str()))
-            .ok()
-            .flatten()
-            .is_some_and(|row| should_stop_at_machine(row.state));
-        if sent && let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let (me, id) = (self.clone(), id.clone());
-            runtime.spawn(async move { me.tell_promote_priority(&id, priority).await });
-        }
-    }
-
     /// Moves run `id`, waiting for its machine, to `machine`, which finishes it sooner (cl-1073): one held here (its machine updating)
     /// goes there now; one in its machine's queue is canceled there before it starts and sent again, the same run, there
     /// (`Store::moved`). Whether it goes: one that started, is canceled, or reads a file only its machine keeps, stays.
@@ -1983,27 +1961,6 @@ impl Calcifer {
         let _ = link.cancel(&row.sent_id()).await;
     }
 
-    /// Asks run `id`'s machine to promote its scheduling priority (`cl-1855`).
-    async fn tell_promote_priority(self: &Arc<Self>, id: &RunId, priority: v1::Priority) {
-        let Ok(Some(row)) = self.with_run_store(id.as_str(), |store| store.run(id.as_str())) else { return };
-        let (Some(machine), true) = (row.machine.clone(), should_stop_at_machine(row.state)) else { return };
-        let machine = self.machine_name_now(&machine);
-        let Ok(Some(link)) = self.link(&machine) else { return };
-        if self.still_there(id.as_str()).is_err() { return; }
-        let project = match self.run_store(id.as_str()) {
-            Ok(store::RunStore::Project(store)) => Some(store.located()),
-            _ => None,
-        };
-        let link = match project {
-            Some(project) => match private_io::existing_run_link(&project, &machine, &link).await {
-                Ok(link) => link,
-                Err(_) => return,
-            },
-            None => link,
-        };
-        let _ = link.promote_priority(&row.sent_id(), priority).await;
-    }
-
     /// What a failed run of a package that says it needs another cozy than this one says of that (cl-978): where its module can't be used here
     /// at all, or crashed. Nothing where the machine or the request is why, nor of an error that the package gives itself: it may only hand
     /// on another's.
@@ -2047,6 +2004,9 @@ impl Calcifer {
         run.display_label = display_label::for_run(run.kind, &run.target, self.packages().as_deref());
         if let Some(machine) = &run.machine { run.machine = Some(self.machine_name_now(machine)); }
         let owned=match &journal {store::RunStore::Project(store)=>row.owner==store.project_id(),store::RunStore::Maintenance(_)=>true};
+        if owned && let Some(label) = self.api().and_then(|api| api.enhancer.run_display_label(&row.id)) {
+            run.display_label = label;
+        }
         if let Some((id, name)) = project_of(row) {
             (run.project_id, run.project) = (Some(id), Some(name));
         }
@@ -3188,7 +3148,7 @@ impl Calcifer {
                 self.publish(id, events);
                 return Ok(true);
             }
-            Ok(EnhanceOutcome::Off) => (None, "info", "Prompt used as written.".into()),
+            Ok(EnhanceOutcome::Off | EnhanceOutcome::Canceled) => (None, "info", "Prompt used as written.".into()),
             // Only Calcifer's stop.
             Err(_) => {
                 wake.notified().await;
@@ -4017,7 +3977,7 @@ impl Calcifer {
         // Its machine knows it by the id of this attempt (cl-935).
         let sent = run.sent_id();
         let mut canceled = false;
-        let (state, stream, sent_priority) = match run.state {
+        let (state, stream) = match run.state {
             State::Settled => return Ok(()),
             State::Queued => {
                 // Race input uploads against cancellation / settlement for every run kind so large uploads cancel promptly.
@@ -4116,12 +4076,12 @@ impl Calcifer {
                         }
                         let _turn = sending.lock().await;
                         let token = ensure_placed()?;
-                        let Some((state, _, sent_priority)) = self.deliver(run, machine, link, &token, vec![]).await? else { return Ok(()) };
-                        (state, Some(events), sent_priority)
+                        let Some((state, _)) = self.deliver(run, machine, link, &token, vec![]).await? else { return Ok(()) };
+                        (state, Some(events))
                     }
                     attached => {
                         let (state, events) = attached?;
-                        (state, Some(events), run.spec.priority)
+                        (state, Some(events))
                     }
                 }
             }
@@ -4154,13 +4114,13 @@ impl Calcifer {
         self.clock(run, machine, started);
         self.time_results(run, machine);
         self.set_bar(run, machine);
-        self.follow(run, machine, stream, link, wake, canceled, state_now, sent_priority).await
+        self.follow(run, machine, stream, link, wake, canceled, state_now).await
     }
 
     /// Sends `run`, and every other run of its batch its machine hasn't accepted (`Store::batched`), under the machine's send lock
     /// the caller holds: in one admission (`POST /v1/runs/batch`), so it packs them together as its estimate quoted them (cl-816). A
     /// run alone is a batch of one; an update goes alone, by `POST /v1/runs`. Another run whose inputs or spec fail is left to its own
-    /// driver. Its own state, event stream, and the priority actually sent on the wire; none when another driver sent it meanwhile, or a cancel won.
+    /// driver. Its own state; none when another driver sent it meanwhile, or a cancel won.
     async fn deliver(
         &self,
         run: &RunRow,
@@ -4168,7 +4128,7 @@ impl Calcifer {
         link: &Link,
         placed: &crate::placement::Placed,
         mut carried: Vec<v1::CarriedObject>,
-    ) -> Result<Option<(v1::RunState, Option<link::Live<v1::RunEvent>>, v1::Priority)>, Stop> {
+    ) -> Result<Option<(v1::RunState, Option<link::Live<v1::RunEvent>>)>, Stop> {
         let mut sent = vec![];
         if machine == "local" && let store::RunStore::Project(store) = self.run_store(run.id.as_str())? {
             private_io::scope_for_project(&store.located()).map_err(|error| Stop::unopened(error, "private_storage"))?;
@@ -4210,7 +4170,6 @@ impl Calcifer {
         }
         let at = sent.iter().position(|(own, _)| *own).expect("its own run is sent");
         let mut runs: Vec<(store::Sent, v1::RunSpec)> = sent.into_iter().map(|(_, request)| request).collect();
-        let sent_priority = runs[at].1.priority;
         // A render that is a request its machine was told it may get (cl-1123): that item stays listed until the machine answers.
         let predicted: Vec<String> = runs.iter().filter_map(|(_, spec)| spec.predicted.clone()).collect();
         let unpin = |machines: Option<Arc<machines::Machines>>| {
@@ -4220,9 +4179,7 @@ impl Calcifer {
         };
         if run.kind == ::api::calcifer::Kind::Update {
             let (id, spec) = runs.remove(at);
-            return self
-                .sent(machine, self.answered(&run.id, machine, link.update(id, spec)).await)
-                .map(|state| Some((state, None, sent_priority)));
+            return self.sent(machine, self.answered(&run.id, machine, link.update(id, spec)).await).map(|state| Some((state, None)));
         }
         // Its events come on the admission's answer (cl-1172): one round trip sends it and follows it.
         let count = runs.len();
@@ -4235,9 +4192,9 @@ impl Calcifer {
                 let answer = answers.into_iter().nth(at).ok_or_else(|| {
                     Stop::Unanswered(format!("{machine} answered {got} runs of {count} sent"))
                 })?;
-                self.sent(machine, answer).map(|state| Some((state, events, sent_priority)))
+                self.sent(machine, answer).map(|state| Some((state, events)))
             }
-            Err(error) => self.sent(machine, Err(error)).map(|state| Some((state, None, sent_priority))),
+            Err(error) => self.sent(machine, Err(error)).map(|state| Some((state, None))),
         }
     }
 
@@ -4258,7 +4215,6 @@ impl Calcifer {
     /// Records the run's frames until its outcome. Log lines, calls and products are durable,
     /// committed in one transaction per run of frames already received; progress, state and GPU
     /// frames are live and never move the cursor past what is recorded.
-    #[allow(clippy::too_many_arguments)]
     async fn follow(
         &self,
         run: &RunRow,
@@ -4268,7 +4224,6 @@ impl Calcifer {
         wake: &Notify,
         mut canceled: bool,
         mut state_now: String,
-        mut sent_priority: v1::Priority,
     ) -> Result<(), Stop> {
         use v1::Event as Frame;
         let (id, sent, attempt) = (&run.id, run.sent_id(), run.attempt.max(1));
@@ -4276,27 +4231,6 @@ impl Calcifer {
         const BATCH_MAX_AGE: Duration = Duration::from_millis(100);
         const HEARD_MAX_OUTPUTS: usize = 64;
         const HEARD_MAX_BYTES: usize = 4 * 1024 * 1024;
-        // Reconcile immediately once after admission/attach in case `promote_priority` or `cancel`
-        // raced while `deliver()`'s `link.admit` was in flight (`State::Sent` -> `404 run_not_found`, `cl-1855`).
-        // Best-effort if the project folder was just moved (`with_run_store` returns `Err(Waiting)`):
-        // the stream loop below owns moved-folder recovery (`copied_tests::a_run_whose_folder_was_moved_is_sent_again`).
-        if let Ok(Some(latest)) = self.with_run_store(id.as_str(), |store| store.run(id.as_str())) {
-            if latest.state == State::Settled
-                || latest.machine.as_deref() != Some(machine)
-                || latest.sent_id() != sent
-            {
-                return Ok(());
-            }
-            if (latest.cancel_requested || lock(&self.canceling).contains(id.as_str())) && !canceled {
-                link.cancel(&latest.sent_id()).await?;
-                canceled = true;
-            }
-            if latest.spec.priority > sent_priority
-                && link.promote_priority(&latest.sent_id(), latest.spec.priority).await.is_ok()
-            {
-                sent_priority = latest.spec.priority;
-            }
-        }
         // Each stream says anew that its words are over.
         if let Some(live) = lock(&self.live).get_mut(id) {
             live.words_ended = false;
@@ -4335,11 +4269,6 @@ impl Calcifer {
                         if (run.cancel_requested || lock(&self.canceling).contains(id.as_str())) && !canceled {
                             link.cancel(&run.sent_id()).await?;
                             canceled = true;
-                        }
-                        if run.spec.priority > sent_priority
-                            && link.promote_priority(&run.sent_id(), run.spec.priority).await.is_ok()
-                        {
-                            sent_priority = run.spec.priority;
                         }
                         continue;
                     }

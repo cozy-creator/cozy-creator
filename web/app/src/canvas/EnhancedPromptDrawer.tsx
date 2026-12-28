@@ -311,8 +311,9 @@ export function EnhancedPromptDrawer({
       lastRequestedRef.current = reqKey
 
       if (promotingSameKey) {
-        // Keep the existing speculative HTTP request alive until Calcifer coalesces & promotes it
-        // (`Batch` -> `Interactive`) so aborting first does not cancel the queued run (`cl-1855`).
+        // Keep the existing speculative HTTP request alive until Calcifer handles the explicit
+        // Refresh (coalescing if already computing, or withdrawing the waiting Batch run and
+        // re-asking at Interactive) so aborting first does not cancel in-progress GPU work (`cl-1855`).
         coalescedSpeculativeRef.current?.abort()
         coalescedSpeculativeRef.current = abortRef.current
       } else {
