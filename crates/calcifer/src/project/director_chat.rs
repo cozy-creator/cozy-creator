@@ -904,6 +904,15 @@ async fn call_model_cancellable(
     }
 }
 
+/// Whether the timeline, as it is `now`, holds nothing but what this very message made, its first plan: a script alone may ask for that, as
+/// nobody's work can be lost by it. `begun`: the message has changed the timeline already.
+pub(super) fn first_plan(now: Option<&Timeline>, own_shots: &BTreeSet<String>, begun: bool) -> bool {
+    now.is_none_or(|now| {
+        now.shots.iter().all(|shot| own_shots.contains(&name_key(&shot.id)))
+            && (begun || now.edit_sources.is_empty() && now.audio_tracks.is_empty())
+    })
+}
+
 enum TxEditOutcome {
     Applied {
         applied: timeline_edit::AppliedTimelineEdit,
@@ -1233,7 +1242,12 @@ async fn execute_director_loop(
                                 body.to_string(),
                                 "Timeline edit blocked — self-correction retries exhausted",
                             ))
-                        } else if !current_has_typed {
+                        } else if !current_has_typed && {
+                            let _access = vault::admit_root(&project.root).await?;
+                            project.require_view()?;
+                            let (_, _, now) = current_box_by_id(&project, &box_id, &current_name)?;
+                            !first_plan(now.as_ref(), &own_created_shots, any_timeline_committed)
+                        } {
                             // Item 3(a): no typed input since last user message -> refuse without calling model.
                             let live_name = {
                                 let _access = vault::admit_root(&project.root).await?;
@@ -1374,6 +1388,16 @@ async fn execute_director_loop(
                                                             .get(VIDEO_TIMELINE)
                                                             .filter(|v| !v.is_null())
                                                             .and_then(|v| Timeline::from_value(v).ok());
+
+                                                        if !current_has_typed
+                                                            && !first_plan(
+                                                                current_tl_now.as_ref(),
+                                                                &own_created_shots,
+                                                                any_timeline_committed,
+                                                            )
+                                                        {
+                                                            return Ok(TxEditOutcome::NeedsCheck);
+                                                        }
 
                                                         let mut live_takes = functions::timeline_takes(
                                                             &name_now,

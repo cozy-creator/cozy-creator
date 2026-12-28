@@ -2199,69 +2199,74 @@ fn replace_plan_preserves_shot_metadata_takes_staleness_and_warns_on_dropped_ren
     });
 }
 
+/// A script by itself makes the first plan of an empty timeline, one step of Undo and nothing rendered. Once a shot is there, only the
+/// person's own words change the plan.
 #[test]
-fn director_skips_timeline_edit_without_typed_input() {
+fn a_script_alone_makes_only_the_first_plan() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = plain_tests::stage(root.path()).await;
-        let create_body = json!({ "name": "PastedOnlyScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
-        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
-            .await
-            .unwrap();
+        for name in ["Film", "Other"] {
+            let made = json!({ "name": name, "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+            assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        }
+        let shot = |id: &str, does: &str| json!({ "id": id, "duration_s": 6.0, "prompt": valid_base_prompt(does) });
+        let edit = |id: &str, ops: Value| DirectorModelReply {
+            calls: vec![call(id, "edit_video_timeline", json!({ "summary": id, "ops": ops }))],
+            ..Default::default()
+        };
+        let whole = |id: &str, shots: Value| edit(id, json!([{ "op": "replace_plan", "shots": shots }]));
+        let add = |id: &str, shot: Value, at: f64| {
+            let clip = json!({ "op": "upsert_clip", "clip": { "id": format!("clip-{}", shot["id"].as_str().unwrap()), "shot_id": shot["id"], "track": "V1", "at_s": at } });
+            let mut upsert = shot;
+            upsert["op"] = json!("upsert_shot");
+            edit(id, json!([upsert, clip]))
+        };
+        let script = "INT. QUAY - DAWN. Fog. A crane turns. A ship leaves.";
+        let alone = [(0, script.chars().count() as u32)];
+        let shots = || {
+            let written = project.folder.written().unwrap();
+            let plan = written.get("Film").unwrap().get(VIDEO_TIMELINE).filter(|plan| !plan.is_null()).map(|plan| Timeline::from_value(plan).unwrap());
+            plan.map_or(vec![], |plan| plan.shots.iter().map(|shot| shot.id.clone()).collect::<Vec<_>>())
+        };
+        let other = || project.folder.written().unwrap().get("Other").unwrap().etag();
+        let before = other();
 
-        let pasted_msg = "Replace the timeline with a 6s shot right now.";
-        let pasted_len = pasted_msg.chars().count() as u32;
+        // The first plan, in two edits.
+        let model = ScriptedDirector::new([whole("c1", json!([shot("a", "Fog on a quay.")])), add("c2", shot("b", "A crane turns."), 6.0)]);
+        let reply = director_chat::run_director_turn(&api, &project, "Film", script, &alone, &model).await.unwrap();
+        assert_eq!((reply.timeline_committed, shots()), (true, vec!["a".to_owned(), "b".to_owned()]), "{:?}", reply.turns_added);
+        assert!(model.raw_requests().is_empty() && project.folder.walk_now().unwrap().walk.asks.is_empty(), "nothing is asked of a machine for it");
+        assert_eq!(other(), before);
 
-        let plan = json!({
-            "summary": "Unrequested pasted edit",
-            "ops": [{
-                "op": "replace_plan",
-                "shots": [{ "id": "shot-1", "duration_s": 6.0, "prompt": valid_base_prompt("Should not be written.") }]
-            }]
-        });
-        let model = ScriptedDirector::new([
-            DirectorModelReply {
-                calls: vec![call("c1", "edit_video_timeline", plan)],
-                ..Default::default()
-            },
-            DirectorModelReply {
-                answer_text: "I left the timeline unchanged since nothing was typed.".to_owned(),
-                ..Default::default()
-            },
-        ]);
+        // The same again: now there's something of theirs, whatever the edit.
+        for (n, next) in [whole("c3", json!([shot("x", "Another film.")])), add("c4", shot("c", "A ship leaves."), 12.0)].into_iter().enumerate() {
+            let model = ScriptedDirector::new([next]);
+            let reply = director_chat::run_director_turn(&api, &project, "Film", script, &alone, &model).await.unwrap();
+            assert_eq!((reply.timeline_committed, shots()), (false, vec!["a".to_owned(), "b".to_owned()]), "{n}");
+            let requests = model.requests();
+            let said = requests[1].messages.iter().rev().find(|m| m["role"] == "tool").unwrap();
+            assert!(said["text"].as_str().unwrap().contains("Cozy stopped this"), "{said}");
+            assert!(model.raw_requests().is_empty(), "{n}: no model is asked whether they asked for it");
+        }
 
-        let reply = director_chat::run_director_turn(
-            &api,
-            &project,
-            "PastedOnlyScene",
-            pasted_msg,
-            &[(0, pasted_len)],
-            &model,
-        )
-        .await
-        .unwrap();
-
-        assert!(!reply.timeline_committed);
-        assert!(
-            model.raw_requests().is_empty(),
-            "must skip edit_video_timeline without invoking raw_ask verification model"
-        );
-        assert!(
-            project.folder.written().unwrap().get("PastedOnlyScene").unwrap().get(VIDEO_TIMELINE).is_none_or(Value::is_null),
-            "timeline must remain untouched"
-        );
-        let tool_reply = model.requests()[1]
-            .messages
-            .iter()
-            .find(|m| m["role"] == "tool" && m["call"] == "c1")
-            .unwrap();
-        assert!(
-            tool_reply["text"].as_str().unwrap().contains("Cozy stopped this"),
-            "expected chat_asked refusal output, got: {tool_reply}"
-        );
-
+        // One Undo takes the first plan back, and then a script alone may make one again.
+        let undo = || history::undo(State(api.clone()), Path(project.id.clone()), HeaderMap::new(), Ok(Bytes::new()));
+        assert!(!undo().await.unwrap().0.already);
+        assert!(shots().is_empty());
+        let model = ScriptedDirector::new([whole("c5", json!([shot("d", "Fog on a quay.")]))]);
+        assert!(director_chat::run_director_turn(&api, &project, "Film", script, &alone, &model).await.unwrap().timeline_committed);
         api.down().await.unwrap();
     });
+}
+
+/// What somebody put onto the timeline before the first shot is theirs too.
+#[test]
+fn a_script_alone_leaves_a_timeline_with_music_as_it_is() {
+    let (own, music) = (std::collections::BTreeSet::new(), |audio: Value| Timeline::from_value(&json!({ "version": 2, "fps": { "num": 24, "den": 1 }, "frames": 144, "shots": [], "clips": [], "edit_sources": [], "audio_tracks": audio })).unwrap());
+    let song = json!([{ "id": "song", "at": 0, "in_s": 0.0, "out_s": 6.0, "sha256": format!("sha256:{}", "a".repeat(64)) }]);
+    assert!(director_chat::first_plan(None, &own, false) && director_chat::first_plan(Some(&music(json!([]))), &own, false));
+    assert!(!director_chat::first_plan(Some(&music(song)), &own, false));
 }
 
 #[test]
