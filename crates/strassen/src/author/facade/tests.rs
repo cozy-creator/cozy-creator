@@ -25,6 +25,22 @@ mod step_sync_tests {
         AuthorSession::new(engine, spec)
     }
 
+    /// H3's retake of 2 s (44,869 tokens) on a card with 32 GB: whole while there's room, in 8 parts with 5.5 GiB free (cr-800).
+    #[test]
+    fn a_step_goes_in_parts_by_what_is_free() {
+        let mut session = test_session();
+        let mut spec = session.request_spec().clone();
+        spec.hw_budget.usable_vram_bytes = 30_613 << 20;
+        session.set_request_spec(spec);
+        for (there, parts) in [(31_400 << 20, 1), (4_749 << 20, 8)] {
+            session.backend_mut().config_mut().oom_limit_bytes = Some(there);
+            let budget = there.min(session.backend().engine().vram_budget_bytes());
+            let mut host = SessionRequestHost::new(&mut session);
+            let said = host.memory_phase(MemoryPhase::PreDenoise { rows: 44_869, ffn_dim: 14_336 });
+            assert_eq!((said.ffn_row_stripes, said.vram_budget_bytes), (parts, budget));
+        }
+    }
+
     #[test]
     fn what_a_run_leaves_goes_by_its_weights_and_by_the_tensors_there() {
         let store = crate::author::CheckpointWeightStore::new();
