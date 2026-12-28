@@ -29,7 +29,7 @@ const settled = () => new Promise((done) => setImmediate(done))
 /** A page on card `hero`, which has a take, over a Calcifer that keeps drafts as the real one does and `refuses` what it's told to: `turn` answers the next write owed, and what's read again for it. */
 const page = async (calcifer = { rev: 1, takes: [], fields: { prompt: "one" } }) => {
   const queue = []
-  const outbox = { add: (action) => queue.push(action) }
+  const outbox = { add: (action) => queue.push(action), giveUp: () => false }
   const answer = () => ({ rev: ++calcifer.rev, takes: [...calcifer.takes].sort((a, b) => b.number - a.number) })
   const client = {
     putDraft: async (_, name, id, body) => {
@@ -239,4 +239,56 @@ it("a draft from the browser keeps its words when the box says something else by
   await all()
   assert.equal(localStorage.kept.size, 0)
   assert.deepEqual(await opened(calcifer), ["d a/paint typed here", "new* a/paint from elsewhere"])
+})
+
+/** `hero`, on whose newest draft b another take is asked for: its id, and the box read again with that take on its way or not, and with these takes there. */
+const rendered = async (calcifer) => {
+  const it = await page(calcifer)
+  const { store, queue, client } = it
+  store.ports = { ...store.ports, machines: () => ["local"], focusFit() {} }
+  client.render = async () => ({ seq: 1 })
+  client.cancelTakes = async () => ({})
+  store.inPlace = { name: "hero" }
+  store.selectDraftTake("hero", "b"); await it.all()
+  store.render("hero", {})
+  const take = queue.length && store.getById(ID).render.takes[0].id
+  const read = (going, prefixes = []) => {
+    const prev = store.getById(ID)
+    const asset = { ...prev.serverAsset, prefixes: [{ number: 1 }, ...prefixes], takes: going ? [{ id: take, queued: false }] : [], fields: { ...it.calcifer.fields } }
+    store.applyReconciledAsset(ID, prev, asset, true, false, { seqAt: () => 9, queued: new Set(), noRoom: new Map(), noMachine: new Map(), rewriting: new Set(), fetching: new Map(), warnings: new Map() })
+  }
+  return { ...it, take, read }
+}
+
+it("a draft sent to render is there again, open, if its take is canceled, and is gone once it's there", async () => {
+  for (const way of ["canceled here", "canceled elsewhere", "landed", "failed"]) {
+    const { store, calcifer, take, read, all } = await rendered(two())
+    await all()
+    calcifer.fields.enhanced = { "a/paint": { prompt: "two, rewritten" } }
+    read(true); await all()
+    assert.deepEqual(words(store), [["a", "one"]], `${way}: on its way, it's no draft`)
+    assert.equal(calcifer.takes.find(({ id }) => id === take)?.fields.prompt, "two", `${way}: its words are kept`)
+    if (way === "canceled here") store.cancelTake("hero", { id: take })
+    else read(false, way === "landed" ? [{ number: 3, id: take }] : way === "failed" ? [{ number: 3, id: take, failure: { kind: "unavailable", code: "x", message: "x" } }] : [])
+    await all()
+    const back = way.startsWith("canceled")
+    assert.deepEqual(words(store), [...(back ? [[take, "two"]] : []), ["a", "one"]], way)
+    assert.deepEqual(calcifer.takes.map(({ id }) => id).sort(), ["a", ...(back ? [take] : [])].sort(), way)
+    assert.equal(store.isEditingDraft("hero"), back, way)
+    if (back) assert.equal(store.activeDraftIdOf("hero"), take, way)
+  }
+})
+
+it("a canceled take's words come back beside what was opened since, and in a page opened since", async () => {
+  const { store, calcifer, take, read, all } = await rendered(two())
+  await all(); read(true)
+  const rewritten = structuredClone({ ...calcifer, fields: { ...calcifer.fields, enhanced: { "a/paint": { prompt: "two, rewritten" } } } })
+  assert.deepEqual(await opened(rewritten), ["a a/paint one", "new* a/paint two"], "opened on the box, it's the one draft of it")
+  store.selectDraftTake("hero", "a"); await all()
+  const later = await page(structuredClone(calcifer))
+  store.cancelTake("hero", { id: take }); await all()
+  assert.deepEqual(words(store), [[take, "two"], ["a", "one"]])
+  assert.equal(store.activeDraftIdOf("hero"), "a")
+  assert.equal(calcifer.fields.prompt, "one")
+  assert.deepEqual(words(later.store), [[take, "two"], ["a", "one"]])
 })

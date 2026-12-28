@@ -110,6 +110,7 @@ import {
   widthFor,
 } from "./shown"
 import {
+  asksSame,
   BOX_LEVEL_FIELDS,
   buildDraftFieldPatch,
   createDraftTake,
@@ -125,6 +126,7 @@ import {
   removeDraftTake,
   resolveInheritedVersionState,
   selectDraftTake as selectDraftInState,
+  settleSent,
   snapshotDraftFields,
   saysSame,
   updateDraftTake,
@@ -527,6 +529,8 @@ export class CanvasStore {
   private newest = new Map<NodeId, Record<string, object>>()
   private aims = new Map<NodeId, string>()
   private draftTakes = new Map<NodeId, NodeDraftState>()
+  /** Each box's drafts whose takes are on their way (`settleSent`). */
+  private sentDrafts = new Map<NodeId, readonly DraftTake[]>()
   /** Each box's drafts at Calcifer. */
   private draftsHeld = new Map<NodeId, HeldDrafts>()
   private applyingDraftSnapshot = new Set<NodeId>()
@@ -944,6 +948,7 @@ export class CanvasStore {
     this.thoughts.clear()
     this.aims.clear()
     this.draftTakes.clear()
+    this.sentDrafts.clear()
     this.draftsHeld.clear()
     this.applyingDraftSnapshot.clear()
     this.versionInputsCache.clear()
@@ -1223,19 +1228,52 @@ export class CanvasStore {
     const cur = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
     const drafts = held.heard.map((take): DraftTake => ({ id: take.id, number: take.number, createdAt: take.at_ms, tool: take.tool ?? null, fields: snapshotDraftFields(take.fields) }))
     const active = held.heard.find((take) => take.active)?.id ?? null
-    const next = followBox({ drafts, activeDraftId: active, nextNumber: Math.max(cur.nextNumber, ...drafts.map((draft) => draft.number + 1)) }, this.liveSeedFor(rec))
-    if (deepEqualDraftValue(cur, next)) return
-    if (drafts.length) this.draftTakes.set(id, next)
+    const nextNumber = Math.max(cur.nextNumber, ...drafts.map((draft) => draft.number + 1))
+    const settled = settleSent({ drafts, activeDraftId: active, nextNumber }, [], ...this.takesOf(rec))
+    const next = followBox(settled.state, this.liveSeedFor(rec))
+    this.setDrafts(id, next, settled.sent)
+    if (next.activeDraftId !== active || next.drafts.length + settled.sent.length < drafts.length) void this.keepDrafts(id)
+    if (!deepEqualDraftValue(cur, next)) this.notify(rec.localName)
+  }
+
+  private setDrafts(id: NodeId, state: NodeDraftState, sent: readonly DraftTake[]) {
+    if (state.drafts.length) this.draftTakes.set(id, state)
     else this.draftTakes.delete(id)
-    if (next.activeDraftId !== active) void this.keepDrafts(id)
-    this.notify(rec.localName)
+    if (sent.length) this.sentDrafts.set(id, sent)
+    else this.sentDrafts.delete(id)
+  }
+
+  /** The ids of its takes on their way, and of those that are there. */
+  private takesOf(rec: NodeRecord): [going: Set<string>, landed: Set<string>] {
+    const ids = (all: readonly { id?: string | null }[]) => new Set(all.flatMap(({ id }) => id ?? []))
+    return [ids(takingOf(rec)), ids(rec.asset?.prefixes ?? [])]
+  }
+
+  /** A draft whose take was canceled or never came is there again; where the box still says its words, it's open again as it was. */
+  private settleDrafts(id: NodeId) {
+    const rec = this.getById(id)
+    const sent = this.sentDrafts.get(id)
+    if (!rec?.asset || !sent) return
+    const cur = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
+    const next = settleSent(cur, sent, ...this.takesOf(rec))
+    if (next.sent.length === sent.length && !next.back.length) return
+    const open = next.state.activeDraftId ? undefined : next.back.find((draft) => asksSame(draft, this.liveSeedFor(rec)))
+    this.setDrafts(id, open ? { ...next.state, activeDraftId: open.id } : next.state, next.sent)
+    void this.keepDrafts(id)
+    if (open && this.inPlace?.name === rec.localName && !watched(rec) && rec.ui.viewed === undefined) this.openDraft(rec.localName)
+    else this.notify(rec.localName)
+  }
+
+  private keptDrafts(id: NodeId): readonly DraftTake[] {
+    return [...(this.draftTakes.get(id)?.drafts ?? []), ...(this.sentDrafts.get(id) ?? [])]
   }
 
   /** Sends Calcifer what it doesn't have of a box's drafts. The words of the active one are the box's own, and go as its edits. */
   private keepDrafts(id: NodeId, active = this.draftTakes.get(id)?.activeDraftId ?? null): Promise<boolean[]> {
     const rec = this.getById(id)
     if (!this.projectId || !rec?.asset) return Promise.resolve([])
-    const { drafts, activeDraftId } = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
+    const drafts = this.keptDrafts(id)
+    const activeDraftId = this.draftTakes.get(id)?.activeDraftId ?? null
     const held = this.heldDrafts(id)
     if (!held.kept.length && drafts.length === 1 && drafts[0].id === activeDraftId && !this.hasTakes(rec)) return Promise.resolve([])
     const now = drafts.map((draft) => asKept(draft, draft.id === active))
@@ -1262,8 +1300,8 @@ export class CanvasStore {
         changes: [],
         after: [id, sent.thing],
         send: async (served, { once }) => {
-          const { drafts, activeDraftId } = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
-          const draft = drafts.find((one) => one.id === sent.id && one.id !== activeDraftId)
+          const active = this.draftTakes.get(id)?.activeDraftId
+          const draft = this.keptDrafts(id).find((one) => one.id === sent.id && one.id !== active)
           return draft ? this.client.putDraft(this.projectId!, served, sent.id, this.sayableDraft(id, asKept(draft, false)), { once }) : null
         },
         done: settle,
@@ -2588,6 +2626,7 @@ export class CanvasStore {
     }
 
     this.hearDrafts(id, asset.drafts ?? undefined)
+    this.settleDrafts(id)
     const held = this.heldDrafts(id)
     if (held.refusedAt !== undefined && !held.owed.length && snapshot.seqAt(asset.name) >= held.refusedAt) {
       held.refusedAt = undefined
@@ -3592,13 +3631,13 @@ export class CanvasStore {
     // Convert the draft slot in place into the newly queued/running take (Owner decision 2026-12-18):
     // remove the draft entry BEFORE adding the optimistic take, anchor its original `vN` slot number
     // so the rendering take never jumps above higher-numbered takes, and immediately exit editable
-    // prompt mode (`words = false`) for every asset kind (image, video, audio, text tool).
+    // prompt mode (`words = false`) for every asset kind (image, video, audio, text tool). Its words are kept as the take's (`settleSent`).
     if (submittingDraftId) {
+      this.syncActiveDraftFromLive(id)
       const curDrafts = this.draftTakes.get(id)
       if (curDrafts) {
         const promoted = removeDraftTake(curDrafts, submittingDraftId, { clearActiveOnRemove: true })
-        if (promoted.state.drafts.length > 0) this.draftTakes.set(id, promoted.state)
-        else this.draftTakes.delete(id)
+        this.setDrafts(id, promoted.state, [...(this.sentDrafts.get(id) ?? []), ...(promoted.removed ? [{ ...promoted.removed, id: take }] : [])])
         void this.keepDrafts(id)
       }
     }
@@ -3635,6 +3674,7 @@ export class CanvasStore {
         ...cur,
         render: ackRenderOverlay(cur.render, { takeId: take, ackSeq }),
       }))
+      this.settleDrafts(id)
     }
     const once = `take-${crypto.randomUUID()}`
     const saying = this.saying(id, { pickup: also.pickup, question: also.question })
@@ -4344,7 +4384,7 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec?.asset) return
     const key = rec.localName
-    this.draftTakes.delete(rec.id)
+    this.setDrafts(rec.id, EMPTY_NODE_DRAFTS, [])
     void this.keepDrafts(rec.id)
     void this.save(key)
     const before = rec.asset.tool ?? ""
@@ -4557,6 +4597,7 @@ export class CanvasStore {
       ...(optimistic && cur.run?.number === run ? { run: optimistic } : {}),
       ...(take.id && cur.ui.characterPreview === take.id ? { ui: { ...cur.ui, characterPreview: undefined } } : {}),
     }))
+    this.settleDrafts(id)
 
     const making = take.id ? null : ({ making }: Asset) => ({ making: making?.filter((num) => num !== take.run) })
     const send =
@@ -4736,7 +4777,7 @@ export class CanvasStore {
     for (const saying of this.sayings) if (saying.id === id) this.sayings.delete(saying)
     for (const key of this.owed.keys()) if (key.startsWith(`${id} `)) this.owed.delete(key)
     this.aims.delete(id)
-    this.draftTakes.delete(id)
+    this.setDrafts(id, EMPTY_NODE_DRAFTS, [])
     this.applyingDraftSnapshot.delete(id)
     this.versionInputsCache.delete(id)
     this.versionFetchInFlight.delete(id)
@@ -5090,9 +5131,10 @@ export class CanvasStore {
           this.reshape(this.getById(id)!.localName)
         })
       }
-      const takes = this.draftTakes.get(id)
-      if (takes?.drafts.some(({ fields }) => !same(all(fields), fields))) {
-        this.draftTakes.set(id, { ...takes, drafts: takes.drafts.map((draft) => ({ ...draft, fields: all(draft.fields) })) })
+      if (this.keptDrafts(id).some(({ fields }) => !same(all(fields), fields))) {
+        const takes = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
+        const said = (draft: DraftTake) => ({ ...draft, fields: all(draft.fields) })
+        this.setDrafts(id, { ...takes, drafts: takes.drafts.map(said) }, (this.sentDrafts.get(id) ?? []).map(said))
         for (const sent of this.heldDrafts(id).owed) if (sent.draft) sent.draft = { ...sent.draft, fields: all(sent.draft.fields) as Draft["fields"] }
         then.push(() => {
           void this.keepDrafts(id)
@@ -5268,7 +5310,7 @@ export class CanvasStore {
       if (!name) continue
       // Each as it is by now, once, and none as the active one: the box may never get that one's words. Its words show which one it is.
       for (const owed of new Set(held.owed.map((sent) => sent.id))) {
-        const draft = this.draftTakes.get(id)?.drafts.find((one) => one.id === owed)
+        const draft = this.keptDrafts(id).find((one) => one.id === owed)
         const body = draft ? this.sayableDraft(id, asKept(draft, false)) : null
         void this.client.putDraft(project, name, owed, body, { keepalive: lasts(body) }).catch(() => {})
       }
