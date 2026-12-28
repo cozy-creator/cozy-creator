@@ -94,8 +94,9 @@ enum H3CompositeSinkState {
 /// - Pre-bypassed runs (HDR source, aspect/scale mismatch) stream directly to `for_keeping()`
 ///   MP4 with zero compositor overhead.
 /// - Startup probe/open failures on unreadable/corrupt source videos degrade cleanly to a direct
-///   `for_keeping()` H3 MP4 in both `Auto` and `On` modes; mid-stream source decode errors recover
-///   cleanly from the raw RGB8 scratch file in `Auto` mode (`StreamingCompositeOutput::source_error`).
+///   `for_keeping()` H3 MP4 in both `Auto` and `On` modes; mid-stream source decode or composited
+///   writer errors fall back cleanly to the compact `for_keeping()` fallback MP4 encoded alongside
+///   the live compositor in BOTH `Auto` and `On` modes (`StreamingCompositeOutput::source_error`).
 pub(super) struct H3CompositeSink<'a> {
     source: PathBuf,
     composited_out_path: PathBuf,
@@ -157,7 +158,6 @@ impl<'a> H3CompositeSink<'a> {
             gen_fps: f64::from(H3_FPS),
             composited_out_path: composited_out_path.to_path_buf(),
             bypass_out_path: bypass_out_path.to_path_buf(),
-            scratch_dir: bypass_out_path.parent().map(Path::to_path_buf),
             composite: how,
             auto_source_alignment: true,
             writer_template: writer_cfg.clone(),

@@ -154,7 +154,6 @@ pub use mux::{
     apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
     ffmpeg_passthrough_args, ffmpeg_picture_demuxer, ffmpeg_supports_fps_mode, ffmpeg_vfr_args,
     ffprobe_available, mux_rgb8_mp4_bytes, mux_video_with_source_audio,
-    transcode_mp4_video_copy_audio,
 };
 #[cfg(feature = "ffmpeg")]
 pub use splice::{SpliceAt, Spliced, splice_video};
@@ -212,5 +211,4 @@ pub use video_composite::{
 #[cfg(feature = "ffmpeg")]
 pub use video_composite::{
     StreamingCompositeConfig, StreamingCompositeOutput, StreamingVideoCompositor,
-    composite_video_files,
 };

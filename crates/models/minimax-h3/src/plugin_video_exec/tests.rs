@@ -353,6 +353,40 @@ fn an_edit_is_kept_and_says_what_became_of_it_over_its_source() {
         "an edit is laid over its source", "an edit isn't laid over its source, as it doesn't suit it",
         "an edit couldn't be laid over its source (media runtime error)",
     ], "{lines}");
+
+    // Mid-stream corrupt/truncated source (`moov` intact via `+faststart`, `mdat` corrupted after
+    // the first ~13 frames): even in `VideoCompositeMode::On`, `H3CompositeSink` recovers cleanly
+    // from the compact `for_keeping()` fallback MP4 instead of losing the finished render.
+    let faststart_src = dir.path().join("faststart_corrupt.mp4");
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=320x192:r=24:d=1,lutrgb=r=60+val*0.35:g=60+val*0.35:b=60+val*0.35",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart",
+            ])
+            .arg(&faststart_src)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut raw_bytes = fs::read(&faststart_src).unwrap();
+    let corrupt_from = (raw_bytes.len() * 60) / 100;
+    raw_bytes[corrupt_from..].fill(0xFF);
+    fs::write(&faststart_src, &raw_bytes).unwrap();
+    assert_eq!(
+        Mp4Reader::probe_frame_times(&faststart_src).unwrap().1.len(),
+        24,
+        "faststart fixture must keep all 24 frame timestamps in moov so failure happens mid-stream"
+    );
+    let (bypass_path, (path, report, said)) =
+        stream_over(&darker, &faststart_src, VideoCompositeMode::On, "midstream_corrupt_on");
+    assert_eq!(path, bypass_path);
+    assert!(report.bypassed, "mid-stream corrupt source in On mode must fall back: {report:?}");
+    assert!(!bypass_path.with_file_name("minimax-h3-composited.mp4").exists());
+    assert_eq!(Mp4Reader::probe(&path).unwrap().frame_count, Some(24));
+    assert_eq!(said.as_deref(), Some("the edit couldn't be laid over the source video, so it's here as H3 made it"));
 }
 
 #[test]
@@ -1659,8 +1693,9 @@ fn bypassed_streaming_composite_encodes_keeping_once_with_retry_and_stays_splice
     sw.push_rgb8_chunk(&src_rgb, n_frames).unwrap();
     sw.finish().unwrap();
 
-    // Global chromatic relight edit so `Auto` bypasses at EOF and encodes `minimax-h3-out.mp4`
-    // directly from its raw RGB8 scratch file at `for_keeping()` (zero CRF 8 round-trip!).
+    // Global chromatic relight edit so `Auto` bypasses at EOF and delivers the compact
+    // `for_keeping()` fallback MP4 encoded alongside the compositor (zero CRF 8 round-trip or
+    // raw RGB8 scratch file!).
     let relit_rgb: Vec<u8> = src_rgb
         .chunks_exact(3)
         .flat_map(|px| {
