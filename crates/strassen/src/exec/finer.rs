@@ -16,7 +16,7 @@ use super::planner::{HardwareBudget, PlanSearchPolicy, compile_plan_ladder_prepa
 
 /// The pieces in which a graph can be computed to the same result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pieces {
+pub(crate) enum Pieces {
     /// Its attention, by groups of heads (cr-619).
     Heads,
     /// What lies between its norms, by parts of the picture's rows (cr-681).
@@ -24,7 +24,7 @@ pub enum Pieces {
 }
 
 /// Whether `graph` has pieces at all. Those by rows are the caller's to allow.
-pub fn has_pieces(graph: &OpGraph, by_rows: bool) -> bool {
+pub(crate) fn has_pieces(graph: &OpGraph, by_rows: bool) -> bool {
     has_groups(graph) || (by_rows && has_parts(graph))
 }
 
@@ -32,7 +32,7 @@ pub fn has_pieces(graph: &OpGraph, by_rows: bool) -> bool {
 /// and the room for which they are the right ones. They're given up for others only once there's a block's weights more room
 /// than those need, so that two steps don't make each other change plans. `compile` gives the plans of the whole, or of a graph
 /// cut into pieces.
-pub fn plans_that_fit(
+pub(crate) fn plans_that_fit(
     graph: &OpGraph,
     room: u64,
     by_rows: bool,
@@ -72,7 +72,7 @@ pub fn plans_that_fit(
 
 /// How much more room was counted than there was, after plans that need `needed` at least lacked `missing` bytes, or nobody knows
 /// how many (0). None if it was known before that they need more than there is: there's nothing finer then.
-pub fn overcounted(room: u64, needed: u64, missing: u64) -> Option<u64> {
+pub(crate) fn overcounted(room: u64, needed: u64, missing: u64) -> Option<u64> {
     let there_was = needed.saturating_sub(missing.max(1));
     room.checked_sub(there_was).filter(|&over| over > 0)
 }
