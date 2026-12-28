@@ -2111,7 +2111,7 @@ impl LoopExecutor for CalciferLoopExecutor {
 // Autonomous Loop Lifecycle: Start / Pause / Resume / Execute
 // ============================================================================
 
-struct LoopActiveGuard {
+pub(super) struct LoopActiveGuard {
     project: Arc<Project>,
     box_id: String,
     done_tx: watch::Sender<bool>,
