@@ -506,6 +506,22 @@ impl Host {
         crate::private_io::context(scope, self.api.calcifer.bring(sha256, machine)).await
     }
 
+    /// How much of `sha256`, which `machine` keeps for the project in `folder`, has come here in this try. 0 while nothing fetches it.
+    pub(super) async fn come(&self, folder: &Path, sha256: &str, machine: &str) -> u64 {
+        let Ok(scope) = crate::private_io::of_path(folder) else { return 0 };
+        crate::private_io::context(scope, async { self.api.calcifer.come(sha256, machine) }).await
+    }
+
+    /// Someone waits to send work to `machine`: if it's a rental, its idle clock starts over.
+    pub(super) async fn keeps(&self, machine: &str) {
+        let machines = &self.api.machines;
+        if machines.named(machine).is_ok_and(|row| row.is_some_and(|row| row.kind == api::calcifer::MachineKind::Rental))
+            && let Err(e) = machines.keepalive(machine).await
+        {
+            tracing::warn!(machine, "the keepalive for a box whose files are still coming: {}", e.message);
+        }
+    }
+
     /// One file of `project`, a take of box `name`, from `hub`, when it holds it. Err: why not.
     pub(super) async fn pull_one(&self, project: &super::Project, hub: &str, file: super::folder::File, name: &str) -> Result<(), String> {
         super::remote::pull_one(&self.api, project, hub, file, name).await
@@ -576,7 +592,11 @@ type Submitted = (String, SubmitRun, tokio::sync::oneshot::Sender<Result<Run, Er
 pub(crate) const UNSENT: &str = "run_unsent";
 
 /// One run's place among those that go together, until it submits or leaves.
-pub(crate) struct Member(Mutex<Option<Arc<Together>>>);
+pub(crate) struct Member {
+    held: Mutex<Option<Arc<Together>>>,
+    /// The machine it goes to, also once it left them.
+    pub(crate) goes: On,
+}
 
 impl Together {
     fn new(api: Arc<Api>, project: Arc<super::Project>, on: On) -> Arc<Self> {
@@ -585,7 +605,7 @@ impl Together {
 
     pub(crate) fn member(self: &Arc<Self>) -> Member {
         self.members.lock().expect("members lock").left += 1;
-        Member(Mutex::new(Some(self.clone())))
+        Member { held: Mutex::new(Some(self.clone())), goes: self.on.clone() }
     }
 
     /// One member submitted `run`, or left: the last sends what was submitted.
@@ -612,12 +632,12 @@ impl Together {
 
 impl Member {
     fn take(&self) -> Option<Arc<Together>> {
-        self.0.lock().expect("member lock").take()
+        self.held.lock().expect("member lock").take()
     }
 
     /// The machine its run goes to with the others; none once it left them.
     pub(crate) fn on(&self) -> Option<On> {
-        self.0.lock().expect("member lock").as_ref().map(|together| together.on.clone())
+        self.held.lock().expect("member lock").as_ref().map(|together| together.on.clone())
     }
 
     /// Leaves the others, which go without it: it waits for an install, and is sent alone once that's done (owner, cl-973).
@@ -629,7 +649,7 @@ impl Member {
 
     /// Its prompt's rewrite is in line: it goes with those that wait for theirs, and what's ready goes without them (cl-1714).
     pub(crate) fn awaits_rewrite(&self) {
-        let mut held = self.0.lock().expect("member lock");
+        let mut held = self.held.lock().expect("member lock");
         if let Some(together) = held.take() {
             *held = together.rewritten.get_or_init(|| Together::new(together.api.clone(), together.project.clone(), together.on.clone())).member().take();
             together.left(None);

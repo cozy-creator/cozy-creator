@@ -5640,6 +5640,9 @@ struct Missed {
 /// How often a walk with no network looks again.
 const OFFLINE: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// How often it's looked whether more of a file has come, and the rental that waits for it isn't idle: a third of its idle window.
+const KEEPS: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(500) } else { std::time::Duration::from_secs(5 * 60) };
+
 /// A run followed to its end: its key, the asset, inputs and number it was a try at if it was still owed, and what landing it came to.
 struct Followed {
     key: String,
@@ -8337,7 +8340,27 @@ impl Walk {
     /// What comes may take minutes: the others it would go with (`member`) go without it.
     async fn fetching(&self, key: &str, name: &str, what: &str, sha256: &str, machine: &str, member: Option<&host::Member>) -> Result<(), Error> {
         if let Some(member) = member { member.leave(); }
-        let Err(why) = self.brought(key, what, sha256, machine).await else { return Ok(()) };
+        // The rental it goes to isn't idle as the file begins to come, nor as long as more of it comes. Never while nothing does: it's paid for.
+        let keeps = async {
+            let Some(On::Machine(goes)) = member.map(|member| &member.goes) else { return std::future::pending().await };
+            let mut most = 0;
+            loop {
+                self.host.keeps(goes).await;
+                loop {
+                    tokio::time::sleep(KEEPS).await;
+                    let now = self.host.come(&self.folder().dir, sha256, machine).await;
+                    if now > most {
+                        most = now;
+                        break;
+                    }
+                }
+            }
+        };
+        let brought = tokio::select! {
+            brought = self.brought(key, what, sha256, machine) => brought,
+            never = keeps => never,
+        };
+        let Err(why) = brought else { return Ok(()) };
         vault::still_open(&self.project).await?;
         Err(cannot(name, format!("couldn't download {what} from {machine}: {}", inner(&why))))
     }

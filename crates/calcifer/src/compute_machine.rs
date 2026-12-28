@@ -921,6 +921,8 @@ pub(crate) mod tests {
         pub(crate) sent: std::sync::Mutex<Vec<String>>,
         pub(crate) canceled: std::sync::Mutex<Vec<String>>,
         pub(crate) away: tokio::sync::watch::Sender<bool>,
+        /// How often it was told that it isn't idle.
+        pub(crate) kept: std::sync::atomic::AtomicUsize,
         /// How each run ended there. None: they go on.
         pub(crate) ended: std::sync::Mutex<Option<v1::Outcome>>,
         /// What the next reads of an output get, one each: its length, and its bytes as they are sent. One whose sender goes breaks off.
@@ -1094,6 +1096,7 @@ pub(crate) mod tests {
         }
 
         fn keepalive(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>> {
+            self.told.kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.status()
         }
 
