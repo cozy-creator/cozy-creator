@@ -276,7 +276,8 @@ impl<'g> Old<'g> {
             self.desc(source) == self.desc(result) && !whole(source) && self.readers[&source].iter().all(|&reader| reader <= stretch.last)
         });
         let size = |value: ValId| self.desc(value).byte_len().unwrap_or(u64::MAX);
-        // Its parts and the joined result together take no more than a source that is free by then.
+        // While it's joined, a result is there twice: worth it from half its source's size on. A cut that then needs more than the whole isn't taken
+        // (`plans_that_fit`).
         let small = sources.iter().any(|&source| size(source) / 2 >= size(result));
         over.map(Place::Over).or(small.then_some(Place::Joined))
     }
