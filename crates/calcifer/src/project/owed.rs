@@ -50,6 +50,13 @@ impl WalkFile {
         self.pending.0.insert(key.to_owned(), pending);
     }
 
+    /// Sub-run `key` of a multi-shot parent take (`pending.job`) is tracked as on its way without taking the parent
+    /// take off its ask yet; the parent leaves only when the timeline lands (`Lock::leaves`), fails (`Lock::fails`),
+    /// or is canceled (`WalkFile::leaves`).
+    pub(crate) fn tracks_sub(&mut self, key: &str, pending: Pending) {
+        self.pending.0.insert(key.to_owned(), pending);
+    }
+
     /// What was noted as sent under `key` never was: its render owes it again, under the same key and number, unless someone stopped it. False:
     /// nothing says what it was asked as, so it stays, and is its caller's to end (`Lock::fails`).
     #[must_use]

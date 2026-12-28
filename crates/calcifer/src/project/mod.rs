@@ -7860,15 +7860,13 @@ impl Walk {
         if video_timeline::uses_timeline_executor(asset.video_timeline.as_ref(), target_shot) {
             member.leave();
             let ran = self
-                .run_video_timeline(ask, doc, stand, lock, next, target, approve, &settle)
+                .run_video_timeline(ask, doc, stand, lock, next, target, approve)
                 .await;
-            if let Err(ref error) = ran
-                && error.code != CANCELED
-            {
-                let _ = self.folder().update_walk(|walk| settle(&mut walk.walk));
-            }
             return match ran {
-                Err(error) if error.code == CANCELED => Ok(()),
+                Err(error) if error.code == CANCELED => {
+                    let _ = self.folder().update_walk(|walk| walk.leaves(&key, Left::Canceled));
+                    Ok(())
+                }
                 other => other,
             };
         }
@@ -8642,7 +8640,6 @@ impl Walk {
         next: Next,
         target: Target,
         approve: bool,
-        settle: &impl Fn(&mut folder::Owed),
     ) -> Result<(), Error> {
         let i = next.i;
         let asset = &doc.assets[i];
@@ -9066,14 +9063,14 @@ impl Walk {
                         box_id: asset.id.clone(),
                     };
                     self.folder().note_walk(|walk| {
-                        walk.pending.insert(shot_key.clone(), pending);
+                        walk.tracks_sub(&shot_key, pending);
                     })?;
 
                     let run = match self.send_run(&shot_key, submit).await {
                         Ok(run) => run,
                         Err(error) => {
                             let _ = self.folder().update_walk(|walk| {
-                                walk.pending.remove(&shot_key);
+                                walk.over(&shot_key);
                             });
                             return Err(error);
                         }
@@ -9103,7 +9100,7 @@ impl Walk {
                         () = self.canceled(&key_clone) => {
                             let _ = self.host.api().calcifer.cancel(&run.id);
                             let _ = self.folder().update_walk(|walk| {
-                                walk.pending.remove(&shot_key);
+                                walk.over(&shot_key);
                             });
                             return Err(Error::new(
                                 Kind::Validation,
@@ -9113,7 +9110,7 @@ impl Walk {
                         }
                     };
                     let _ = self.folder().update_walk(|walk| {
-                        walk.pending.remove(&shot_key);
+                        walk.over(&shot_key);
                     });
 
                     if ended.status != RunStatus::Completed {
@@ -9330,7 +9327,7 @@ impl Walk {
             version,
             "take",
             approve,
-            |lock, _, _| settle(&mut lock.walk),
+            |lock, _, _| lock.leaves(&key, Left::Made),
         )?;
         if let Some(num) = recorded {
             self.select_read(&ask.id, &key, &name, num, &composite_sha)?;
