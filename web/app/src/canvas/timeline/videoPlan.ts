@@ -787,7 +787,7 @@ export function razorSplitAtFrame(
 }
 
 /** Floor `(frameCount - 1) / fps` to 3 decimals so `Math.round(at_s * fps) < frameCount` strictly matches Rust `timeline.rs`. */
-function maxKeyframeSeconds(frameCount: number, fps: number): number {
+export function maxKeyframeSeconds(frameCount: number, fps: number): number {
   const maxFrame = Math.max(0, frameCount - 1)
   const raw = maxFrame / fps
   const floored = Math.floor(raw * 1000) / 1000

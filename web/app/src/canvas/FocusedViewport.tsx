@@ -19,8 +19,9 @@ import { RunDone, RunFace, useArriving } from "./RunFace"
 import { WhyItFailed } from "./FailedTakePanel"
 import { StateDot, viewState } from "./StateDot"
 import { noHash } from "./text"
-import { isVideoTimelineNode } from "./timeline/VideoTimeline"
-import { parseVideoPlan } from "./timeline/videoPlan"
+import { FIELD, isVideoTimelineNode, makesShots, onTimeline, planFromWords } from "./timeline/opens"
+import { parseVideoPlan, tooLong } from "./timeline/videoPlan"
+import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import "./FocusedViewport.css"
 
@@ -127,6 +128,18 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   const arriving = useArriving(view)
   // The run its render's row last spoke of: once its take lands the row stays, saying so (Paul, 11-12); one that made none goes (cl-1070).
   const going = view?.asset && (view.asset.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)) ? makingRun(view) : arriving
+  // On the timeline no words of the box itself are written. As Undo takes the timeline away, the box's own page is back as it opens.
+  const timeline = onTimeline(view)
+  const before = useRef({ name, timeline })
+  useEffect(() => {
+    const was = before.current
+    before.current = { name, timeline }
+    if (was.name !== name || was.timeline === timeline || !view?.ui.here) return
+    if (timeline) return store.patchUi(name, { hereWords: undefined, focusTab: view.ui.focusTab ?? "video" })
+    const words = !view.asset?.sha256 && !view.asset?.prefixes?.some((take) => !take.failure)
+    if (words) store.ensureDraftForLive(name)
+    store.patchUi(name, { focusTab: undefined, hereWords: words || undefined })
+  }, [name, timeline, view, store])
   const [spoke, setSpoke] = useState<{ name: string; run: number } | null>(null)
   useEffect(() => {
     if (going !== undefined) setSpoke({ name, run: going })
@@ -243,6 +256,21 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
             </span>
           )}
         </div>
+        {!timeline && makesShots(view.asset) && !failedTake && !watched(view) && !onItsWay && (
+          <button
+            type="button"
+            className="tb"
+            title="Makes the first shot of a timeline out of this prompt, its length and its pictures"
+            onClick={() => {
+              const plan = planFromWords(view)
+              if (tooLong(plan)) return say("A shot with pinned pictures can be 15 seconds long at most. Shorten it first.")
+              void store.save(name)
+              void store.setField(name, FIELD, plan)
+            }}
+          >
+            Timeline
+          </button>
+        )}
         {video && (
           <>
             <div

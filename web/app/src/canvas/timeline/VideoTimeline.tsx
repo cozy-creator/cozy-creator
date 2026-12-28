@@ -25,10 +25,9 @@ import { FocusFrame } from "../FocusFrame"
 import { useFullScreen } from "../FullScreen"
 import { Thumb } from "../Media"
 import { MentionText } from "../MentionText"
-import { onlyHere } from "../pageFiles"
 import type { Pasted } from "../pasted"
 import { FPS, framePointToken, framesIn } from "../ranges"
-import { orbitOf, shownOf, takingOf, valueIn, viewedFailedVersion } from "../shown"
+import { orbitOf, shownOf, takingOf, valueIn } from "../shown"
 import { isRenderAsked } from "../state"
 import { mentionsIn } from "../text"
 import { usePastedRanges } from "../usePastedRanges"
@@ -113,10 +112,10 @@ import {
   type VideoPlanV2,
   type VideoTrack,
 } from "./videoPlan"
+import { FIELD, isVideoTimelineNode } from "./opens"
 import { videoButton } from "./renderButtons"
 import "./VideoTimeline.css"
 
-const FIELD = "video_timeline"
 const MAX_PX_PER_FRAME = 24
 const V2_LIFT_THRESHOLD_PX = 18
 
@@ -127,19 +126,9 @@ function activeTake(view: NodeRecord): SourceTake | undefined {
   return { name: view.localName, file, takeId: version?.id, number: file.number }
 }
 
-/** Whether `view` uses the unified immediate Video Timeline / Director Chat Focus workspace (`cl-1847`). */
-export function isVideoTimelineNode(view: NodeRecord | undefined): boolean {
-  if (!view?.asset) return false
-  if (view.asset.kind !== "video" || view.asset.timeline) return false
-  if (viewedFailedVersion(view)) return false
-  const file = shownOf(view)
-  if (file && (orbitOf(file) || onlyHere(file.sha256))) return false
-  return true
-}
-
 /**
  * Immediate Video Timeline view state (`cl-1847` §1):
- * No `timelineOpen` toggle gate and no `hereWords` draft trap — opens straight into v2 Timeline.
+ * No `timelineOpen` toggle gate: which boxes open with it says `opens.ts`.
  */
 export function videoView(view: NodeRecord, plays: boolean, inspectSource = false) {
   if (!isVideoTimelineNode(view)) return
