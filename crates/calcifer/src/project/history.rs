@@ -1742,18 +1742,27 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
     let body = body?;
     let asked: HistoryStep = if body.iter().all(u8::is_ascii_whitespace) { HistoryStep::default() } else { parse(&body)? };
     let project = api.projects.get(&api, &id)?;
-    let id = project.id.clone();
     let book = book(&project.folder);
     let _one = book.stepping.lock().await;
+    let (answer, films) = stepped(&api, &project, &book, &asked, &headers, way).await?;
+    if !films.is_empty() {
+        super::settle(&api, &project, &films.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    }
+    Ok(Json(answer))
+}
+
+/// The step itself, and the boxes whose approval or takes it changed: which film of an Edit stands depends on nothing else.
+async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &HistoryStep, headers: &HeaderMap, way: Way) -> Result<(HistoryStepped, Vec<String>), Refusal> {
+    let id = project.id.clone();
     let scope = asked.scope.as_deref().filter(|s| !s.is_empty());
     let already = |now: &Now| {
         let History { undo, redo, .. } = now.told(scope);
         HistoryStepped { entries: vec![], already: true, lost: vec![], undo, redo }
     };
     let now = Now::of(&project.folder, book.entries()).map_err(Refusal)?;
-    let Some(chosen) = chosen(&now, &asked, way).map_err(Refusal)? else { return Ok(Json(already(&now))) };
+    let Some(chosen) = chosen(&now, asked, way).map_err(Refusal)? else { return Ok((already(&now), vec![])) };
     let named = asked.entry.is_some() || asked.edit.is_some();
-    let by = by_of(&headers);
+    let by = by_of(headers);
     // `walking` before any transaction, as every writer takes them: a rename put back follows a walk going. The gate, then `walking`,
     // then the writer: its read first, so its writes are granted beside it and never queue holding `walking`.
     let _read = super::vault::read_gate(&project.root).await.map_err(Refusal)?;
@@ -1784,7 +1793,7 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             return Err(conflict(entry, passed.first().map_or("it changed since", String::as_str), way, !left.changes.is_empty()));
         }
         if left.changes.is_empty() {
-            return Ok((None, vec![], HistoryStepped { lost: passed, ..already(&now) }));
+            return Ok((None, vec![], vec![], HistoryStepped { lost: passed, ..already(&now) }));
         }
         // A step that only changed or emptied a text that stands against another's: that one is still told of.
         for change in &left.changes {
@@ -1800,8 +1809,12 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             }
         }
         let places = project.folder.canvas()?;
-        let bare = taken(&api, &project, &id, &left, way, follows).map_err(|Refusal(why)| why)?;
+        let bare = taken(api, project, &id, &left, way, follows).map_err(|Refusal(why)| why)?;
         let moved_names = left.listed().names;
+        let films: Vec<String> = left.changes.iter().filter(|change| match change {
+            Change::Fields { fields, .. } => fields.contains_key("approved"),
+            other => matches!(other, Change::Take { .. }),
+        }).map(|change| change.name().to_owned()).collect();
         // What it passed over isn't the entry's any more, so a step the other way doesn't look for it. A chat's still stands, as an entry
         // of its own: it can go back once what came after it did. When the whole projected entry applied cleanly, keep the original
         // un-projected `entry` so cross-box mentions aren't permanently rewritten if a later rename is undone.
@@ -1842,9 +1855,9 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
         let answer = HistoryStepped { entries: vec![marked.listed()], already: false, lost, undo, redo };
         // Its answer is kept with it, in its transaction (cl-885).
         super::keyed::answering(StatusCode::OK, &answer);
-        Ok((Some((stands, marked)), moved_names, answer))
+        Ok((Some((stands, marked)), moved_names, films, answer))
     });
-    let (marked, moved_names, answer) = stepped.map_err(Refusal)?;
+    let (marked, moved_names, films, answer) = stepped.map_err(Refusal)?;
     if let Some((stands, marked)) = marked {
         book.change(|entries| put_in(entries, stands.as_ref(), &marked));
         tell(&project.folder);
@@ -1853,9 +1866,9 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
     for name in &moved_names {
         project.walker.lock().expect("walker lock").moved(name);
     }
-    super::draft_takes::boxes_moved(&project);
+    super::draft_takes::boxes_moved(project);
     project.asked.notify_one();
-    Ok(Json(answer))
+    Ok((answer, films))
 }
 
 /// The take that `deletion` names back on its box, with what else went as it was discarded (its approval, its place in a character's look) and is
