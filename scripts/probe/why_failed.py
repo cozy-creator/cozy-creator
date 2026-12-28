@@ -106,7 +106,9 @@ for name in ("sail", "film", "hero"):
 check("the approved take stays approved", APPROVED() == 1, APPROVED())
 canvas("why-3-canvas")
 look = "(name) => { const c = document.querySelector('.canvas-root').canvasInspection.card(name); return { state: c.rendered?.state, bounds: c.bounds, line: c.rendered?.labels.progress } }"
+p.set_viewport_size({"width": 2400, "height": 1200}); p.wait_for_timeout(1500); s.shot("why-3-canvas-wide")
 for name in ("boat", "poster", "sail", "film", "hero"): v = p.evaluate(look, name); say("on the canvas:", name, v); check(f"{name}: a red dot and a line under it", v["state"] == "failed" and (v["line"] or {}).get("fullText"), v)
+p.set_viewport_size({"width": 1440, "height": 900}); p.wait_for_timeout(1500)
 try:
     b = p.evaluate(look, "boat")["bounds"]; at = p.evaluate("() => document.querySelector('.canvas-root').canvasInspection.pointFor('boat', 'resize')") or {"x": b["x"] + b["width"] - 3, "y": b["y"] + b["height"] - 3}
     p.mouse.move(at["x"], at["y"]); p.mouse.down(); p.mouse.move(at["x"] - b["width"] * .45, at["y"] - b["height"] * .45, steps=12); p.mouse.up(); p.wait_for_timeout(1200); v = p.evaluate(look, "boat"); s.shot("why-3-canvas-narrow")
