@@ -3616,20 +3616,22 @@ async fn machines(
             kept.push(name);
         }
     }
+    let on: Vec<On> = kept.iter().cloned().map(On::Machine).collect();
+    let said = match kept.is_empty() {
+        true => vec![],
+        false => placement::candidates(&api, &placement::Work::named(Some(&project.id), &on)).map_or_else(|e| vec![e.into_message()], |placed| placed.warnings),
+    };
+    let answer = ProjectMachines { machines: kept, said };
     // Its answer is kept with it, in its transaction (cl-885).
     project.folder.act(|| {
-        project.folder.set_machines(&kept)?;
-        keyed::answering(StatusCode::OK, &ProjectMachines { machines: kept.clone(), said: vec![] });
+        project.folder.set_machines(&answer.machines)?;
+        keyed::answering(StatusCode::OK, &answer);
         Ok(())
     }).map_err(Refusal)?;
     crate::events::project_settled(&project.folder.dir);
     // What waits in the queue for a machine may have one now.
     api.machines.placing.notify_one();
-    let said = match kept.is_empty() {
-        true => vec![],
-        false => placement::candidates(&api, &placement::Work::for_project(Some(&project.id))).map_or_else(|e| vec![e.into_message()], |placed| placed.warnings),
-    };
-    Ok(Json(ProjectMachines { machines: kept, said }))
+    Ok(Json(answer))
 }
 
 /// `PUT /v1/projects/{id}/appearance` (cl-1097): how the page looks with it open; none, as everywhere. No history step: every reader
@@ -3971,10 +3973,24 @@ struct Terms<'a> {
     says: Option<&'a (dyn Fn(&Asked) + Send + Sync)>,
 }
 
+/// Refuses a render whose person named machines that all are gone already: it's sent nowhere else unasked. One that goes later, with the
+/// render waiting for it, is another thing (`Walk::live`).
+fn named_is_there(api: &Api, on: &[On]) -> Result<(), Error> {
+    let gone: Option<Vec<String>> = on.iter().map(|on| if let On::Machine(name) = on { api.machines.gone(name) } else { None }).collect();
+    let Some(gone) = gone.filter(|gone| !gone.is_empty()) else { return Ok(()) };
+    let why = gone.iter().map(|said| inner(said)).collect::<Vec<_>>().join("; ");
+    Err(Error::new(Kind::Unavailable, "machines_unavailable", format!("{why}."))
+        .remedy("Nothing was sent. Pick another machine, or name none to use any.")
+        .next("cozy machine ls"))
+}
+
 async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, how: Terms<'_>) -> Result<Asked, Refusal> {
     Box::pin(async move {
         let (agreed, gpus, names) = (asked.agreed, asked.gpus, asked.names.join(" "));
         let mut plan = planned(api, id, asked, &how).await?;
+        if how.goes_on.is_none() && !plan.ask.target.any {
+            named_is_there(api, &plan.ask.target.on).map_err(Refusal)?;
+        }
         if let [On::New(sku)] = plan.ask.target.on.clone().as_slice() {
             if !plan.needs_machine(api).await.map_err(Refusal)? {
                 // What sends nothing to a machine rents nothing, and is asked of no machine that could.

@@ -127,7 +127,7 @@ fn named_refusal(peers: bool, why: &[String], others: &[On]) -> Error {
     let names: Vec<String> = others.iter().map(ToString::to_string).collect();
     let refused = Error::new(kind, code, why.join(" "))
         .remedy(format!("Nothing was sent. Run it on {} instead, or on a new machine with `--on new:<card>`.", names.join(" or ")));
-    names.iter().take(3).fold(refused, |refused, name| refused.next(format!("… --on {name}")))
+    names.iter().take(2).fold(refused, |refused, name| refused.next(format!("… --on {name}")))
 }
 
 /// Refusal when `why`, each of the machines that could take an encrypted project's work is one whose memory may leave it.

@@ -2616,8 +2616,15 @@ pub(crate) mod tests {
             assert_eq!(refused.code, "machine_swaps");
             assert!(refused.message.starts_with("swaps ") && refused.remedy.as_ref().is_some_and(|remedy| remedy.contains("keeps")), "{refused:?}");
 
+            // A render on a machine that has ended goes to no other either.
+            let base = served(&api).await;
+            api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "over", ::api::calcifer::MachineState::Ended)).unwrap();
+            let answer = reqwest::Client::new().post(format!("{base}/v1/projects/{}/runs", vault.id)).json(&serde_json::json!({"names": [], "on": ["over"]})).send().await.unwrap();
+            assert!(answer.status().is_server_error());
+            assert_eq!(answer.json::<serde_json::Value>().await.unwrap()["error"]["code"], "machines_unavailable");
+
             // Chosen for the project, it's said at once.
-            let chosen: serde_json::Value = reqwest::Client::new().put(format!("{}/v1/projects/{}/machines", served(&api).await, vault.id))
+            let chosen: serde_json::Value = reqwest::Client::new().put(format!("{base}/v1/projects/{}/machines", vault.id))
                 .json(&serde_json::json!({"machines": ["swaps"]})).send().await.unwrap().json().await.unwrap();
             assert!(chosen["said"][0].as_str().is_some_and(|said| said.starts_with("swaps ")), "{chosen}");
             let Ok(super::Prepared::Run { submit, .. }) = super::prepare(&api, "preferred", &ask(vec![]), super::For::Run).await else { panic!("a preference refuses nothing") };

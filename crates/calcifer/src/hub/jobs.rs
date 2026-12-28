@@ -92,10 +92,10 @@ async fn plan_scoped(api: &Arc<Api>, key: &str, hub: &Origin, ask: &RunRequest) 
     };
     let on = if let Some(named) = ask.project.as_deref() {
         let _store = api.projects.store(api, named).await.map_err(Refusal)?;
-        crate::placement::candidates(
-            api,
-            &crate::placement::Work::named(Some(named), std::slice::from_ref(&on)),
-        )
+        let placed = crate::placement::candidates(api, &crate::placement::Work::named(Some(named), std::slice::from_ref(&on)));
+        // Calcifer's own pick that takes nothing of this project isn't one its person named.
+        let placed = if ask.on.is_empty() { placed.or_else(|_| crate::placement::candidates(api, &crate::placement::Work::fallback(Some(named)))) } else { placed };
+        placed
         .map_err(Refusal)?
         .machines
         .into_iter()
