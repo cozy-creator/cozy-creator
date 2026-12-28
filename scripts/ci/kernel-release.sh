@@ -36,6 +36,9 @@ rows() {
     END { done() }' "$1"
 }
 
+# list_of <pins>: the name such a list has in a release.
+list_of() { awk -F'"' '/^kernel_input_hash = "/ { print "KERNEL-PINS-" substr($2, 1, 12) ".toml"; exit }' "$1"; }
+
 # signed <file> <bundle>: whether _build-kernels.yaml signed it, on master, an RC or a version's tag.
 signed() {
   local by=(--repo "$repo" --bundle "$2" --signer-workflow "$repo/.github/workflows/_build-kernels.yaml" --deny-self-hosted-runners) said ref
@@ -58,14 +61,15 @@ listed() {
 
 # add_from <release or units> <rows>: takes each entry that nobody before had, and whose file is there with its checksum.
 add_from() {
-  local from=$1 row target sm asset sum
+  local from=$1 row target sm asset sum there
+  there=$(held "$tmp/releases" "$from")
   while IFS= read -r row; do
     IFS='|' read -r target _ _ sm _ asset sum <<< "$row"
     [ -z "${taken[$target $sm]:-}" ] || continue
     if [ "$from" != units ]; then
       # Of another release only what's needed; its own files stay as they are, for the programs that name them.
       [ "$from" = "$release" ] || grep -qxF "$target $sm" "$tmp/needed" || continue
-      held "$tmp/releases" "$from" | grep -qxF "$asset $sum" || { echo "::warning::$from lacks $asset as its list has it" >&2; continue; }
+      grep -qxF "$asset $sum" <<< "$there" || { echo "::warning::$from lacks $asset as its list has it" >&2; continue; }
     fi
     taken[$target $sm]=1
     adds+=(--add "$row|https://github.com/$repo/releases/download/$release/$asset")
@@ -75,14 +79,14 @@ add_from() {
 
 plan() {
   release=$1 set=$2 out=$3
-  local units=${4:-} order from meta dir complete=false
+  local units=${4:-} public order from meta dir complete=false
   case $set in linux-x86_64 | all) ;; *) fail "unknown set of kernels '$set'" ;; esac
   hash=$("$root/scripts/kernel-input-hash.sh"); [[ $hash =~ ^[0-9a-f]{64}$ ]] || fail "no hash of the kernels: '$hash'"
   hash12=${hash:0:12}; mkdir -p "$out"; : > "$out/copies.tsv"
   releases > "$tmp/releases"
   codegen --missing-pins none --platform-set "$set" --expected-input-hash "$hash" | awk -F'\t' '{print $1 " " $4}' > "$tmp/needed"
-  order=$(jq -r 'select(.draft | not) | .tag' "$tmp/releases")
-  order=$(grep -E '^rc-' <<< "$order" || true; grep -E '^v[0-9]' <<< "$order" || true; grep -xF "kernel-blobs-$hash12" <<< "$order" || true)
+  public=$(jq -r 'select(.draft | not) | .tag' "$tmp/releases")
+  order=$(grep -E '^rc-' <<< "$public" || true; grep -E '^v[0-9]' <<< "$public" || true; grep -xF "kernel-blobs-$hash12" <<< "$public" || true)
 
   if [ -z "$release" ]; then
     for from in $order; do
@@ -92,12 +96,17 @@ plan() {
       merge
       [ -s "$out/missing.tsv" ] || { complete=true; break; }
     done
-    [ $complete = true ] || release=$(grep -E '^rc-' <<< "$order" | head -1) || fail "there's no RC's release to put the kernels into"
+    [ $complete = true ] || release=$(grep -m1 -E '^rc-' <<< "$order") || fail "there's no RC's release to put the kernels into"
   fi
   if [ $complete = false ]; then
     adds=() taken=(); : > "$out/copies.tsv"
     for from in "$release" $(grep -vxF "$release" <<< "$order" || true); do
-      if listed "$from"; then add_from "$from" "$(rows "$tmp/$from/KERNEL-PINS-$hash12.toml")"; fi
+      if listed "$from"; then
+        add_from "$from" "$(rows "$tmp/$from/KERNEL-PINS-$hash12.toml")"
+      elif [ "$from" = "$release" ] && [[ $(held "$tmp/releases" "$from") == *"KERNEL-PINS-$hash12.toml "* ]] && grep -qxF "$from" <<< "$public"; then
+        # Programs may name its files already: none is replaced on a list that can't be read just now.
+        fail "$from is public and its list can't be trusted; nothing was changed"
+      fi
     done
     if [ -n "$units" ]; then
       for dir in "$units"/*/; do
@@ -126,13 +135,13 @@ merge() {
 
 fill() {
   local release=$1 out=$2 bundle=$3 units=${4:-units} list from asset sum there dir
-  list=KERNEL-PINS-$(sed -n 's/^kernel_input_hash = "\(............\).*/\1/p' "$out/kernel-pins.toml" | head -1).toml
+  list=$(list_of "$out/kernel-pins.toml")
   [ ! -s "$out/missing.tsv" ] || fail "$release would lack $(wc -l < "$out/missing.tsv") kernels"
   if ! gh release view "$release" -R "$repo" > /dev/null 2>&1; then
     case $release in
       rc-*) gh release create "$release" -R "$repo" --target "$SHA" --prerelease --latest=false --title "rc/${release#rc-} dev builds" --notes "The newest machine builds of rc/${release#rc-}, for dev homes (cl-922)." ;;
       *) gh release create "$release" -R "$repo" --target "$SHA" --draft --prerelease --latest=false --title "$release" --notes "" ;;
-    esac
+    esac || gh release view "$release" -R "$repo" > /dev/null
   fi
   releases > "$tmp/releases"
   while IFS=$'\t' read -r from asset sum; do
@@ -167,15 +176,16 @@ check() {
 }
 
 publish() {
-  local release=$1 files=$2 pins=$3 title=$4 notes=$5 name sum
+  local release=$1 files=$2 pins=$3 title=$4 notes=$5 name sum kernels
   [ "$(gh release view "$release" -R "$repo" --json isDraft -q .isDraft)" = true ] || fail "$release is no draft"
   gh release upload "$release" -R "$repo" --clobber "$files"/*
   check "$release" "$pins"
   # An earlier try's files that this one doesn't have go.
+  kernels=$(rows "$pins" | cut -d'|' -f6; list_of "$pins"; echo "$(list_of "$pins").sigstore.jsonl")
   while read -r name sum; do
     if [ -f "$files/$name" ]; then
       [ "$(sha "$files/$name")" = "$sum" ] || fail "$release's $name isn't the one that was built"
-    elif ! rows "$pins" | cut -d'|' -f6 | grep -qxF "$name" && [[ $name != KERNEL-PINS-$(sed -n 's/^kernel_input_hash = "\(............\).*/\1/p' "$pins" | head -1).toml* ]]; then
+    elif ! grep -qxF "$name" <<< "$kernels"; then
       gh release delete-asset "$release" "$name" -R "$repo" -y
     fi
   done < "$tmp/held"

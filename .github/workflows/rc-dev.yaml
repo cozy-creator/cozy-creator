@@ -548,8 +548,9 @@ jobs:
           # Kernels stay while a kept build names them, or a commit since this one may be building with them.
           builds=$(sed -n 's/.*+g\([0-9a-f]\{8\}\)-.*/\1/p' <<< "$kept_files" | sort -u)
           git -C ../src fetch -q origin "$BRANCH"
-          # shellcheck disable=SC2046,SC2086  # a word each
-          kernels=$(../src/scripts/ci/kernel-release.sh hash12 ../src "$SHA" $builds $(git -C ../src rev-list "$SHA..FETCH_HEAD")) \
+          since=$(git -C ../src rev-list "$SHA..FETCH_HEAD")
+          # shellcheck disable=SC2086  # a word each
+          kernels=$(../src/scripts/ci/kernel-release.sh hash12 ../src "$SHA" $builds $since) \
             || { echo "::warning::which kernels the kept builds name can't be told, so all stay"; kernels=; }
           for name in $held; do
             case $name in KERNEL-PINS-* | cuda-runtime-* | *strassen_kernels_*)
