@@ -898,3 +898,17 @@ async fn redo_after_a_refused_step_leaves_the_canvas_as_it_was() {
         assert_eq!(places(), before);
     }
 }
+
+/// A box that was only asked to render has a number and no file. Deleted and brought back at once, it lost nothing, and knows its number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_that_never_had_a_file_lost_none() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    let _: AssetMade = page.post_json("assets", json!({ "name": "Boat", "exact": true, "kind": "image" })).await;
+    project.folder.update_lock(|lock| drop(lock.number("Boat", "image"))).unwrap();
+    page.delete("assets/Boat").await;
+    let undone: HistoryStepped = page.post_json("history/undo", json!({})).await;
+    assert!(undone.lost.is_empty(), "{:?}", undone.lost);
+    assert_eq!(project.folder.lock().unwrap().asset("Boat").map(crate::project::folder::Asset::last_number), Some(1));
+}

@@ -726,6 +726,10 @@ impl Document {
     /// gave the box's numbers anew, so where a take here has the number of one gone for good, the gone one gets another: `<box.1>` stays what it is. And
     /// each take gets its own time, if that's before the save that wrote it as gone.
     pub(super) fn mend_rows(&mut self, rows: &BTreeMap<String, Asset>, files: &BTreeMap<String, File>) -> Result<(), Error> {
+        // From before it had any: all of its rows go in as they stand.
+        if !self.has_assets_namespace() {
+            return Ok(());
+        }
         let mut next = (*self.projection).clone();
         let assets = records_mut(&mut next, "assets");
         for (key, held) in rows {

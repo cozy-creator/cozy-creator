@@ -1803,11 +1803,11 @@ fn wanted<T>(way: Way, before: T, after: T) -> T {
     if way == Way::Back { before } else { after }
 }
 
-/// Whether box `back`, deleted, lost its files: what it held was set aside longer ago than the undo window, or is gone, or its own file
-/// has left the project.
+/// Whether box `back`, deleted, lost its files: what it held was set aside longer ago than the undo window, or its own file has left the project.
 fn lapsed(folder: &Folder, lock: &Lock, back: &Boxed) -> bool {
     let now = now_ms();
-    if lock.deleted_box(&back.name, &back.id).is_some_and(|held| held.lapsed(now) || !held.holds()) {
+    // Not by what its row holds: one that never got a file only knows the numbers it gave.
+    if lock.deleted_box(&back.name, &back.id).is_some_and(|held| held.lapsed(now)) {
         return true;
     }
     if super::media_refs::of_box(back).iter().any(|digest| lock.files.get(digest).is_none_or(|file| folder.missing(file))) {

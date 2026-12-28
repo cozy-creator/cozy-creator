@@ -621,8 +621,10 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
             Some(doc) => (**doc).clone(),
             None => read_document(conn, at)?,
         };
-        doc.mend_rows(&rows, &lock.files)?;
-        lock.assets = doc.project_assets(&lock.assets)?;
+        if doc.has_assets_namespace() {
+            doc.mend_rows(&rows, &lock.files)?;
+            lock.assets = doc.project_assets(&lock.assets)?;
+        }
         (stored.mended, stored.rows_held) = (rows.into_values().map(|held| held.id).collect(), false);
     } else if from_doc
         && let Some(doc) = stored.crdt.as_deref()
