@@ -41,12 +41,12 @@ export function FailedTakePanel(props: { name: string; asset: Asset; version: Fa
 /** Reasons that lie with a box's machines: where they're chosen is one of the ways out. */
 const OF_MACHINES = new Set(["machine_unreachable", "machine_ended", "machine_name_ended", "machine_ending", "machine_lost", "quote_unavailable", "not_sent"])
 
-/** Why a box's last render failed before it made a take, over the box (cl-1858): the note in the corner said it only as it happened. One with a take
- *  says it there. */
+/** Why a box's last render failed before it made a take, over the box (cl-1858): the note in the corner said it only as it happened. A run's failure is
+ *  a take of its own, and says it there. */
 export function WhyItFailed({ view, name }: { view: NodeRecord; name: string }) {
   const failure = whyFailed(view)
   const { asset } = view
-  if (!failure || !asset || asset.prefixes?.some((version) => version.failure?.message === failure.message)) return null
+  if (!failure || !asset || asset.prefixes?.at(-1)?.failure?.message === failure.message) return null
   return (
     <div className="failed-take-panel of-box canvas-control" role="region" aria-label={`Why ${name} didn't render`}>
       <FailureCard name={name} asset={asset} failure={failure} />

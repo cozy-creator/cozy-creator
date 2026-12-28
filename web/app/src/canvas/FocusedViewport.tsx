@@ -242,7 +242,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
           </m.div>
         )}
       </AnimatePresence>
-      {!store.chatOf(name) && !failedTake && !view.asset?.fields?.character && <WhyItFailed view={view} name={view.localName} />}
+      {!store.chatOf(name) && !failedTake && <WhyItFailed view={view} name={view.localName} />}
       <div className="focus-body"><FocusedCard name={name} actionsSlot={actionsSlot} /></div>
       {said.map((line) => <p key={line} className="muted focus-said">{noHash(line)}</p>)}
       {lacks && <p className="muted focus-said focus-lacks">Its tool says it needs {lacks}; you have {status.version.split("+")[0]}.</p>}
