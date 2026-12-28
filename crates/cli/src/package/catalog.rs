@@ -26,8 +26,13 @@ pub(crate) async fn search(ctx: &Context, words: &[String], limit: u32, offset: 
     let mut result = read(ctx, &request).await?;
     result.packages.retain(|row| super::built_in::named(&row.package).is_none());
     let view = super::browse::Catalog::new(request, result, super::browse::local_inventory(ctx).await);
+    let rows = view.rows();
+    if rows.is_empty() {
+        println!("{}", view.title());
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut table = Table::new(ctx, super::browse::HEADERS);
-    for row in view.rows() { table = table.row(row); }
+    for row in rows { table = table.row(row); }
     table.note(view.title()).print();
     Ok(ExitCode::SUCCESS)
 }
@@ -77,7 +82,7 @@ pub(crate) async fn show(ctx: &Context, package: &PackageRef) -> Result<ExitCode
             ]);
         }
         table.print();
+        output::next(ctx, &[&format!("cozy package install {}", detail.package)]);
     }
-    output::next(ctx, &[&format!("cozy package install {}", detail.package)]);
     Ok(ExitCode::SUCCESS)
 }
