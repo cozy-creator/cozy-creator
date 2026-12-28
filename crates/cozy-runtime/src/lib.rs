@@ -86,9 +86,22 @@ pub fn refuses(package: &str, function: &str, attention_kernel: &str, request: &
     unless_it_panics(ask)
 }
 
-/// What `ask` says; nothing if it panics, on this thread or on one it waits for.
+thread_local!(static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// What `ask` says; nothing if it panics, on this thread or on one it waits for. A panic names its place.
 fn unless_it_panics(ask: impl FnOnce() -> Option<String>) -> Option<String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask)).ok().flatten()
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let others = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| match ASKING.get() {
+            true => tracing::warn!("a package panicked as it was asked about a request, at {}", panic.location().map(ToString::to_string).unwrap_or_default()),
+            false => others(panic),
+        }));
+    });
+    ASKING.set(true);
+    let said = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask));
+    ASKING.set(false);
+    said.ok().flatten()
 }
 
 #[cfg(test)]

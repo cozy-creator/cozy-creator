@@ -715,6 +715,24 @@ fn unescape(name: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+/// Why the built-in `package` won't do `request`, sent with `files`, in the words its worker would use once everything is downloaded
+/// (cr-760). None: it takes it, or something else is to be said of it later.
+pub fn request_refused(package: &str, function: &str, attention_kernel: &str, request: &Value, files: &[api::machine::InputFile]) -> Option<String> {
+    let files: Vec<InputFile> = files.iter().cloned().map(Into::into).collect();
+    refused_by_its_package(package, function, attention_kernel, request, &files)
+}
+
+/// `request` as `Runs::prepare` tidies it up for the worker: a package is stricter with names than Cozy is. One that can't be tidied up,
+/// or whose function isn't there, is refused later in the words for that.
+fn refused_by_its_package(package: &str, function: &str, attention_kernel: &str, request: &Value, files: &[InputFile]) -> Option<String> {
+    let builtin = api::builtins::find(package)?;
+    let interface = builtin.cached_descriptor().interface.clone();
+    let entry = api::interface::entrypoint(&interface, function)?;
+    let mut request = request.clone();
+    inputs::validate_and_normalize_request_with_interface(Some(&interface), entry, Some(builtin.package), &mut request, files).ok()?;
+    api::builtins::refuses(builtin.package, function, attention_kernel, &request)
+}
+
 fn refused(code: &'static str, message: impl Into<String>) -> Refused {
     Refused {
         code,
@@ -1942,7 +1960,7 @@ impl Runs {
         let install_only = spec.warm && spec.entrypoint.is_empty();
         let hub = spec.hub.clone().or_else(|| self.own_hub.clone());
         // What the package itself won't do is said before its weights are lined up (cr-760).
-        let takes_it = |package: &str| match api::builtins::refuses(package, &spec.entrypoint, &spec.attention_kernel, &spec.input) {
+        let takes_it = |package: &str| match refused_by_its_package(package, &spec.entrypoint, &spec.attention_kernel, &spec.input, &spec.inputs) {
             Some(why) if !spec.warm => Err(refused("invalid_request", why)),
             _ => Ok(()),
         };
@@ -4198,9 +4216,21 @@ mod model_need_tests {
         }).collect()
     }
 
-    /// cr-760: with an empty store, 38 GB came first and the package's no after them.
+    /// cr-760: with an empty store, 38 GB came first and the package's no after them. In a process of its own: a process declares its
+    /// local origins once.
     #[test]
     fn what_a_package_refuses_asks_nothing_of_the_hub() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runs::model_need_tests::refused_before_the_hub", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[ignore = "run by what_a_package_refuses_asks_nothing_of_the_hub"]
+    #[test]
+    fn refused_before_the_hub() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         api::builtins::asked_through(|package, _, _, request| (package == "_/ltx-2.5" && request["duration_s"] == 20).then(|| "up to 12 seconds".into()));
         let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4215,11 +4245,32 @@ mod model_need_tests {
         let (runs, pool) = read::lease_tests::test_runs_and_pool(dir.path());
         runs.service.configure_pool(pool).unwrap();
         let runs = Arc::new(runs);
-        let source = Source::Release { package: "_/ltx-2.5".into(), release: String::new(), digest: String::new(), card: String::new() };
-        let hub = Some(hub::Source::new(&origin, None, None).unwrap());
-        let request = json!({"prompt": "Rain.", "resolution": "1080p", "duration_s": 20});
-        let no = prepare(&runs, Spec { source, hub, warm: false, ..asked_of("generate", request, &[], (true, "")) }).unwrap_err();
-        assert_eq!((no.code, no.message.as_str(), asked.load(Ordering::SeqCst)), ("invalid_request", "up to 12 seconds", 0));
+        // A guess ahead of its render, which a rental would download for, is asked about as the run itself is.
+        for (at, id) in (1..).zip(["sent", "cozy:prepare:guess"]) {
+            let source = Source::Release { package: "_/ltx-2.5".into(), release: String::new(), digest: String::new(), card: String::new() };
+            let hub = Some(hub::Source::new(&origin, None, None).unwrap());
+            let request = json!({"prompt": "Rain.", "resolution": "1080p", "duration_s": 20});
+            let spec = Spec { source, hub, warm: false, ..asked_of("generate", request, &[], (true, "")) };
+            let run = read::lease_tests::accept_claimed(&runs, "actor", id, at, "", 0).id;
+            let no = runs.prepare("actor", &run, spec, &runs.service.engine.stoppable(&run)).map(drop).unwrap_err();
+            assert_eq!((no.code, no.message.as_str(), asked.load(Ordering::SeqCst)), ("invalid_request", "up to 12 seconds", 0), "{id}");
+        }
+    }
+
+    /// cr-760: a field that there isn't is refused by Cozy as it was before anybody asked the package, not in the package's words.
+    #[test]
+    fn a_field_that_does_not_exist_is_refused_in_the_same_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let request = json!({"prompt": "Rain.", "nonsense": 1});
+        let interface = api::builtins::find("_/minimax-h3").unwrap().interface_value();
+        let entry = api::interface::entrypoint(&interface, "generate").unwrap();
+        let today = inputs::validate_and_normalize_request_with_interface(Some(&interface), entry, Some("_/minimax-h3"), &mut request.clone(), &[]).unwrap_err();
+        assert_eq!(request_refused("_/minimax-h3", "generate", "", &request, &[]), None);
+        let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+        models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
+        let refused = prepare(&runs, Spec { warm: false, ..asked_of("generate", request, &models, (true, "")) }).unwrap_err();
+        assert_eq!((refused.code, refused.message), (today.code, today.message));
     }
 
     /// cl-1671: a run, or a call whose caller goes on, is canceled while it's prepared, after the last look at its stop. Its preparation ends
