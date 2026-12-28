@@ -35,6 +35,8 @@ pub use solvers::{
 use serde::{Deserialize, Serialize};
 
 pub use crate::adapter::{f16_bits_to_f32, f32_to_f16_bits};
+use crate::exec::WeightEncoding;
+use crate::prelude::{AuthorError, AuthorResult, Request};
 use crate::{Error, Result};
 
 /// Exact IEEE-754 round-to-nearest-even `f32 -> bf16` bit representation.
@@ -119,6 +121,41 @@ pub fn convert_bytes_to_bf16(dtype_name: &str, raw: &[u8]) -> Result<Vec<u8>> {
         other => Err(Error::Config(format!(
             "unsupported tensor dtype {other:?} for BF16 conversion"
         ))),
+    }
+}
+
+/// The slot that holds an FP16 VAE's weights in BF16, for [`in_fp16_or_bf16`].
+#[inline]
+pub fn vae_bf16_fallback_slot(slot: &str) -> String {
+    format!("{slot}_bf16")
+}
+
+/// What `run` makes on `slot`, a VAE. An FP16 one whose values outgrow the type, or that has a convolution cuDNN doesn't take in it,
+/// runs again on its BF16 slot. `run` says beside its result whether it's finite.
+pub async fn in_fp16_or_bf16<'r, T>(
+    req: &mut Request<'r>,
+    slot: &str,
+    probe_key: &str,
+    what: &str,
+    run: impl AsyncFn(&mut Request<'r>, &str) -> AuthorResult<(T, bool)>,
+) -> AuthorResult<T> {
+    let not_finite = |types: &str| AuthorError::InvalidOp { op: what.to_owned(), detail: format!("it produced values that aren't finite{types}") };
+    let failed = match run(req, slot).await {
+        Ok((made, true)) => return Ok(made),
+        Ok((_, false)) => not_finite(""),
+        Err(err) if err.is_declined() => err,
+        Err(err) => return Err(err),
+    };
+    let fallback = vae_bf16_fallback_slot(slot);
+    if req.weight_encoding(Some(slot), probe_key) != Some(WeightEncoding::F16)
+        || req.weight_encoding(Some(&fallback), probe_key) != Some(WeightEncoding::Bf16)
+    {
+        return Err(failed);
+    }
+    tracing::warn!(slot, fallback = %fallback, "{what} in FP16: {failed}; it runs again in BF16");
+    match run(req, &fallback).await? {
+        (made, true) => Ok(made),
+        (_, false) => Err(not_finite(", in FP16 and again in BF16")),
     }
 }
 
