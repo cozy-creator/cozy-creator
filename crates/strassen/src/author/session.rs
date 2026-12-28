@@ -3092,7 +3092,7 @@ mod tests {
             let inputs = BTreeMap::from([(graph.inputs[0], ExecInput::Device(tensor.clone())), (graph.inputs[1], ExecInput::Host(&x))]);
             session.backend_mut().inject_oom_above = refused_above.map(|bytes| (bytes, u32::MAX, crate::Memory::Gpu));
             let mut made = Vec::new();
-            for again in if limit < 1 << 30 && refused_above.is_none() { &[false, true][..] } else { &[false] } {
+            for again in if limit < 1 << 30 { &[false, true][..] } else { &[false] } {
                 let (done, receipt) = session.execute_graph_with_bindings(&graph, &inputs, &BTreeMap::new()).unwrap();
                 assert!(receipt.cache_hit || !*again, "{} MiB", limit / MIB);
                 made.push(done.host_outputs[&graph.outputs[0]].clone());
