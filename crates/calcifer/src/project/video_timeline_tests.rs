@@ -567,7 +567,9 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
             .await
             .unwrap_or_else(|refused| panic!("{:?}", refused.0));
         wait_for_runs(5).await;
-        complete_run(5, &master_mp4).await;
+        let master_anew = root.path().join("master-anew.mp4");
+        filmed(&master_anew, "testsrc=", 10);
+        complete_run(5, &master_anew).await;
         let is_over = async || {
             tokio::time::timeout(Duration::from_secs(60), async {
                 while !project.folder.walk_now().unwrap().walk.asks.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await; }

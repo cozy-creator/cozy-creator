@@ -918,9 +918,11 @@ pub(super) fn materialize_edit_plate(
     let source = of.sha256.strip_prefix("sha256:").unwrap_or(&of.sha256);
     let file = dir.join(format!("{source}-{}-{}-plate-{}.mp4", of.source_start, of.source_end, assembly.fps.as_f64()));
     if !file.is_file() {
-        let made = tempfile::Builder::new().prefix(source).suffix(".mp4").tempfile_in(&dir).map_err(bad)?.into_temp_path();
+        // Whole under its name, or not there.
+        let making = tempfile::Builder::new().prefix(source).tempdir_in(&dir).map_err(bad)?;
+        let made = making.path().join("plate.mp4");
         prepared.materialize_edit_plate(shot_id, &made).map_err(bad)?;
-        made.persist(&file).map_err(|failed| bad(failed.error))?;
+        std::fs::rename(&made, &file).map_err(bad)?;
     }
     Ok(Plate { digest: folder::hash(&file)?, file, warnings: prepared.warnings.clone() })
 }

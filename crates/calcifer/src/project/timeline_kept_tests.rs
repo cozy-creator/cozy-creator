@@ -393,7 +393,7 @@ fn one_shot_alone_is_made_and_no_shot_is_made_twice() {
             plan["clips"].as_array_mut().unwrap().push(json!({"id": "c3", "shot_id": "s3", "track": "V1", "at": 280, "in": 0, "out": 120}));
         }).await;
         let one = |shot: &str| json!({"names": ["Movie"], "video_shot": shot, "on": ["rental"]});
-        let told = async |of: &str| film.asks(Method::GET, "", json!({})).await["assets"].as_array().unwrap().iter().find(|asset| asset["name"] == "Movie").unwrap()["will_make"][of].clone();
+        let told = async |of: &str| film.asks(Method::GET, "assets/Movie", json!({})).await["asset"]["will_make"][of].clone();
         assert_eq!(told("shots").await["s3"], json!({"shots": ["s1", "s3"]}), "what the page says before it's paid");
         assert!(told("video").await["refused"].as_str().is_some_and(|why| why.contains("no video clip")));
         let render = async |ask: Value| super::render(&film.api, &film.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0);
@@ -470,6 +470,58 @@ fn the_words_of_an_old_plan_can_be_corrected() {
         film.asks(Method::PATCH, "assets/Movie", typed).await;
         let read = film.asks(Method::GET, "assets/Movie", json!({})).await;
         assert_eq!(read["asset"]["fields"]["video_timeline"]["shots"][0]["prompt"], "A ferry leaves the quay. Gulls follow.");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A copied box has films of its own: nothing is made again for it, and deleting one leaves the first box's.
+#[test]
+fn a_copied_box_plays_films_of_its_own() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        let copied = film.asks(Method::POST, "copies", json!({"boxes": [{"from": "Movie"}]})).await;
+        let copy = copied["made"][0]["name"].as_str().unwrap().to_owned();
+        let ids = |of: &str| film.project.folder.lock().unwrap().asset(of).unwrap().films.iter().map(|film| film.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&copy).len(), 2);
+        assert!(ids(&copy).iter().all(|id| !ids("Movie").contains(id)));
+        let ask = json!({"names": [copy], "on": ["rental"]});
+        super::render(&film.api, &film.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap();
+        film.is_over().await;
+        assert_eq!(film.runs().await, 2, "a copy's shots were made and paid again");
+        film.asks(Method::DELETE, &format!("assets/{copy}/films/{}", ids(&copy)[0]), json!({})).await;
+        assert_eq!((ids(&copy).len(), ids("Movie").len()), (1, 2));
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A shot is taken out of the plan while it's made: its film is kept with the box, and Undo of the removal finds it.
+#[test]
+fn a_shot_taken_out_while_its_made_keeps_its_film() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.renders().await;
+        film.accepted(1).await;
+        film.accepted(2).await;
+        film.changes(|plan| {
+            plan["frames"] = json!(120);
+            plan["shots"].as_array_mut().unwrap().pop();
+            plan["clips"].as_array_mut().unwrap().pop();
+        }).await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        assert_eq!(film.takes(), [1, 1]);
+        assert_eq!(film.shown().await.last(), Some(&("s2".to_owned(), false, false)), "it's listed, and no shot plays it");
+        film.undoes().await;
+        assert_eq!(film.shown().await.iter().map(|(_, plays, suits)| (*plays, *suits)).collect::<Vec<_>>(), [(true, true), (true, true)]);
         film.api.down().await.unwrap();
     });
 }
