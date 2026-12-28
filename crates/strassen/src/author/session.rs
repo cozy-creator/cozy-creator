@@ -2091,7 +2091,7 @@ impl AuthorSession {
     /// have themselves, and what the step gives out.
     fn room_beside(&self, graph: &OpGraph, planned: u64) -> u64 {
         let kept = self.backend.tensor_store().resident_tensor_bytes().saturating_sub(planned) + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs());
-        self.backend.memory_limit().unwrap_or(u64::MAX).min(self.spec.hw_budget.effective_cap_bytes()).saturating_sub(kept)
+        self.backend.limit_for_model().unwrap_or(u64::MAX).min(self.spec.hw_budget.effective_cap_bytes()).saturating_sub(kept)
     }
 
     /// The plans of `graph`, whole wherever that fits, and else with its attention in the fewest groups of heads with
@@ -3201,6 +3201,27 @@ mod tests {
         session.may_go_in_parts = true;
         let (in_parts, less) = nodes_and_bytes(&mut session).unwrap();
         assert!(in_parts > whole && less < needs, "{in_parts} nodes for {whole}, {less} bytes for {needs}");
+    }
+
+    /// The workspace that all products share, and the like, count toward the limit (cr-720): a step that fits whole but for one
+    /// byte of that is cut, instead of failing.
+    #[test]
+    fn what_no_step_can_have_isnt_counted_as_room() {
+        use crate::exec::parts::tests::{Size, graph};
+        let (graph, store) = graph(crate::DType::F32, Size { channels: 4, frames: 5, rows: 256, wide: 128 });
+        let mut spec = make_spec(1, 25.0, 1);
+        spec.hw_budget.usable_vram_bytes = 1 << 30;
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
+        session.rebind_weights(store);
+        session.may_go_in_parts = true;
+        let least = |session: &mut AuthorSession| session.resolve_compiled(&graph).unwrap().0.ladder.least_bytes().unwrap();
+        let whole = least(&mut session);
+        let kept = CompiledPlan::surviving_output_bytes(&graph, graph.unique_outputs());
+        session.backend_mut().config_mut().oom_limit_bytes = Some(whole + kept + (40 << 20));
+        for (uncounted, fits) in [(40 << 20, true), ((40 << 20) + 1, false)] {
+            session.backend_mut().uncounted = uncounted;
+            assert_eq!(least(&mut session) == whole, fits);
+        }
     }
 
     /// The other chat had to wait until this answer was finished, only for it to be faster.

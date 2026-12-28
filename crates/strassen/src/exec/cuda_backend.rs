@@ -2060,18 +2060,22 @@ impl LiveExecBackend {
         return 0;
     }
 
+    /// The most the model of this session could hold, were every other program gone: its limit, without what is in use beside it.
+    pub(crate) fn limit_for_model(&self) -> Option<u64> {
+        self.memory_limit().map(|limit| limit.saturating_sub(self.uncounted_bytes()))
+    }
+
     /// What the model of this session may hold of the card just now: its limit, or less while other programs hold more
     /// than that leaves, without what is in use beside it.
     pub(crate) fn room_for_model(&self) -> Option<u64> {
-        let limit = self.memory_limit()?;
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda()
             && let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal())
         {
             let ours = pool.tracked_resident_bytes().saturating_add(pool.free_bytes()) as u64;
-            return Some(limit.min(ours).saturating_sub(self.uncounted_bytes()));
+            return Some(self.memory_limit()?.min(ours).saturating_sub(self.uncounted_bytes()));
         }
-        Some(limit.saturating_sub(self.uncounted_bytes()))
+        self.limit_for_model()
     }
 
     /// The most this session could have of the card, unless another program or an idle model of another session is in that.
