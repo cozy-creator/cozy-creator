@@ -47,6 +47,28 @@ pub(super) fn of(row: &CacheRecord) -> Option<&str> {
     }
 }
 
+/// In a row's metadata: each timed run's words and seed, how long it took, and how long its text took to encode.
+pub(super) const PICTURES: &str = "pictures";
+
+/// The words of a case's timed run, the `nth` from 0. The first has the case's own, and the others all differ in a few at the start, as both
+/// ComfyUI and Cozy keep the encoding of a text and would skip that work.
+pub(super) fn of_run(prompt: &str, nth: usize) -> String {
+    if nth == 0 {
+        return prompt.to_owned();
+    }
+    // Ideogram's captions are JSON and have to stay that: there it's the first value that begins with them.
+    let at = match serde_json::from_str(prompt) {
+        Ok(Value::Object(_)) => prompt.find(':').and_then(|colon| Some(colon + prompt[colon..].find('"')? + 1)).unwrap_or(0),
+        _ => 0,
+    };
+    format!("{}Take {}: {}", &prompt[..at], nth + 1, &prompt[at..])
+}
+
+/// Whether each timed run of a row encoded a text of its own. Until 28 December 2026 the warm ones had the first one's.
+pub(super) fn all_new(row: &CacheRecord) -> bool {
+    row.warm_times_s.is_empty() || row.metadata.contains_key(PICTURES)
+}
+
 /// Whether a finished row stands beside no other, as its words are none that a model knows, or aren't known.
 pub(super) fn apart(row: &CacheRecord) -> bool {
     row.status == "ok" && of(row).is_none()
@@ -65,6 +87,14 @@ pub(super) fn same(a: &CacheRecord, b: &CacheRecord) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_timed_run_has_the_words_of_another() {
+        assert_eq!([0, 1, 2].map(|nth| of_run("a fox", nth)), ["a fox", "Take 2: a fox", "Take 3: a fox"]);
+        let caption = r#"{"high_level_description": "a \"red\" fox", "compositional_deconstruction": {"background": "snow"}}"#;
+        let new: Value = serde_json::from_str(&of_run(caption, 1)).unwrap();
+        assert_eq!((&new["high_level_description"], &new["compositional_deconstruction"]["background"]), (&json!("Take 2: a \"red\" fox"), &json!("snow")));
+    }
 
     #[test]
     fn a_name_no_model_knows_is_told_from_its_labels() {

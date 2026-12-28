@@ -201,6 +201,9 @@ pub struct ComfyCellOutput {
     pub stages_s: BTreeMap<String, f64>,
     #[serde(default)]
     pub steps_ms: Vec<f64>,
+    /// Each run's words and seed, how long it took, and how long its text took to encode.
+    #[serde(default)]
+    pub pictures: Vec<Value>,
     #[serde(default)]
     pub comfy_fingerprint: BTreeMap<String, Value>,
     /// How each of [`LOW_MEMORY_TRIES`] ended, if there was more than one.
@@ -214,7 +217,7 @@ fn outcome(flags: &str, output: &ComfyCellOutput) -> Value {
 
 /// Whether a saved record stands for a new run. One under a memory limit only if all of [`LOW_MEMORY_TRIES`] had their turn.
 fn still_counts(record: &CacheRecord) -> bool {
-    record.status == "ok" && record.output_blob.is_some() && (record.gpu_memory_limit.is_none() || record.metadata.contains_key("low_memory_tries"))
+    record.status == "ok" && record.output_blob.is_some() && super::words::all_new(record) && (record.gpu_memory_limit.is_none() || record.metadata.contains_key("low_memory_tries"))
 }
 
 /// The try that finished fastest, or the first one if none did, as that's how ComfyUI comes.
@@ -700,12 +703,10 @@ impl ComfyRunner {
                 "case_id": case.id,
                 "category": case.category,
                 "media_kind": case.media_kind,
-                "prompt": case.prompt,
-                "seed": case.seed,
+                "pictures": (0..=self.warm_runs).map(|run| json!({"prompt": super::words::of_run(&case.prompt, run), "seed": case.seed + run as u64})).collect::<Vec<_>>(),
                 "width": case.width,
                 "height": case.height,
                 "steps": model.default_steps,
-                "warm_runs": self.warm_runs,
                 "flags": comfy_flags,
                 "ref_paths": remote_ref_paths,
                 "gpu_sku": gpu_norm,
@@ -909,6 +910,9 @@ pub fn materialize_comfy_record(
             "precision_fallback_reason".to_owned(),
             Value::String("gpu does not support fp8; fell back to bf16".to_owned()),
         );
+    }
+    if !parsed.pictures.is_empty() {
+        metadata.insert(super::words::PICTURES.to_owned(), Value::Array(parsed.pictures.clone()));
     }
     if !parsed.stages_s.is_empty() {
         metadata.insert("stages_s".to_owned(), serde_json::to_value(&parsed.stages_s)?);
@@ -1685,11 +1689,7 @@ GRAPHS["p-h3-image"] = {
 
 
 def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: dict) -> dict:
-    warm_runs = int(JOB.get("warm_runs", 2))
-    total_iters = 1 + warm_runs
     case_id = JOB["case_id"]
-    seed = int(JOB.get("seed", 42))
-    prompt = JOB.get("prompt", "")
     srv = ComfyServer(flags, OUT_DIR / f"comfy_{model}_{case_id}.log")
     cold_s = None
     warm_times_s = []
@@ -1697,12 +1697,15 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
     first_out = None
     last_stages = {}
     last_steps = []
+    pictures = []
+    encoder = next(node["class_type"] for node in GRAPHS[graph_key].values() if "$prompt" in node["inputs"].values())
+    before = used_mib()
     try:
         srv.start()
-        for it in range(total_iters):
+        for it, picture in enumerate(JOB["pictures"]):
             tier = "cold" if it == 0 else f"w{it}"
             prefix = f"comfy_{model}_{case_id}_{tier}"
-            vals = dict(base_vals, prompt=prompt, seed=seed + it, prefix=prefix)
+            vals = dict(base_vals, prompt=picture["prompt"], seed=picture["seed"], prefix=prefix)
             g = render_graph(GRAPHS[graph_key], vals)
             res = srv.run_graph(g, prefix)
             if it == 0:
@@ -1713,8 +1716,13 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
             first_out = first_out or res["output_path"]
             last_stages = res.get("stages_s") or {}
             last_steps = res.get("steps_ms") or []
+            if encoder not in last_stages:
+                raise RuntimeError(f"ComfyUI had the text of `{tier}` in its cache, so its time doesn't count")
+            pictures.append(dict(picture, e2e_s=res["e2e_s"], text_encoded_s=last_stages[encoder]))
     finally:
         srv.stop()
+    if used_mib() > before + 256:
+        raise RuntimeError("something else uses the GPU as well, so these times don't count")
     return {
         "cold_s": cold_s,
         "warm_times_s": warm_times_s,
@@ -1723,6 +1731,7 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
         "output_path": first_out,
         "stages_s": last_stages,
         "steps_ms": last_steps,
+        "pictures": pictures,
     }
 
 
@@ -1776,6 +1785,7 @@ def main() -> None:
         "height": res.get("height") or h,
         "stages_s": res.get("stages_s") or {},
         "steps_ms": res.get("steps_ms") or [],
+        "pictures": res["pictures"],
         "comfy_fingerprint": collect_fingerprint(),
     })
 
