@@ -6,6 +6,7 @@
 //!   `AutoencoderKLQwenImage` (194-tensor RGB 8× `z = 16`).
 
 pub mod autoencoder_kl_net;
+mod channels_last;
 pub mod qwen_image_net;
 
 use strassen::exec::WeightEncoding;

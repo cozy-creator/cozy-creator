@@ -2141,8 +2141,12 @@ impl<'p> Net<'p> {
                 })
             })
             .transpose()?;
-        let [kt, kh, kw] = kernel;
-        let weight = self.resolve_weight_checked(&format!("{name}.weight"), Some(&[out_channels, in_channels, kt, kh, kw]))?;
+        // A checkpoint of a picture's network holds a kernel over one frame without the axis of time.
+        let key = format!("{name}.weight");
+        let flat = kernel[0] == 1 && self.sink.resolve_weight(&self.slot, &self.full_key(&key))?.shape.is_some_and(|held| held.len() == 4);
+        let mut held = vec![out_channels, in_channels];
+        held.extend_from_slice(&kernel[usize::from(flat)..]);
+        let weight = self.resolve_weight_checked(&key, Some(&held))?;
         let bias = self.resolve_bias(name, out_channels, BiasMode::Optional)?;
         let out_desc = TensorDesc::contiguous(shape, x_desc.dtype);
         let kept_desc = TensorDesc::contiguous(vec![read[0], keep, read[2], read[3], read[4]], x_desc.dtype);
