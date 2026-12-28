@@ -3586,7 +3586,7 @@ mod tests {
     }
 
     #[test]
-    fn temporal_ema_stabilizes_boundary_exposure_flicker_and_covers_moving_subject() {
+    fn a_moving_subject_stays_steady_while_the_light_around_it_jumps() {
         let (w, h) = (320usize, 180usize);
         let n_frames = 11usize;
         let orig_owned: Vec<Vec<u8>> = (0..n_frames)
@@ -3628,29 +3628,16 @@ mod tests {
         let orig_refs: Vec<&[u8]> = orig_owned.iter().map(Vec::as_slice).collect();
         let gen_refs: Vec<&[u8]> = gen_owned.iter().map(Vec::as_slice).collect();
 
-        let cfg_smoothed = VideoCompositeConfig::auto();
-        let mut cfg_unsmoothed = VideoCompositeConfig::auto();
-        cfg_unsmoothed.color_ema_radius = 0;
-
-        let (smooth_out, smooth_rep) = composite_video_rgb8_frames(
+        let (out, report) = composite_video_rgb8_frames(
             &orig_refs,
             (w as u32, h as u32),
             &gen_refs,
             (w as u32, h as u32),
-            &cfg_smoothed,
+            &VideoCompositeConfig::auto(),
         )
         .unwrap();
-        let (raw_out, _) = composite_video_rgb8_frames(
-            &orig_refs,
-            (w as u32, h as u32),
-            &gen_refs,
-            (w as u32, h as u32),
-            &cfg_unsmoothed,
-        )
-        .unwrap();
-        assert!(!smooth_rep.bypassed);
-        let smooth_frames = smooth_out.unwrap();
-        let raw_frames = raw_out.unwrap();
+        assert!(!report.bypassed);
+        let out = out.unwrap();
 
         // Measure frame-to-frame luminance delta averaged over a 7x7 patch at the moving subject center.
         let subject_luma = |frames: &[Vec<u8>]| -> Vec<f64> {
@@ -3673,19 +3660,12 @@ mod tests {
                 })
                 .collect()
         };
-        let mean_abs_step = |series: &[f64]| -> f64 {
-            series
-                .windows(2)
-                .map(|w| (w[1] - w[0]).abs())
-                .sum::<f64>()
-                / (series.len() - 1) as f64
-        };
-        let smooth_jitter = mean_abs_step(&subject_luma(&smooth_frames));
-        let raw_jitter = mean_abs_step(&subject_luma(&raw_frames));
-        assert!(
-            raw_jitter > 2.0 && smooth_jitter < raw_jitter * 0.45,
-            "±4 EMA should suppress frame-to-frame flicker strongly: smooth={smooth_jitter:.2} vs unsmoothed={raw_jitter:.2}"
-        );
+        let (given, made) = (subject_luma(&gen_owned), subject_luma(&out));
+        assert!(given.iter().zip(&made).all(|(given, made)| (given - made).abs() < 0.5), "{given:?} became {made:?}");
+        // What the ground's light is corrected by is steadier than it jumps.
+        let jumps: Vec<_> = (0..n_frames).map(|t| Some([if t % 2 == 0 { 5.5 } else { -5.5 }, 0.0, 0.0])).collect();
+        let steady = smooth_ring_lab_sequence(&jumps, VIDEO_COMPOSITE_COLOR_EMA_RADIUS);
+        assert!(steady.windows(2).all(|pair| (pair[0].unwrap_or_default()[0] - pair[1].unwrap_or_default()[0]).abs() < 0.45 * 11.0), "{steady:?}");
     }
 
     #[test]
