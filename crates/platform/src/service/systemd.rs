@@ -66,6 +66,14 @@ pub(super) fn start(_: &Path, spec: &ServiceSpec) -> Result<Option<Detached>> {
     run(MANAGER, systemctl().args(["start", &unit(&spec.name)])).map(|()| None)
 }
 
+/// A unit that failed too often to be started again: until then `Restart=on-failure` starts it anew.
+pub(super) fn ended(spec: &ServiceSpec) -> Option<String> {
+    let out = systemctl().args(["show", &unit(&spec.name), "--property=ActiveState,Result,ExecMainStatus"]).output().ok()?;
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let says = |key: &str| said.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('='));
+    (says("ActiveState") == Some("failed")).then(|| format!("{}, exit status {}", says("Result").unwrap_or_default(), says("ExecMainStatus").unwrap_or_default()))
+}
+
 /// systemd refuses a unit started more than `StartLimitBurst` times in `StartLimitIntervalSec` (5 in
 /// 10 s) until `reset-failed`, and says so by the Result of its first failure since it last
 /// started (a kill's `signal`), `start-limit-hit` only when there was none. A start asked while a

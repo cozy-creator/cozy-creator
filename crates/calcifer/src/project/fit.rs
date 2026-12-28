@@ -212,8 +212,8 @@ async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, machine: &On, g
     let (offer, away) = compared(&references, &job.function, &job.size, api::estimate::runs_of(&job.models), &offers, here)?;
     let there = format!("a rented {}, {} and {} a render", offer.card, about(away / 1e3), per_render(offer.usd_micros_per_hour, away));
     let line = match (cpu, machine.is_local()) {
-        (true, true) => format!("This computer has no GPU, so this would run on its CPU, slowly. On {there}."),
-        (true, false) => format!("{machine} has no GPU, so this would run on its CPU, slowly. On {there}."),
+        (true, true) => format!("This computer has no GPU, and this needs one. On {there}."),
+        (true, false) => format!("{machine} has no GPU, and this needs one. On {there}."),
         (false, true) => format!("On this computer's {} this takes {}; on {there}.", card(gpu), about(here? / 1e3)),
         (false, false) => format!("On {machine}'s {} this takes {}; on {there}.", card(gpu), about(here? / 1e3)),
     };
@@ -252,7 +252,7 @@ fn said(need: &Need, largest: Option<u64>, display: bool) -> Option<String> {
     let slow = need.took_s.zip(need.away.as_ref()).is_some_and(|(here, (_, away))| here > SLOWER * away && here - away > LONGER_S);
     let label = &need.label;
     let mut line = match largest {
-        None => format!("This computer has no GPU, so {label} would run on its CPU, slowly."),
+        None => format!("This computer has no GPU, and {label} needs one."),
         Some(largest) if need.bytes > 0 && need.bytes * 4 > largest * 3 => {
             format!("This computer's GPU has {}, and {label} needs about {}, so it would run slowly here.", gb(largest), gb(need.bytes * 4 / 3))
         }

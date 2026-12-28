@@ -107,6 +107,8 @@ pub struct Checkpoint {
     #[cfg_attr(not(feature = "net"), allow(dead_code))]
     header_file: Option<PathBuf>,
     fetcher: Option<FetcherSlot>,
+    /// A view's base ([`Self::over`]).
+    base: Option<Arc<str>>,
     _hold: Option<Arc<Hold>>,
 }
 
@@ -298,7 +300,7 @@ impl Store {
 impl Checkpoint {
     fn from_read_only(objects: Objects, opened: OpenedCheckpoint) -> Self {
         let OpenedCheckpoint { id, header, repo_files } = opened;
-        Self { objects, id, header, repo_files, chunk_index: Arc::default(), header_file: None, fetcher: None, _hold: None }
+        Self { objects, id, header, repo_files, chunk_index: Arc::default(), header_file: None, fetcher: None, base: None, _hold: None }
     }
 
     /// Holds the header and what it cites in the store it reads, and the snapshot folder it is in.
@@ -337,8 +339,20 @@ impl Checkpoint {
             chunk_index: Arc::default(),
             header_file,
             fetcher: None,
+            base: None,
             _hold: hold,
         })
+    }
+
+    /// This checkpoint as a view over the checkpoint `base` (its header's digest): the same weights, with adapters beside them.
+    pub fn over(mut self, base: &str) -> Self {
+        self.base = Some(base.trim_start_matches("sha256:").into());
+        self
+    }
+
+    /// The digest that names these weights without a view's adapters: its base's, else its own. Two of them alike can share a loaded model.
+    pub fn base_sha256(&self) -> &str {
+        self.base.as_deref().unwrap_or(&self.id.sha256)
     }
 
     /// Repository side-files attached to this checkpoint's commit [`Tree`] (empty for standalone

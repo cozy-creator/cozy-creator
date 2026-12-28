@@ -1792,6 +1792,7 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
                 }
             }
         }
+        let places = project.folder.canvas()?;
         let bare = taken(&api, &project, &id, &left, way, follows).map_err(|Refusal(why)| why)?;
         let moved_names = left.listed().names;
         // What it passed over isn't the entry's any more, so a step the other way doesn't look for it. A chat's still stands, as an entry
@@ -1812,6 +1813,14 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
         }
         if entry.is_chats() && way == Way::Forth {
             marked.words = said_of(&marked.by, &marked.changes, None);
+        }
+        // Where a box stood is where the step the other way puts it back: an edit passed over (`Book::refused`) can have moved it since.
+        for change in &mut marked.changes {
+            if let Change::Card { name, before, after } = change
+                && let (Some(found), Some(row)) = (way.ends(before, after).0, places.get(&name_key(name)))
+            {
+                *found = row.card.clone();
+            }
         }
         // A box back without its files is what the entry holds from now: a step the other way finds it as it is.
         for held in &bare {
@@ -1963,11 +1972,11 @@ fn wanted<T>(way: Way, before: T, after: T) -> T {
     if way == Way::Back { before } else { after }
 }
 
-/// Whether box `back`, deleted, lost its files: what it held was set aside longer ago than the undo window, or is gone, or its own file
-/// has left the project.
+/// Whether box `back`, deleted, lost its files: what it held was set aside longer ago than the undo window, or its own file has left the project.
 fn lapsed(folder: &Folder, lock: &Lock, back: &Boxed) -> bool {
     let now = now_ms();
-    if lock.deleted_box(&back.name, &back.id).is_some_and(|held| held.lapsed(now) || !held.holds()) {
+    // Not by what its row holds: one that never got a file only knows the numbers it gave.
+    if lock.deleted_box(&back.name, &back.id).is_some_and(|held| held.lapsed(now)) {
         return true;
     }
     if super::media_refs::of_box(back).iter().any(|digest| lock.files.get(digest).is_none_or(|file| folder.missing(file))) {

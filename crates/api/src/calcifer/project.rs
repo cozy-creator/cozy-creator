@@ -1936,15 +1936,8 @@ pub struct Leftover {
     pub run: String,
 }
 
-/// `POST /v1/projects/{id}/leftovers/delete`: these of them, by their sha256, for good. Answered with the `Leftovers` that went.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct DeleteLeftovers {
-    pub files: Vec<String>,
-}
-
 /// `POST /v1/projects/{id}/reclaim`: lists what it would delete: orphans' versions, and any file nothing else names. With
-/// `yes` it deletes them. Never automatic.
+/// `yes` it's refused for now, as one of them may be a take that its box lost.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reclaim {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
