@@ -21,6 +21,10 @@ impl Away {
         let temp = tempfile::tempdir().unwrap();
         let root = project(&temp.path().join("film"), id);
         let api = computer(temp.path());
+        Self::at(temp, api, root, media_type, bytes).await
+    }
+
+    async fn at(temp: tempfile::TempDir, api: Arc<Api>, root: PathBuf, media_type: &str, bytes: Vec<u8>) -> Self {
         let told = vault::locking_tests::silent_machine(&api, "away", temp.path().join("away.key")).await;
         let open = api.projects.open(&api, &root).unwrap();
         let digest = ::api::ids::Digest::of(&bytes).to_string();
@@ -51,6 +55,26 @@ impl Away {
         send
     }
 
+    /// Every read of the file gets its first byte, and then nothing more.
+    fn falls_silent(&self) {
+        let kept = (self.sent.clone(), "kept".to_owned());
+        self.told.slow.send_modify(|slow| drop(slow.insert(kept.clone())));
+        self.told.made.lock().unwrap().insert(kept, self.bytes.clone().into());
+    }
+
+    /// `name` is a box of `kind` whose one version is the file.
+    fn is_of(&self, name: &str, kind: &str) {
+        let files = Files::from([(kind.to_owned(), self.digest.clone())]);
+        self.open.folder.update_lock(|lock| lock.asset_mut(name, kind).versions.push(Version { number: 1, files: files.clone(), ..Default::default() })).unwrap();
+    }
+
+    /// The project's boxes are `nodes`.
+    async fn applied(&self, nodes: serde_json::Value) {
+        let nodes = Bytes::from(serde_json::json!({"nodes": nodes}).to_string());
+        let applied = apply::apply(axum::extract::State(self.api.clone()), axum::extract::Path(self.open.id.clone()), Ok(nodes)).await.unwrap().0;
+        assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+    }
+
     pub(super) fn bytes(&self, range: std::ops::Range<usize>) -> Bytes { Bytes::copy_from_slice(&self.bytes[range]) }
 
     /// Something needs the file.
@@ -61,7 +85,7 @@ impl Away {
 
     /// What of it has come so far.
     fn part(&self) -> Option<PathBuf> {
-        let there = std::fs::read_dir(landing(&self.open.root)).into_iter().flatten().flatten().map(|file| file.path());
+        let there = std::fs::read_dir(self.open.folder.dir.join(folder::RUNS)).into_iter().flatten().flatten().map(|file| file.path());
         there.into_iter().find(|path| path.extension().is_some_and(|end| end == "part"))
     }
 
@@ -176,6 +200,89 @@ async fn a_file_that_stays_has_the_name_it_lands_under() {
     assert_eq!(away.brings().await.unwrap(), Ok(()));
     away.whole();
     assert!(away.open.folder.file_exists(&noted.path), "{}", noted.path);
+    off(&away.api).await;
+}
+
+/// A lock ends the fetch into its project though the machine has fallen silent, and whoever asked for the file hears why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_ends_a_fetch_that_has_fallen_silent() {
+    let _serial = vault::locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = computer(temp.path());
+    let locked = vault::locking_tests::open_test_vault(&api, temp.path(), "fallen-silent", "one");
+    let away = Away::at(temp, api, locked.root.clone(), "application/octet-stream", vec![7; FOUR]).await;
+    let silent = away.sends();
+    let one = away.brings();
+    silent.send(away.bytes(0..THREE)).unwrap();
+    away.came(THREE).await;
+    vault::locking_tests::locked_and_opened(&away.api, &locked);
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), one).await.expect("it goes on").unwrap();
+    assert_eq!(ended, Err("its project was closed".to_owned()));
+    off(&away.api).await;
+}
+
+/// A box whose input or video is being fetched as its project locks hasn't failed: the file can still be had.
+#[test]
+fn a_lock_during_a_fetch_fails_no_box() {
+    plain_tests::deep(async {
+        let _serial = vault::locking_tests::VAULT_TEST_SERIAL.lock().await;
+        for (kind, media_type) in [("image", "image/png"), ("video", "video/mp4")] {
+            let temp = tempfile::tempdir().unwrap();
+            let api = computer(temp.path());
+            let locked = vault::locking_tests::open_test_vault(&api, temp.path(), &format!("waits-for-its-{kind}"), "one");
+            let away = Away::at(temp, api, locked.root.clone(), media_type, vec![7; FOUR]).await;
+            away.applied(serde_json::json!({"Source": {"kind": kind}})).await;
+            chat_tests::make(&away.api, &away.open, serde_json::json!({"name": "made", "exact": true, "tool": "cozy/frame", "fields": {"video": "<Source>", "at": 1.0}})).await;
+            away.is_of("Source", kind);
+            away.falls_silent();
+            let (api, project, digest) = (away.api.clone(), away.open.clone(), away.digest.clone());
+            let rendered = tokio::spawn(crate::private_io::context(away.scope(), async move {
+                let walk = Walk::new(&api, &project);
+                let ended = match kind {
+                    "image" => walk.fetching("", "made", "image", &digest, "away").await,
+                    _ => {
+                        let (lock, doc) = (project.folder.lock().unwrap(), Doc::load(&project.folder).unwrap());
+                        walk.tool(&Ask::default(), &doc, &doc.stand(&lock), &lock, doc.find("made").unwrap()).await
+                    }
+                };
+                let mut first = None;
+                walk.failed_of("made", "image", None, None, ended.unwrap_err(), &mut first);
+                first.map(|error| error.message.clone())
+            }));
+            until(|| away.part().is_some()).await;
+            vault::locking_tests::locks(&away.api, &locked);
+            assert_eq!(rendered.await.unwrap(), None, "{kind}");
+            vault::locking_tests::opened_again(&away.api, &locked);
+            let now = away.api.projects.open(&away.api, &locked.root).unwrap().folder.lock().unwrap();
+            assert!(now.asset("made").is_none_or(|made| made.failed.is_none()), "{kind}");
+            off(&away.api).await;
+        }
+    });
+}
+
+/// A cut whose clip is being fetched as its project locks ends there: it isn't made without the clip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_during_a_fetch_cuts_no_film() {
+    let _serial = vault::locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = computer(temp.path());
+    let locked = vault::locking_tests::open_test_vault(&api, temp.path(), "waits-for-its-clip", "one");
+    let away = Away::at(temp, api, locked.root.clone(), "video/mp4", vec![7; FOUR]).await;
+    away.applied(serde_json::json!({"clip": {"kind": "video"}, "film": {"cozy/edit": {"timeline": {"tracks": [{"clips": [{"clip": "<clip>"}]}]}}}})).await;
+    away.is_of("clip", "video");
+    away.falls_silent();
+    let (api, project, scope) = (away.api.clone(), away.open.clone(), away.scope());
+    let cut = tokio::spawn(crate::private_io::context(scope, async move {
+        let (lock, doc) = (project.folder.lock().unwrap(), Doc::load(&project.folder).unwrap());
+        let film = doc.find("film").unwrap();
+        let (pieces, skipped) = tools::pieces(&doc.assets[film].inputs, &doc.stand(&lock)[film].reads, &project.folder, &lock);
+        assert_eq!((pieces.len(), skipped.len()), (1, 0));
+        let without = Walk::new(&api, &project).bring_pieces("", &doc.assets[film], &pieces, &lock, &Target::default(), FsPath::new(""), "").await;
+        without.map(|without| without.len()).map_err(|error| error.code.clone())
+    }));
+    until(|| away.part().is_some()).await;
+    vault::locking_tests::locks(&away.api, &locked);
+    assert_eq!(cut.await.unwrap(), Err("project_locked".into()));
     off(&away.api).await;
 }
 
