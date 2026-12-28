@@ -174,6 +174,20 @@ struct AllocItem {
     last_use: usize,
 }
 
+/// The most bytes of `items` that are held at once in a step of so many nodes: no packing takes less.
+fn most_held(items: &[AllocItem], nodes: usize) -> u64 {
+    let (mut begins, mut ends) = (vec![0; nodes + 2], vec![0; nodes + 2]);
+    for item in items {
+        begins[item.first_def.min(nodes + 1)] += item.len;
+        ends[(item.last_use + 1).min(nodes + 1)] += item.len;
+    }
+    let held = begins.iter().zip(&ends).scan(0_u64, |held, (begins, ends)| {
+        *held = (*held + begins).saturating_sub(*ends);
+        Some(*held)
+    });
+    held.max().unwrap_or(0)
+}
+
 /// A place for each of `items`, in their order: the smallest gap that is free as long as it lives, or the end.
 fn place(items: &[AllocItem], base_va: u64, align_bytes: u64) -> Result<Vec<ArenaSlice>, PlanError> {
     let mut placed: Vec<ArenaSlice> = Vec::with_capacity(items.len());
@@ -301,7 +315,7 @@ fn value_byte_lens(graph: &OpGraph) -> Result<BTreeMap<ValId, u64>, PlanError> {
 }
 
 /// How often a tight step whose results may take their operands' places is packed, at 10 ms for a step of 3,000 values.
-const PACKED_AGAIN: usize = 12;
+const PACKED_AGAIN: usize = 6;
 
 fn allocate_arena_from_byte_lens(
     graph: &OpGraph,
@@ -594,18 +608,21 @@ fn allocate_arena_from_byte_lens(
     }
     if over_operands {
         // From the end of the step to its start: what is joined from large values finds its place first, and they lie around it.
-        // What then stands out at the top gets its place before all others, a few times: it's what found no gap. H3's 15 s by a
-        // clip of 15 s take 5.2 GiB that way instead of 5.9 (cr-732).
+        // Then the largest of what found no room below the most that is held at once gets its place before all others, a few times.
+        // H3's 15 s by a clip of 15 s take 5.0 GiB that way instead of 5.9 (cr-732).
         let mut order = items.clone();
         order.sort_by_key(|item| std::cmp::Reverse((item.first_def, item.len)));
+        let held = most_held(&items, graph.nodes.len());
         for _ in 0..PACKED_AGAIN {
             let packed = place(&order, base_va, align_bytes)?;
-            let ends = packed.iter().map(ArenaSlice::end).collect::<Result<Vec<_>, _>>()?;
-            let Some(highest) = (0..ends.len()).max_by_key(|&at| ends[at]) else { break };
-            if ends[highest] < highest_end(&slices)? {
+            let highest = highest_end(&packed)?;
+            let above = (0..order.len()).filter(|&at| packed[at].offset + packed[at].len > held);
+            let largest = above.max_by_key(|&at| (order[at].len, std::cmp::Reverse(at)));
+            if highest < highest_end(&slices)? {
                 (items, slices) = (order.clone(), packed);
             }
-            let first = order.remove(highest);
+            let Some(largest) = largest else { break };
+            let first = order.remove(largest);
             order.insert(0, first);
         }
     }
