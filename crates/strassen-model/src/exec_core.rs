@@ -551,12 +551,19 @@ pub(crate) fn reclaim_idle_session(
     0
 }
 
-/// Lets go of the weights with a LoRA worked in that an idle session keeps in RAM: they can be made again. Says whether there were any.
-fn give_idle_ram(session: &Mutex<AuthorSession>, copies: &BakedWeightCache) -> bool {
+/// Lets go of weights with a LoRA worked in that an idle session keeps in RAM, as much as the computer is `short` of: they can be made
+/// again. They don't count in the budget for page-locked RAM, so with enough RAM nothing would be gained. Says whether any went.
+fn give_idle_ram(session: &Mutex<AuthorSession>, copies: &BakedWeightCache, short: &dyn Fn() -> u64) -> bool {
     let Ok(_idle) = session.try_lock() else {
         return false;
     };
-    let gave = copies.give_ram(u64::MAX);
+    let mut gave = 0;
+    while let lacks @ 1.. = short() {
+        match copies.give_ram(lacks) {
+            0 => break,
+            more => gave += more,
+        }
+    }
     if gave > 0 {
         tracing::info!(gave_mib = gave >> 20, "an idle model's weights with a LoRA worked in make way in RAM");
     }
@@ -725,7 +732,7 @@ impl ExecHostCore {
                 };
                 reclaim_idle_session(target_bytes, &sess_arc, &reclaim_res)
             },
-            move || ram_sess.upgrade().zip(copies.upgrade()).is_some_and(|(sess, copies)| give_idle_ram(&sess, &copies)),
+            move |short| ram_sess.upgrade().zip(copies.upgrade()).is_some_and(|(sess, copies)| give_idle_ram(&sess, &copies, short)),
         )
     }
 
@@ -1136,20 +1143,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_an_idle_session_gives_its_merged_weights() {
+    fn an_idle_session_gives_as_many_merged_weights_as_the_computer_lacks_ram_for() {
         let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
         let spec = RequestSpec::new(1, OperationId::new("test", "idle"), budget);
         let session = Mutex::new(AuthorSession::new(Engine::cpu(strassen::SmArch::Sm89), spec));
         let copies = BakedWeightCache::new(64);
-        let key = strassen::exec::BakedWeightKey::new(1, 1, "model", "proj", 0, [0; 32], strassen::exec::graph::WeightEncoding::Int8, 0);
-        copies.insert(key, Arc::new(vec![0; 8]));
+        let key = |n| strassen::exec::BakedWeightKey::new(n, 1, "model", "proj", 0, [0; 32], strassen::exec::graph::WeightEncoding::Int8, 0);
+        (0..4).for_each(|n| copies.insert(key(n), Arc::new(vec![0; 8])));
+        let kept = || copies.stats().current_bytes as u64;
+        let gives = |short: u64| give_idle_ram(&session, &copies, &|| (kept() + short).saturating_sub(32));
         let runs = session.lock().unwrap();
-        assert!(!give_idle_ram(&session, &copies));
-        assert_eq!(copies.stats().current_bytes, 8);
+        assert!(!gives(12) && kept() == 32, "it runs");
         drop(runs);
-        assert!(give_idle_ram(&session, &copies));
-        assert_eq!(copies.stats().current_bytes, 0);
-        assert!(!give_idle_ram(&session, &copies), "nothing is left to give");
+        assert!(!gives(0) && kept() == 32, "there is enough RAM, so a budget's limit was reached");
+        assert!(gives(12) && kept() == 16, "no more than it takes");
+        assert!(gives(100) && kept() == 0);
+        assert!(!gives(100), "nothing is left");
     }
 
     #[test]
