@@ -3635,6 +3635,14 @@ fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: Sai
     if taken {
         retried(tx, id, why)?;
     }
+    // Where it was, unless its plan has said so: once it's back in the queue only this says which rental never came up (`never_came`), as whoever
+    // asked for it may note it only now (cl-1799).
+    if let Some(machine) = row.machine.clone() {
+        let was = api::calcifer::Placed {
+            machine, quoted_at_ms: now_ms(), finish_at_ms: None, basis: api::machine::Basis::None, warm: false, prepare_ms: 0, fetch_bytes: 0, size: Default::default(), formula_ms: None,
+        };
+        tx.execute("INSERT OR IGNORE INTO run_placements (run, placed) VALUES (?1, ?2)", params![id, serde_json::to_string(&was).expect("a placement serializes")])?;
+    }
     tx.execute(
         "UPDATE runs SET state = 'queued', attempt = ?2, cursor = 0, machine_number = NULL, machine_state = NULL, accepted_at = NULL, started_at = NULL,
             machine = NULL, wants = 'any', pinned = 0

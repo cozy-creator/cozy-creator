@@ -324,7 +324,11 @@ fn a_render_whose_rental_never_came_waits_as_before() {
             // A run's own driver can put it back before the machine's end gets to it.
             let taken = if n == 2 { store.requeue_machine(name, "it ended", &|_| None).unwrap() } else { vec![] };
             assert_eq!(taken.is_empty(), n != 2);
+            let back = taken.first().map(|(run, _)| run.clone());
             ends(name, taken).await;
+            // Nobody has noted yet where it was to go, and its machine isn't on it any more.
+            let known = |run: &api::ids::RunId| api.machines.never_came(&api.calcifer.run_now(run).unwrap()).is_some();
+            assert!(back.as_ref().is_none_or(known), "which rental it was is forgotten");
             drop(unnoted);
             until("it waits as before", &|| missed("Shot").is_some()).await;
             assert_eq!(missed("Shot").unwrap().line, "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider.");
