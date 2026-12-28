@@ -116,7 +116,7 @@ use std::{
     path::{Path as FsPath, PathBuf},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -256,6 +256,18 @@ impl Canceled {
 struct Tasks {
     going: Vec<tokio::task::AbortHandle>,
     stopped: bool,
+    /// How many of them haven't ended.
+    left: Arc<AtomicUsize>,
+}
+
+/// One of a project's tasks, until it has ended or been dropped.
+struct Unended(Arc<AtomicUsize>);
+
+impl Drop for Unended {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+        vault::nudge();
+    }
 }
 
 pub(crate) struct Project {
@@ -571,11 +583,14 @@ impl Projects {
     }
 
     /// Every currently open project (encrypted or plain) checkpoints and closes its SQLite
-    /// connections before Calcifer exits and detaches from live vault supervisors.
+    /// connections before Calcifer exits and detaches from live vault supervisors. What goes on for it ends first, and is owed at the next
+    /// start: a walk still going would see its own tasks canceled as the runtime ends, and write that down as its render's failure (cl-1833).
     pub(crate) fn close_all_open(&self, until: Instant) {
         let open: Vec<Arc<Project>> = self.now_open();
         self.open.lock().expect("projects lock").clear();
+        open.iter().for_each(|project| project.stops());
         for project in open {
+            if !project.has_stopped(until) { warn!("an open project's work didn't end as Calcifer stopped"); }
             if let Ok(mut model) = project.model.try_lock() { *model = None; }
             if let Ok(mut told) = project.told.try_lock() { *told = None; }
             crate::events::release_project_readers(&project.id);
@@ -1820,19 +1835,28 @@ impl Project {
         if tasks.stopped {
             return tokio::spawn(async {});
         }
-        let task = tokio::spawn(task);
+        tasks.left.fetch_add(1, Ordering::AcqRel);
+        let unended = Unended(tasks.left.clone());
+        let task = tokio::spawn(async move {
+            let _unended = unended;
+            task.await;
+        });
         tasks.going.retain(|task| !task.is_finished());
         tasks.going.push(task.abort_handle());
         task
     }
 
     /// Stops what goes on for it, each task at its next wait, and all that would still begin.
-    fn stops(&self) -> Vec<tokio::task::AbortHandle> {
+    fn stops(&self) {
         let mut tasks = self.tasks.lock().expect("tasks lock");
         tasks.stopped = true;
-        let going = std::mem::take(&mut tasks.going);
-        going.iter().for_each(tokio::task::AbortHandle::abort);
-        going
+        std::mem::take(&mut tasks.going).iter().for_each(tokio::task::AbortHandle::abort);
+    }
+
+    /// Whether nothing goes on for it any more, once it's stopped (`stops`): waited for until `until`.
+    fn has_stopped(&self, until: Instant) -> bool {
+        let left = self.tasks.lock().expect("tasks lock").left.clone();
+        vault::stirred_until(until, || left.load(Ordering::Acquire) == 0)
     }
 }
 

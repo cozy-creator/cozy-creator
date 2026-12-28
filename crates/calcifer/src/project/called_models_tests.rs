@@ -6,7 +6,7 @@ use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Map, Value, json};
 
 use crate::{api::Api, enhance::PromptFor, store::RunJournal as _};
-use super::{Project, assets, files_room_tests::rental, fit, host::Host, migrate_tests::build_test_api, plain_tests::{self, deep}};
+use super::{Project, assets, chat_fit_tests, files_room_tests::rental, fit, host::Host, migrate_tests::build_test_api, plain_tests::{self, deep}};
 
 const QWEN4: &str = "openuncensored/qwen4-35b-a3b-uncensored";
 const GB: u64 = 1_000_000_000;
@@ -435,10 +435,11 @@ fn a_walk_that_panics_ends_and_its_project_goes_on() {
 /// restarted meanwhile.
 #[test]
 fn a_render_keeps_its_words_as_its_box_takes_a_deleted_ones_name() {
-    deep(async {
-        for restarted in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let (mut api, mut project) = room_for_10(root.path()).await;
+    for restarted in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path().to_owned();
+        deep(async move {
+            let (api, project) = room_for_10(&at).await;
             free(&api, 52);
             for (name, prompt) in [("Boat", "A rowing boat on a lake."), ("Ship", "A steamer at sea.")] {
                 let made = json!({"name": name, "exact": true, "tool": "p-h3-image/generate", "fields": {"prompt": prompt}});
@@ -452,30 +453,59 @@ fn a_render_keeps_its_words_as_its_box_takes_a_deleted_ones_name() {
             if restarted {
                 // It would be waited for: nobody answers there.
                 api.calcifer.machine_ended("rental", "its provider stopped it").unwrap();
-                let dir = project.folder.dir.clone();
-                api.down().await.unwrap();
-                drop((api, project));
-                api = build_test_api(root.path());
-                project = api.projects.open(&api, &dir).unwrap();
-                // One that Cozy didn't know as it started, or it would be asked how it is.
-                rental(&api, "roomy", 6, Some(1 << 40));
-                free_on(&api, "roomy", 60);
-                project.folder.set_machines(&["roomy".into()]).unwrap();
-                let store = super::journal::RunOwner::of(&project, &api.calcifer).store().unwrap();
-                api.calcifer.attach_project(&store).unwrap();
-                super::take_up(&api, &store).unwrap();
             } else {
                 free(&api, 60);
+                is_the_rowing_boat(&api, &project).await;
             }
-            let sent = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project)).await;
-            let (_, payload) = sent.unwrap_or_else(|_| {
-                let walk = project.folder.walk_now().unwrap();
-                panic!("it isn't made, restarted: {restarted}; {:?}; {:?}", super::queue(&project, &walk), walk.walk.asks)
-            });
-            assert!(payload.to_string().contains("rowing boat"), "restarted: {restarted}, {payload}");
+            chat_fit_tests::exits(&api).await;
+        });
+        if !restarted { continue }
+        // A Cozy of its own, as the first one's process has ended.
+        let at = root.path().to_owned();
+        deep(async move {
+            let api = build_test_api(&at);
+            let project = api.projects.open(&api, &at.join("project")).unwrap();
+            // One that Cozy didn't know as it started, or it would be asked how it is.
+            rental(&api, "roomy", 6, Some(1 << 40));
+            free_on(&api, "roomy", 60);
+            project.folder.set_machines(&["roomy".into()]).unwrap();
+            let store = super::journal::RunOwner::of(&project, &api.calcifer).store().unwrap();
+            api.calcifer.attach_project(&store).unwrap();
+            super::take_up(&api, &store).unwrap();
+            is_the_rowing_boat(&api, &project).await;
             api.down().await.unwrap();
-        }
+        });
+    }
+}
+
+/// Cozy exits while a render waits for room (cl-1833): its walk goes no further, though there's room before the process has ended, and the render
+/// is still owed.
+#[test]
+fn a_walk_stops_as_cozy_exits() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        free(&api, 52);
+        makes(&api, &project, "Boat", "p-h3-image/generate").await;
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        renders(&api, &project, json!({"names": ["Boat"], "on": [], "no_enhance": true})).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        chat_fit_tests::exits(&api).await;
+        free(&api, 60);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let walk = project.folder.walk_now().unwrap();
+        assert!(walk.pending.is_empty() && walk.walk.asks.iter().map(|ask| ask.takes.len()).sum::<usize>() == 1, "{:?}, {:?}", walk.pending.keys(), walk.walk.asks);
     });
+}
+
+/// `project`'s render is made, with Boat's words.
+async fn is_the_rowing_boat(api: &Arc<Api>, project: &Project) {
+    let sent = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(api, project)).await;
+    let (_, payload) = sent.unwrap_or_else(|_| {
+        let walk = project.folder.walk_now().unwrap();
+        panic!("it isn't made; {:?}; {:?}", super::queue(project, &walk), walk.walk.asks)
+    });
+    assert!(payload.to_string().contains("rowing boat"), "{payload}");
 }
 
 /// A walk ended with an error, and a box whose render it still owed is renamed before the next Render (cl-1833): it's made all the same. One left
