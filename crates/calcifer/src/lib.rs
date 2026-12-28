@@ -4278,7 +4278,9 @@ impl Calcifer {
         const HEARD_MAX_BYTES: usize = 4 * 1024 * 1024;
         // Reconcile immediately once after admission/attach in case `promote_priority` or `cancel`
         // raced while `deliver()`'s `link.admit` was in flight (`State::Sent` -> `404 run_not_found`, `cl-1855`).
-        if let Some(latest) = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))? {
+        // Best-effort if the project folder was just moved (`with_run_store` returns `Err(Waiting)`):
+        // the stream loop below owns moved-folder recovery (`copied_tests::a_run_whose_folder_was_moved_is_sent_again`).
+        if let Ok(Some(latest)) = self.with_run_store(id.as_str(), |store| store.run(id.as_str())) {
             if latest.state == State::Settled
                 || latest.machine.as_deref() != Some(machine)
                 || latest.sent_id() != sent
