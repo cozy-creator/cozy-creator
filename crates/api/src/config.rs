@@ -869,6 +869,16 @@ pub fn retired_key_error(key: &str) -> Option<Error> {
         })
 }
 
+/// The settings `text` of a `config.toml` without anybody's login.
+pub fn without_logins(text: &str) -> Result<String, Error> {
+    let mut document: toml_edit::DocumentMut =
+        text.parse().map_err(|e: toml_edit::TomlError| Error::new(Kind::Validation, "config_invalid", e.message().to_owned()))?;
+    for login in CONFIG_KEYS.iter().filter(|spec| spec.secret) {
+        document.remove(login.key);
+    }
+    Ok(document.to_string())
+}
+
 /// Metadata for every key known to `cozy config` (`cl-1380`).
 #[derive(Clone, Copy, Debug)]
 pub struct KeySpec {

@@ -92,6 +92,8 @@ mod newer_tests;
 mod lacks_cozy_tests;
 #[cfg(test)]
 mod link_tests;
+#[cfg(test)]
+mod update_tests;
 #[cfg(all(test, unix))]
 mod power_loss_tests;
 mod nodes;
@@ -1598,6 +1600,12 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
 /// answers. Never waits: what holds one of the locks is work too, and may be who asks.
 fn at_work(api: &Api, open: &Project) -> bool {
     api.projects.left.lock().expect("left lock").contains_key(&open.id) || open.walking.try_lock().map_or(true, |walking| *walking) || api.calcifer.has_runs(&open.id) || open.working.try_lock().map_or(true, |working| !working.is_empty())
+}
+
+/// Whether an open project is `at_work`, moves or cuts files, or still owes something, as a long shot does between two of its parts.
+pub(crate) fn any_at_work(api: &Api) -> bool {
+    let busy = |open: &Arc<Project>| at_work(api, open) || open.moving.try_lock().is_err() || open.cutting.try_lock().is_err() || open.folder.lock().is_ok_and(|lock| lock.owes());
+    api.projects.now_open().iter().any(busy)
 }
 
 /// Where the folder of a project at work is now, wherever it was moved: None if that can't be told.

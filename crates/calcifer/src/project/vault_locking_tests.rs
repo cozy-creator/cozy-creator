@@ -3517,3 +3517,29 @@ async fn the_folder_of_an_ended_view_stays_closed_until_the_computer_restarts() 
     ON_TABLE.lock().unwrap().remove(&mounted.join("view"));
     remove_outsides(&views);
 }
+
+/// A newer cozy is tried on a copy of the store: once a project is locked, that copy is gone, and it's tried on another.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_ends_the_trial_of_a_newer_cozy() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "tried", "secret-pass-tried");
+    clocks_off(&vault.root);
+    let home = api.machines.home.clone();
+    let program = temp.path().join("newer cozy");
+    fs::write(&program, "#!/bin/sh\ntouch \"$4/runs\"\nexec sleep 600\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let copies = || fs::read_dir(home.root()).unwrap().map(|file| file.unwrap().path()).filter(|path| path.join("runs").exists()).count();
+    let trial = { let (api, home) = (api.clone(), home.clone()); std::thread::spawn(move || crate::cozy::try_out(api.calcifer.store(), &home, &program).unwrap()) };
+    for _ in 0..1500 {
+        if copies() > 0 { break; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(copies(), 1);
+    assert_eq!(operated(&api, &vault, "lock", None).unwrap().vault.state, "locked");
+    assert_eq!(copies(), 0, "its copy outlived the lock");
+    assert_eq!(trial.join().unwrap(), None);
+}

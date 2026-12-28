@@ -662,6 +662,8 @@ pub(crate) struct Store {
     rewrote: std::sync::atomic::AtomicI64,
     /// Held by a checkpoint while it goes on beside the writer (`checkpoint_beside`).
     checkpoint: std::sync::Arc<Mutex<()>>,
+    /// The release that's tried on a copy of this one now (`begin_trial`).
+    trial: Mutex<Option<std::sync::Arc<crate::cozy::Trial>>>,
 }
 
 /// How many reads go on at once: a slow one (a scan on a cold, busy disk) holds up only itself (cl-1010).
@@ -2386,6 +2388,7 @@ impl Store {
             wal: platform::durable::wal::Wal::new("state.db"),
             rewrote: Default::default(),
             checkpoint,
+            trial: Mutex::default(),
         };
         // What an earlier run still owes (`erase`) goes now, before any read here. With nothing owed the WAL stays, as SQLite reads it with
         // the database: only what that run was killed before flushing is flushed, before an answer here says it's kept.
@@ -2476,6 +2479,33 @@ impl Store {
         }
     }
 
+    /// `trial` is of a copy of this one: it ends as soon as the copy would keep what this one lets go of.
+    pub(crate) fn begin_trial(&self, trial: &std::sync::Arc<crate::cozy::Trial>) {
+        *self.trial.lock().unwrap_or_else(|e| e.into_inner()) = Some(trial.clone());
+    }
+
+    pub(crate) fn end_trial(&self) {
+        // Held until its copy is gone: who else asks at the same moment waits for that.
+        let mut trial = self.trial.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(trial) = trial.take() {
+            trial.end();
+        }
+    }
+
+    /// The store at `at`, this one, whole as it is now, written to `to` by SQLite for `trial`.
+    pub(crate) fn copy_to(&self, at: &Path, to: &Path, trial: &crate::cozy::Trial) -> Result<()> {
+        let copier = Connection::open(at)?;
+        register_owner(&copier, None)?;
+        trial.copies(copier.get_interrupt_handle());
+        // Ended just before.
+        if trial.over() {
+            return Ok(());
+        }
+        copier.execute("VACUUM INTO ?1", [to.to_string_lossy()])?;
+        private(to);
+        Ok(())
+    }
+
     /// `write`s a deletion of rows that must leave no trace (cl-984, cl-1031), then finishes it (`erased`). It's owed from the same
     /// transaction until then: what a kill, or a reader outside Calcifer, cuts short is finished by the next write or the next start.
     pub(crate) fn erase<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
@@ -2483,6 +2513,7 @@ impl Store {
             tx.execute("INSERT INTO erasures (one, made, done) VALUES (1, 1, 0) ON CONFLICT (one) DO UPDATE SET made = made + 1", [])?;
             f(tx)
         })?;
+        self.end_trial();
         self.erased();
         Ok(value)
     }

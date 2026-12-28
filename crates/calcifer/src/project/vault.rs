@@ -3101,6 +3101,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
         HOLDING.lock().expect("vault holders").remove(root);
         forget_said(root);
         CLOSED.notify_waiters();
+        api.calcifer.store().end_trial();
         nudge();
         forget_views(root);
         lock_remote_project_scopes(api, remote_lock_targets);
@@ -3258,6 +3259,7 @@ fn end_if_gone(api: &Api, root: &FsPath) -> bool {
     forget_views(root);
     crate::events::project_vault(&id, "locked");
     CLOSED.notify_waiters();
+    api.calcifer.store().end_trial();
     nudge();
     lock_remote_project_scopes(api, remote_lock_targets);
     // Its view let go, what Calcifer kept in the folder goes too (`.vault-runtime`), so the delete under way finishes on its next pass.
@@ -3338,6 +3340,7 @@ fn force_close(api: &Arc<Api>, root: &FsPath, why: &str) {
     forget_said(root);
     forget_views(root);
     CLOSED.notify_waiters();
+    api.calcifer.store().end_trial();
     nudge();
     lock_remote_project_scopes(api, remote_lock_targets);
     if let Ok(keybag) = Keybag::load(&root.join(KEYBAG_FILE)) {
