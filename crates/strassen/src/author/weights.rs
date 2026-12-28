@@ -27,7 +27,7 @@ use crate::exec::adapter_cache::{
     bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes, compute_adapter_stack_digest,
     next_source_instance_id,
 };
-use crate::exec::cuda_backend::{WeightByteSource, WeightSpan};
+use crate::exec::cuda_backend::{Nvfp4ScaleFile, WeightByteSource, WeightSpan};
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{DType, OpGraph, OpKind, OpNode, TensorDesc, WeightEncoding, WeightRef, nvfp4_scales_in_order};
 use crate::kernels::QuantLane;
@@ -2066,7 +2066,20 @@ impl CheckpointWeightStore {
                 out.push(WeightSpan::ZeroPad(p.offset - cursor));
                 cursor = p.offset;
             }
-            if let Some(change) = p.change {
+            // Streamed weights come by here in every step, so what is large is put in order by the ring's readers.
+            if let Some(PartChange::ScaleOrder { n, k }) = p.change {
+                let pieces = self.open_checkpoint_spans(checkpoint, &p.location).and_then(|spans| {
+                    let piece = |span| match span {
+                        WeightSpan::FileSlice { file, offset, length } => Some((file, offset, length)),
+                        _ => None,
+                    };
+                    spans.into_iter().map(piece).collect::<Option<Vec<_>>>()
+                });
+                let Some(scales) = pieces.and_then(|pieces| Nvfp4ScaleFile::new(n, k, pieces)) else {
+                    return Ok(None);
+                };
+                out.push(WeightSpan::Nvfp4Scales(Arc::new(scales)));
+            } else if let Some(change) = p.change {
                 let raw = read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
                 out.push(WeightSpan::Inline(p.changed(change, &raw, ctx)?));
             } else {

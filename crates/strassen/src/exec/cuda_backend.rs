@@ -51,8 +51,8 @@ use crate::exec::executor::{
 use crate::exec::graph::{
     AttentionMask, AttnBiasKind, AttnSegKind, CausalPadding, DType, ElementwiseOp, FfnAct,
     FramesBefore, GGML_WEIGHT_TAIL_BYTES, GateMode, GraphFingerprint, Layout, MoeExpertWeights,
-    NodeId, NormKind, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc,
-    ValId, WeightEncoding, WeightRef, causal_conv3d_shapes, staged_bytes,
+    NodeId, NormKind, Nvfp4ScaleOrder, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc,
+    ValId, WeightEncoding, WeightRef, causal_conv3d_shapes, nvfp4_scale_bytes, staged_bytes,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::graphlets::{
@@ -153,8 +153,48 @@ pub enum WeightSpan {
     },
     /// Small inline/widened byte payload (e.g., 20 KiB widened FP32 quantization scales).
     Inline(Vec<u8>),
+    /// Scales that the reader puts in cuBLASLt's order while it writes them into the ring.
+    Nvfp4Scales(Arc<Nvfp4ScaleFile>),
     /// Zero-filled alignment padding between packed parts.
     ZeroPad(usize),
+}
+
+/// The scales of an NVFP4 weight in its file.
+#[derive(Debug)]
+pub struct Nvfp4ScaleFile {
+    order: Nvfp4ScaleOrder,
+    bytes: usize,
+    /// Pieces of files, one after the other, with their length.
+    pieces: Vec<(Arc<std::fs::File>, u64, usize)>,
+}
+
+impl Nvfp4ScaleFile {
+    /// `None` if `pieces` aren't the scales of `[n, k]`.
+    pub(crate) fn new(n: usize, k: usize, pieces: Vec<(Arc<std::fs::File>, u64, usize)>) -> Option<Self> {
+        let (order, bytes) = (Nvfp4ScaleOrder::new(n, k), nvfp4_scale_bytes(n as u64, k as u64)?);
+        let whole = pieces.iter().map(|p| p.2).sum::<usize>() == order.file_bytes() && order.file_bytes() > 0;
+        Some(Self { order, bytes: usize::try_from(bytes).ok()?, pieces }).filter(|_| whole)
+    }
+
+    /// The bytes from `at` on, as the card has them.
+    pub(crate) fn read(&self, at: usize, out: &mut [u8]) -> Result<(), ExecError> {
+        self.order.write(at, out, |mut at, mut to| {
+            for (file, offset, length) in &self.pieces {
+                if at >= *length {
+                    at -= length;
+                    continue;
+                }
+                let n = (length - at).min(to.len());
+                let (now, rest) = std::mem::take(&mut to).split_at_mut(n);
+                cozytensors::direct::read_file_exact_at(file, now, offset + at as u64).map_err(|e| ExecError::Backend {
+                    context: "NVFP4 scales".to_owned(),
+                    detail: format!("read {} B at offset {}: {e}", now.len(), offset + at as u64),
+                })?;
+                (at, to) = (0, rest);
+            }
+            Ok(())
+        })
+    }
 }
 
 impl WeightSpan {
@@ -163,6 +203,7 @@ impl WeightSpan {
         match self {
             Self::FileSlice { length, .. } => *length,
             Self::Inline(v) => v.len(),
+            Self::Nvfp4Scales(scales) => scales.bytes,
             Self::ZeroPad(n) => *n,
         }
     }
@@ -288,6 +329,10 @@ impl LoadedWeightBytes {
                             buf[dst_off..dst_off + v.len()].copy_from_slice(v);
                             dst_off += v.len();
                         }
+                        WeightSpan::Nvfp4Scales(scales) => {
+                            scales.read(0, &mut buf[dst_off..dst_off + scales.bytes]).ok()?;
+                            dst_off += scales.bytes;
+                        }
                         WeightSpan::ZeroPad(n) => {
                             dst_off += *n;
                         }
@@ -360,6 +405,10 @@ impl LoadedWeightBytes {
                             UploadSource::File(Arc::clone(file), *offset)
                         }
                         WeightSpan::Inline(v) => UploadSource::bytes(v.clone()),
+                        WeightSpan::Nvfp4Scales(scales) => {
+                            let scales = Arc::clone(scales);
+                            UploadSource::Made(Arc::new(move |at, out| scales.read(at, out)), 0)
+                        }
                         WeightSpan::ZeroPad(n) => UploadSource::bytes(vec![0u8; *n]),
                     };
                     dma_ring.queue(dst, off, &src, span.len())?;

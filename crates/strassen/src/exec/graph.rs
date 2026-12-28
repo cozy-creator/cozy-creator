@@ -440,19 +440,70 @@ pub(crate) fn nvfp4_scale_bytes(n: u64, k: u64) -> Option<u64> {
     n.checked_next_multiple_of(128)?.checked_mul(k.div_ceil(16).checked_next_multiple_of(4)?)
 }
 
-/// A file's scales, row by row, in cuBLASLt's order.
-pub fn nvfp4_scales_in_order(rows: &[u8], n: usize, k: usize, out: &mut [u8]) -> Result<(), String> {
-    let num_blocks = k.div_ceil(16);
-    if num_blocks.checked_mul(n) != Some(rows.len()) || nvfp4_scale_bytes(n as u64, k as u64) != Some(out.len() as u64) {
-        return Err(format!("{} scales into {} bytes for an NVFP4 weight of [{n}, {k}]", rows.len(), out.len()));
+/// The scales of an NVFP4 weight `[n, k]` in cuBLASLt's order, from a file that has them row by row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Nvfp4ScaleOrder {
+    rows: usize,
+    num_blocks: usize,
+}
+
+impl Nvfp4ScaleOrder {
+    pub(crate) fn new(n: usize, k: usize) -> Self {
+        Self { rows: n, num_blocks: k.div_ceil(16) }
     }
-    for (row, scales) in rows.chunks_exact(num_blocks.max(1)).enumerate() {
-        for (tile, scales) in scales.chunks(4).enumerate() {
-            let at = nvfp4_scale_at(row, tile * 4, num_blocks);
-            out[at..at + scales.len()].copy_from_slice(scales);
+
+    /// Bytes in the file.
+    pub(crate) fn file_bytes(self) -> usize {
+        self.rows * self.num_blocks
+    }
+
+    /// Writes the bytes from `at` on. `read` gives those of the file from an offset on; it is asked for the rows of 128 at a time.
+    pub(crate) fn write<E>(self, at: usize, mut out: &mut [u8], mut read: impl FnMut(usize, &mut [u8]) -> Result<(), E>) -> Result<(), E> {
+        let (blocks, group) = (self.num_blocks, self.num_blocks.div_ceil(4) * 512);
+        let (mut rows, mut part) = (vec![0u8; 128 * blocks], Vec::new());
+        let mut at = at;
+        while !out.is_empty() {
+            let (nth, skip) = (at / group, at % group);
+            let have = (128 * blocks).min(self.file_bytes().saturating_sub(nth * 128 * blocks));
+            read(nth * 128 * blocks, &mut rows[..have])?;
+            let now = (group - skip).min(out.len());
+            let (to, rest) = std::mem::take(&mut out).split_at_mut(now);
+            if now == group {
+                self.order(&rows[..have], to);
+            } else {
+                part.resize(group, 0);
+                self.order(&rows[..have], &mut part);
+                to.copy_from_slice(&part[skip..skip + now]);
+            }
+            (at, out) = (at + now, rest);
+        }
+        Ok(())
+    }
+
+    /// Up to 128 rows of the file, as `nvfp4_scale_at` has them.
+    fn order(self, rows: &[u8], out: &mut [u8]) {
+        if rows.len() < 128 * self.num_blocks || !self.num_blocks.is_multiple_of(4) {
+            out.fill(0);
+        }
+        for (row, scales) in rows.chunks_exact(self.num_blocks).enumerate() {
+            let first = row % 32 * 16 + row / 32 * 4;
+            for (four, tile) in scales.chunks(4).zip(out.chunks_exact_mut(512)) {
+                tile[first..first + four.len()].copy_from_slice(four);
+            }
         }
     }
-    Ok(())
+}
+
+/// A file's scales, row by row, in cuBLASLt's order.
+pub fn nvfp4_scales_in_order(rows: &[u8], n: usize, k: usize, out: &mut [u8]) -> Result<(), String> {
+    let order = Nvfp4ScaleOrder::new(n, k);
+    if n == 0 || k == 0 || order.file_bytes() != rows.len() || nvfp4_scale_bytes(n as u64, k as u64) != Some(out.len() as u64) {
+        return Err(format!("{} scales into {} bytes for an NVFP4 weight of [{n}, {k}]", rows.len(), out.len()));
+    }
+    order.write(0, out, |at, to| {
+        to.copy_from_slice(&rows[at..at + to.len()]);
+        Ok(())
+    })
 }
 
 /// Alignment of every part, and of the total, in a quantized weight's device buffer.

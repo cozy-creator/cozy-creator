@@ -8259,7 +8259,9 @@ fn merged_alike(
     let codes = spec.out_features * spec.in_features / if spec.encoding == WeightEncoding::NvFp4 { 2 } else { 1 };
     for room in [true, false] {
         let card = merged_on_gpu_with(engine, store, &weight, room)?;
-        let other = card[..codes].iter().zip(&here[..codes]).filter(|(a, b)| a != b).count();
+        // NVFP4's scales are codes too. The others' are FP32, which the order of the sums moves in its last bit.
+        let compared = if spec.encoding == WeightEncoding::NvFp4 { here.len() } else { codes };
+        let other = card.iter().zip(&here[..compared]).filter(|(a, b)| a != b).count();
         if card.len() != here.len() || other > 2 + codes / 10_000 {
             return Err(format!("{}, room {room}: {other} of {codes} bytes differ between the card's merge and the processor's", spec.encoding));
         }

@@ -11,7 +11,7 @@ use crate::adapter::LoraDelta;
 use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, LoraBakeDeltaArgs, StreamHandle};
 use crate::engine::CudaEngineInner;
 use crate::exec::adapter_cache::{MergeRounding, WeightAdapters, fwht256_regular_in_place, reject_refit_dora};
-use crate::exec::dma_stage::{PinnedDmaRing, UploadSource};
+use crate::exec::dma_stage::{Maker, PinnedDmaRing, UploadSource};
 use crate::ShortAt;
 use crate::exec::executor::{ExecError, map_strassen_err};
 use crate::exec::graph::WeightEncoding;
@@ -623,6 +623,7 @@ impl WeightAdapters {
                     break;
                 }
             }
+            Ok(())
         };
         let down = move |at: usize, out: &mut [u8]| {
             let (mut at, mut left) = (at / 4, out);
@@ -636,8 +637,9 @@ impl WeightAdapters {
                 put(now, &d.down[at..][..n], 1.0);
                 (left, at) = (rest, 0);
             }
+            Ok(())
         };
-        let made = |make: Arc<dyn Fn(usize, &mut [u8]) + Send + Sync>, values: usize| {
+        let made = |make: Arc<Maker>, values: usize| {
             (UploadSource::Made(make, 0), values * 4)
         };
         Ok((made(Arc::new(up), rows * rank), made(Arc::new(down), rank * cols), rank))

@@ -1846,6 +1846,20 @@ mod tests {
         nvfp4_scales_in_order(&rows, n, k, &mut card).unwrap();
         assert!((0..n * 6).all(|i| card[nvfp4_scale_at(i / 6, i % 6, 6)] == rows[i]));
         assert!(nvfp4_scales_in_order(&rows[1..], n, k, &mut card).is_err());
+
+        // The ring's readers take it in pieces, from a file that has it in two.
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &[&[9; 7], &rows[500..], &rows[..500]].concat()).unwrap();
+        let (file, rest) = (Arc::new(file), rows.len() - 500);
+        let pieces = vec![(Arc::clone(&file), 7 + rest as u64, 500), (file, 7, rest)];
+        let scales = crate::exec::cuda_backend::Nvfp4ScaleFile::new(n, k, pieces).unwrap();
+        for piece in [64, 1000, 1024, 5000] {
+            let mut out = vec![0xAA; card.len()];
+            for (nth, out) in out.chunks_mut(piece).enumerate() {
+                scales.read(nth * piece, out).unwrap();
+            }
+            assert_eq!(out, card, "in pieces of {piece}");
+        }
     }
 
     #[test]
