@@ -3467,14 +3467,17 @@ mod tests {
                 continue;
             }
             let meta = HostPrepareMeta { application: spec.id, variant_name: spec.id, block_count: 50, ..Default::default() };
-            let call = host.prepare_request(spec.id, "generate", &json!({ "prompt": "a red fox" }), &meta).unwrap();
+            // Orbit wants a picture to go around.
+            let prompt = json!({ "text": "<fox> on a stone", "references": [{ "key": "fox", "type": "image", "file": "fox" }] });
+            let payload = json!({ "prompt": if spec.id == "_/orbit" { prompt } else { json!("a red fox") } });
+            let call = host.prepare_request(spec.id, "generate", &payload, &meta).unwrap();
             let plan = pkg.build_mount_plan(&strassen_model::WeightSlots::new(), &call.hints).unwrap().unwrap();
             for part in pkg.companion_slots() {
                 assert!(plan.slots.iter().any(|slot| slot.slot_name == part.slot_name && !slot.required), "{}: {} would cost a second load", spec.id, part.slot_name);
                 parts.push(part.slot_name);
             }
         }
-        assert_eq!(parts, ["latent_upscaler"]);
+        assert_eq!(parts, ["latent_upscaler"; 2], "H3's and Orbit's");
     }
 
     #[test]
