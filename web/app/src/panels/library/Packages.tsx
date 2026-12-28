@@ -474,7 +474,7 @@ export function PackageDrawer() {
               ))}
           </select>
         </OnMachine>
-        <Remove name={name} onHub={Boolean(data)} />
+        <Remove name={name} onHub={Boolean(data) && !error} />
       </Section>
       <Section title="Releases">
         <table className="grid">
@@ -520,6 +520,7 @@ export function PackageDrawer() {
                 say(`Deleted ${shown(name)}.`)
                 void queries.invalidateQueries({ queryKey: ["packages"] })
                 navigate(to("packages"))
+                queries.removeQueries({ queryKey: ["package", name] })
               })
             }
           />
