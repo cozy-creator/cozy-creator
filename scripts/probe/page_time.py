@@ -38,11 +38,14 @@ with sync_playwright() as pw:
     # The machine says what it has once it has started: another function wakes it.
     o = p.cozy("run", "journeys/ends/wake", "words=up"); check("another function wakes the machine", o.code == 0, o)
     page.reload(); ready(); url = page.url.split("?")[0].rstrip("/")
-    def focus():
-        with page.expect_response(lambda r: r.url.endswith("/fit")) as got: page.goto(f"{url}/nodes/line_1")
+    def focus(again=False):
+        # `again`: it has a take already, so Render stands only beside a new one.
+        with page.expect_response(lambda r: r.url.endswith("/fit")) as got:
+            page.goto(f"{url}/nodes/line_1"); f = page.locator("section.focus-viewport"); f.wait_for()
+            if again: page.get_by_role("button", name="New Take").first.click(); f.get_by_role("button", name="Render", exact=True).first.wait_for()
         try: fits.append(got.value.json())
         except Exception as e: fits.append(str(e)[:200])
-        f = page.locator("section.focus-viewport"); f.wait_for(); page.wait_for_timeout(2500); return f
+        page.wait_for_timeout(2500); return f
     said = lambda: fits[-1] if fits else None
     note = lambda f: [(n.inner_text(), n.get_attribute("title")) for n in f.locator(".render-time").all()]
     slow = lambda f: f.locator(".slow-here").count()
@@ -55,14 +58,13 @@ with sync_playwright() as pw:
             if r and r[0].get("status") in ("completed", "failed", "canceled"): break
             time.sleep(1)
         say("  its run:", {k: r[0].get(k) for k in ("status", "execution_ms", "reason", "target")} if r else None); check("it ran", bool(r) and r[0].get("status") == "completed", r)
-        page.goto(f"{url}/nodes/line_1"); f = page.locator("section.focus-viewport"); f.wait_for(); page.get_by_role("button", name="New Take").first.click(); f.get_by_role("button", name="Render", exact=True).first.wait_for()
-        f = focus(); page.screenshot(path=str(SHOTS / "2-after-a-run.png")); check("Render stands there again", f.get_by_role("button", name="Render", exact=True).count() == 1); say("  the server says:", said(), "the page:", note(f)); check("once it has run the words are gone", WORDS not in [t for t, _ in note(f)], note(f))
+        f = focus(again=True); page.screenshot(path=str(SHOTS / "2-after-a-run.png")); check("Render stands there again", f.get_by_role("button", name="Render", exact=True).count() == 1); say("  the server says:", said(), "the page:", note(f)); check("once it has run the words are gone", WORDS not in [t for t, _ in note(f)], note(f))
     except Exception as e: page.screenshot(path=str(SHOTS / "broke.png")); check("got to the end", False, f"{type(e).__name__}: {e}\n{page.inner_text('body')[:2500]}")
     played = {}; page.route(re.compile(r"/fit$"), lambda route: route.fulfill(json={"tools": [], "estimates": [played]}))
     faster = dict(run_ms=230000, line="On kunitoshi's RTX 4090 this takes about 12 min; on a rented RTX 5090, about 230 s and about $0.10 a render.")
     for n, now, want, slows in (("3-card-no-time", dict(run_ms=None, basis="none"), [WORDS], 0), ("4-card-a-time", dict(run_ms=363000, basis="measured"), ["about 6 min"], 0), ("5-card-slow-no-time", dict(run_ms=None, basis="none", faster=faster), [], 1), ("6-card-slow-a-time", dict(run_ms=745000, basis="measured", faster=faster), ["about 12 min"], 1)):
         try:
-            played.clear(); played.update(name="line_1", machine="kunitoshi", card="RTX 4090", **now); f = focus(); page.screenshot(path=str(SHOTS / f"{n}.png")); got = note(f); say("  played:", n, got, "slow here:", slow(f))
+            played.clear(); played.update(name="line_1", machine="kunitoshi", card="RTX 4090", **now); f = focus(again=True); page.screenshot(path=str(SHOTS / f"{n}.png")); got = note(f); say("  played:", n, got, "slow here:", slow(f))
             check(f"{n}: {want or 'no words'}{' and Slow here' if slows else ''}", [t for t, _ in got] == want and slow(f) == slows, (got, slow(f)))
             if n.startswith("3"): check("the title names the machine and its card", bool(got) and "kunitoshi's RTX 4090" in got[0][1], got)
         except Exception as e: page.screenshot(path=str(SHOTS / f"{n}-broke.png")); check(f"{n}: got to the end", False, f"{type(e).__name__}: {e}")
