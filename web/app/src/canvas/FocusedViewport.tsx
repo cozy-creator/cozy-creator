@@ -67,7 +67,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   // MentionText's `plaintext-only`).
   const hereWords = Boolean(view?.ui.hereWords)
   const draftState = useDraftTakes(name)
-  const activeDraftId = draftState.activeDraftId
+  const activeDraftMade = draftState.drafts.find((draft) => draft.id === draftState.activeDraftId)?.createdAt
   useEffect(() => {
     if (entering || !shown || !hereWords || store.get(name)?.ui.draftName !== undefined) return
     let frame = 0
@@ -83,7 +83,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     }
     if (!place()) frame = requestAnimationFrame(() => { place() })
     return () => cancelAnimationFrame(frame)
-  }, [entering, shown, hereWords, activeDraftId, name, store])
+  }, [entering, shown, hereWords, activeDraftMade, name, store])
   useEffect(() => {
     const held = element.current
     if (!held) return

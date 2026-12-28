@@ -366,7 +366,7 @@ const CardBody = memo(function CardBody({
       vm.inFrameMode === "text_asset" ? (
         <TextAsset name={name} view={view} />
       ) : vm.inFrameMode === "in_frame" ? (
-        <InFrame key={activeDraftId ?? "live"} name={name} view={view} />
+        <InFrame key={cardDrafts.find((draft) => draft.id === activeDraftId)?.createdAt ?? "live"} name={name} view={view} />
       ) : null,
     openDraft: () => store.openDraft(name),
     toggleCrop,
