@@ -30940,7 +30940,7 @@ mod cr444_runtime_safety_tests {
         let mut astray = plan.clone();
         for op in &mut astray.schedule {
             if let ScheduleOp::ComputeNode { output_slices, .. } = op {
-                output_slices[0].1.offset = 2 * plan.arena.value_slices[&x].offset;
+                output_slices[0].1.offset = plan.arena.value_slices[&x].offset + (1 << 40);
             }
         }
         let refused = verify_schedule(&in_place, &astray).unwrap_err();
