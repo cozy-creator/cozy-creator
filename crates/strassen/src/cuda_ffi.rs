@@ -384,6 +384,8 @@ type FnCuEventSynchronize = unsafe extern "system" fn(CuEvent) -> CuResult;
 type FnCuEventElapsedTime = unsafe extern "system" fn(*mut f32, CuEvent, CuEvent) -> CuResult;
 type FnCuMemcpyHtoDAsync =
     unsafe extern "system" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult;
+type HostFunc = unsafe extern "system" fn(*mut c_void);
+type FnCuLaunchHostFunc = unsafe extern "system" fn(CuStream, HostFunc, *mut c_void) -> CuResult;
 type FnCuMemcpyDtoHAsync =
     unsafe extern "system" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> CuResult;
 type FnCuMemcpyDtoDAsync =
@@ -482,6 +484,7 @@ pub struct CudaDriver {
     cu_event_elapsed_time: FnCuEventElapsedTime,
     cu_memcpy_htod_async: FnCuMemcpyHtoDAsync,
     cu_memcpy_dtoh_async: FnCuMemcpyDtoHAsync,
+    cu_launch_host_func: FnCuLaunchHostFunc,
     cu_memcpy_dtod_async: FnCuMemcpyDtoDAsync,
     cu_memcpy_2d_async: FnCuMemcpy2DAsync,
     cu_memset_d8_async: FnCuMemsetD8Async,
@@ -686,6 +689,7 @@ impl CudaDriver {
             cu_event_elapsed_time: sym!(b"cuEventElapsedTime\0", FnCuEventElapsedTime),
             cu_memcpy_htod_async: sym!(b"cuMemcpyHtoDAsync_v2\0", FnCuMemcpyHtoDAsync),
             cu_memcpy_dtoh_async: sym!(b"cuMemcpyDtoHAsync_v2\0", FnCuMemcpyDtoHAsync),
+            cu_launch_host_func: sym!(b"cuLaunchHostFunc\0", FnCuLaunchHostFunc),
             cu_memcpy_dtod_async: sym!(b"cuMemcpyDtoDAsync_v2\0", FnCuMemcpyDtoDAsync),
             cu_memcpy_2d_async: sym!(b"cuMemcpy2DAsync_v2\0", FnCuMemcpy2DAsync),
             cu_memset_d8_async: sym!(b"cuMemsetD8Async\0", FnCuMemsetD8Async),
@@ -2273,6 +2277,107 @@ pub struct PinnedHostBuf {
 
 /// A number in page-locked memory that kernels raise and the host reads.
 pub(crate) struct PinnedCounter(PinnedHostBuf);
+
+/// Page-locked RAM in equal pieces, which several threads fill and the card copies from. How long they are changes with who uses it.
+pub(crate) struct LockedPieces {
+    buf: PinnedHostBuf,
+    each: std::sync::RwLock<usize>,
+    filling: Vec<std::sync::Mutex<()>>,
+}
+
+impl LockedPieces {
+    /// `None` if `count` pieces of `most` bytes can't be page-locked.
+    pub(crate) fn new(driver: Arc<CudaDriver>, count: usize, most: usize, budget: &Arc<varena::PinnedHostBudget>) -> Result<Option<Self>> {
+        let buf = PinnedHostBuf::try_alloc_zeroed_budgeted(driver, count * most, budget)?;
+        Ok(buf.map(|buf| Self { buf, each: Default::default(), filling: (0..count).map(|_| Default::default()).collect() }))
+    }
+
+    pub(crate) fn have_room_for(&self, each: usize) -> bool {
+        self.filling.len() * each <= self.buf.bytes
+    }
+
+    pub(crate) fn buf(&self) -> &PinnedHostBuf {
+        &self.buf
+    }
+
+    /// From now on they are of `each` bytes, one right behind the other.
+    pub(crate) fn lay_out(&self, each: usize) {
+        assert!(self.have_room_for(each), "pieces of {each} bytes");
+        *self.each.write().unwrap_or_else(std::sync::PoisonError::into_inner) = each;
+    }
+
+    /// Lets `fill` write piece `at`. The caller sees to it that the card has done with what it copies from there.
+    pub(crate) fn fill<R>(&self, at: usize, fill: impl FnOnce(&mut [u8]) -> R) -> R {
+        let each = self.each.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _alone = self.filling[at].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: inside the buffer, as `at` has a lock and `lay_out` asked for the room of all. Nobody else writes this piece while its
+        // lock is held, nor another that overlaps it, as their length can't change while `each` is held.
+        fill(unsafe { std::slice::from_raw_parts_mut(self.buf.ptr.add(at * *each), *each) })
+    }
+}
+
+type HostWork = Box<dyn Fn(&[i32], &mut [i32]) + Send + Sync>;
+
+/// Work on the host in the middle of a stream's, also of a captured one's: it gets a table from the card and gives back another.
+/// Like everything else that a captured graph names, it goes only once the graph has.
+pub(crate) struct HostStep {
+    at_work: Box<HostStepWork>,
+    on_card: DeviceBuf,
+    stream: StreamHandle,
+}
+
+struct HostStepWork {
+    from_card: PinnedHostBuf,
+    to_card: PinnedHostBuf,
+    /// May use no CUDA, nor take a lock that a thread holds which waits for the stream.
+    work: HostWork,
+}
+
+impl HostStep {
+    /// `takes` and `gives`: the words of both tables.
+    pub(crate) fn new(driver: Arc<CudaDriver>, device: CuDevice, stream: StreamHandle, takes: usize, gives: usize, work: HostWork) -> Result<Self> {
+        let from_card = PinnedHostBuf::alloc_zeroed(Arc::clone(&driver), takes * 4)?;
+        let to_card = PinnedHostBuf::alloc_zeroed(Arc::clone(&driver), gives * 4)?;
+        let on_card = DeviceBuf::alloc_on_stream(driver, device, gives * 4, stream)?;
+        Ok(Self { at_work: Box::new(HostStepWork { from_card, to_card, work }), on_card, stream })
+    }
+
+    /// Puts it on its stream, with the table at `table`. Returns where the other one lies then.
+    pub(crate) fn queue(&self, table: CuDevicePtr) -> Result<CuDevicePtr> {
+        let (driver, at_work) = (&self.on_card.driver, &*self.at_work);
+        // Before anything is put there: `raw` takes the same lock as that does.
+        let stream = self.stream.raw();
+        // SAFETY: both page-locked tables and the one on the card are as long as what is copied and live as long as this, which waits for
+        // the stream before it goes; so is `at_work`, which is what the function expects.
+        unsafe {
+            driver.memcpy_dtoh_async(at_work.from_card.ptr.cast(), table, at_work.from_card.bytes, stream)?;
+            let data = std::ptr::from_ref(at_work).cast_mut().cast();
+            check_cu("cuLaunchHostFunc", other_work(stream, || (driver.cu_launch_host_func)(stream, HostStepWork::run, data)))?;
+            driver.memcpy_htod_async(self.on_card.ptr(), at_work.to_card.ptr.cast(), at_work.to_card.bytes, stream)?;
+        }
+        Ok(self.on_card.ptr())
+    }
+}
+
+impl HostStepWork {
+    unsafe extern "system" fn run(data: *mut c_void) {
+        // SAFETY: `queue` gave it, and nothing else reads or writes the two tables between the stream's copies.
+        let (this, takes, gives) = unsafe {
+            let this = &*data.cast::<Self>();
+            let words = |buf: &PinnedHostBuf| (buf.ptr.cast::<i32>(), buf.bytes / 4);
+            let ((from, n), (to, m)) = (words(&this.from_card), words(&this.to_card));
+            (this, std::slice::from_raw_parts(from, n), std::slice::from_raw_parts_mut(to, m))
+        };
+        // The driver's thread can't take a panic.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (this.work)(takes, gives)));
+    }
+}
+
+impl Drop for HostStep {
+    fn drop(&mut self) {
+        let _ = self.on_card.driver.synchronize_stream(self.stream);
+    }
+}
 
 impl PinnedCounter {
     pub(crate) fn new(driver: Arc<CudaDriver>) -> Result<Self> {
