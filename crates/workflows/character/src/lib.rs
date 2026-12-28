@@ -1241,4 +1241,31 @@ mod tests {
         assert_eq!(widen_rgba8(&row.repeat(2), 3, 6), [ground, ground, figure, ground, ground, ground].concat().repeat(2));
         assert_eq!(widen_rgba8(&row, 3, 3), row, "as wide as it is");
     }
+
+    /// The whole cut, as a Look and `prepare` ask for it: with a canvas and without.
+    #[test]
+    fn a_cut_is_as_wide_as_its_canvas() {
+        use std::sync::Arc;
+        use strassen::author::OperationRegistry;
+        use strassen_model::{HostAuthorSession, LocalRunHarness, PrepareMeta};
+        let png = strassen_media::encode_png_rgba(&vec![250; 80 * 100 * 4], 80, 100).unwrap();
+        let id = format!("sha256:{}", cozytensors::sha256::hex_digest(&png));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sheet");
+        std::fs::write(&path, png).unwrap();
+        let mut staged = cozy_plugin_spec::StagedInputs::new();
+        staged.insert(cozy_plugin_spec::ResolvedStagedMedia::from_path(id.clone(), cozy_plugin_spec::MediaKind::Image, path));
+        let package = package();
+        let mut operations = OperationRegistry::new();
+        package.entrypoints.iter().for_each(|&entry| operations.register(entry).unwrap());
+        let size = |canvas: Option<u32>| {
+            let input = json!({"image": id, "x": 40, "y": 0, "width": 40, "height": 100, "canvas": canvas});
+            let hints = package.prepare_invocation("crop", input, &PrepareMeta::default(), Some(&staged)).unwrap();
+            let mut harness = LocalRunHarness::new();
+            let mut host = HostAuthorSession::open_cpu(Arc::clone(&harness.engine), Arc::new(strassen::author::CheckpointWeightStore::new())).unwrap();
+            let cut = host.run_entrypoint(&mut harness.env(), &operations, "_/character", "crop", None, &hints, Default::default()).unwrap().value;
+            [&cut["width"], &cut["height"]].map(|side| side.as_u64().unwrap())
+        };
+        assert_eq!([size(None), size(Some(75))], [[40, 100], [75, 100]]);
+    }
 }
