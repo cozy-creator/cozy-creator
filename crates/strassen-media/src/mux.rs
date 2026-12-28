@@ -732,6 +732,19 @@ pub(crate) fn create_new_file_no_follow(path: &Path) -> Result<File> {
         .map_err(|e| MediaError::Io(std::io::Error::from(e)))
 }
 
+/// Atomically create a brand-new readable+writable regular file with
+/// `platform::durable::open_nofollow` and `create_new(true)`, refusing symlinks and existing files.
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn create_new_rw_file_no_follow(path: &Path) -> Result<File> {
+    validate_local_path_no_nul(path)?;
+    reject_if_symlink(path)?;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    platform::durable::open_nofollow(path, &opts)
+        .map_err(|e| MediaError::Io(std::io::Error::from(e)))
+}
+
 /// Allowlisted `ffmpeg`/`ffprobe` demuxers for untrusted media files (cl-1365).
 ///
 /// Excludes `image2` (sequence glob expansion), `concat`, `hls`, and playlist demuxers so a
@@ -2159,6 +2172,12 @@ impl Mp4Probe {
         } else {
             f64::from(self.fps_num) / f64::from(self.fps_den)
         }
+    }
+
+    /// `true` when the probed video stream carries an HDR transfer characteristic (PQ / HLG).
+    #[inline]
+    pub fn is_hdr(&self) -> bool {
+        matches!(self.color_transfer.as_deref(), Some("smpte2084" | "arib-std-b67"))
     }
 
     /// What an untagged clip's colours are read as: BT.709 from 720 lines up and BT.601 below, as browsers do.

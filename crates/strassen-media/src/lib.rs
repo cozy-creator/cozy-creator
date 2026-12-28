@@ -160,9 +160,9 @@ pub use mux::{
 pub use splice::{SpliceAt, Spliced, splice_video};
 pub use rational::Rational;
 pub use resize::{
-    CropRegion, PadMode, PaddedReferenceRgba, RoundingMode, bilinear_interpolate_planes_f32,
-    center_crop_rgb_u8, center_crop_rgba_u8, cover_crop_region, crop_rgb_u8,
-    downsample_rgb8_max_pixels, fit_crop_rgba8_to_grid, fit_cropped_grid_dims,
+    CropRegion, Lanczos3Plan, PadMode, PaddedReferenceRgba, RoundingMode,
+    bilinear_interpolate_planes_f32, center_crop_rgb_u8, center_crop_rgba_u8, cover_crop_region,
+    crop_rgb_u8, downsample_rgb8_max_pixels, fit_crop_rgba8_to_grid, fit_cropped_grid_dims,
     fit_pad_rgba8_to_grid, fit_padded_grid_dims, fit_resize_rgba8_lanczos, letterbox_rgb8,
     pad_rgb8, pad_rgba8, replicate_pad_nchw_f32, resize_area_chw_f32,
     resize_bicubic_interleaved_f32, resize_bicubic_rgb8, resize_bilinear_plane_u8,
@@ -210,4 +210,7 @@ pub use video_composite::{
     recommended_source_alignment,
 };
 #[cfg(feature = "ffmpeg")]
-pub use video_composite::composite_video_files;
+pub use video_composite::{
+    StreamingCompositeConfig, StreamingCompositeOutput, StreamingVideoCompositor,
+    composite_video_files,
+};

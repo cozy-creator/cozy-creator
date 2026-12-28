@@ -65,7 +65,7 @@ use self::av_context::{
     H3ContextSource, encode_context_sound, export_h3_av_context_sidecar,
     finish_context_video_on_request, read_media_raw_bytes,
 };
-use self::composite::{finalize_bypassed_splicing_mp4, left_out, over_its_source};
+use self::composite::{H3CompositeSink, left_out};
 use self::pause_packet::{
     H3PostDenoiseMeta, finish_h3_step_paused, pack_h3_denoise_plan, unpack_h3_denoise_plan,
     unpack_h3_step_checkpoint,
@@ -847,7 +847,8 @@ pub(super) async fn decode_h3_video_tiled_to_mp4<'r, S>(
 }
 
 /// Rank-0 raw RGB8 tiled Video VAE decode (no MP4 sink; used by Orbit's raw frame
-/// collection) delegating to [`decode_tiled_distributed`], wire-compatible with follower
+/// collection and `cr-738`'s overlapped streaming compositor) delegating to
+/// [`decode_tiled_distributed`], wire-compatible with follower
 /// [`decode_h3_video_tiled_to_mp4(..., None, ...)`].
 async fn decode_h3_video_tiled_raw<'r, S>(
     req: &mut Request<'r>,
@@ -855,8 +856,8 @@ async fn decode_h3_video_tiled_raw<'r, S>(
     z_host_f32: &[f32],
     latent_shape: [usize; 5],
     state: &mut S,
-    mut on_reset: impl FnMut(&mut S),
-    mut on_frames: impl FnMut(&mut S, Rgb8FrameChunk) -> crate::Result<()>,
+    mut on_reset: impl FnMut(&mut S) -> AuthorResult<()>,
+    mut on_frames: impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>,
 ) -> AuthorResult<usize> {
     let (plan, oom, z_denorm) =
         prepare_h3_video_tiled_rank0(req, meta, z_host_f32, latent_shape)?;
@@ -874,12 +875,9 @@ async fn decode_h3_video_tiled_raw<'r, S>(
         &mut decode_state,
         |st| {
             st.tile_ctx.clear();
-            on_reset(st.user);
-            Ok(())
+            on_reset(st.user)
         },
-        |st, chunk| {
-            on_frames(st.user, chunk).map_err(|e| e.into_author_error("h3_vit_video_decode"))
-        },
+        |st, chunk| on_frames(st.user, chunk),
         async |req, st, tiles, tile_shape| {
             st.tile_ctx
                 .decode_tile_chunk(
@@ -2266,19 +2264,15 @@ async fn decode_and_mux_h3_video_audio(
     mp4_cfg.fps = H3_FPS;
     mp4_cfg = if post_meta.splice.is_some() { mp4_cfg.for_splicing() } else { mp4_cfg.for_keeping() };
 
-    let will_composite = eff_req.composite != VideoCompositeMode::Off
-        && matches!(eff_req.guide_video, Some(MediaSource::Staged(_)))
-        && post_meta.splice.is_none()
-        && deliver_start_frame == 0;
-    // Avoid double-lossy encoding into Pass 2 of the `xs-293` compositor: write the intermediate
-    // `raw_mp4_path` at CRF 8 (`for_splicing()` video quality, keeping AAC so `Auto` bypasses stay
-    // browser-playable) and encode the final composited delivery with `mp4_cfg` (`for_keeping()`).
-    let sink_mp4_cfg = if will_composite {
-        let mut c = mp4_cfg.clone().for_splicing();
-        c.lossless_audio = false;
-        c
-    } else {
-        mp4_cfg.clone()
+    let composite_source = match (eff_req.composite, &eff_req.guide_video) {
+        (mode, Some(MediaSource::Staged(source)))
+            if mode != VideoCompositeMode::Off
+                && post_meta.splice.is_none()
+                && deliver_start_frame == 0 =>
+        {
+            Some((mode, source.as_path()))
+        }
+        _ => None,
     };
 
     let delivered_video_frames = deliver_end_frame.saturating_sub(deliver_start_frame) as u32;
@@ -2297,48 +2291,159 @@ async fn decode_and_mux_h3_video_audio(
         .filter(|(l, r)| !l.is_empty() && l.len() == r.len())
         .map(|(l, r)| (l.as_slice(), r.as_slice()));
 
-    let mut tap_frame: Option<(usize, usize, Vec<f32>)> = None;
     let capture_tap = req.tap_enabled();
-    let sink = DistributedMp4Sink::new(sink_mp4_cfg)
-        .with_audio(audio_slice)
-        .with_frame_range(deliver_start_frame, deliver_end_frame);
-    let _ = decode_h3_video_tiled_to_mp4(
-        req,
-        meta,
-        Some((&video_ncthw_f32, latent_shape, sink)),
-        &mut tap_frame,
-        |tap| *tap = None,
-        |tap, chunk| {
-            capture_first_video_tap_frame(capture_tap, tap, &chunk.data, chunk.width, chunk.height);
-            Ok(chunk)
-        },
-    )
-    .await?;
 
-    if let Some((th, tw, frame_f32)) = tap_frame {
-        req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
-    }
+    // On rank 0, overlap single-pass compositing + final H.264 encode directly inside tiled GPU
+    // VAE decode when compositing over a staged source video (`xs-293` / `cr-738`).
+    let (edited_mp4_path, composite_report, composite_warning) =
+        if let Some((mode, source)) = composite_source {
+            let expected_delivered = delivered_video_frames as usize;
+            let comp_sink = (|| -> AuthorResult<H3CompositeSink<'_>> {
+                if expected_delivered == 0 {
+                    return Err(invalid_op(
+                        "decode_h3_video_tiled_raw",
+                        format!(
+                            "invalid delivered frame window [{deliver_start_frame}..{deliver_end_frame})"
+                        ),
+                    ));
+                }
+                H3CompositeSink::start(source, mode, &mp4_cfg, audio_slice)
+            })();
+            let comp_sink = match comp_sink {
+                Ok(s) => s,
+                Err(err) => {
+                    if req.distributed().rank().is_distributed() {
+                        let _ = req.distributed().all_true(false);
+                    }
+                    return Err(err);
+                }
+            };
+            struct CompositeDecodeAcc<'a> {
+                sink: H3CompositeSink<'a>,
+                seen_frames: usize,
+                delivered_frames: usize,
+                tap_frame: Option<(usize, usize, Vec<f32>)>,
+            }
+            let mut acc = CompositeDecodeAcc {
+                sink: comp_sink,
+                seen_frames: 0,
+                delivered_frames: 0,
+                tap_frame: None,
+            };
+            let _ = decode_h3_video_tiled_raw(
+                req,
+                meta,
+                &video_ncthw_f32,
+                latent_shape,
+                &mut acc,
+                |state| {
+                    state.seen_frames = 0;
+                    state.delivered_frames = 0;
+                    state.tap_frame = None;
+                    state.sink.reset_for_retry()
+                },
+                |state, chunk| {
+                    let chunk_start = state.seen_frames;
+                    let chunk_end = chunk_start + chunk.num_frames;
+                    state.seen_frames = chunk_end;
+                    let keep_lo = chunk_start.max(deliver_start_frame);
+                    let keep_hi = chunk_end.min(deliver_end_frame);
+                    if keep_hi <= keep_lo {
+                        return Ok(());
+                    }
+                    let delivered_chunk = if keep_lo == chunk_start && keep_hi == chunk_end {
+                        chunk
+                    } else {
+                        let rel_lo = keep_lo - chunk_start;
+                        let rel_hi = keep_hi - chunk_start;
+                        let frame_bytes = chunk
+                            .width
+                            .checked_mul(chunk.height)
+                            .and_then(|px| px.checked_mul(3))
+                            .ok_or_else(|| {
+                                invalid_op(
+                                    "decode_h3_video_tiled_raw",
+                                    "chunk RGB8 frame byte size overflow",
+                                )
+                            })?;
+                        let lo = rel_lo * frame_bytes;
+                        let hi = rel_hi * frame_bytes;
+                        let data = chunk
+                            .data
+                            .get(lo..hi)
+                            .ok_or_else(|| {
+                                invalid_op(
+                                    "decode_h3_video_tiled_raw",
+                                    format!("chunk RGB8 len {} < [{lo}..{hi})", chunk.data.len()),
+                                )
+                            })?
+                            .to_vec();
+                        Rgb8FrameChunk {
+                            num_frames: rel_hi - rel_lo,
+                            width: chunk.width,
+                            height: chunk.height,
+                            data,
+                        }
+                    };
+                    capture_first_video_tap_frame(
+                        capture_tap,
+                        &mut state.tap_frame,
+                        &delivered_chunk.data,
+                        delivered_chunk.width,
+                        delivered_chunk.height,
+                    );
+                    state.delivered_frames += delivered_chunk.num_frames;
+                    state.sink.push_chunk(delivered_chunk)
+                },
+            )
+            .await?;
 
-    // On rank 0, once all cards have decoded and before the source's sound is added (xs-293).
-    let (edited_mp4_path, composite_report, composite_warning) = match (eff_req.composite, &eff_req.guide_video) {
-        (VideoCompositeMode::Off, _) => (raw_mp4_path, None, None),
-        (mode, Some(MediaSource::Staged(source))) if post_meta.splice.is_none() && deliver_start_frame == 0 => {
+            if let Some((th, tw, frame_f32)) = acc.tap_frame {
+                req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
+            }
+            if acc.delivered_frames != expected_delivered {
+                return Err(invalid_op(
+                    "decode_h3_video_tiled_raw",
+                    format!(
+                        "delivered {} frames != expected {expected_delivered}",
+                        acc.delivered_frames
+                    ),
+                ));
+            }
             req.progress(1, 1, "decoding");
             req.stage("compositing");
-            let (path, report, warning) = over_its_source(raw_mp4_path, source, mode, &mp4_cfg, audio_slice);
-            // `raw_mp4_path` was written at CRF 8 (`for_splicing()`) so Pass 2 avoids double-lossy
-            // encoding. When `Auto` bypasses (or compositing falls back), re-encode video to
-            // `mp4_cfg` (`for_keeping()`, copying AAC) so bypassed deliveries are neither bloated
-            // nor rejected by `splice::WRITTEN` (`cr-710`).
-            let path = if will_composite && report.bypassed {
-                finalize_bypassed_splicing_mp4(path, &mp4_cfg)
-            } else {
-                path
-            };
+            let (path, report, warning) = acc.sink.finish(expected_delivered)?;
             (path, Some(report), warning)
-        }
-        _ => (raw_mp4_path, None, Some(left_out("only a part of it was made"))),
-    };
+        } else {
+            let mut tap_frame: Option<(usize, usize, Vec<f32>)> = None;
+            let sink = DistributedMp4Sink::new(mp4_cfg.clone())
+                .with_audio(audio_slice)
+                .with_frame_range(deliver_start_frame, deliver_end_frame);
+            let _ = decode_h3_video_tiled_to_mp4(
+                req,
+                meta,
+                Some((&video_ncthw_f32, latent_shape, sink)),
+                &mut tap_frame,
+                |tap| *tap = None,
+                |tap, chunk| {
+                    capture_first_video_tap_frame(
+                        capture_tap,
+                        tap,
+                        &chunk.data,
+                        chunk.width,
+                        chunk.height,
+                    );
+                    Ok(chunk)
+                },
+            )
+            .await?;
+            if let Some((th, tw, frame_f32)) = tap_frame {
+                req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
+            }
+            let warning = (eff_req.composite != VideoCompositeMode::Off)
+                .then(|| left_out("only a part of it was made"));
+            (raw_mp4_path, None, warning)
+        };
 
     let (prepared_mp4_path, sound_warning) = match eff_req.original_audio_source() {
         Some(source) if eff_req.preserves_source_audio() => {
@@ -2454,6 +2559,7 @@ async fn decode_h3_video_raw_rgb8_frames(
             state.kept_frames = 0;
             state.rgb8.clear();
             state.tap_frame = None;
+            Ok(())
         },
         |state, chunk| {
             let chunk_start = state.seen_frames;

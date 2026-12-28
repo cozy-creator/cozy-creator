@@ -30,8 +30,20 @@
 
 use std::collections::VecDeque;
 #[cfg(feature = "ffmpeg")]
-use std::path::Path;
+use std::fs::File;
+#[cfg(feature = "ffmpeg")]
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(feature = "ffmpeg")]
+use std::path::{Path, PathBuf};
+#[cfg(feature = "ffmpeg")]
+use std::sync::Arc;
 use std::sync::OnceLock;
+#[cfg(feature = "ffmpeg")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "ffmpeg")]
+use std::sync::mpsc::{self, SyncSender};
+#[cfg(feature = "ffmpeg")]
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -43,16 +55,13 @@ use crate::edit_preserve::{
 };
 #[cfg(feature = "ffmpeg")]
 use crate::mux::{
-    Mp4FrameStreamReader, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, TempDirGuard,
-    VideoColorRange, comparable_path_key, mux_video_with_source_audio, reject_if_symlink,
-    validate_local_path_no_nul,
+    Mp4FrameStreamReader, Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig,
+    TempDirGuard, VideoColorRange, comparable_path_key, create_new_rw_file_no_follow,
+    mux_video_with_source_audio, reject_if_symlink, validate_local_path_no_nul,
 };
 use crate::resize::{
-    CropRegion, RoundingMode, cover_crop_region, crop_rgb_u8, resize_area_chw_f32,
-    resize_lanczos3_rgb8,
+    CropRegion, Lanczos3Plan, RoundingMode, cover_crop_region, crop_rgb_u8,
 };
-#[cfg(feature = "ffmpeg")]
-use crate::video::frames_shown;
 use crate::{MediaError, Result};
 
 /// Default longest measurement grid side in pixels (`<= 384 px` per frame).
@@ -727,6 +736,9 @@ fn rgb8_to_chw_f32(rgb: &[u8], w: usize, h: usize) -> Vec<f32> {
     out
 }
 
+/// Fast zero-intermediate exact integer box/area downsample from packed RGB8 (optionally cropped
+/// to `crop`) directly to packed `(mw, mh)` RGB8. Matches `resize_area_chw_f32` box bounds without
+/// allocating an intermediate full-frame planar `f32` buffer.
 fn downsample_rgb8_to_measurement(
     rgb: &[u8],
     src_w: usize,
@@ -735,25 +747,83 @@ fn downsample_rgb8_to_measurement(
     mw: usize,
     mh: usize,
 ) -> Result<Vec<u8>> {
-    let (cropped_owned, cw, ch) = match crop {
-        Some(r) if r.x != 0 || r.y != 0 || r.width != src_w || r.height != src_h => {
-            let c = crop_rgb_u8(rgb, src_w, src_h, r)?;
-            (Some(c), r.width, r.height)
-        }
-        _ => (None, src_w, src_h),
-    };
-    let slice = cropped_owned.as_deref().unwrap_or(rgb);
-    if cw == mw && ch == mh {
-        return Ok(slice.to_vec());
+    let expected = src_w
+        .checked_mul(src_h)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("downsample_rgb8_to_measurement src overflow".into()))?;
+    if src_w == 0 || src_h == 0 || mw == 0 || mh == 0 || rgb.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "downsample_rgb8_to_measurement invalid args: src={src_w}x{src_h} (len={}), dst={mw}x{mh}",
+            rgb.len()
+        )));
     }
-    let chw = rgb8_to_chw_f32(slice, cw, ch);
-    let resized = resize_area_chw_f32(&chw, 3, ch, cw, mh, mw)?;
-    let mhw = mw * mh;
-    let mut out = vec![0u8; mhw * 3];
-    for i in 0..mhw {
-        out[i * 3] = (resized[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        out[i * 3 + 1] = (resized[mhw + i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        out[i * 3 + 2] = (resized[2 * mhw + i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let (cx, cy, cw, ch) = match crop {
+        Some(r) => {
+            if r.width == 0
+                || r.height == 0
+                || r.x.saturating_add(r.width) > src_w
+                || r.y.saturating_add(r.height) > src_h
+            {
+                return Err(MediaError::Geometry(format!(
+                    "downsample_rgb8_to_measurement crop {r:?} out of bounds for {src_w}x{src_h}"
+                )));
+            }
+            (r.x, r.y, r.width, r.height)
+        }
+        None => (0, 0, src_w, src_h),
+    };
+    if cw == mw && ch == mh {
+        if cx == 0 && cy == 0 && cw == src_w && ch == src_h {
+            return Ok(rgb.to_vec());
+        }
+        return crop_rgb_u8(
+            rgb,
+            src_w,
+            src_h,
+            CropRegion {
+                x: cx,
+                y: cy,
+                width: cw,
+                height: ch,
+            },
+        );
+    }
+
+    let x_bounds: Vec<(usize, usize)> = (0..mw)
+        .map(|dx| {
+            let x0 = (dx * cw) / mw;
+            let x1 = ((dx + 1) * cw).div_ceil(mw).max(x0 + 1).min(cw);
+            (cx + x0, cx + x1)
+        })
+        .collect();
+    let mut out = vec![0u8; mw * mh * 3];
+    let src_row_bytes = src_w * 3;
+    for dy in 0..mh {
+        let y0_rel = (dy * ch) / mh;
+        let y1_rel = ((dy + 1) * ch).div_ceil(mh).max(y0_rel + 1).min(ch);
+        let y0 = cy + y0_rel;
+        let y1 = cy + y1_rel;
+        let row_count = (y1 - y0) as u64;
+        let out_row = &mut out[dy * mw * 3..(dy + 1) * mw * 3];
+        for (dx, &(x0, x1)) in x_bounds.iter().enumerate() {
+            let mut sr = 0u64;
+            let mut sg = 0u64;
+            let mut sb = 0u64;
+            for sy in y0..y1 {
+                let row_base = sy * src_row_bytes;
+                for px in rgb[row_base + x0 * 3..row_base + x1 * 3].as_chunks::<3>().0 {
+                    sr += u64::from(px[0]);
+                    sg += u64::from(px[1]);
+                    sb += u64::from(px[2]);
+                }
+            }
+            let area = row_count * (x1 - x0) as u64;
+            let half = area / 2;
+            let dp = dx * 3;
+            out_row[dp] = ((sr + half) / area) as u8;
+            out_row[dp + 1] = ((sg + half) / area) as u8;
+            out_row[dp + 2] = ((sb + half) / area) as u8;
+        }
     }
     Ok(out)
 }
@@ -1186,37 +1256,49 @@ fn finalize_window_frame(
     (alpha_u8, smoothed_grade, raw_ring, edited_frac)
 }
 
-fn smooth_ring_lab_sequence(raw: &[Option<[f32; 3]>], radius: usize) -> Vec<Option<[f32; 3]>> {
+/// Compute frame `t`'s exact bidirectional `±radius` EMA-smoothed annular Lab boundary-ring
+/// correction. Shared identically by batch Pass 1 (`smooth_ring_lab_sequence`) and single-pass
+/// [`StreamingVideoCompositor`] once `raw.len() > t + radius` (or at EOF).
+fn smooth_ring_lab_at(
+    raw: &[Option<[f32; 3]>],
+    t: usize,
+    radius: usize,
+) -> Option<[f32; 3]> {
     let n = raw.len();
-    let mut out = Vec::with_capacity(n);
-    for t in 0..n {
-        let lo = t.saturating_sub(radius);
-        let hi = t.saturating_add(radius).min(n - 1);
-        let (mut sdl, mut sda, mut sdb) = (0.0_f64, 0.0_f64, 0.0_f64);
-        let mut wsum = 0.0_f64;
-        for (k, entry) in raw.iter().enumerate().take(hi + 1).skip(lo) {
-            let w = 0.72_f64.powi(k.abs_diff(t) as i32);
-            if let Some([dl, da, db]) = *entry {
-                sdl += w * f64::from(dl);
-                sda += w * f64::from(da);
-                sdb += w * f64::from(db);
-            }
-            wsum += w;
-        }
-        if wsum > 0.0 {
-            let dl = (sdl / wsum) as f32;
-            let da = (sda / wsum) as f32;
-            let db = (sdb / wsum) as f32;
-            if dl.abs() >= 0.05 || da.abs() >= 0.05 || db.abs() >= 0.05 {
-                out.push(Some([dl, da, db]));
-            } else {
-                out.push(None);
-            }
-        } else {
-            out.push(None);
-        }
+    if t >= n {
+        return None;
     }
-    out
+    let lo = t.saturating_sub(radius);
+    let hi = t.saturating_add(radius).min(n - 1);
+    let (mut sdl, mut sda, mut sdb) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut wsum = 0.0_f64;
+    for (k, entry) in raw.iter().enumerate().take(hi + 1).skip(lo) {
+        let w = 0.72_f64.powi(k.abs_diff(t) as i32);
+        if let Some([dl, da, db]) = *entry {
+            sdl += w * f64::from(dl);
+            sda += w * f64::from(da);
+            sdb += w * f64::from(db);
+        }
+        wsum += w;
+    }
+    if wsum > 0.0 {
+        let dl = (sdl / wsum) as f32;
+        let da = (sda / wsum) as f32;
+        let db = (sdb / wsum) as f32;
+        if dl.abs() >= 0.05 || da.abs() >= 0.05 || db.abs() >= 0.05 {
+            Some([dl, da, db])
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn smooth_ring_lab_sequence(raw: &[Option<[f32; 3]>], radius: usize) -> Vec<Option<[f32; 3]>> {
+    (0..raw.len())
+        .map(|t| smooth_ring_lab_at(raw, t, radius))
+        .collect()
 }
 
 // ============================================================================
@@ -1451,34 +1533,176 @@ impl CompositeLuts {
     }
 }
 
-/// Composite one native-resolution RGB8 frame (`out_w <= src_w, out_h <= src_h`).
-///
-/// `orig_rgb` has dims `(geom.src_w, geom.src_h)`. `gen_region_rgb` has dims
-/// `(geom.region.width, geom.region.height)`. Writes `(out_w, out_h)` RGB8 into `out_rgb`.
-///
-/// For pixels outside `geom.region` (`CoverCrop` outer strips), clamps to the nearest interior
-/// edge `(rx, ry)` to read the boundary matte `alpha`:
-/// - Untouched background edges (`alpha == 0.0`) copy `orig_rgb(x, y)` 100% bit-exact.
-/// - Edited subjects crossing the crop border (`alpha > 0.0`) blend using the inward 3-pixel
-///   edge-normal average of the color-matched generated RGB so replaced-subject pixels never bleed
-///   out from behind the edited region.
-#[allow(clippy::too_many_arguments)]
-fn composite_single_frame_native(
+/// Reusable per-worker scratch buffers for ROI-only Lanczos-3 compositing (zero per-frame allocs).
+#[derive(Default)]
+struct RoiCompositeScratch {
+    horiz: Vec<f64>,
+    gen_roi: Vec<u8>,
+}
+
+/// Find tight inclusive `(min_mx, max_mx, min_my, max_my)` bounding box of non-zero alpha entries
+/// on the `(mw, mh)` measurement grid, or `None` if the frame is 100% untouched (`alpha == 0`).
+fn active_alpha_bounds(
+    alpha_small: &[u8],
+    mw: usize,
+    mh: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let mut min_mx = mw;
+    let mut max_mx = 0usize;
+    let mut min_my = mh;
+    let mut max_my = 0usize;
+    let mut any = false;
+    for my in 0..mh {
+        let row = &alpha_small[my * mw..(my + 1) * mw];
+        if let Some(first_x) = row.iter().position(|&v| v != 0) {
+            let last_x = row.iter().rposition(|&v| v != 0).expect("first_x exists");
+            if !any {
+                min_my = my;
+                any = true;
+            }
+            max_my = my;
+            min_mx = min_mx.min(first_x);
+            max_mx = max_mx.max(last_x);
+        }
+    }
+    any.then_some((min_mx, max_mx, min_my, max_my))
+}
+
+#[inline]
+fn copy_orig_to_out(
     orig_rgb: &[u8],
-    gen_region_rgb: &[u8],
+    src_w: usize,
+    out_w: usize,
+    out_h: usize,
+    out_rgb: &mut [u8],
+) {
+    let out_row_bytes = out_w * 3;
+    if out_w == src_w {
+        out_rgb.copy_from_slice(&orig_rgb[..out_h * out_row_bytes]);
+    } else {
+        let src_row_bytes = src_w * 3;
+        for y in 0..out_h {
+            out_rgb[y * out_row_bytes..(y + 1) * out_row_bytes]
+                .copy_from_slice(&orig_rgb[y * src_row_bytes..y * src_row_bytes + out_row_bytes]);
+        }
+    }
+}
+
+/// Composite one native-resolution RGB8 frame (`out_w <= src_w, out_h <= src_h`) using ROI-only
+/// separable Lanczos-3 upscaling and fast bulk `copy_from_slice` on untouched (`α == 0.0`) pixels.
+///
+/// - When `lanczos_plan` is `Some(plan)`, `gen_rgb` is at native generated dims `(geom.gen_w, geom.gen_h)`
+///   and ONLY the tight active `α > 0` bounding box (plus any 3-px inward border needed for
+///   `CoverCrop` edge extension) is Lanczos-3 resampled into `scratch.gen_roi` — bit-for-bit
+///   identical to upscaling the entire frame with `resize_lanczos3_rgb8`.
+/// - When `lanczos_plan` is `None`, `gen_rgb` is already at `(geom.region.width, geom.region.height)`.
+/// - When `alpha_small` is all-zero, copies `orig_rgb` verbatim in a single `copy_from_slice`
+///   with zero Lanczos or CIE-Lab work.
+#[allow(clippy::too_many_arguments)]
+fn composite_single_frame_native_roi(
+    orig_rgb: &[u8],
+    gen_rgb: &[u8],
     alpha_small: &[u8],
     grade: FrameGrade,
     lab_shift: Option<[f32; 3]>,
     geom: &CompositeGeometry,
     luts: &CompositeLuts,
+    lanczos_plan: Option<&Lanczos3Plan>,
     out_w: usize,
     out_h: usize,
     out_rgb: &mut [u8],
-) {
+    scratch: &mut RoiCompositeScratch,
+    parallel_roi_resize: bool,
+) -> Result<()> {
+    // 1. Bulk-copy 100% of untouched native pixels up front (single SIMD memcpy when out_w == src_w).
+    copy_orig_to_out(orig_rgb, geom.src_w, out_w, out_h, out_rgb);
+
+    // 2. All-zero-alpha fast path: zero Lanczos, zero Lab, zero per-pixel loop.
+    let Some((min_mx, max_mx, min_my, max_my)) = active_alpha_bounds(alpha_small, geom.mw, geom.mh)
+    else {
+        return Ok(());
+    };
+
     let r = geom.region;
+    let rx0 = luts.x_lut.i1.partition_point(|&i1| i1 < min_mx);
+    let rx1 = luts.x_lut.i0.partition_point(|&i0| i0 <= max_mx);
+    let ry0 = luts.y_lut.i1.partition_point(|&i1| i1 < min_my);
+    let ry1 = luts.y_lut.i0.partition_point(|&i0| i0 <= max_my);
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return Ok(());
+    }
+
+    let rx_end = r.x + r.width;
+    let ry_end = r.y + r.height;
+    let touches_top = ry0 == 0 && r.y > 0;
+    let touches_bottom = ry1 == r.height && ry_end < out_h;
+    let touches_left = rx0 == 0 && r.x > 0;
+    let touches_right = rx1 == r.width && rx_end < out_w;
+
+    let out_y0 = if touches_top { 0 } else { (r.y + ry0).min(out_h) };
+    let out_y1 = if touches_bottom { out_h } else { (r.y + ry1).min(out_h) };
+    let out_x0 = if touches_left { 0 } else { (r.x + rx0).min(out_w) };
+    let out_x1 = if touches_right { out_w } else { (r.x + rx1).min(out_w) };
+    if out_x0 >= out_x1 || out_y0 >= out_y1 {
+        return Ok(());
+    }
+
+    // Expand the Lanczos ROI inward by up to 3 px along any active CoverCrop border so the
+    // 3-pixel edge-normal average reads exact Lanczos-upscaled interior border pixels.
+    let gen_ry0 = if touches_bottom {
+        ry0.min(r.height.saturating_sub(3))
+    } else {
+        ry0
+    };
+    let gen_ry1 = if touches_top {
+        ry1.max(3.min(r.height))
+    } else {
+        ry1
+    };
+    let gen_rx0 = if touches_right {
+        rx0.min(r.width.saturating_sub(3))
+    } else {
+        rx0
+    };
+    let gen_rx1 = if touches_left {
+        rx1.max(3.min(r.width))
+    } else {
+        rx1
+    };
+
+    let (gen_buf, gen_x_off, gen_y_off, gen_stride_w): (&[u8], usize, usize, usize) =
+        if let Some(plan) = lanczos_plan {
+            let gen_roi = CropRegion {
+                x: gen_rx0,
+                y: gen_ry0,
+                width: gen_rx1 - gen_rx0,
+                height: gen_ry1 - gen_ry0,
+            };
+            if parallel_roi_resize {
+                plan.resize_roi_rgb8_par_into(
+                    gen_rgb,
+                    gen_roi,
+                    RoundingMode::HalfAwayFromZero,
+                    &mut scratch.horiz,
+                    &mut scratch.gen_roi,
+                )?;
+            } else {
+                plan.resize_roi_rgb8_into(
+                    gen_rgb,
+                    gen_roi,
+                    RoundingMode::HalfAwayFromZero,
+                    &mut scratch.horiz,
+                    &mut scratch.gen_roi,
+                )?;
+            }
+            (&scratch.gen_roi, gen_roi.x, gen_roi.y, gen_roi.width)
+        } else {
+            (gen_rgb, 0, 0, r.width)
+        };
+
     let src_row_bytes = geom.src_w * 3;
     let out_row_bytes = out_w * 3;
-    let gen_row_bytes = r.width * 3;
+    let gen_row_bytes = gen_stride_w * 3;
     let mw = geom.mw;
 
     let srgb_lin = srgb_u8_to_linear_lut();
@@ -1486,30 +1710,29 @@ fn composite_single_frame_native(
     let identity_color = grade.is_near_identity() && lab_shift.is_none();
     let inv_255 = 1.0_f32 / 255.0_f32;
 
-    let rx_end = r.x + r.width;
-    let ry_end = r.y + r.height;
     let max_rx = r.width - 1;
     let max_ry = r.height - 1;
 
-    for y in 0..out_h {
-        let orig_row = &orig_rgb[y * src_row_bytes..y * src_row_bytes + out_row_bytes];
-        let out_row = &mut out_rgb[y * out_row_bytes..(y + 1) * out_row_bytes];
-
+    for y in out_y0..out_y1 {
         let in_y = y >= r.y && y < ry_end;
         let ry = y.saturating_sub(r.y).min(max_ry);
         let my0 = luts.y_lut.i0[ry];
         let my1 = luts.y_lut.i1[ry];
-        let wy = luts.y_lut.w[ry];
         let a_row0 = &alpha_small[my0 * mw..(my0 + 1) * mw];
         let a_row1 = &alpha_small[my1 * mw..(my1 + 1) * mw];
 
-        // Fast path: untouched top/bottom CoverCrop strip copies native row verbatim.
-        if !in_y && a_row0.iter().all(|&v| v == 0) && a_row1.iter().all(|&v| v == 0) {
-            out_row.copy_from_slice(orig_row);
+        // Fast row skip for empty gaps inside a non-convex active bounding box.
+        if a_row0[min_mx..=max_mx].iter().all(|&v| v == 0)
+            && a_row1[min_mx..=max_mx].iter().all(|&v| v == 0)
+        {
             continue;
         }
 
-        let gen_row = &gen_region_rgb[ry * gen_row_bytes..(ry + 1) * gen_row_bytes];
+        let wy = luts.y_lut.w[ry];
+        let orig_row = &orig_rgb[y * src_row_bytes..y * src_row_bytes + out_row_bytes];
+        let out_row = &mut out_rgb[y * out_row_bytes..(y + 1) * out_row_bytes];
+        let gen_row =
+            &gen_buf[(ry - gen_y_off) * gen_row_bytes..(ry - gen_y_off + 1) * gen_row_bytes];
         let (sy_start, sy_end) = if y < r.y {
             (0usize, 3usize.min(r.height))
         } else if y >= ry_end {
@@ -1518,8 +1741,7 @@ fn composite_single_frame_native(
             (ry, ry + 1)
         };
 
-        for x in 0..out_w {
-            let in_x = x >= r.x && x < rx_end;
+        for x in out_x0..out_x1 {
             let rx = x.saturating_sub(r.x).min(max_rx);
             let mx0 = luts.x_lut.i0[rx];
             let mx1 = luts.x_lut.i1[rx];
@@ -1528,12 +1750,8 @@ fn composite_single_frame_native(
             let a10 = a_row1[mx0];
             let a11 = a_row1[mx1];
 
-            let op = x * 3;
-            // Fast-path bit-exact native source copy whenever all 4 bilinear alpha taps are 0!
+            // Untouched pixels already contain bit-exact native `orig_row` from `copy_orig_to_out`.
             if (a00 | a01 | a10 | a11) == 0 {
-                out_row[op] = orig_row[op];
-                out_row[op + 1] = orig_row[op + 1];
-                out_row[op + 2] = orig_row[op + 2];
                 continue;
             }
 
@@ -1542,14 +1760,13 @@ fn composite_single_frame_native(
             let bot = f32::from(a10) + (f32::from(a11) - f32::from(a10)) * wx;
             let alpha = ((top + (bot - top) * wy) * inv_255).clamp(0.0, 1.0);
             if alpha <= 0.0 {
-                out_row[op] = orig_row[op];
-                out_row[op + 1] = orig_row[op + 1];
-                out_row[op + 2] = orig_row[op + 2];
                 continue;
             }
 
+            let op = x * 3;
+            let in_x = x >= r.x && x < rx_end;
             let mut gen_lin = if in_x && in_y {
-                let gp = rx * 3;
+                let gp = (rx - gen_x_off) * 3;
                 let gr = gen_row[gp];
                 let gg = gen_row[gp + 1];
                 let gb = gen_row[gp + 2];
@@ -1579,12 +1796,12 @@ fn composite_single_frame_native(
                 let (mut sr, mut sg, mut sb) = (0.0_f32, 0.0_f32, 0.0_f32);
                 let mut cnt = 0usize;
                 for sy in sy_start..sy_end {
-                    let row_base = sy * gen_row_bytes;
+                    let row_base = (sy - gen_y_off) * gen_row_bytes;
                     for sx in sx_start..sx_end {
-                        let gp = row_base + sx * 3;
-                        sr += gen_lin_luts[0][usize::from(gen_region_rgb[gp])];
-                        sg += gen_lin_luts[1][usize::from(gen_region_rgb[gp + 1])];
-                        sb += gen_lin_luts[2][usize::from(gen_region_rgb[gp + 2])];
+                        let gp = row_base + (sx - gen_x_off) * 3;
+                        sr += gen_lin_luts[0][usize::from(gen_buf[gp])];
+                        sg += gen_lin_luts[1][usize::from(gen_buf[gp + 1])];
+                        sb += gen_lin_luts[2][usize::from(gen_buf[gp + 2])];
                         cnt += 1;
                     }
                 }
@@ -1612,6 +1829,7 @@ fn composite_single_frame_native(
             out_row[op + 2] = linear_to_srgb_u8(out_lin[2]);
         }
     }
+    Ok(())
 }
 
 fn mean_ring_lab_shift(ring_labs: &[Option<[f32; 3]>]) -> [f32; 3] {
@@ -1797,44 +2015,38 @@ pub fn composite_video_rgb8_frames(
         ));
     }
 
-    // Pass 2: bounded-chunk native-resolution composite.
+    // Pass 2: bounded-chunk ROI-only Lanczos-3 native-resolution composite.
     let luts = CompositeLuts::new(&geom);
     let chunk_frames = choose_composite_chunk_frames(orig_frame_bytes, cfg.max_chunk_bytes);
     let peak_frame_chunk_bytes = chunk_frames.min(num_frames) * orig_frame_bytes;
-    let needs_upscale = geom.gen_w != geom.region.width || geom.gen_h != geom.region.height;
+    let lanczos_plan = (geom.gen_w != geom.region.width || geom.gen_h != geom.region.height)
+        .then(|| Lanczos3Plan::new(geom.gen_w, geom.gen_h, geom.region.width, geom.region.height))
+        .transpose()?;
 
     let mut out_frames = Vec::with_capacity(num_frames);
     for chunk_start in (0..num_frames).step_by(chunk_frames) {
         let chunk_end = (chunk_start + chunk_frames).min(num_frames);
+        let chunk_len = chunk_end - chunk_start;
+        let parallel_roi = chunk_len == 1;
         let chunk_out: Result<Vec<Vec<u8>>> = (chunk_start..chunk_end)
             .into_par_iter()
-            .map(|t| {
-                let upscaled = if needs_upscale {
-                    Some(resize_lanczos3_rgb8(
-                        gen_frames[t],
-                        geom.gen_w,
-                        geom.gen_h,
-                        geom.region.width,
-                        geom.region.height,
-                        RoundingMode::HalfAwayFromZero,
-                    )?)
-                } else {
-                    None
-                };
-                let gen_slice = upscaled.as_deref().unwrap_or(gen_frames[t]);
+            .map_init(RoiCompositeScratch::default, |scratch, t| {
                 let mut dst = vec![0u8; orig_frame_bytes];
-                composite_single_frame_native(
+                composite_single_frame_native_roi(
                     orig_frames[t],
-                    gen_slice,
+                    gen_frames[t],
                     &p1.alpha_maps[t],
                     p1.grades[t],
                     p1.ring_labs[t],
                     &geom,
                     &luts,
+                    lanczos_plan.as_ref(),
                     geom.src_w,
                     geom.src_h,
                     &mut dst,
-                );
+                    scratch,
+                    parallel_roi,
+                )?;
                 Ok(dst)
             })
             .collect();
@@ -1865,47 +2077,124 @@ pub fn composite_video_rgb8_frames(
 }
 
 // ============================================================================
-// Streaming Bounded-Memory MP4 File-to-File Compositor (`feature = "ffmpeg"`)
+// Streaming Bounded-Memory MP4 File-to-File & Single-Pass Compositors (`feature = "ffmpeg"`)
 // ============================================================================
+
+#[cfg(feature = "ffmpeg")]
+fn check_pre_guards_with_probe(
+    geom: &CompositeGeometry,
+    orig_probe: &Mp4Probe,
+    cfg: &VideoCompositeConfig,
+) -> Option<String> {
+    if !cfg.auto_bypass {
+        return None;
+    }
+    if orig_probe.is_hdr() {
+        return Some("the source video is HDR".into());
+    }
+    check_pre_guards(geom, cfg)
+}
+
+/// On-the-fly source-frame clock matching `crate::video::frames_shown` for arbitrary tick counts.
+#[cfg(feature = "ffmpeg")]
+#[derive(Clone)]
+struct StreamingSourceClock {
+    times: Vec<f64>,
+    half_frame: f64,
+    target_fps: f64,
+    from_s: f64,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl StreamingSourceClock {
+    fn new(times: Vec<f64>, src_fps: f64, target_fps: f64, from_s: f64) -> Self {
+        let half_frame = if src_fps.is_finite() && src_fps > 0.0 {
+            0.5 / src_fps
+        } else {
+            0.0
+        };
+        Self {
+            times,
+            half_frame,
+            target_fps,
+            from_s,
+        }
+    }
+
+    #[inline]
+    fn src_index_for_tick(&self, tick: usize) -> Option<usize> {
+        if self.times.is_empty() {
+            return None;
+        }
+        let until = self.from_s + tick as f64 / self.target_fps + self.half_frame + 2e-5;
+        Some(self.times.partition_point(|&time| time <= until).saturating_sub(1))
+    }
+}
 
 #[cfg(feature = "ffmpeg")]
 struct ResampledSourceStream {
     reader: Mp4FrameStreamReader,
-    shown: Vec<usize>,
+    clock: StreamingSourceClock,
     current_src_idx: Option<usize>,
-    cached_frame: Vec<u8>,
+    read_buf: Vec<u8>,
+    cached_frame: Option<Arc<Vec<u8>>>,
     eof: bool,
 }
 
 #[cfg(feature = "ffmpeg")]
 impl ResampledSourceStream {
-    fn new(reader: Mp4FrameStreamReader, shown: Vec<usize>) -> Self {
+    fn new(reader: Mp4FrameStreamReader, clock: StreamingSourceClock) -> Self {
         Self {
             reader,
-            shown,
+            clock,
             current_src_idx: None,
-            cached_frame: Vec::new(),
+            read_buf: Vec::new(),
+            cached_frame: None,
             eof: false,
         }
     }
 
-    /// Fetch the source frame aligned with output tick `tick` (holding only 1 frame in RAM).
-    fn read_for_tick(&mut self, tick: usize) -> Result<Option<&[u8]>> {
-        let Some(&want) = self.shown.get(tick) else {
-            return Ok(None);
+    fn advance_to_tick(&mut self, tick: usize) -> Result<bool> {
+        let Some(want) = self.clock.src_index_for_tick(tick) else {
+            return Ok(false);
         };
+        let mut advanced = false;
         while !self.eof && self.current_src_idx.is_none_or(|cur| cur < want) {
-            if self.reader.read_next_frame_into(&mut self.cached_frame)? {
+            if self.reader.read_next_frame_into(&mut self.read_buf)? {
                 self.current_src_idx = Some(self.current_src_idx.map_or(0, |c| c + 1));
+                advanced = true;
             } else {
                 self.eof = true;
                 break;
             }
         }
-        if self.cached_frame.is_empty() {
-            Ok(None)
+        if advanced {
+            if let Some(cached) = self.cached_frame.as_mut().and_then(Arc::get_mut) {
+                std::mem::swap(cached, &mut self.read_buf);
+            } else {
+                let cap = self.read_buf.len();
+                let frame = std::mem::replace(&mut self.read_buf, Vec::with_capacity(cap));
+                self.cached_frame = Some(Arc::new(frame));
+            }
+        }
+        Ok(self.cached_frame.is_some())
+    }
+
+    /// Fetch the source frame aligned with output tick `tick` (holding only 1 frame in RAM).
+    fn read_for_tick(&mut self, tick: usize) -> Result<Option<&[u8]>> {
+        if self.advance_to_tick(tick)? {
+            Ok(self.cached_frame.as_deref().map(Vec::as_slice))
         } else {
-            Ok(Some(&self.cached_frame))
+            Ok(None)
+        }
+    }
+
+    /// Zero-copy shared handle to the source frame aligned with output tick `tick`.
+    fn read_arc_for_tick(&mut self, tick: usize) -> Result<Option<Arc<Vec<u8>>>> {
+        if self.advance_to_tick(tick)? {
+            Ok(self.cached_frame.clone())
+        } else {
+            Ok(None)
         }
     }
 }
@@ -1915,15 +2204,15 @@ impl ResampledSourceStream {
 /// (`gen_video_path`, e.g. 768p H3 output) into `out_video_path`.
 ///
 /// - **Timestamp alignment:** Aligns source frames to `gen_video_path`'s clock via exact
-///   `Mp4Reader::probe_frame_times` + [`frames_shown`] (handling 24, 25, 29.97, 30, 60 fps, and
-///   VFR source plates cleanly).
-/// - **Fast auto-bypass:** When `cfg.auto_bypass == true` and Pass 1 detects a global edit,
-///   relight, style transfer, or camera/framing change, `out_video_path` is NOT written and
-///   `VideoCompositeReport { bypassed: true, .. }` is returned so the caller delivers
-///   `gen_video_path` verbatim with zero re-encode loss.
+///   `Mp4Reader::probe_frame_times` + `frames_shown` semantics (handling 24, 25, 29.97, 30, 60 fps,
+///   and VFR source plates cleanly).
+/// - **Fast auto-bypass:** When `cfg.auto_bypass == true` and pre-guards (HDR / aspect / scale) or
+///   Pass 1 detects a global edit, relight, style transfer, or camera/framing change,
+///   `out_video_path` is NOT written and `VideoCompositeReport { bypassed: true, .. }` is returned
+///   so the caller delivers `gen_video_path` verbatim with zero re-encode loss.
 /// - **Bounded RAM:** Pass 1 streams at `<= 384 px` through a `<= 40`-frame sliding window; Pass 2
-///   streams native frames in adaptive `<= 64 MiB` chunks directly into [`Mp4StreamWriter`], keeping
-///   peak RAM well under 512 MiB even on 15 s 4K clips.
+///   streams native frames in adaptive `<= 64 MiB` chunks with ROI-only Lanczos-3 upscaling
+///   directly into [`Mp4StreamWriter`], keeping peak RAM well under 512 MiB even on 15 s 4K clips.
 #[cfg(feature = "ffmpeg")]
 pub fn composite_video_files(
     orig_video_path: &Path,
@@ -1993,7 +2282,7 @@ pub fn composite_video_files(
         )));
     }
 
-    if let Some(reason) = check_pre_guards(&geom, cfg) {
+    if let Some(reason) = check_pre_guards_with_probe(&geom, &orig_probe, cfg) {
         return Ok(VideoCompositeReport {
             bypassed: true,
             bypass_reason: Some(reason),
@@ -2021,13 +2310,7 @@ pub fn composite_video_files(
     } else {
         24.0
     };
-    let shown = frames_shown(
-        &orig_times,
-        orig_probe.fps(),
-        gen_fps,
-        0.0,
-        expected_gen_frames,
-    );
+    let clock = StreamingSourceClock::new(orig_times, orig_probe.fps(), gen_fps, 0.0);
 
     // ------------------------------------------------------------------------
     // Pass 1: Stream measurement-resolution frames (`<= 384 px`) through sliding window
@@ -2050,13 +2333,13 @@ pub fn composite_video_files(
             Some((geom.mw as u32, geom.mh as u32)),
             Some("area+accurate_rnd+full_chroma_int"),
         )?;
-        let mut orig_stream = ResampledSourceStream::new(orig_reader, shown.clone());
+        let mut orig_stream = ResampledSourceStream::new(orig_reader, clock.clone());
         let mut pass1 = Pass1Runner::new(geom.mw, geom.mh, *cfg);
         let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(PASS1_BATCH_FRAMES);
         let mut gen_buf = Vec::new();
         let mut tick = 0usize;
 
-        while tick < shown.len() && gen_reader.read_next_frame_into(&mut gen_buf)? {
+        while tick < expected_gen_frames && gen_reader.read_next_frame_into(&mut gen_buf)? {
             let Some(orig_slice) = orig_stream.read_for_tick(tick)? else {
                 break;
             };
@@ -2130,7 +2413,7 @@ pub fn composite_video_files(
     }
 
     // ------------------------------------------------------------------------
-    // Pass 2: Stream untouched native source + Lanczos-upscaled gen into Mp4StreamWriter
+    // Pass 2: Stream untouched native source + native gen (ROI-only Lanczos-3) into Mp4StreamWriter
     // ------------------------------------------------------------------------
     // When standalone callers pass `audio: None` and `gen_video_path` already carries an audio
     // track, write video-only to a private temp file and remux `gen_video_path`'s audio via `-c:v copy`
@@ -2187,29 +2470,26 @@ pub fn composite_video_files(
     let remux_metadata = writer_cfg.metadata.clone();
 
     let orig_reader = Mp4FrameStreamReader::open(orig_video_path, None, None, None)?;
-    let scale_gen = (geom.gen_w != geom.region.width || geom.gen_h != geom.region.height)
-        .then_some((geom.region.width as u32, geom.region.height as u32));
-    let mut gen_reader = Mp4FrameStreamReader::open(
-        gen_video_path,
-        None,
-        scale_gen,
-        Some("lanczos+accurate_rnd+full_chroma_int"),
-    )?;
-    let mut orig_stream = ResampledSourceStream::new(orig_reader, shown);
+    // Decode `gen` at native dims (zero full-frame ffmpeg Lanczos upscale; Pass 2 resamples ONLY
+    // the tight active `α > 0` ROI via `Lanczos3Plan`).
+    let mut gen_reader = Mp4FrameStreamReader::open(gen_video_path, None, None, None)?;
+    let mut orig_stream = ResampledSourceStream::new(orig_reader, clock);
     let mut writer = Mp4StreamWriter::start(writer_cfg, audio)?;
 
     let luts = CompositeLuts::new(&geom);
+    let lanczos_plan = (geom.gen_w != geom.region.width || geom.gen_h != geom.region.height)
+        .then(|| Lanczos3Plan::new(geom.gen_w, geom.gen_h, geom.region.width, geom.region.height))
+        .transpose()?;
     let orig_frame_bytes = geom
         .src_w
         .checked_mul(geom.src_h)
         .and_then(|p| p.checked_mul(3))
         .ok_or_else(|| MediaError::Geometry("native source RGB8 frame byte size overflow".into()))?;
-    let gen_region_bytes = geom
-        .region
-        .width
-        .checked_mul(geom.region.height)
+    let gen_frame_bytes = geom
+        .gen_w
+        .checked_mul(geom.gen_h)
         .and_then(|p| p.checked_mul(3))
-        .ok_or_else(|| MediaError::Geometry("upscaled gen RGB8 frame byte size overflow".into()))?;
+        .ok_or_else(|| MediaError::Geometry("native gen RGB8 frame byte size overflow".into()))?;
     let out_frame_bytes = (out_w as usize)
         .checked_mul(out_h as usize)
         .and_then(|p| p.checked_mul(3))
@@ -2219,7 +2499,7 @@ pub fn composite_video_files(
 
     // Pre-allocate reusable chunk slabs for orig & gen frames (zero per-chunk reallocation across Pass 2).
     let mut orig_chunk_slab = vec![0u8; chunk_frames * orig_frame_bytes];
-    let mut gen_chunk_slab = vec![0u8; chunk_frames * gen_region_bytes];
+    let mut gen_chunk_slab = vec![0u8; chunk_frames * gen_frame_bytes];
     let mut chunk_ticks: Vec<usize> = Vec::with_capacity(chunk_frames);
     let mut gen_buf = Vec::new();
     let mut tick = 0usize;
@@ -2237,14 +2517,15 @@ pub fn composite_video_files(
         let packed_bytes = n * out_frame_bytes;
         *peak_bytes = (*peak_bytes).max(packed_bytes);
         let mut out_chunk = vec![0u8; packed_bytes];
+        let parallel_roi = n == 1;
         out_chunk
             .par_chunks_exact_mut(out_frame_bytes)
             .enumerate()
-            .for_each(|(slot, dst_frame)| {
+            .try_for_each_init(RoiCompositeScratch::default, |scratch, (slot, dst_frame)| {
                 let t = ticks[slot];
                 let orig_frame = &orig_slab[slot * orig_frame_bytes..(slot + 1) * orig_frame_bytes];
-                let gen_frame = &gen_slab[slot * gen_region_bytes..(slot + 1) * gen_region_bytes];
-                composite_single_frame_native(
+                let gen_frame = &gen_slab[slot * gen_frame_bytes..(slot + 1) * gen_frame_bytes];
+                composite_single_frame_native_roi(
                     orig_frame,
                     gen_frame,
                     &p1.alpha_maps[t],
@@ -2252,11 +2533,14 @@ pub fn composite_video_files(
                     p1.ring_labs[t],
                     &geom,
                     &luts,
+                    lanczos_plan.as_ref(),
                     out_w as usize,
                     out_h as usize,
                     dst_frame,
-                );
-            });
+                    scratch,
+                    parallel_roi,
+                )
+            })?;
         writer.push_rgb8_chunk_owned(out_chunk, n)?;
         ticks.clear();
         Ok(())
@@ -2274,18 +2558,18 @@ pub fn composite_video_files(
                 geom.src_h
             )));
         }
-        if gen_buf.len() != gen_region_bytes {
+        if gen_buf.len() != gen_frame_bytes {
             return Err(MediaError::Geometry(format!(
-                "video composite Pass 2 gen frame {tick} len {} != expected {gen_region_bytes} ({}x{}x3)",
+                "video composite Pass 2 gen frame {tick} len {} != expected {gen_frame_bytes} ({}x{}x3)",
                 gen_buf.len(),
-                geom.region.width,
-                geom.region.height
+                geom.gen_w,
+                geom.gen_h
             )));
         }
         let slot = chunk_ticks.len();
         orig_chunk_slab[slot * orig_frame_bytes..(slot + 1) * orig_frame_bytes]
             .copy_from_slice(orig_slice);
-        gen_chunk_slab[slot * gen_region_bytes..(slot + 1) * gen_region_bytes]
+        gen_chunk_slab[slot * gen_frame_bytes..(slot + 1) * gen_frame_bytes]
             .copy_from_slice(&gen_buf);
         chunk_ticks.push(tick);
         tick += 1;
@@ -2361,11 +2645,1070 @@ pub fn composite_video_files(
     })
 }
 
+// ============================================================================
+// Single-Pass Overlapped Streaming Video Compositor (`cr-738`)
+// ============================================================================
+
+/// Configuration for [`StreamingVideoCompositor`], which overlaps Pass-1 sliding-window analysis,
+/// ROI-only Lanczos-3 compositing, and final `libx264` MP4 encoding concurrently with GPU VAE
+/// frame decoding (zero intermediate CRF 8 MP4 and single-pass `orig` decode).
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Clone)]
+pub struct StreamingCompositeConfig {
+    /// Native-resolution original source video plate.
+    pub orig_video_path: PathBuf,
+    /// Generated video frame dimensions `(width, height)`.
+    pub gen_dims: (u32, u32),
+    /// Generated video frame rate (fps).
+    pub gen_fps: f64,
+    /// Destination path for the composited native-resolution MP4 when `!report.bypassed`.
+    pub composited_out_path: PathBuf,
+    /// Destination path for the uncomposited `for_keeping()` MP4 when `report.bypassed`.
+    pub bypass_out_path: PathBuf,
+    /// Optional parent directory for the private `0o700` raw RGB8 fallback scratch directory
+    /// created only in `Auto` mode (defaults to `bypass_out_path`'s parent directory).
+    pub scratch_dir: Option<PathBuf>,
+    /// Compositing algorithm parameters (`auto()` vs `forced()`, thresholds, alignment, etc.).
+    pub composite: VideoCompositeConfig,
+    /// When `true`, sets `composite.source_alignment` via [`recommended_source_alignment`] from
+    /// the probed `orig_video_path` dimensions and `gen_dims` without a redundant `ffprobe`.
+    pub auto_source_alignment: bool,
+    /// Base [`Mp4StreamWriterConfig`] (`for_keeping()`, fps, color range, audio config, metadata)
+    /// used both for `bypass_out_path` and as the template for `composited_out_path`.
+    pub writer_template: Mp4StreamWriterConfig,
+}
+
+/// Completed delivery returned by [`StreamingVideoCompositor::finish`].
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Clone)]
+pub struct StreamingCompositeOutput {
+    /// Delivered MP4 path (`composited_out_path` when `!report.bypassed`, else `bypass_out_path`).
+    pub output_path: PathBuf,
+    /// Summary report matching [`composite_video_files`]'s metrics and bypass decisions.
+    pub report: VideoCompositeReport,
+    /// Exact number of video frames written to `output_path`.
+    pub frames_written: usize,
+    /// Set only when a mid-stream source decode error occurred in `Auto` mode and the compositor
+    /// cleanly recovered the full edit from its raw RGB8 scratch file.
+    pub source_error: Option<String>,
+}
+
+#[cfg(feature = "ffmpeg")]
+struct UnfinishedPath(Option<PathBuf>);
+
+#[cfg(feature = "ffmpeg")]
+impl UnfinishedPath {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn remove_now(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Drop for UnfinishedPath {
+    fn drop(&mut self) {
+        self.remove_now();
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+enum WorkerOutcome {
+    Empty {
+        report: VideoCompositeReport,
+    },
+    Composited {
+        report: VideoCompositeReport,
+        frames_written: usize,
+    },
+    NeedsBypassEncode {
+        _scratch_dir: TempDirGuard,
+        scratch_file: File,
+        total_frames: usize,
+        report: VideoCompositeReport,
+        source_error: Option<String>,
+    },
+}
+
+#[cfg(feature = "ffmpeg")]
+enum StreamingCompositorMode {
+    PreBypassed {
+        /// Dropped before `unfinished_bypass` so ffmpeg terminates before any partial file removal.
+        writer: Option<Mp4StreamWriter>,
+        unfinished_bypass: UnfinishedPath,
+        bypass_out_path: PathBuf,
+        orig_dims: (u32, u32),
+        gen_dims: (u32, u32),
+        geom: CompositeGeometry,
+        bypass_reason: String,
+        frames_pushed: usize,
+        started: Instant,
+    },
+    Overlapped {
+        /// Dropped first (after setting `cancelled` on abort) so the worker thread exits cleanly.
+        chunk_tx: Option<SyncSender<(Vec<u8>, usize)>>,
+        cancelled: Arc<AtomicBool>,
+        worker: Option<JoinHandle<Result<WorkerOutcome>>>,
+        unfinished_composited: UnfinishedPath,
+        composited_out_path: PathBuf,
+        bypass_out_path: PathBuf,
+        bypass_writer_cfg: Mp4StreamWriterConfig,
+        bypass_audio: Option<(Vec<f32>, Vec<f32>)>,
+        max_chunk_bytes: usize,
+        gen_frame_bytes: usize,
+        frames_pushed: usize,
+        started: Instant,
+    },
+}
+
+/// Single-pass overlapped streaming video compositor (`cr-738`).
+///
+/// Accepts raw RGB8 generated frame chunks incrementally (e.g. directly as each GPU Video VAE
+/// temporal window finishes decoding) and runs Pass-1 measurement analysis, ROI-only Lanczos-3
+/// upscaling, linear-light CIE-Lab compositing, and final `libx264` MP4 encoding concurrently on
+/// background CPU threads.
+///
+/// - **Exact sliding-window latency:** Emits frame `t` as soon as frame
+///   `t + max(temporal_mask_radius, color_ema_radius) + color_ema_radius` (`t + 8` frames by
+///   default) arrives, keeping at most `~10–16` native frames in RAM while producing the exact
+///   same per-frame alpha mattes, affine grades, and bidirectional EMA ring Lab shifts as 2-pass
+///   compositing.
+/// - **Zero CRF 8 temp round-trip:** On pre-bypass (HDR / aspect / scale) writes directly to
+///   `bypass_out_path` with zero compositor work. In `Auto` mode, streams raw RGB8 chunks to a
+///   private `0o700` sequential scratch file so an EOF bypass encodes `bypass_out_path` once at
+///   `for_keeping()` (`splice::WRITTEN`-compatible).
+#[cfg(feature = "ffmpeg")]
+pub struct StreamingVideoCompositor {
+    gen_frame_bytes: usize,
+    mode: Option<StreamingCompositorMode>,
+}
+
+#[cfg(feature = "ffmpeg")]
+fn encode_raw_rgb8_file_to_mp4(
+    scratch_file: &mut File,
+    total_frames: usize,
+    gen_frame_bytes: usize,
+    max_chunk_bytes: usize,
+    writer_cfg: Mp4StreamWriterConfig,
+    audio: Option<(&[f32], &[f32])>,
+) -> Result<()> {
+    scratch_file.seek(SeekFrom::Start(0))?;
+    let mut writer = Mp4StreamWriter::start(writer_cfg, audio)?;
+    let chunk_frames = choose_composite_chunk_frames(gen_frame_bytes, max_chunk_bytes);
+    let mut remaining = total_frames;
+    while remaining > 0 {
+        let take = remaining.min(chunk_frames);
+        let mut buf = vec![0u8; take * gen_frame_bytes];
+        scratch_file.read_exact(&mut buf)?;
+        writer.push_rgb8_chunk_owned(buf, take)?;
+        remaining -= take;
+    }
+    let _ = writer.finish_verified(total_frames)?;
+    Ok(())
+}
+
+#[cfg(feature = "ffmpeg")]
+impl StreamingVideoCompositor {
+    /// Start a streaming video compositor session. Validates paths, probes `orig_video_path` once,
+    /// evaluates fast pre-bypass gates (HDR / aspect / scale), and opens `orig` + `Mp4StreamWriter`
+    /// on the calling thread (preserving `Sign::of_this_run()` liveness accounting).
+    pub fn start(
+        cfg: StreamingCompositeConfig,
+        audio: Option<(&[f32], &[f32])>,
+    ) -> Result<Self> {
+        let started = Instant::now();
+        validate_local_path_no_nul(&cfg.orig_video_path)?;
+        validate_local_path_no_nul(&cfg.composited_out_path)?;
+        validate_local_path_no_nul(&cfg.bypass_out_path)?;
+        reject_if_symlink(&cfg.orig_video_path)?;
+        reject_if_symlink(&cfg.composited_out_path)?;
+        reject_if_symlink(&cfg.bypass_out_path)?;
+
+        let orig_key = comparable_path_key(&cfg.orig_video_path)?;
+        let comp_key = comparable_path_key(&cfg.composited_out_path)?;
+        let bypass_key = comparable_path_key(&cfg.bypass_out_path)?;
+        if comp_key == orig_key || bypass_key == orig_key {
+            return Err(MediaError::Config(
+                "streaming video composite cannot overwrite its source video".into(),
+            ));
+        }
+        if comp_key == bypass_key {
+            return Err(MediaError::Config(
+                "streaming video composite requires distinct composited_out_path and bypass_out_path".into(),
+            ));
+        }
+        if !cfg.gen_fps.is_finite() || cfg.gen_fps <= 0.0 {
+            return Err(MediaError::Config(format!(
+                "streaming video composite gen_fps ({}) must be finite and positive",
+                cfg.gen_fps
+            )));
+        }
+
+        let (gen_w, gen_h) = cfg.gen_dims;
+        let gen_frame_bytes = (gen_w as usize)
+            .checked_mul(gen_h as usize)
+            .and_then(|p| p.checked_mul(3))
+            .ok_or_else(|| MediaError::Geometry("gen RGB8 frame byte size overflow".into()))?;
+        if gen_frame_bytes == 0 || !gen_w.is_multiple_of(2) || !gen_h.is_multiple_of(2) {
+            return Err(MediaError::Geometry(format!(
+                "streaming video composite requires positive even gen dims, got {gen_w}x{gen_h}"
+            )));
+        }
+
+        let (orig_probe, orig_times) = Mp4Reader::probe_frame_times(&cfg.orig_video_path)?;
+        let orig_dims = (orig_probe.width, orig_probe.height);
+        let composite_cfg = if cfg.auto_source_alignment {
+            VideoCompositeConfig {
+                source_alignment: recommended_source_alignment(orig_dims, cfg.gen_dims),
+                ..cfg.composite
+            }
+        } else {
+            cfg.composite
+        };
+        let geom = resolve_geometry(orig_dims, cfg.gen_dims, &composite_cfg)?;
+
+        let out_w = (orig_probe.width & !1).max(2);
+        let out_h = (orig_probe.height & !1).max(2);
+        if orig_probe.width < 2 || orig_probe.height < 2 {
+            return Err(MediaError::Geometry(format!(
+                "source video {}x{} too small for H.264 yuv420p composite",
+                orig_probe.width, orig_probe.height
+            )));
+        }
+
+        let mut bypass_writer_cfg = cfg.writer_template.clone();
+        bypass_writer_cfg.output_path = cfg.bypass_out_path.clone();
+        bypass_writer_cfg.width = gen_w;
+        bypass_writer_cfg.height = gen_h;
+
+        // Upfront fast-bypass check BEFORE spawning `orig` decoder or scratch file!
+        let pre_bypass_reason = if orig_times.is_empty() {
+            Some("there are no frames to compare".to_owned())
+        } else {
+            check_pre_guards_with_probe(&geom, &orig_probe, &composite_cfg)
+        };
+        if let Some(reason) = pre_bypass_reason {
+            let writer = Mp4StreamWriter::start(bypass_writer_cfg, audio)?;
+            return Ok(Self {
+                gen_frame_bytes,
+                mode: Some(StreamingCompositorMode::PreBypassed {
+                    writer: Some(writer),
+                    unfinished_bypass: UnfinishedPath::new(cfg.bypass_out_path.clone()),
+                    bypass_out_path: cfg.bypass_out_path,
+                    orig_dims,
+                    gen_dims: cfg.gen_dims,
+                    geom,
+                    bypass_reason: reason,
+                    frames_pushed: 0,
+                    started,
+                }),
+            });
+        }
+
+        let inherited_color_range = match orig_probe.color_range.as_deref() {
+            Some("pc") => VideoColorRange::Full,
+            _ => VideoColorRange::Limited,
+        };
+        let mut composited_writer_cfg = cfg.writer_template.clone();
+        composited_writer_cfg.output_path = cfg.composited_out_path.clone();
+        composited_writer_cfg.width = out_w;
+        composited_writer_cfg.height = out_h;
+        composited_writer_cfg.color_range = inherited_color_range;
+
+        let orig_frame_bytes = geom
+            .src_w
+            .checked_mul(geom.src_h)
+            .and_then(|p| p.checked_mul(3))
+            .ok_or_else(|| {
+                MediaError::Geometry("native source RGB8 frame byte size overflow".into())
+            })?;
+        let out_frame_bytes = (out_w as usize)
+            .checked_mul(out_h as usize)
+            .and_then(|p| p.checked_mul(3))
+            .ok_or_else(|| {
+                MediaError::Geometry("native output RGB8 frame byte size overflow".into())
+            })?;
+        let lanczos_plan = (geom.gen_w != geom.region.width || geom.gen_h != geom.region.height)
+            .then(|| {
+                Lanczos3Plan::new(
+                    geom.gen_w,
+                    geom.gen_h,
+                    geom.region.width,
+                    geom.region.height,
+                )
+            })
+            .transpose()?;
+
+        // Open `orig` reader + `composited_writer` on the calling thread so startup source errors
+        // surface immediately and both ffmpeg children inherit `Sign::of_this_run()`.
+        let orig_reader = Mp4FrameStreamReader::open(&cfg.orig_video_path, None, None, None)?;
+        let clock = StreamingSourceClock::new(orig_times, orig_probe.fps(), cfg.gen_fps, 0.0);
+        let orig_stream = ResampledSourceStream::new(orig_reader, clock);
+
+        let raw_scratch = if composite_cfg.auto_bypass {
+            let parent = cfg
+                .scratch_dir
+                .as_deref()
+                .or_else(|| {
+                    cfg.bypass_out_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                })
+                .unwrap_or_else(|| Path::new("."));
+            if !parent.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("{} isn't a folder", parent.display()),
+                )
+                .into());
+            }
+            let dir = TempDirGuard::create_private(parent, "vcomp_raw")?;
+            let file = create_new_rw_file_no_follow(&dir.path().join("gen-raw.rgb"))?;
+            Some((dir, BufWriter::with_capacity(4 * 1024 * 1024, file)))
+        } else {
+            None
+        };
+
+        let composited_writer = Mp4StreamWriter::start(composited_writer_cfg, audio)?;
+        let bypass_audio = if composite_cfg.auto_bypass {
+            audio.map(|(l, r)| (l.to_vec(), r.to_vec()))
+        } else {
+            None
+        };
+
+        // Bounded channel (capacity 2 chunks): keeps GPU decode unblocked while capping queued RAM.
+        let (chunk_tx, chunk_rx) = mpsc::sync_channel::<(Vec<u8>, usize)>(2);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let composited_path_for_worker = cfg.composited_out_path.clone();
+
+        let worker = thread::Builder::new()
+            .name("strassen-video-composite".into())
+            .spawn(move || -> Result<WorkerOutcome> {
+                run_streaming_composite_worker(
+                    chunk_rx,
+                    worker_cancelled,
+                    orig_stream,
+                    composited_writer,
+                    composited_path_for_worker,
+                    raw_scratch,
+                    geom,
+                    orig_dims,
+                    cfg.gen_dims,
+                    (out_w, out_h),
+                    orig_frame_bytes,
+                    gen_frame_bytes,
+                    out_frame_bytes,
+                    composite_cfg,
+                    lanczos_plan,
+                )
+            })
+            .map_err(|e| {
+                MediaError::Runtime(format!(
+                    "failed to spawn streaming video compositor thread: {e}"
+                ))
+            })?;
+
+        Ok(Self {
+            gen_frame_bytes,
+            mode: Some(StreamingCompositorMode::Overlapped {
+                chunk_tx: Some(chunk_tx),
+                cancelled,
+                worker: Some(worker),
+                unfinished_composited: UnfinishedPath::new(cfg.composited_out_path.clone()),
+                composited_out_path: cfg.composited_out_path,
+                bypass_out_path: cfg.bypass_out_path,
+                bypass_writer_cfg,
+                bypass_audio,
+                max_chunk_bytes: composite_cfg.max_chunk_bytes,
+                gen_frame_bytes,
+                frames_pushed: 0,
+                started,
+            }),
+        })
+    }
+
+    /// Push a slice of `frame_count` packed RGB8 generated frames into the streaming compositor.
+    pub fn push_gen_rgb8_chunk(&mut self, rgb8: &[u8], frame_count: usize) -> Result<()> {
+        self.validate_chunk(rgb8.len(), frame_count)?;
+        if frame_count == 0 {
+            return Ok(());
+        }
+        self.push_gen_rgb8_chunk_owned(rgb8.to_vec(), frame_count)
+    }
+
+    /// Zero-copy variant taking ownership of an `RGB8` frame chunk directly from the GPU VAE decoder.
+    pub fn push_gen_rgb8_chunk_owned(
+        &mut self,
+        rgb8: Vec<u8>,
+        frame_count: usize,
+    ) -> Result<()> {
+        self.validate_chunk(rgb8.len(), frame_count)?;
+        if frame_count == 0 {
+            return Ok(());
+        }
+        let Some(mode) = self.mode.as_mut() else {
+            return Err(MediaError::Runtime(
+                "streaming video compositor already finished".into(),
+            ));
+        };
+        match mode {
+            StreamingCompositorMode::PreBypassed {
+                writer,
+                frames_pushed,
+                ..
+            } => {
+                writer
+                    .as_mut()
+                    .ok_or_else(|| MediaError::Runtime("pre-bypass MP4 writer closed".into()))?
+                    .push_rgb8_chunk_owned(rgb8, frame_count)?;
+                *frames_pushed += frame_count;
+                Ok(())
+            }
+            StreamingCompositorMode::Overlapped {
+                chunk_tx,
+                worker,
+                frames_pushed,
+                ..
+            } => {
+                let Some(tx) = chunk_tx.as_ref() else {
+                    return Err(MediaError::Runtime(
+                        "streaming video compositor channel closed".into(),
+                    ));
+                };
+                if tx.send((rgb8, frame_count)).is_err() {
+                    chunk_tx.take();
+                    if let Some(handle) = worker.take() {
+                        match handle.join() {
+                            Ok(Err(err)) => return Err(err),
+                            Ok(Ok(_)) => {}
+                            Err(_) => {
+                                return Err(MediaError::Runtime(
+                                    "streaming video compositor worker panicked".into(),
+                                ));
+                            }
+                        }
+                    }
+                    return Err(MediaError::Runtime(
+                        "streaming video compositor worker exited early".into(),
+                    ));
+                }
+                *frames_pushed += frame_count;
+                Ok(())
+            }
+        }
+    }
+
+    fn validate_chunk(&self, byte_len: usize, frame_count: usize) -> Result<()> {
+        let expected = self
+            .gen_frame_bytes
+            .checked_mul(frame_count)
+            .ok_or_else(|| MediaError::Geometry("gen RGB8 chunk byte size overflow".into()))?;
+        if byte_len != expected {
+            return Err(MediaError::Geometry(format!(
+                "gen RGB8 chunk byte len {byte_len} != {frame_count} frames * {} B = {expected}",
+                self.gen_frame_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Flush the remaining sliding-window tail (`<= 8` frames), evaluate clip-wide bypass gates,
+    /// and finalize the delivered MP4 (encoding `bypass_out_path` from the raw RGB8 scratch file
+    /// only if `Auto` mode bypassed at EOF).
+    pub fn finish(mut self) -> Result<StreamingCompositeOutput> {
+        let Some(mode) = self.mode.take() else {
+            return Err(MediaError::Runtime(
+                "streaming video compositor already finished".into(),
+            ));
+        };
+        match mode {
+            StreamingCompositorMode::PreBypassed {
+                mut writer,
+                mut unfinished_bypass,
+                bypass_out_path,
+                orig_dims,
+                gen_dims,
+                geom,
+                bypass_reason,
+                frames_pushed,
+                started,
+            } => {
+                if frames_pushed == 0 {
+                    drop(writer.take());
+                    return Ok(StreamingCompositeOutput {
+                        output_path: bypass_out_path,
+                        report: VideoCompositeReport {
+                            bypassed: true,
+                            bypass_reason: Some(bypass_reason),
+                            frames_processed: 0,
+                            input_src_dims: orig_dims,
+                            input_gen_dims: gen_dims,
+                            output_dims: gen_dims,
+                            measure_dims: (geom.mw, geom.mh),
+                            active_region: geom.region,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            ..Default::default()
+                        },
+                        frames_written: 0,
+                        source_error: None,
+                    });
+                }
+                let summary = writer
+                    .take()
+                    .ok_or_else(|| MediaError::Runtime("pre-bypass MP4 writer missing".into()))?
+                    .finish_verified(frames_pushed)?;
+                unfinished_bypass.disarm();
+                Ok(StreamingCompositeOutput {
+                    output_path: bypass_out_path,
+                    report: VideoCompositeReport {
+                        bypassed: true,
+                        bypass_reason: Some(bypass_reason),
+                        frames_processed: frames_pushed,
+                        input_src_dims: orig_dims,
+                        input_gen_dims: gen_dims,
+                        output_dims: gen_dims,
+                        measure_dims: (geom.mw, geom.mh),
+                        active_region: geom.region,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        ..Default::default()
+                    },
+                    frames_written: summary.frames_written,
+                    source_error: None,
+                })
+            }
+            StreamingCompositorMode::Overlapped {
+                mut chunk_tx,
+                mut worker,
+                mut unfinished_composited,
+                composited_out_path,
+                bypass_out_path,
+                bypass_writer_cfg,
+                bypass_audio,
+                max_chunk_bytes,
+                gen_frame_bytes,
+                frames_pushed,
+                started,
+                ..
+            } => {
+                drop(chunk_tx.take());
+                let outcome = match worker.take() {
+                    Some(handle) => match handle.join() {
+                        Ok(res) => res?,
+                        Err(_) => {
+                            return Err(MediaError::Runtime(
+                                "streaming video compositor worker panicked".into(),
+                            ));
+                        }
+                    },
+                    None => {
+                        return Err(MediaError::Runtime(
+                            "streaming video compositor worker already exited".into(),
+                        ));
+                    }
+                };
+                match outcome {
+                    WorkerOutcome::Empty { mut report } => {
+                        report.elapsed_ms = started.elapsed().as_millis() as u64;
+                        Ok(StreamingCompositeOutput {
+                            output_path: bypass_out_path,
+                            report,
+                            frames_written: 0,
+                            source_error: None,
+                        })
+                    }
+                    WorkerOutcome::Composited {
+                        mut report,
+                        frames_written,
+                    } => {
+                        if frames_written != frames_pushed {
+                            return Err(MediaError::Runtime(format!(
+                                "streaming video composite wrote {frames_written} frames, expected {frames_pushed}"
+                            )));
+                        }
+                        unfinished_composited.disarm();
+                        report.elapsed_ms = started.elapsed().as_millis() as u64;
+                        Ok(StreamingCompositeOutput {
+                            output_path: composited_out_path,
+                            report,
+                            frames_written,
+                            source_error: None,
+                        })
+                    }
+                    WorkerOutcome::NeedsBypassEncode {
+                        _scratch_dir,
+                        mut scratch_file,
+                        total_frames,
+                        mut report,
+                        source_error,
+                    } => {
+                        if total_frames != frames_pushed {
+                            return Err(MediaError::Runtime(format!(
+                                "streaming video bypass buffered {total_frames} frames, expected {frames_pushed}"
+                            )));
+                        }
+                        unfinished_composited.remove_now();
+                        let mut unfinished_bypass = UnfinishedPath::new(bypass_out_path.clone());
+                        let audio_ref = bypass_audio
+                            .as_ref()
+                            .map(|(l, r)| (l.as_slice(), r.as_slice()));
+                        encode_raw_rgb8_file_to_mp4(
+                            &mut scratch_file,
+                            total_frames,
+                            gen_frame_bytes,
+                            max_chunk_bytes,
+                            bypass_writer_cfg,
+                            audio_ref,
+                        )?;
+                        unfinished_bypass.disarm();
+                        drop(_scratch_dir);
+                        report.elapsed_ms = started.elapsed().as_millis() as u64;
+                        Ok(StreamingCompositeOutput {
+                            output_path: bypass_out_path,
+                            report,
+                            frames_written: total_frames,
+                            source_error,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finalize and verify `expected_frames > 0` and exact `frames_written`.
+    pub fn finish_verified(self, expected_frames: usize) -> Result<StreamingCompositeOutput> {
+        let out = self.finish()?;
+        if expected_frames == 0 || out.frames_written != expected_frames {
+            return Err(MediaError::Runtime(format!(
+                "incomplete streaming video composite: wrote {}/{expected_frames} frames",
+                out.frames_written
+            )));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Drop for StreamingVideoCompositor {
+    fn drop(&mut self) {
+        let Some(mode) = self.mode.take() else {
+            return;
+        };
+        match mode {
+            StreamingCompositorMode::PreBypassed {
+                mut writer,
+                unfinished_bypass,
+                ..
+            } => {
+                drop(writer.take());
+                drop(unfinished_bypass);
+            }
+            StreamingCompositorMode::Overlapped {
+                mut chunk_tx,
+                cancelled,
+                mut worker,
+                unfinished_composited,
+                ..
+            } => {
+                cancelled.store(true, Ordering::Release);
+                drop(chunk_tx.take());
+                if let Some(handle) = worker.take() {
+                    let _ = handle.join();
+                }
+                drop(unfinished_composited);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+#[allow(clippy::too_many_arguments)]
+fn run_streaming_composite_worker(
+    chunk_rx: mpsc::Receiver<(Vec<u8>, usize)>,
+    cancelled: Arc<AtomicBool>,
+    orig_stream: ResampledSourceStream,
+    composited_writer: Mp4StreamWriter,
+    composited_out_path: PathBuf,
+    mut raw_scratch: Option<(TempDirGuard, BufWriter<File>)>,
+    geom: CompositeGeometry,
+    orig_dims: (u32, u32),
+    gen_dims: (u32, u32),
+    out_dims: (u32, u32),
+    orig_frame_bytes: usize,
+    gen_frame_bytes: usize,
+    out_frame_bytes: usize,
+    cfg: VideoCompositeConfig,
+    lanczos_plan: Option<Lanczos3Plan>,
+) -> Result<WorkerOutcome> {
+    let (out_w, out_h) = (out_dims.0 as usize, out_dims.1 as usize);
+    let luts = CompositeLuts::new(&geom);
+    let chunk_frames = choose_composite_chunk_frames(out_frame_bytes, cfg.max_chunk_bytes);
+    let ingest_step = chunk_frames.clamp(1, 8);
+    let color_ema_radius = cfg.color_ema_radius;
+
+    struct ReadyCompositeFrame {
+        orig: Arc<Vec<u8>>,
+        gen_rgb: Vec<u8>,
+        alpha: Vec<u8>,
+        grade: FrameGrade,
+        ring_lab: Option<[f32; 3]>,
+    }
+
+    let mut orig_stream = Some(orig_stream);
+    let mut composited_writer = Some(composited_writer);
+    let mut pass1 = Pass1Runner::new(geom.mw, geom.mh, cfg);
+    let mut pending_native: VecDeque<(Arc<Vec<u8>>, Vec<u8>)> =
+        VecDeque::with_capacity(pass1.win_radius + color_ema_radius + ingest_step + 2);
+    let mut smoothed_ring_labs: Vec<Option<[f32; 3]>> = Vec::new();
+    let mut next_emit = 0usize;
+    let mut total_frames = 0usize;
+    let mut peak_frame_chunk_bytes = 0usize;
+    let mut midstream_source_error: Option<String> = None;
+
+    let emit_ready = |pass1: &mut Pass1Runner,
+                      pending: &mut VecDeque<(Arc<Vec<u8>>, Vec<u8>)>,
+                      smoothed_ring_labs: &mut Vec<Option<[f32; 3]>>,
+                      next_emit: &mut usize,
+                      ready_limit: usize,
+                      writer: &mut Mp4StreamWriter,
+                      peak_bytes: &mut usize|
+     -> Result<()> {
+        while *next_emit < ready_limit {
+            let batch_end = (*next_emit + chunk_frames).min(ready_limit);
+            let n = batch_end - *next_emit;
+            let mut batch_inputs: Vec<ReadyCompositeFrame> = Vec::with_capacity(n);
+            for t in *next_emit..batch_end {
+                let (orig, gen_rgb) = pending.pop_front().ok_or_else(|| {
+                    MediaError::Runtime(format!(
+                        "streaming video composite missing buffered native frame {t}"
+                    ))
+                })?;
+                let alpha = std::mem::take(&mut pass1.alpha_maps[t]);
+                let grade = pass1.grades[t];
+                let ring_lab = smooth_ring_lab_at(&pass1.raw_rings, t, color_ema_radius);
+                smoothed_ring_labs.push(ring_lab);
+                batch_inputs.push(ReadyCompositeFrame {
+                    orig,
+                    gen_rgb,
+                    alpha,
+                    grade,
+                    ring_lab,
+                });
+            }
+            let packed_bytes = n * out_frame_bytes;
+            *peak_bytes = (*peak_bytes).max(packed_bytes);
+            let mut out_chunk = vec![0u8; packed_bytes];
+            let parallel_roi = n == 1;
+            out_chunk
+                .par_chunks_exact_mut(out_frame_bytes)
+                .enumerate()
+                .try_for_each_init(RoiCompositeScratch::default, |scratch, (slot, dst_frame)| {
+                    let item = &batch_inputs[slot];
+                    composite_single_frame_native_roi(
+                        &item.orig,
+                        &item.gen_rgb,
+                        &item.alpha,
+                        item.grade,
+                        item.ring_lab,
+                        &geom,
+                        &luts,
+                        lanczos_plan.as_ref(),
+                        out_w,
+                        out_h,
+                        dst_frame,
+                        scratch,
+                        parallel_roi,
+                    )
+                })?;
+            writer.push_rgb8_chunk_owned(out_chunk, n)?;
+            *next_emit = batch_end;
+        }
+        Ok(())
+    };
+
+    while let Ok((gen_chunk_rgb, chunk_num_frames)) = chunk_rx.recv() {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(MediaError::Runtime(
+                "streaming video composite cancelled".into(),
+            ));
+        }
+        if chunk_num_frames == 0 {
+            continue;
+        }
+        let chunk_start_tick = total_frames;
+        total_frames += chunk_num_frames;
+
+        // Always append raw RGB8 frames to the sequential scratch file first in `Auto` mode so
+        // both EOF bypass and mid-stream source-error recovery have every frame 0..total_frames.
+        if let Some((_, ref mut scratch_w)) = raw_scratch {
+            scratch_w.write_all(&gen_chunk_rgb)?;
+        }
+        if midstream_source_error.is_some() {
+            continue;
+        }
+
+        // Process the incoming VAE chunk in bounded sub-batches to keep `pending_native` tight.
+        let mut sub_start = 0usize;
+        while sub_start < chunk_num_frames {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(MediaError::Runtime(
+                    "streaming video composite cancelled".into(),
+                ));
+            }
+            let sub_end = (sub_start + ingest_step).min(chunk_num_frames);
+            let sub_n = sub_end - sub_start;
+            let mut sub_pairs: Vec<(Arc<Vec<u8>>, Vec<u8>)> = Vec::with_capacity(sub_n);
+            let mut source_err_hit: Option<MediaError> = None;
+
+            for local_idx in sub_start..sub_end {
+                let tick = chunk_start_tick + local_idx;
+                let stream = orig_stream
+                    .as_mut()
+                    .expect("orig_stream active before midstream fallback");
+                match stream.read_arc_for_tick(tick) {
+                    Ok(Some(orig_arc)) => {
+                        if orig_arc.len() != orig_frame_bytes {
+                            source_err_hit = Some(MediaError::Geometry(format!(
+                                "streaming video composite orig frame {tick} len {} != expected {orig_frame_bytes} ({}x{}x3)",
+                                orig_arc.len(),
+                                geom.src_w,
+                                geom.src_h
+                            )));
+                            break;
+                        }
+                        let lo = local_idx * gen_frame_bytes;
+                        let gen_frame = gen_chunk_rgb[lo..lo + gen_frame_bytes].to_vec();
+                        sub_pairs.push((orig_arc, gen_frame));
+                    }
+                    Ok(None) => {
+                        source_err_hit = Some(MediaError::Runtime(
+                            "source video decoded 0 frames".into(),
+                        ));
+                        break;
+                    }
+                    Err(err) => {
+                        source_err_hit = Some(err);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(err) = source_err_hit {
+                if raw_scratch.is_some() {
+                    midstream_source_error = Some(err.to_string());
+                    drop(orig_stream.take());
+                    drop(composited_writer.take());
+                    let _ = std::fs::remove_file(&composited_out_path);
+                    pending_native.clear();
+                    break;
+                }
+                return Err(err);
+            }
+
+            let meas_pairs: Result<Vec<(Vec<u8>, Vec<u8>)>> = sub_pairs
+                .par_iter()
+                .map(|(orig_arc, gen_frame)| {
+                    let om = downsample_rgb8_to_measurement(
+                        orig_arc,
+                        geom.src_w,
+                        geom.src_h,
+                        Some(geom.region),
+                        geom.mw,
+                        geom.mh,
+                    )?;
+                    let gm = downsample_rgb8_to_measurement(
+                        gen_frame,
+                        geom.gen_w,
+                        geom.gen_h,
+                        None,
+                        geom.mw,
+                        geom.mh,
+                    )?;
+                    Ok((om, gm))
+                })
+                .collect();
+            let meas_pairs = meas_pairs?;
+
+            for pair in sub_pairs {
+                pending_native.push_back(pair);
+            }
+            pass1.push_measurement_batch(meas_pairs)?;
+
+            let ready_limit = pass1.raw_rings.len().saturating_sub(color_ema_radius);
+            if next_emit < ready_limit {
+                let writer = composited_writer
+                    .as_mut()
+                    .expect("composited_writer active before midstream fallback");
+                emit_ready(
+                    &mut pass1,
+                    &mut pending_native,
+                    &mut smoothed_ring_labs,
+                    &mut next_emit,
+                    ready_limit,
+                    writer,
+                    &mut peak_frame_chunk_bytes,
+                )?;
+            }
+            sub_start = sub_end;
+        }
+    }
+
+    if cancelled.load(Ordering::Acquire) {
+        return Err(MediaError::Runtime(
+            "streaming video composite cancelled".into(),
+        ));
+    }
+
+    drop(orig_stream.take());
+
+    if total_frames == 0 {
+        drop(composited_writer.take());
+        return Ok(WorkerOutcome::Empty {
+            report: VideoCompositeReport {
+                bypassed: true,
+                bypass_reason: Some("there are no frames to compare".into()),
+                frames_processed: 0,
+                input_src_dims: orig_dims,
+                input_gen_dims: gen_dims,
+                output_dims: gen_dims,
+                measure_dims: (geom.mw, geom.mh),
+                active_region: geom.region,
+                ..Default::default()
+            },
+        });
+    }
+
+    if let Some(err_str) = midstream_source_error {
+        let (scratch_dir, mut scratch_w) = raw_scratch.take().ok_or_else(|| {
+            MediaError::Runtime("missing raw RGB8 scratch file for mid-stream fallback".into())
+        })?;
+        scratch_w.flush()?;
+        let scratch_file = scratch_w
+            .into_inner()
+            .map_err(|e| MediaError::Io(e.into_error()))?;
+        let report = VideoCompositeReport {
+            bypassed: true,
+            bypass_reason: Some(err_str.clone()),
+            frames_processed: total_frames,
+            input_src_dims: orig_dims,
+            input_gen_dims: gen_dims,
+            output_dims: gen_dims,
+            measure_dims: (geom.mw, geom.mh),
+            active_region: geom.region,
+            ..Default::default()
+        };
+        return Ok(WorkerOutcome::NeedsBypassEncode {
+            _scratch_dir: scratch_dir,
+            scratch_file,
+            total_frames,
+            report,
+            source_error: Some(err_str),
+        });
+    }
+
+    // Flush the remaining Pass 1 tail (`<= win_radius = 4` frames) and evaluate the clip-wide
+    // bypass gate BEFORE emitting the final frames so Auto-bypassed clips skip tail compositing.
+    pass1.drain_ready(true);
+    let mean_edited_fraction = pass1.edited_frac_sum / total_frames as f64;
+    let bypass = evaluate_clip_bypass(&pass1.stats, mean_edited_fraction, &cfg);
+    let mut writer = composited_writer
+        .take()
+        .expect("composited_writer active at EOF");
+
+    if let Some(reason) = bypass.bypass_reason {
+        // Clip-wide Auto bypass tripped: drop speculative composited writer without waiting for
+        // slow faststart finalization, then hand the raw RGB8 scratch file to `finish()` to encode
+        // `bypass_out_path` once at `for_keeping()`.
+        drop(writer);
+        let (scratch_dir, mut scratch_w) = raw_scratch.take().ok_or_else(|| {
+            MediaError::Runtime("missing raw RGB8 scratch file for Auto bypass".into())
+        })?;
+        scratch_w.flush()?;
+        let scratch_file = scratch_w
+            .into_inner()
+            .map_err(|e| MediaError::Io(e.into_error()))?;
+        let report = VideoCompositeReport {
+            bypassed: true,
+            bypass_reason: Some(reason),
+            frames_processed: total_frames,
+            input_src_dims: orig_dims,
+            input_gen_dims: gen_dims,
+            output_dims: gen_dims,
+            measure_dims: (geom.mw, geom.mh),
+            active_region: geom.region,
+            mean_edited_fraction: 0.0,
+            median_changed_fraction: bypass.median_changed_fraction,
+            median_still_fraction: bypass.median_still_fraction,
+            median_global_lab_shift: bypass.median_global_lab_shift,
+            median_global_chroma_shift: bypass.median_global_chroma_shift,
+            median_still_half_residual_de: bypass.median_still_half_residual_de,
+            median_edge_corr: bypass.median_edge_corr,
+            mean_ring_lab_shift: [0.0; 3],
+            peak_frame_chunk_bytes: 0,
+            elapsed_ms: 0,
+        };
+        return Ok(WorkerOutcome::NeedsBypassEncode {
+            _scratch_dir: scratch_dir,
+            scratch_file,
+            total_frames,
+            report,
+            source_error: None,
+        });
+    }
+
+    // Localized edit (common case): flush the remaining <= 8 tail frames into the already-streaming
+    // composited MP4, finalize, and discard the raw RGB8 scratch file immediately!
+    emit_ready(
+        &mut pass1,
+        &mut pending_native,
+        &mut smoothed_ring_labs,
+        &mut next_emit,
+        total_frames,
+        &mut writer,
+        &mut peak_frame_chunk_bytes,
+    )?;
+    let summary = writer.finish_verified(total_frames)?;
+    drop(raw_scratch.take());
+    Ok(WorkerOutcome::Composited {
+        report: VideoCompositeReport {
+            bypassed: false,
+            bypass_reason: None,
+            frames_processed: total_frames,
+            input_src_dims: orig_dims,
+            input_gen_dims: gen_dims,
+            output_dims: out_dims,
+            measure_dims: (geom.mw, geom.mh),
+            active_region: geom.region,
+            mean_edited_fraction,
+            median_changed_fraction: bypass.median_changed_fraction,
+            median_still_fraction: bypass.median_still_fraction,
+            median_global_lab_shift: bypass.median_global_lab_shift,
+            median_global_chroma_shift: bypass.median_global_chroma_shift,
+            median_still_half_residual_de: bypass.median_still_half_residual_de,
+            median_edge_corr: bypass.median_edge_corr,
+            mean_ring_lab_shift: mean_ring_lab_shift(&smoothed_ring_labs),
+            peak_frame_chunk_bytes,
+            elapsed_ms: 0,
+        },
+        frames_written: summary.frames_written,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::edit_preserve::{lab_pixel_to_rgb, rgb_pixel_to_lab};
-    use crate::resize::resize_cover_crop_rgb8;
+    use crate::resize::{resize_cover_crop_rgb8, resize_lanczos3_rgb8};
+    #[cfg(feature = "ffmpeg")]
+    use crate::video::frames_shown;
 
     fn make_textured_scene_frame(w: usize, h: usize, frame_idx: usize) -> Vec<u8> {
         let mut buf = vec![0u8; w * h * 3];
@@ -3624,5 +4967,512 @@ mod tests {
             Some("tv"),
             "composited MP4 must inherit Limited (tv) color range from source plate"
         );
+    }
+
+    #[test]
+    fn roi_lanczos_composite_is_bit_exact_vs_full_frame_across_stretch_cover_crop_and_zero_alpha() {
+        let cases = [
+            ("stretch_localized", (640u32, 360u32), (448u32, 256u32), VideoSourceAlignment::Stretch, (180usize, 260usize, 70usize, 150usize)),
+            ("cover_crop_bottom_border", (640, 360), (640, 352), VideoSourceAlignment::CoverCrop, (210, 290, 170, 211)),
+            ("cover_crop_right_border", (640, 360), (448, 256), VideoSourceAlignment::CoverCrop, (340, 383, 80, 160)),
+            ("cover_crop_top_left_corner", (640, 360), (448, 256), VideoSourceAlignment::CoverCrop, (0, 42, 0, 40)),
+        ];
+
+        for (label, src_dims, gen_dims, alignment, (ax0, ax1, ay0, ay1)) in cases {
+            let mut cfg = VideoCompositeConfig::auto();
+            cfg.source_alignment = alignment;
+            let geom = resolve_geometry(src_dims, gen_dims, &cfg).unwrap();
+            let luts = CompositeLuts::new(&geom);
+            let plan = Lanczos3Plan::new(
+                geom.gen_w,
+                geom.gen_h,
+                geom.region.width,
+                geom.region.height,
+            )
+            .unwrap();
+
+            let orig = make_textured_scene_frame(geom.src_w, geom.src_h, 2);
+            let gen_native = apply_h3_dark_contrast_and_local_edit(
+                &orig,
+                geom.src_w,
+                geom.src_h,
+                geom.gen_w,
+                geom.gen_h,
+                0.62,
+                0.55,
+                0.15,
+                0.22,
+                -4.0,
+            );
+            let gen_full = resize_lanczos3_rgb8(
+                &gen_native,
+                geom.gen_w,
+                geom.gen_h,
+                geom.region.width,
+                geom.region.height,
+                RoundingMode::HalfAwayFromZero,
+            )
+            .unwrap();
+
+            let mut alpha = vec![0u8; geom.mw * geom.mh];
+            let x_end = ax1.min(geom.mw.saturating_sub(1));
+            let y_end = ay1.min(geom.mh.saturating_sub(1));
+            for my in ay0.min(y_end)..=y_end {
+                for mx in ax0.min(x_end)..=x_end {
+                    let edge = my == ay0 || my == y_end || mx == ax0 || mx == x_end;
+                    alpha[my * geom.mw + mx] = if edge { 112 } else { 255 };
+                }
+            }
+            let grade = FrameGrade {
+                gain: [0.91, 0.94, 0.96],
+                bias: [0.05, 0.03, 0.02],
+            };
+            let lab_shift = Some([2.5, -1.2, 0.8]);
+
+            let mut full_out = vec![0u8; orig.len()];
+            let mut roi_serial = vec![0u8; orig.len()];
+            let mut roi_par = vec![0u8; orig.len()];
+            let mut scratch = RoiCompositeScratch::default();
+
+            composite_single_frame_native_roi(
+                &orig,
+                &gen_full,
+                &alpha,
+                grade,
+                lab_shift,
+                &geom,
+                &luts,
+                None,
+                geom.src_w,
+                geom.src_h,
+                &mut full_out,
+                &mut scratch,
+                false,
+            )
+            .unwrap();
+            composite_single_frame_native_roi(
+                &orig,
+                &gen_native,
+                &alpha,
+                grade,
+                lab_shift,
+                &geom,
+                &luts,
+                Some(&plan),
+                geom.src_w,
+                geom.src_h,
+                &mut roi_serial,
+                &mut scratch,
+                false,
+            )
+            .unwrap();
+            composite_single_frame_native_roi(
+                &orig,
+                &gen_native,
+                &alpha,
+                grade,
+                lab_shift,
+                &geom,
+                &luts,
+                Some(&plan),
+                geom.src_w,
+                geom.src_h,
+                &mut roi_par,
+                &mut scratch,
+                true,
+            )
+            .unwrap();
+
+            assert_eq!(
+                roi_serial, full_out,
+                "case {label}: ROI-only serial Lanczos composite must be 100% bit-exact vs full-frame"
+            );
+            assert_eq!(
+                roi_par, full_out,
+                "case {label}: ROI-only parallel Lanczos composite must be 100% bit-exact vs full-frame"
+            );
+
+            // All-zero alpha frame fast path must return 100% bit-exact untouched native source.
+            let zero_alpha = vec![0u8; geom.mw * geom.mh];
+            let mut zero_out = vec![0u8; orig.len()];
+            composite_single_frame_native_roi(
+                &orig,
+                &gen_native,
+                &zero_alpha,
+                grade,
+                lab_shift,
+                &geom,
+                &luts,
+                Some(&plan),
+                geom.src_w,
+                geom.src_h,
+                &mut zero_out,
+                &mut scratch,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                zero_out, orig,
+                "case {label}: all-zero alpha fast path must copy native source bit-exact"
+            );
+        }
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn streaming_video_compositor_matches_two_pass_and_handles_auto_bypass_and_hdr() {
+        if !crate::mux::ffmpeg_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let orig_path = dir.path().join("orig_16x9.mp4");
+        let gen_mp4_path = dir.path().join("gen_7x4.mp4");
+        let two_pass_out = dir.path().join("two_pass_out.mp4");
+        let stream_out = dir.path().join("stream_out.mp4");
+        let stream_bypass = dir.path().join("stream_bypass.mp4");
+
+        // 16 frames > win_radius(4) + color_ema_radius(4) = 8 so streaming emits mid-flight AND
+        // flushes the tail at EOF! Include an untouched frame at t=0 and localized edit on t>=1.
+        let (src_w, src_h) = (640u32, 360u32);
+        let (gen_w, gen_h) = (448u32, 256u32);
+        let n_frames = 16usize;
+        let orig_frames: Vec<Vec<u8>> = (0..n_frames)
+            .map(|t| make_textured_scene_frame(src_w as usize, src_h as usize, t))
+            .collect();
+
+        let mut ow = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&orig_path, src_w, src_h)
+                .with_fps(24)
+                .with_crf(6)
+                .with_preset("ultrafast")
+                .with_color_range(VideoColorRange::Limited),
+            None,
+        )
+        .unwrap();
+        for f in &orig_frames {
+            ow.push_rgb8_chunk(f, 1).unwrap();
+        }
+        ow.finish().unwrap();
+
+        let audio_len = n_frames * 32_000 / 24;
+        let tone: Vec<f32> = (0..audio_len)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 32_000.0).sin())
+            .collect();
+
+        let gen_frames: Vec<Vec<u8>> = orig_frames
+            .iter()
+            .enumerate()
+            .map(|(t, orig_f)| {
+                if t == 0 {
+                    // Untouched frame at t=0 exercises zero-alpha / minimal-alpha fast path too.
+                    resize_cover_crop_rgb8(
+                        orig_f,
+                        src_w as usize,
+                        src_h as usize,
+                        gen_w as usize,
+                        gen_h as usize,
+                        RoundingMode::HalfAwayFromZero,
+                    )
+                    .unwrap()
+                } else {
+                    apply_h3_dark_contrast_and_local_edit(
+                        orig_f,
+                        src_w as usize,
+                        src_h as usize,
+                        gen_w as usize,
+                        gen_h as usize,
+                        0.58 + (t as f64) * 0.006,
+                        0.50,
+                        0.09,
+                        0.20,
+                        -4.0,
+                    )
+                }
+            })
+            .collect();
+
+        // Also write lossless-ish MP4 for 2-pass reference comparison.
+        let mut gw = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&gen_mp4_path, gen_w, gen_h)
+                .with_fps(24)
+                .with_crf(6)
+                .with_preset("ultrafast")
+                .with_color_range(VideoColorRange::Limited),
+            None,
+        )
+        .unwrap();
+        for f in &gen_frames {
+            gw.push_rgb8_chunk(f, 1).unwrap();
+        }
+        gw.finish().unwrap();
+
+        // 1. Localized edit: compare StreamingVideoCompositor (CoverCrop & Stretch) vs 2-pass.
+        for alignment in [VideoSourceAlignment::CoverCrop, VideoSourceAlignment::Stretch] {
+            let mut cfg = VideoCompositeConfig::auto();
+            cfg.source_alignment = alignment;
+            let aligned_gen_frames: Vec<Vec<u8>> = if alignment == VideoSourceAlignment::CoverCrop {
+                gen_frames.clone()
+            } else {
+                orig_frames
+                    .iter()
+                    .enumerate()
+                    .map(|(t, orig_f)| {
+                        let native_edited = if t == 0 {
+                            orig_f.clone()
+                        } else {
+                            apply_h3_dark_contrast_and_local_edit(
+                                orig_f,
+                                src_w as usize,
+                                src_h as usize,
+                                src_w as usize,
+                                src_h as usize,
+                                0.58 + (t as f64) * 0.006,
+                                0.50,
+                                0.09,
+                                0.20,
+                                -4.0,
+                            )
+                        };
+                        resize_lanczos3_rgb8(
+                            &native_edited,
+                            src_w as usize,
+                            src_h as usize,
+                            gen_w as usize,
+                            gen_h as usize,
+                            RoundingMode::HalfAwayFromZero,
+                        )
+                        .unwrap()
+                    })
+                    .collect()
+            };
+            let aligned_gen_mp4 = if alignment == VideoSourceAlignment::CoverCrop {
+                gen_mp4_path.clone()
+            } else {
+                let p = dir.path().join("gen_7x4_stretch.mp4");
+                let mut sw = Mp4StreamWriter::start(
+                    Mp4StreamWriterConfig::new(&p, gen_w, gen_h)
+                        .with_fps(24)
+                        .with_crf(6)
+                        .with_preset("ultrafast")
+                        .with_color_range(VideoColorRange::Limited),
+                    None,
+                )
+                .unwrap();
+                for f in &aligned_gen_frames {
+                    sw.push_rgb8_chunk(f, 1).unwrap();
+                }
+                sw.finish().unwrap();
+                p
+            };
+            let tpl = Mp4StreamWriterConfig::new(&stream_bypass, gen_w, gen_h)
+                .with_fps(24)
+                .with_color_range(VideoColorRange::Limited)
+                .for_keeping();
+
+            let two_pass_path = dir.path().join(format!("two_pass_{alignment:?}.mp4"));
+            let s_comp_path = dir.path().join(format!("stream_comp_{alignment:?}.mp4"));
+            let s_byp_path = dir.path().join(format!("stream_byp_{alignment:?}.mp4"));
+
+            let rep_two = composite_video_files(
+                &orig_path,
+                &aligned_gen_mp4,
+                &two_pass_path,
+                &cfg,
+                Some(&tpl),
+                Some((&tone, &tone)),
+            )
+            .unwrap();
+
+            let mut compositor = StreamingVideoCompositor::start(
+                StreamingCompositeConfig {
+                    orig_video_path: orig_path.clone(),
+                    gen_dims: (gen_w, gen_h),
+                    gen_fps: 24.0,
+                    composited_out_path: s_comp_path.clone(),
+                    bypass_out_path: s_byp_path.clone(),
+                    scratch_dir: Some(dir.path().to_path_buf()),
+                    composite: cfg,
+                    auto_source_alignment: false,
+                    writer_template: tpl,
+                },
+                Some((&tone, &tone)),
+            )
+            .unwrap();
+            // Feed in 5-frame chunks like GPU VAE windows (5 + 5 + 5 + 1 = 16).
+            for chunk in aligned_gen_frames.chunks(5) {
+                let mut packed = Vec::with_capacity(chunk.len() * gen_w as usize * gen_h as usize * 3);
+                for f in chunk {
+                    packed.extend_from_slice(f);
+                }
+                compositor.push_gen_rgb8_chunk_owned(packed, chunk.len()).unwrap();
+            }
+            let out = compositor.finish_verified(n_frames).unwrap();
+
+            assert!(!rep_two.bypassed && !out.report.bypassed, "{alignment:?}: two={rep_two:?} stream={:?}", out.report);
+            assert_eq!(out.output_path, s_comp_path);
+            assert!(!s_byp_path.exists(), "localized edit must not leave bypass MP4 behind");
+            assert_eq!(out.report.output_dims, rep_two.output_dims);
+            assert_eq!(out.report.frames_processed, rep_two.frames_processed);
+            assert_eq!(out.report.active_region, rep_two.active_region);
+            assert!(
+                (out.report.mean_edited_fraction - rep_two.mean_edited_fraction).abs() < 0.02,
+                "{alignment:?}: mean_edited_fraction drift: stream={} vs two_pass={}",
+                out.report.mean_edited_fraction,
+                rep_two.mean_edited_fraction
+            );
+            assert!(
+                (out.report.mean_ring_lab_shift[0] - rep_two.mean_ring_lab_shift[0]).abs() < 0.6,
+                "{alignment:?}: ring ΔL* drift: stream={:?} vs two_pass={:?}",
+                out.report.mean_ring_lab_shift,
+                rep_two.mean_ring_lab_shift
+            );
+            let probe = Mp4Reader::probe(&out.output_path).unwrap();
+            assert_eq!((probe.width, probe.height, probe.frame_count), (src_w, src_h, Some(n_frames as u64)));
+            assert!(probe.has_audio, "streaming composited MP4 must carry audio");
+            assert_eq!(probe.color_range.as_deref(), Some("tv"));
+        }
+
+        // 2. Global relight in Auto mode: EOF bypass encodes `bypass_out_path` once at
+        //    `for_keeping()`, deletes speculative `composited_out_path`, and stays splice-compatible!
+        let global_frames: Vec<Vec<u8>> = gen_frames
+            .iter()
+            .map(|f| {
+                f.chunks_exact(3)
+                    .flat_map(|px| {
+                        [
+                            (f32::from(px[2]) * 0.4) as u8,
+                            (f32::from(px[0]) * 0.4) as u8,
+                            (f32::from(px[1]) * 1.2 + 70.0).min(255.0) as u8,
+                        ]
+                    })
+                    .collect()
+            })
+            .collect();
+        let keeping_tpl = Mp4StreamWriterConfig::new(&stream_bypass, gen_w, gen_h)
+            .with_fps(24)
+            .with_color_range(VideoColorRange::Limited)
+            .for_keeping();
+        let mut byp_comp = StreamingVideoCompositor::start(
+            StreamingCompositeConfig {
+                orig_video_path: orig_path.clone(),
+                gen_dims: (gen_w, gen_h),
+                gen_fps: 24.0,
+                composited_out_path: stream_out.clone(),
+                bypass_out_path: stream_bypass.clone(),
+                scratch_dir: Some(dir.path().to_path_buf()),
+                composite: VideoCompositeConfig::auto(),
+                auto_source_alignment: true,
+                writer_template: keeping_tpl,
+            },
+            Some((&tone, &tone)),
+        )
+        .unwrap();
+        for chunk in global_frames.chunks(4) {
+            let mut packed = Vec::with_capacity(chunk.len() * gen_w as usize * gen_h as usize * 3);
+            for f in chunk {
+                packed.extend_from_slice(f);
+            }
+            byp_comp.push_gen_rgb8_chunk_owned(packed, chunk.len()).unwrap();
+        }
+        let byp_out = byp_comp.finish_verified(n_frames).unwrap();
+        assert!(byp_out.report.bypassed, "global relight must Auto-bypass: {:?}", byp_out.report);
+        assert_eq!(byp_out.output_path, stream_bypass);
+        assert!(!stream_out.exists(), "speculative composited MP4 must be removed on Auto bypass");
+        assert!(byp_out.source_error.is_none());
+        let byp_probe = Mp4Reader::probe(&stream_bypass).unwrap();
+        assert_eq!((byp_probe.width, byp_probe.height, byp_probe.frame_count), (gen_w, gen_h, Some(n_frames as u64)));
+        assert!(byp_probe.has_audio);
+
+        // Verify bypassed `for_keeping()` MP4 is directly `splice::WRITTEN`-compatible!
+        let part_path = dir.path().join("join_part.mp4");
+        let mut pw = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&part_path, gen_w, gen_h)
+                .with_fps(24)
+                .with_color_range(VideoColorRange::Limited)
+                .for_splicing(),
+            Some((&tone, &tone)),
+        )
+        .unwrap();
+        pw.push_rgb8_chunk(&vec![128u8; n_frames * gen_w as usize * gen_h as usize * 3], n_frames).unwrap();
+        pw.finish().unwrap();
+        let spliced = crate::splice::splice_video(
+            &stream_bypass,
+            &part_path,
+            &dir.path().join("spliced_bypass.mp4"),
+            crate::splice::SpliceAt {
+                start_s: n_frames as f64 / 24.0,
+                end_s: None,
+                overlap_s: 1.0 / 24.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            spliced.encoded_again, None,
+            "Auto-bypassed streaming composite MP4 must stay splice::WRITTEN-compatible"
+        );
+
+        // 3. HDR pre-bypass (`smpte2084` / PQ transfer characteristic): Auto mode pre-bypasses
+        //    immediately before opening `orig` frame decode; forced mode still composites.
+        let hdr_orig = dir.path().join("orig_hdr_pq.mp4");
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-y", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=s=320x192:r=24:d=0.5",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-colorspace", "bt2020nc", "-color_primaries", "bt2020",
+                    "-color_trc", "smpte2084", "-color_range", "tv",
+                ])
+                .arg(&hdr_orig)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let hdr_probe = Mp4Reader::probe(&hdr_orig).unwrap();
+        assert!(hdr_probe.is_hdr(), "expected PQ HDR probe, got {:?}", hdr_probe.color_transfer);
+
+        let hdr_comp_path = dir.path().join("hdr_should_not_exist.mp4");
+        let hdr_byp_path = dir.path().join("hdr_bypass.mp4");
+        let hdr_tpl = Mp4StreamWriterConfig::new(&hdr_byp_path, 320, 192)
+            .with_fps(24)
+            .with_color_range(VideoColorRange::Limited)
+            .for_keeping();
+        let mut hdr_stream = StreamingVideoCompositor::start(
+            StreamingCompositeConfig {
+                orig_video_path: hdr_orig.clone(),
+                gen_dims: (320, 192),
+                gen_fps: 24.0,
+                composited_out_path: hdr_comp_path.clone(),
+                bypass_out_path: hdr_byp_path.clone(),
+                scratch_dir: Some(dir.path().to_path_buf()),
+                composite: VideoCompositeConfig::auto(),
+                auto_source_alignment: true,
+                writer_template: hdr_tpl,
+            },
+            None,
+        )
+        .unwrap();
+        hdr_stream
+            .push_gen_rgb8_chunk_owned(vec![96u8; 12 * 320 * 192 * 3], 12)
+            .unwrap();
+        let hdr_out = hdr_stream.finish_verified(12).unwrap();
+        assert!(hdr_out.report.bypassed, "HDR source must pre-bypass in Auto mode");
+        assert_eq!(hdr_out.report.bypass_reason.as_deref(), Some("the source video is HDR"));
+        assert_eq!(hdr_out.output_path, hdr_byp_path);
+        assert!(!hdr_comp_path.exists(), "HDR pre-bypass must never create composited MP4");
+
+        // 2-pass `composite_video_files` agrees on HDR pre-bypass too!
+        let rep_hdr_two = composite_video_files(
+            &hdr_orig,
+            &hdr_byp_path,
+            &two_pass_out,
+            &VideoCompositeConfig::auto(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(rep_hdr_two.bypassed);
+        assert_eq!(rep_hdr_two.bypass_reason.as_deref(), Some("the source video is HDR"));
+        assert!(!two_pass_out.exists());
     }
 }
