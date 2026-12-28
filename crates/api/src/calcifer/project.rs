@@ -237,7 +237,7 @@ pub struct Queued {
 pub struct NoMachine {
     /// What they lack: `a GPU`.
     pub needs: String,
-    /// Why, once: `This computer has no GPU, and nothing measured says this runs without one: render it on a new rental.`
+    /// Why, once: `This computer has no GPU, and this needs one: render it on a new rental.`
     pub line: String,
 }
 
