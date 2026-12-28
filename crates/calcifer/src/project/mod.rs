@@ -41,7 +41,7 @@ mod plain_tests;
 #[cfg(test)]
 mod rewrite_tests;
 #[cfg(test)]
-mod files_room_tests;
+pub(crate) mod files_room_tests;
 #[cfg(test)]
 mod called_models_tests;
 #[cfg(test)]
@@ -3465,8 +3465,8 @@ async fn dismiss(State(api): State<Arc<Api>>, Path((id, warning)): Path<(String,
     Ok(Json(json!({})))
 }
 
-/// `POST /v1/projects/{id}/reclaim`: what it would free, and with `yes` frees it: orphans' versions, and any file nothing else
-/// names. What a run left in `.runs/` that `files/` doesn't hold stays, listed. Refused while the project renders. Never automatic.
+/// `POST /v1/projects/{id}/reclaim`: what it would free: orphans' versions, and any file nothing else names. `yes`, which frees it, is refused
+/// for now (`leftovers::deletes_none`). What a run left in `.runs/` that `files/` doesn't hold stays, listed. Never automatic.
 async fn reclaim(
     State(api): State<Arc<Api>>,
     Path(id): Path<String>,
@@ -3474,6 +3474,10 @@ async fn reclaim(
 ) -> Result<Json<Reclaimed>, Refusal> {
     let asked: Reclaim = parse(&body?)?;
     let project = api.projects.get(&api, &id)?;
+    // So nothing below for `yes` is reached until a project can tell a file that was let go of from one that was lost (cl-1841).
+    if asked.yes {
+        return Err(leftovers::deletes_none());
+    }
     let id = project.id.clone();
     // Run via `block_in_place` (not `spawn_blocking`) so `keyed::CLAIM` and `history::EDITING`
     // task-locals remain active throughout `folder.act()` and `keyed::answering(...)`.
@@ -7777,16 +7781,28 @@ impl Walk {
         let sent = async {
             let _inputs = standing.inputs.clone().ok_or_else(|| cannot(&name, "something it reads isn't ready yet".into()))?;
             for read in &standing.reads {
-                let gone: Vec<&str> = read
-                    .files
-                    .iter()
-                    .filter(|(role, _)| role.as_str() != format::CLEANED)
-                    .map(|(_, sha256)| sha256)
-                    .filter(|sha256| lock.files.get(*sha256).is_none_or(|file| self.folder().missing(file)))
-                    .map(|sha256| folder::prefix_of(sha256))
-                    .collect();
-                if !gone.is_empty() {
-                    return Err(cannot(&name, format!("{} of {} isn't on this computer. Open the project in the browser to download it", gone.join(", "), read.name)));
+                // One a machine keeps isn't missing: it's fetched, or what binds the call names the machine.
+                let gone = read.files.iter().any(|(role, sha256)| {
+                    role.as_str() != format::CLEANED && lock.files.get(sha256).is_none_or(|file| self.folder().missing(file))
+                });
+                if gone {
+                    let its = &doc.assets[read.asset].name;
+                    let of = read.number.map_or_else(|| its.clone(), |number| format!("{its}.{number}"));
+                    let what = match doc.assets[read.asset].kind.as_str() {
+                        "image" => "picture",
+                        "video" => "video",
+                        "audio" => "sound",
+                        _ => "file",
+                    };
+                    // A take named by its number, or approved, stays what's read though a newer one is made.
+                    let again = match stand[read.asset].state {
+                        _ if !doc.makes(read.asset) => format!("Add {its}'s {what} again"),
+                        _ if read.number.is_some() => format!("Render {its} again and use the new one in {name}"),
+                        Stand::Pinned { .. } => format!("Render {its} again and approve the new one"),
+                        _ => format!("Render {its} again"),
+                    };
+                    return Err(cannot(&name, format!("{of}'s {what} isn't on this computer"))
+                        .remedy(format!("{again}, take {of} out of {name}, or bring the file back from a computer that still has it.")));
                 }
             }
             let with = doc.target(i);
@@ -8234,8 +8250,7 @@ impl Walk {
             let fixed = input.contains_key("seed");
             let seeded = !fixed && maker.accepts.contains("seed");
             let holds = now
-                .asset(&name)
-                .and_then(|held| held.made_of(&inputs, seed, own_seed))
+                .made_of(&name, &inputs, seed, own_seed)
                 .map(|version| version.number);
             let going = now
                 .pending

@@ -390,7 +390,7 @@ fn next_due(lock: &Lock, window: i64, now: i64) -> Option<i64> {
 pub(super) struct Used {
     /// Something of them can't be told, so it may be any box.
     pub any: bool,
-    /// The boxes they read, by id, and by name key for one that has none.
+    /// The boxes they read, by id and by name key: a row whose box came back without it isn't that box's any more (`crdt::part_rows`).
     boxes: BTreeSet<String>,
     /// The runs whose files are on their way: a box that has the take of one waits for them.
     pub runs: BTreeSet<u64>,
@@ -402,7 +402,7 @@ impl Used {
     pub(super) fn of(folder: &Folder, lock: &Lock) -> Self {
         let mut used = Self { runs: lock.walk.runs.keys().copied().collect(), ..Self::default() };
         // What a run on its way makes is its box's, and what it reads is its render's.
-        used.boxes.extend(lock.pending.values().map(|pending| pending.box_id.clone()).filter(|id| !id.is_empty()));
+        used.boxes.extend(lock.pending.values().flat_map(|pending| [pending.box_id.clone(), graph::name_key(&pending.asset)]).filter(|key| !key.is_empty()));
         used.any = lock.pending.values().any(|pending| pending.box_id.is_empty() || !lock.walk.asks.iter().any(|ask| ask.id == pending.ask));
         // Asks of the same words share them: a project may have thousands of boxes.
         let mut docs: BTreeMap<&str, Doc> = BTreeMap::new();
@@ -438,15 +438,14 @@ impl Used {
             let asset = &doc.assets[i];
             // A mention of one certain take is only in `reads`, a text box's only in `inlined`.
             next.extend(doc.upstream[i].iter().chain(&asset.inlined).copied().chain(asset.reads.iter().map(|read| read.asset)));
-            self.boxes.insert(if asset.id.is_empty() { graph::name_key(&asset.name) } else { asset.id.clone() });
+            self.boxes.extend([asset.id.clone(), graph::name_key(&asset.name)].into_iter().filter(|key| !key.is_empty()));
             self.files.extend(asset.pin.iter().cloned().chain(media_refs::of_asset(asset).map(str::to_owned)));
         }
         true
     }
 
     pub(super) fn uses(&self, held: &super::folder::Asset) -> bool {
-        let key = if held.id.is_empty() { graph::name_key(&held.name) } else { held.id.clone() };
-        self.any || self.boxes.contains(&key) || held.files().any(|file| self.files.contains(file)) || held.on_record().any(|version| version.run.is_some_and(|run| self.runs.contains(&run)))
+        self.any || self.boxes.contains(&held.id) || self.boxes.contains(&graph::name_key(&held.name)) || held.files().any(|file| self.files.contains(file)) || held.on_record().any(|version| version.run.is_some_and(|run| self.runs.contains(&run)))
     }
 }
 

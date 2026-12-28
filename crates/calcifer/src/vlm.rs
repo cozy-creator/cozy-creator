@@ -674,7 +674,7 @@ pub(crate) async fn run_call(
     target: &str,
     input: Map<String, Value>,
 ) -> Result<Run, Error> {
-    let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line, turn } = place;
+    let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line, turn, began } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
         crate::runs::hub(api, "")
@@ -701,6 +701,9 @@ pub(crate) async fn run_call(
             turn,
         )
         .await?;
+        if let Some(began) = began {
+            began(&asked.run.id);
+        }
         asked.ended().await
     }
     .await;
