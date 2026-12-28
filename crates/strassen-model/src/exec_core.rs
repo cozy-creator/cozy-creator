@@ -551,6 +551,25 @@ pub(crate) fn reclaim_idle_session(
     0
 }
 
+/// Lets go of weights with a LoRA worked in that an idle session keeps in RAM, as much as the computer is `short` of: they can be made
+/// again. They don't count in the budget for page-locked RAM, so with enough RAM nothing would be gained. Says whether any went.
+fn give_idle_ram(session: &Mutex<AuthorSession>, copies: &BakedWeightCache, short: &dyn Fn() -> u64) -> bool {
+    let Ok(_idle) = session.try_lock() else {
+        return false;
+    };
+    let mut gave = 0;
+    while let lacks @ 1.. = short() {
+        match copies.give_ram(lacks) {
+            0 => break,
+            more => gave += more,
+        }
+    }
+    if gave > 0 {
+        tracing::info!(gave_mib = gave >> 20, "an idle model's weights with a LoRA worked in make way in RAM");
+    }
+    gave > 0
+}
+
 fn compute_companion_slices_digest(
     slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
     slot_config: Option<&(&str, Option<Value>)>,
@@ -703,7 +722,8 @@ impl ExecHostCore {
         let est_sess = weak_sess.clone();
         let est_res = Arc::clone(&self.residency);
         let reclaim_res = Arc::clone(&self.residency);
-        self.engine.register_warm_cache_reclaim_hook(
+        let (ram_sess, copies) = (weak_sess.clone(), Arc::downgrade(&self.baked_cache));
+        self.engine.register_idle_model(
             format!("gpu{dev}:{tag}"),
             move || est_sess.upgrade().map_or(0, |sess| idle_session_bytes(&sess, &est_res)),
             move |target_bytes| {
@@ -712,6 +732,7 @@ impl ExecHostCore {
                 };
                 reclaim_idle_session(target_bytes, &sess_arc, &reclaim_res)
             },
+            move |short| ram_sess.upgrade().zip(copies.upgrade()).is_some_and(|(sess, copies)| give_idle_ram(&sess, &copies, short)),
         )
     }
 
@@ -1115,6 +1136,25 @@ pub(crate) fn initial_request_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_session_gives_as_many_merged_weights_as_the_computer_lacks_ram_for() {
+        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let spec = RequestSpec::new(1, OperationId::new("test", "idle"), budget);
+        let session = Mutex::new(AuthorSession::new(Engine::cpu(strassen::SmArch::Sm89), spec));
+        let copies = BakedWeightCache::new(64);
+        let key = |n| strassen::exec::BakedWeightKey::new(n, 1, "model", "proj", 0, [0; 32], strassen::exec::graph::WeightEncoding::Int8, 0);
+        (0..4).for_each(|n| copies.insert(key(n), Arc::new(vec![0; 8])));
+        let kept = || copies.stats().current_bytes as u64;
+        let gives = |short: u64| give_idle_ram(&session, &copies, &|| (kept() + short).saturating_sub(32));
+        let runs = session.lock().unwrap();
+        assert!(!gives(12) && kept() == 32, "it runs");
+        drop(runs);
+        assert!(!gives(0) && kept() == 32, "there is enough RAM, so a budget's limit was reached");
+        assert!(gives(12) && kept() == 16, "no more than it takes");
+        assert!(gives(100) && kept() == 0);
+        assert!(!gives(100), "nothing is left");
+    }
 
     #[test]
     fn large_pictures_are_decoded_one_by_one() {

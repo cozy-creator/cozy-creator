@@ -133,6 +133,7 @@ export interface EnhanceAssetResponse {
   reused?: boolean
   timing_ms?: number
   note?: string
+  inferred_params?: Record<string, JsonValue>
 }
 
 /** Normalized `[0..1]` source-image crop payload for `POST /v1/projects/{id}/assets/{name}/crop`. */
@@ -162,6 +163,7 @@ export interface NodeTakeSnapshot {
   run_id?: string
   tool?: string
   routed?: AutoRouteProvenance | null
+  inferred_params?: Record<string, JsonValue> | null
   seed?: number
   fields?: Record<string, JsonValue> | null
   error?: ErrorBody | null
@@ -846,9 +848,11 @@ export class Client {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/crop`, body, undefined, write)
   }
 
-  /** The project's history, newest first. */
-  history(id: string, limit: number): Promise<History> {
-    return this.json(`${project(id)}/history?limit=${limit}`)
+  /** The project's history, newest first (optionally filtered to a scope: `"canvas"` or `"node:<box_id>"`). */
+  history(id: string, limit: number, scope?: string): Promise<History> {
+    const query = new URLSearchParams({ limit: String(limit) })
+    if (scope) query.set("scope", scope)
+    return this.json(`${project(id)}/history?${query}`)
   }
 
   /** An entry taken back: by its id, or the edit this page called it. */

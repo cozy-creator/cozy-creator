@@ -42,8 +42,8 @@ impl Page {
     }
 
     /// The status of an ask that may be refused, and what it says.
-    async fn tried(&self, method: &str, path: &str) -> (u16, String) {
-        let said = self.http.request(method.parse().unwrap(), format!("{}/{path}", self.at)).json(&json!({})).send().await.unwrap();
+    async fn tried(&self, method: &str, path: &str, body: Value) -> (u16, String) {
+        let said = self.http.request(method.parse().unwrap(), format!("{}/{path}", self.at)).json(&body).send().await.unwrap();
         (said.status().as_u16(), said.text().await.unwrap())
     }
 
@@ -90,7 +90,7 @@ async fn a_deleted_box_comes_back_whatever_was_done_since() {
     let id = page.project.folder.written().unwrap().get("Performer").unwrap().id.clone();
     page.ask("DELETE", "assets/Performer", Value::Null).await;
     for n in 0..210 {
-        page.ask("PATCH", "assets/Slogan", json!({"fields": {"text": format!("Open until {n}")}})).await;
+        page.ask("PATCH", "canvas", json!({"cards": {"Slogan": {"x": n, "y": 0}}})).await;
     }
     let listed = page.deleted().await.items;
     assert_eq!(listed.len(), 1, "{listed:?}");
@@ -101,8 +101,15 @@ async fn a_deleted_box_comes_back_whatever_was_done_since() {
     assert_eq!(page.sees("Performer"), before);
     assert_eq!(page.project.folder.written().unwrap().get("Performer").unwrap().id, id);
     assert!(page.deleted().await.items.is_empty());
-    page.ask("POST", "history/undo", json!({})).await;
+    page.ask("POST", "history/undo", json!({"scope": "canvas"})).await;
     assert_eq!(page.sees("Performer"), None);
+
+    // What was done to it since it came back is not lost by a step on the canvas.
+    page.restore(&page.deleted().await.items[0].id).await;
+    page.ask("PATCH", "assets/Performer", json!({"fields": {"description": "a short singer"}})).await;
+    assert_eq!(page.tried("POST", "history/undo", json!({"scope": "canvas"})).await.0, 409);
+    page.ask("PATCH", "assets/Performer", json!({"fields": {"description": "a tall singer"}})).await;
+    page.ask("DELETE", "assets/Performer", Value::Null).await;
 
     // Its name is another's by now.
     page.ask("POST", "assets", json!({"name": "Performer", "exact": true, "kind": "text", "fields": {"text": "Another one"}})).await;
@@ -182,7 +189,7 @@ async fn delete_now_takes_only_what_was_shown() {
     page.ask("DELETE", &format!("deleted/{}", of("Ann")), Value::Null).await;
     page.ask("DELETE", &format!("deleted/{}", of("Bea")), Value::Null).await;
     assert_eq!(page.deleted().await.items.iter().map(|item| (item.name.as_str(), item.id.clone())).collect::<Vec<_>>(), [("Cleo", of("Cleo"))]);
-    assert_eq!(page.tried("DELETE", &format!("deleted/{}", of("Bea"))).await.0, 404);
+    assert_eq!(page.tried("DELETE", &format!("deleted/{}", of("Bea")), Value::Null).await.0, 404);
 
     // A render of it was still going, and lands on it.
     page.ask("DELETE", "assets/Performer", Value::Null).await;
@@ -190,7 +197,7 @@ async fn delete_now_takes_only_what_was_shown() {
     let id = page.project.folder.lock().unwrap().deleted_box("Performer", "").unwrap().id.clone();
     let late = Version { id: super::new_key(), number: 2, files: Files::from([("image".into(), face.clone())]), ..Default::default() };
     page.project.folder.update_lock(|lock| lock.list_deleted("Performer", &id, "image", late)).unwrap();
-    let (status, said) = page.tried("DELETE", &format!("deleted/{}", was.id)).await;
+    let (status, said) = page.tried("DELETE", &format!("deleted/{}", was.id), Value::Null).await;
     assert!(status == 409 && said.contains("deleted_changed"), "{status} {said}");
     let is = page.deleted().await.items.into_iter().find(|item| item.name == "Performer").unwrap();
     assert_eq!(is.takes, 2);
@@ -214,8 +221,8 @@ async fn deleted_for_good_never_comes_back() {
         };
         page.ask("DELETE", &format!("deleted/{}", page.deleted().await.items[0].id), Value::Null).await;
         assert!(page.purged(&file));
-        for step in ["redo", "undo", "undo", "undo", "redo", "redo", "redo"] {
-            page.tried("POST", &format!("history/{step}")).await;
+        for (step, scope) in ["redo", "undo", "undo", "undo", "redo", "redo", "redo"].into_iter().flat_map(|step| [(step, json!({"scope": "canvas"})), (step, json!({}))]) {
+            page.tried("POST", &format!("history/{step}"), scope).await;
             assert_eq!(page.sees("Performer"), None, "{step}, undone: {undone}");
             assert!(page.deleted().await.items.iter().all(|item| item.name != "Performer"), "{step}, undone: {undone}");
         }
@@ -237,7 +244,7 @@ async fn a_take_that_a_waiting_render_reads_stays() {
     }).unwrap();
     page.ask("DELETE", "assets/Performer/versions/1", Value::Null).await;
     let item = page.deleted().await.items.remove(0);
-    let (status, said) = page.tried("DELETE", &format!("deleted/{}", item.id)).await;
+    let (status, said) = page.tried("DELETE", &format!("deleted/{}", item.id), Value::Null).await;
     assert!(status == 409 && said.contains("deleted_in_use"), "{status} {said}");
     assert!(!page.purged(&file));
     assert_eq!(page.deleted().await.items, [item.clone()]);

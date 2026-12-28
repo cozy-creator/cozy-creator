@@ -74,8 +74,10 @@ const SCHEMA: &str = "
         words TEXT NOT NULL,
         edits TEXT NOT NULL,
         changes TEXT NOT NULL,
-        undone TEXT
-    ) STRICT;";
+        undone TEXT,
+        scope TEXT NOT NULL DEFAULT ''
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS ops_scope_id ON ops(scope, id);";
 const CRDT_SCHEMA: &str = "
     CREATE TABLE crdt_document (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -138,6 +140,9 @@ pub(crate) struct OpRow {
     pub edits: String,
     pub changes: String,
     pub undone: Option<String>,
+    /// Explicit history scope (`"canvas"` or `"node:<box_id>"`); empty in legacy rows/snapshots.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
 }
 
 /// What a transaction writes beside the rows it changed.
@@ -448,6 +453,12 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
     conn.execute_batch(super::journal::ROUTES).map_err(e)?;
     conn.execute_batch(super::journal::RESPONSES).map_err(e)?;
     conn.execute_batch(super::journal::ELSEWHERE).map_err(e)?;
+    if has_table(conn, "ops").map_err(e)? {
+        if !has_column(conn, "ops", "scope").map_err(e)? {
+            conn.execute_batch("ALTER TABLE ops ADD COLUMN scope TEXT NOT NULL DEFAULT '';").map_err(e)?;
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS ops_scope_id ON ops(scope, id);").map_err(e)?;
+    }
     conn.pragma_update(None, "foreign_keys", "ON").map_err(e)?;
     conn.pragma_update(None, "temp_store", "MEMORY").map_err(e)?;
     crate::store::register_owner(conn, path.parent().map(Path::to_owned)).map_err(e)?;
@@ -1205,8 +1216,8 @@ fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, diges
     }
     for op in &extra.ops {
         tx.execute(
-            "INSERT OR REPLACE INTO ops (id, seq, at_ms, by, words, edits, changes, undone) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![op.id as i64, seq as i64, op.at_ms, op.by, op.words, op.edits, op.changes, op.undone],
+            "INSERT OR REPLACE INTO ops (id, seq, at_ms, by, words, edits, changes, undone, scope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![op.id as i64, seq as i64, op.at_ms, op.by, op.words, op.edits, op.changes, op.undone, op.scope],
         )?;
     }
     for (key, value) in &extra.meta {
@@ -1795,8 +1806,8 @@ pub(super) fn apply_synced_merge(
         rows_written(&tx, path, &projected.written, digest)?;
         for op in doc.ops()? {
             tx.execute(
-                "INSERT OR REPLACE INTO ops (id, seq, at_ms, by, words, edits, changes, undone) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![op.id as i64, next_seq as i64, op.at_ms, op.by, op.words, op.edits, op.changes, op.undone],
+                "INSERT OR REPLACE INTO ops (id, seq, at_ms, by, words, edits, changes, undone, scope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![op.id as i64, next_seq as i64, op.at_ms, op.by, op.words, op.edits, op.changes, op.undone, op.scope],
             )
             .map_err(e)?;
         }
@@ -1950,8 +1961,8 @@ pub(super) fn create_from_synced(
     lock_written(&tx, &Lock::default(), &cleaned_lock).map_err(e)?;
     for op in doc.ops()? {
         tx.execute(
-            "INSERT OR REPLACE INTO ops (id, seq, at_ms, by, words, edits, changes, undone) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![op.id as i64, op.at_ms, op.by, op.words, op.edits, op.changes, op.undone],
+            "INSERT OR REPLACE INTO ops (id, seq, at_ms, by, words, edits, changes, undone, scope) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![op.id as i64, op.at_ms, op.by, op.words, op.edits, op.changes, op.undone, op.scope],
         )
         .map_err(e)?;
     }

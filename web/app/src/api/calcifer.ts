@@ -185,7 +185,11 @@ inferred_params?: { [key in string]: JsonValue }, };
 /**
  * An asset: a stable name holding a set of files.
  */
-export type Asset = { name: string, standing: Standing,
+export type Asset = { name: string,
+/**
+ * Stable immutable box identity from `project.db`, preserved across renames.
+ */
+id?: string, standing: Standing,
 /**
  * The runs making a version of it now (`GET /v1/runs/{id}` says how far).
  */
@@ -347,7 +351,11 @@ export type AssetDeleted = { name: string, at?: Card | null, };
 /**
  * What a write of an asset answers: its name, and its ETag from here on.
  */
-export type AssetMade = { name: string, etag: string,
+export type AssetMade = { name: string,
+/**
+ * Stable immutable box identity from `project.db`.
+ */
+id?: string, etag: string,
 /**
  * Each of its `moves` another wrote since, left as it is: its row now (null: none).
  */
@@ -1226,12 +1234,20 @@ names?: Array<string>,
 /**
  * The page's own ids for the edit (`Cozy-Edit`), which undo and redo take as well as `id`.
  */
-edits?: Array<string>, undone?: Undone | null, };
+edits?: Array<string>, undone?: Undone | null,
+/**
+ * History scope (`"canvas"` for canvas-level edits, `"node:<box_id>"` for single-node internal edits).
+ */
+scope?: string, };
 
 /**
- * `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next.
+ * `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next (optionally scoped).
  */
-export type HistoryStep = { entry?: string | null, edit?: string | null, };
+export type HistoryStep = { entry?: string | null, edit?: string | null,
+/**
+ * Optional history scope (`"canvas"` or `"node:<box_id>"`). When set without `entry`/`edit`, steps strictly within this scope.
+ */
+scope?: string | null, };
 
 /**
  * What a step undid or redid; `already` when the entry asked was so already, or nothing was left of any.
@@ -1279,7 +1295,11 @@ moves?: { [key in string]: Card }, placed?: { [key in string]: number }, };
 /**
  * What an import made: the element's name, its file's hash, the field that names one of its type (`image`, `video`, `audio`), and its path in the project.
  */
-export type Imported = { name: string, sha256: string, field: string, path: string,
+export type Imported = { name: string,
+/**
+ * Stable immutable box identity from `project.db`.
+ */
+id?: string, sha256: string, field: string, path: string,
 /**
  * Its bytes were in `files/` already, so nothing was copied.
  */
@@ -2354,7 +2374,7 @@ export type NoMachine = {
  */
 needs: string,
 /**
- * Why, once: `This computer has no GPU, and nothing measured says this runs without one: render it on a new rental.`
+ * Why, once: `This computer has no GPU, and this needs one: render it on a new rental.`
  */
 line: string, };
 
@@ -4019,7 +4039,11 @@ export type TakeNow = { id: string,
 /**
  * The number it lands with. None: this computer makes it, and numbers it as it lands.
  */
-number?: number | null, queued?: boolean, run?: number | null,
+number?: number | null,
+/**
+ * When this take was asked, in epoch milliseconds.
+ */
+created_at_ms?: number | null, queued?: boolean, run?: number | null,
 /**
  * A chat's: the question it answers.
  */
@@ -4584,6 +4608,10 @@ kept?: Array<string>, };
  */
 export type Version = { number: number,
 /**
+ * When this version was asked or created, in epoch milliseconds.
+ */
+created_at_ms?: number | null,
+/**
  * By output name.
  */
 files: { [key in string]: ProjectFile }, made_by?: string | null,
@@ -4660,7 +4688,11 @@ export type VersionPrefix = { number: number,
 /**
  * Its id: the take's that made it, from the render that asked for it on.
  */
-id?: string, prefix: string,
+id?: string,
+/**
+ * When this take was asked or created, in epoch milliseconds.
+ */
+created_at_ms?: number | null, prefix: string,
 /**
  * The take it picked up from.
  */
