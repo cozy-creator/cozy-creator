@@ -400,11 +400,74 @@ pub fn forward_step_block<'g>(
     cfg: &QwenImage2Config,
     attention: &DenseAttention,
 ) -> AuthorResult<Value<'g>> {
+    forward_step_block_with_bg_kv(
+        ops, idx, h, mods, cos_target, sin_target, kv_prefix, None, cfg, attention,
+    )
+}
+
+/// Single-block target denoising pass supporting an optional frozen background KV pair
+/// `(k_bg, v_bg)` alongside `kv_prefix` (`cr-744` Level 2 `RegionE` Q-pruning).
+#[allow(clippy::too_many_arguments)]
+pub fn forward_step_block_with_bg_kv<'g>(
+    ops: &Ops<'g>,
+    idx: usize,
+    h: Value<'g>,
+    mods: BlockMods<'g>,
+    cos_target: Value<'g>,
+    sin_target: Value<'g>,
+    kv_prefix: Option<(Value<'g>, Value<'g>)>,
+    kv_bg: Option<(Value<'g>, Value<'g>)>,
+    cfg: &QwenImage2Config,
+    attention: &DenseAttention,
+) -> AuthorResult<Value<'g>> {
+    let target_len = ops.shape(h)?[1];
+    ops.block(idx, "transformer_blocks", |blk| {
+        let (q, k, v) = block_qkv_rope(blk, h, mods, cos_target, sin_target, target_len, cfg)?;
+        let attn = match kv_bg {
+            None => attention.apply_with_kv_prefix(blk, idx, q, kv_prefix, (k, v))?,
+            Some((k_bg, v_bg)) => {
+                let mut kv_sources = Vec::with_capacity(3);
+                if let Some((kp, vp)) = kv_prefix
+                    && blk.shape(kp)?[1] > 0
+                {
+                    kv_sources.push((kp, vp));
+                }
+                if blk.shape(k_bg)?[1] > 0 {
+                    kv_sources.push((k_bg, v_bg));
+                }
+                kv_sources.push((k, v));
+                attention.apply(blk, idx, q, &kv_sources)?
+            }
+        };
+        block_out_and_mlp(blk, h, attn, mods, target_len, cfg)
+    })
+}
+
+/// Single-block full-canvas target denoising pass that also gathers post-RoPE frozen background
+/// `(k_bg, v_bg)` at `frozen_indices: [N_bg] I32` for subsequent Level 2 pruned steps.
+///
+/// Returns `[h_next, k_bg, v_bg]`.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_step_block_capture_bg_kv<'g>(
+    ops: &Ops<'g>,
+    idx: usize,
+    h: Value<'g>,
+    mods: BlockMods<'g>,
+    cos_target: Value<'g>,
+    sin_target: Value<'g>,
+    kv_prefix: Option<(Value<'g>, Value<'g>)>,
+    frozen_indices: Value<'g>,
+    cfg: &QwenImage2Config,
+    attention: &DenseAttention,
+) -> AuthorResult<Vec<Value<'g>>> {
     let target_len = ops.shape(h)?[1];
     ops.block(idx, "transformer_blocks", |blk| {
         let (q, k, v) = block_qkv_rope(blk, h, mods, cos_target, sin_target, target_len, cfg)?;
         let attn = attention.apply_with_kv_prefix(blk, idx, q, kv_prefix, (k, v))?;
-        block_out_and_mlp(blk, h, attn, mods, target_len, cfg)
+        let h_next = block_out_and_mlp(blk, h, attn, mods, target_len, cfg)?;
+        let k_bg = blk.gather_rows(k, frozen_indices, 1)?;
+        let v_bg = blk.gather_rows(v, frozen_indices, 1)?;
+        Ok(vec![h_next, k_bg, v_bg])
     })
 }
 
@@ -468,11 +531,40 @@ pub fn forward_step<'g>(
     pdd_step: Option<usize>,
     attention: &DenseAttention,
 ) -> AuthorResult<Value<'g>> {
+    forward_step_with_bg_kv(
+        ops, latents, t_sin, cos_target, sin_target, prefix_kv, &[], cfg, pdd_step, attention,
+    )
+}
+
+/// Whole-graph Level 2 pruned denoising step executing only the `M_bucket` active target tokens
+/// while attending over `[prefix_kv[i], bg_kv[i], live_active_kv[i]]` at every block (`cr-744`).
+#[allow(clippy::too_many_arguments)]
+pub fn forward_step_with_bg_kv<'g>(
+    ops: &Ops<'g>,
+    latents: Value<'g>,
+    t_sin: Value<'g>,
+    cos_target: Value<'g>,
+    sin_target: Value<'g>,
+    prefix_kv: &[(Value<'g>, Value<'g>)],
+    bg_kv: &[(Value<'g>, Value<'g>)],
+    cfg: &QwenImage2Config,
+    pdd_step: Option<usize>,
+    attention: &DenseAttention,
+) -> AuthorResult<Value<'g>> {
+    if !bg_kv.is_empty() && bg_kv.len() != cfg.num_layers {
+        return Err(AuthorError::InvalidShape {
+            op: "forward_step_with_bg_kv".into(),
+            detail: format!("bg_kv len {} != num_layers {}", bg_kv.len(), cfg.num_layers),
+        });
+    }
     let embedded = forward_step_embed(ops, latents, t_sin, cfg)?;
     let (mut h, mods) = (embedded[0], slice_block_mods(ops, embedded[1], cfg)?);
     for idx in 0..cfg.num_layers {
         let kv = prefix_kv.get(idx).copied();
-        h = forward_step_block(ops, idx, h, mods, cos_target, sin_target, kv, cfg, attention)?;
+        let bg = bg_kv.get(idx).copied();
+        h = forward_step_block_with_bg_kv(
+            ops, idx, h, mods, cos_target, sin_target, kv, bg, cfg, attention,
+        )?;
     }
     forward_step_out(ops, h, embedded[2], cfg, pdd_step)
 }
@@ -912,5 +1004,71 @@ mod tests {
             rel_err_split > 0.15,
             "expected >15% split BF16 cancellation on w=-0.99, got {rel_err_split:.3}"
         );
+    }
+
+    #[test]
+    fn qwen2_regione_pruned_step_binds_cleanly_on_sm89_and_sm120() {
+        use strassen::exec::WeightEncoding;
+
+        let cfg = QwenImage2Config {
+            num_layers: 2,
+            num_attention_heads: 2,
+            attention_head_dim: 64,
+            in_channels: 16,
+            out_channels: 16,
+            context_in_dim: 64,
+            timestep_embed_dim: 64,
+            axes_dims_rope: [16, 24, 24],
+            ..QwenImage2Config::base_21()
+        };
+        let manifest = derive_manifest(&cfg).unwrap();
+        let mut weights = MemoryWeightResolver::new();
+        for w in manifest.weights {
+            let shape: Vec<usize> = w.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+            let enc = if w.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 };
+            weights.insert_shaped("model", &w.key, shape, enc).unwrap();
+        }
+        let (heads, hd) = (cfg.num_attention_heads as usize, cfg.attention_head_dim as usize);
+        let (prefix, m_act, n_bg) = (16usize, 4usize, 12usize);
+        let lat_desc = TensorDesc::contiguous(vec![1, m_act, cfg.packed_in_channels() as usize], DType::F32);
+        let pkv_desc = TensorDesc::contiguous(vec![1, prefix, heads, hd], DType::Bf16);
+        let bkv_desc = TensorDesc::contiguous(vec![1, n_bg, heads, hd], DType::Bf16);
+        let mut inputs = vec![
+            ("x".to_owned(), lat_desc),
+            ("t".to_owned(), TensorDesc::contiguous(vec![1, cfg.timestep_embed_dim as usize], DType::Bf16)),
+            ("ct".to_owned(), TensorDesc::contiguous(vec![m_act, hd / 2], DType::F32)),
+            ("st".to_owned(), TensorDesc::contiguous(vec![m_act, hd / 2], DType::F32)),
+        ];
+        for i in 0..cfg.num_layers {
+            inputs.push((format!("pk{i}"), pkv_desc.clone()));
+            inputs.push((format!("pv{i}"), pkv_desc.clone()));
+        }
+        for i in 0..cfg.num_layers {
+            inputs.push((format!("bk{i}"), bkv_desc.clone()));
+            inputs.push((format!("bv{i}"), bkv_desc.clone()));
+        }
+        let borrowed: Vec<(&str, TensorDesc)> = inputs.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+        let graph = Ops::record(&borrowed, &weights, |ops, i| {
+            let p_end = 4 + 2 * cfg.num_layers;
+            let pkv: Vec<_> = i[4..p_end].as_chunks::<2>().0.iter().map(|&[k, v]| (k, v)).collect();
+            let bkv: Vec<_> = i[p_end..].as_chunks::<2>().0.iter().map(|&[k, v]| (k, v)).collect();
+            forward_step_with_bg_kv(
+                ops, i[0], i[1], i[2], i[3], &pkv, &bkv, &cfg, None, &DenseAttention::default(),
+            )
+        })
+        .unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 4,
+            block_compute_ms_hint: 1.0,
+        };
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let ladder = strassen::exec::compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20)).unwrap();
+            for plan in ladder.plans().unwrap() {
+                strassen::exec::bind_cuda_plan(&graph, plan).unwrap();
+            }
+        }
     }
 }

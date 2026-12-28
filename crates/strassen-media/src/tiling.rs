@@ -1754,6 +1754,217 @@ pub fn pad_temporal_latents_f32(
     Ok(Some(concat_axis_f32(&parts, 2)?))
 }
 
+// ============================================================================
+// 7. Latent-Diff ROI Helpers (IQM Centering, Percentiles, 3x3 Despeckle,
+//    8-Connected Hysteresis, and Separable 2D Box Dilation for RegionE)
+// ============================================================================
+
+/// Default maximum active latent cell/token fraction (`0.50`) before ROI pruning bypasses to full
+/// canvas.
+pub const DEFAULT_ROI_MAX_ACTIVE_CELL_FRACTION: f64 = 0.50;
+
+/// Energy epsilon below which `0` strong cores indicates identity; above this epsilon,
+/// conservatively bypasses so subtle edits or tints are never dropped.
+pub const DEFAULT_ROI_IDENTITY_ENERGY_EPSILON: f32 = 1e-4;
+
+/// Exact `O(h * w)` separable 2D box dilation of a boolean mask by radius `pad` along both axes.
+pub fn dilate_bool_mask_2d(mask: &[bool], h: usize, w: usize, pad: usize) -> Vec<bool> {
+    if pad == 0 || h == 0 || w == 0 || h.checked_mul(w) != Some(mask.len()) {
+        return mask.to_vec();
+    }
+    let pad = pad.min(h.max(w));
+    let mut horiz = vec![false; h * w];
+    for y in 0..h {
+        let row = &mask[y * w..(y + 1) * w];
+        let dst = &mut horiz[y * w..(y + 1) * w];
+        let mut count = 0usize;
+        let init_hi = pad.min(w - 1);
+        for &v in &row[..=init_hi] {
+            count += usize::from(v);
+        }
+        for x in 0..w {
+            dst[x] = count > 0;
+            if x >= pad && row[x - pad] {
+                count -= 1;
+            }
+            if x + pad + 1 < w && row[x + pad + 1] {
+                count += 1;
+            }
+        }
+    }
+    let mut out = vec![false; h * w];
+    let mut col_counts = vec![0usize; w];
+    let init_hi = pad.min(h - 1);
+    for y in 0..=init_hi {
+        let row = &horiz[y * w..(y + 1) * w];
+        for x in 0..w {
+            col_counts[x] += usize::from(row[x]);
+        }
+    }
+    for y in 0..h {
+        let dst = &mut out[y * w..(y + 1) * w];
+        for x in 0..w {
+            dst[x] = col_counts[x] > 0;
+        }
+        if y >= pad {
+            let leaving = &horiz[(y - pad) * w..(y - pad + 1) * w];
+            for x in 0..w {
+                col_counts[x] -= usize::from(leaving[x]);
+            }
+        }
+        if y + pad + 1 < h {
+            let entering = &horiz[(y + pad + 1) * w..(y + pad + 2) * w];
+            for x in 0..w {
+                col_counts[x] += usize::from(entering[x]);
+            }
+        }
+    }
+    out
+}
+
+/// 3×3 speck despeckle removing isolated 1–2 cell noise outliers before hysteresis & halo
+/// dilation. Keeps any active cell that either has `>= 2` active 8-neighbors (any `>= 2×2` or
+/// 3-cell connected patch) OR exceeds `strong_singleton_threshold` (preserving genuine bright
+/// specular/text singletons).
+pub fn despeckle_bool_mask_2d(
+    raw: &[bool],
+    energy: &[f32],
+    h: usize,
+    w: usize,
+    strong_singleton_threshold: f32,
+) -> (Vec<bool>, usize) {
+    if h == 0 || w == 0 || h.checked_mul(w) != Some(raw.len()) || raw.len() != energy.len() {
+        let count = raw.iter().filter(|&&v| v).count();
+        return (raw.to_vec(), count);
+    }
+    let mut out = vec![false; raw.len()];
+    let mut count = 0usize;
+    for y in 0..h {
+        let y_lo = y.saturating_sub(1);
+        let y_hi = (y + 1).min(h - 1);
+        for x in 0..w {
+            let idx = y * w + x;
+            if !raw[idx] {
+                continue;
+            }
+            if energy[idx] > strong_singleton_threshold {
+                out[idx] = true;
+                count += 1;
+                continue;
+            }
+            let x_lo = x.saturating_sub(1);
+            let x_hi = (x + 1).min(w - 1);
+            let mut active_nb = 0usize;
+            for ny in y_lo..=y_hi {
+                let row_off = ny * w;
+                for nx in x_lo..=x_hi {
+                    if (ny != y || nx != x) && raw[row_off + nx] {
+                        active_nb += 1;
+                    }
+                }
+            }
+            if active_nb >= 2 {
+                out[idx] = true;
+                count += 1;
+            }
+        }
+    }
+    (out, count)
+}
+
+/// 8-connected double-threshold hysteresis expansion from `core` across neighbors whose energy
+/// exceeds `low_threshold` (captures soft cast shadows and lighting halos connected to edits).
+pub fn hysteresis_expand_2d(
+    core: &[bool],
+    energy: &[f32],
+    h: usize,
+    w: usize,
+    low_threshold: f32,
+) -> (Vec<bool>, usize) {
+    if h == 0 || w == 0 || h.checked_mul(w) != Some(core.len()) || core.len() != energy.len() {
+        let count = core.iter().filter(|&&v| v).count();
+        return (core.to_vec(), count);
+    }
+    let mut active = core.to_vec();
+    let mut queue = std::collections::VecDeque::new();
+    let mut count = 0usize;
+    for (idx, &is_core) in core.iter().enumerate() {
+        if is_core {
+            queue.push_back(idx);
+            count += 1;
+        }
+    }
+    while let Some(idx) = queue.pop_front() {
+        let (y, x) = (idx / w, idx % w);
+        let y_lo = y.saturating_sub(1);
+        let y_hi = (y + 1).min(h - 1);
+        let x_lo = x.saturating_sub(1);
+        let x_hi = (x + 1).min(w - 1);
+        for ny in y_lo..=y_hi {
+            let row_off = ny * w;
+            for nx in x_lo..=x_hi {
+                let nidx = row_off + nx;
+                if !active[nidx] && energy[nidx] > low_threshold {
+                    active[nidx] = true;
+                    count += 1;
+                    queue.push_back(nidx);
+                }
+            }
+        }
+    }
+    (active, count)
+}
+
+/// Exact `O(N)` 25%-trimmed interquartile mean (IQM) of a finite `f32` slice.
+///
+/// Discards the lowest 25% and highest 25% tails before averaging the middle 50% in FP64:
+/// immune to strong localized edits covering up to ~25% of either sign and cancels uniform DiT
+/// per-channel DC bias cleanly.
+pub fn trimmed_mean_f32_in_place(buf: &mut [f32]) -> f32 {
+    let n = buf.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n < 4 {
+        let sum: f64 = buf.iter().map(|&v| f64::from(v)).sum();
+        return (sum / n as f64) as f32;
+    }
+    let lo = n / 4;
+    let hi = (n * 3) / 4;
+    buf.select_nth_unstable_by(hi, f32::total_cmp);
+    buf[..hi].select_nth_unstable_by(lo, f32::total_cmp);
+    let mid = &buf[lo..hi];
+    let sum: f64 = mid.iter().map(|&v| f64::from(v)).sum();
+    (sum / mid.len() as f64) as f32
+}
+
+/// Exact `O(N)` `(p25, p50, p90)` order statistics of a finite per-cell energy slice.
+pub fn energy_percentiles_f32(energy: &[f32]) -> (f32, f32, f32) {
+    let n = energy.len();
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut buf = energy.to_vec();
+    let idx90 = (n.saturating_mul(9) / 10).min(n - 1);
+    let idx50 = (n / 2).min(idx90);
+    let idx25 = (n / 4).min(idx50);
+    let (lo90, p90_ref, _) = buf.select_nth_unstable_by(idx90, f32::total_cmp);
+    let p90 = *p90_ref;
+    let p50 = if idx50 == idx90 {
+        p90
+    } else {
+        let (_, p50_ref, _) = lo90.select_nth_unstable_by(idx50, f32::total_cmp);
+        *p50_ref
+    };
+    let p25 = if idx25 == idx50 {
+        p50
+    } else {
+        let (_, p25_ref, _) = buf[..idx50].select_nth_unstable_by(idx25, f32::total_cmp);
+        *p25_ref
+    };
+    (p25, p50, p90)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

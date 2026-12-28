@@ -249,6 +249,14 @@ pub use crate::exec::graph::{
     TensorDesc, WeightEncoding,
 };
 pub use crate::tokenizer::Tokenizer;
+pub use crate::toolkit::diffusion::regione::{
+    RegioneBypassReason, RegioneDecision, RegionePartition, RegionePruneConfig,
+    RegioneRefreshVerdict, RegioneSchedule, RegioneSelectionStats, RegioneTelemetry,
+    analytical_bg_weights, check_regione_refresh_drift, choose_coarse_bucket,
+    estimate_x0_from_euler_step_f32, estimate_x0_from_velocity_f32, i32_vec_to_host_tensor,
+    interpolate_bg_latent_f32, interpolate_bg_tokens, regione_author_err, regione_env_enabled,
+    scatter_active_and_frozen_tokens, select_regione_partition,
+};
 pub use crate::toolkit::diffusion::spatial_prune::{
     CompressedRefCoords, SpatialRefPruneConfig, SpatialRefPruneStats, SpatialRgbGuide,
     compress_spatial_ref_tokens_with_rgb_guide, validate_compressed_ref_coords,

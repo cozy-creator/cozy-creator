@@ -126,9 +126,9 @@ pub use crate::prepare::{
     plan_image_dit_geometry, resolve_prepared_or, resolved_ref_digests, stage_image_references,
 };
 pub use crate::step_checkpoint::{
-    FlowOutpaintHost, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
-    checked_grid_area, expect_flow_outpaint_host, validate_compressed_ref_grids_and_offset,
-    validate_ref_grids_tokens,
+    FlowOutpaintHost, RegionePauseDevice, RegionePauseHost, RegionePauseMeta, StepCheckpointReader,
+    StepCheckpointWriter, TensorDtypeCheck, checked_grid_area, expect_flow_outpaint_host,
+    validate_compressed_ref_grids_and_offset, validate_ref_grids_tokens,
 };
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,

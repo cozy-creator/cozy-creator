@@ -273,6 +273,51 @@ fn klein_parallel_block<'g>(
     blk: &Ops<'g>, x: Value<'g>, mod3: ModTriple<'g>, cos: Value<'g>, sin: Value<'g>,
     batch: usize, layer: usize, attention: &DenseAttention, cfg: &Flux3KleinConfig,
 ) -> Result<Value<'g>> {
+    klein_parallel_block_with_bg_kv(blk, x, mod3, cos, sin, batch, layer, None, attention, cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn klein_parallel_block_with_bg_kv<'g>(
+    blk: &Ops<'g>, x: Value<'g>, mod3: ModTriple<'g>, cos: Value<'g>, sin: Value<'g>,
+    batch: usize, layer: usize, kv_bg: Option<(Value<'g>, Value<'g>)>,
+    attention: &DenseAttention, cfg: &Flux3KleinConfig,
+) -> Result<Value<'g>> {
+    let total_rows = blk.shape(x)?[0];
+    let seq = total_rows / batch;
+    let (d, h, hd, ff) = (cfg.dim, cfg.num_heads, cfg.head_dim, cfg.ff_inner_dim());
+    let adaln = Mod { shift: Some(mod3.shift), scale: mod3.scale, rows: mod3.rows };
+    let normed = if matches!(mod3.rows, Rows::PerBatch) {
+        blk.reshape(blk.modulate(blk.reshape(x, [batch, seq, d])?, &adaln, Norm::LAYER, cfg.eps)?, [total_rows, d])?
+    } else {
+        blk.modulate(x, &adaln, Norm::LAYER, cfg.eps)?
+    };
+    let attn = blk.sub("attn");
+    let (q_lin, k_lin, v_lin) = (attn.linear("to_q", normed, d)?, attn.linear("to_k", normed, d)?, attn.linear("to_v", normed, d)?);
+    let ffn = blk.sub("ff");
+    let h_ff = ffn.linear("linear_in", normed, 2 * ff)?;
+    let ff_out = ffn.linear("linear_out", ffn.silu_mul(ffn.slice(h_ff, 1, 0, ff)?, ffn.slice(h_ff, 1, ff, ff)?)?, d)?;
+    let (q, k, v) = (attn.reshape(q_lin, [batch, seq, h, hd])?, attn.reshape(k_lin, [batch, seq, h, hd])?, attn.reshape(v_lin, [batch, seq, h, hd])?);
+    let (q, k) = attn.qk_norm_rope(q, k, cos, sin, cfg.eps)?;
+    let attended = match kv_bg {
+        Some((k_bg, v_bg)) if blk.shape(k_bg)?[1] > 0 => {
+            attention.apply(&attn, layer, q, &[(k_bg, v_bg), (k, v)])?
+        }
+        _ => attention.apply(&attn, layer, q, &[(k, v)])?,
+    };
+    let combined = blk.add(attn.sub("to_out").linear("0", attn.reshape(attended, [total_rows, d])?, d)?, ff_out)?;
+    if matches!(mod3.rows, Rows::PerBatch) {
+        blk.reshape(blk.gate_residual(blk.reshape(x, [batch, seq, d])?, blk.reshape(combined, [batch, seq, d])?, mod3.gate, mod3.rows, GateMode::Linear)?, [total_rows, d])
+    } else {
+        blk.gate_residual(x, combined, mod3.gate, mod3.rows, GateMode::Linear)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn klein_parallel_block_capture_bg_kv<'g>(
+    blk: &Ops<'g>, x: Value<'g>, mod3: ModTriple<'g>, cos: Value<'g>, sin: Value<'g>,
+    batch: usize, layer: usize, frozen_indices: Value<'g>,
+    attention: &DenseAttention, cfg: &Flux3KleinConfig,
+) -> Result<Vec<Value<'g>>> {
     let total_rows = blk.shape(x)?[0];
     let seq = total_rows / batch;
     let (d, h, hd, ff) = (cfg.dim, cfg.num_heads, cfg.head_dim, cfg.ff_inner_dim());
@@ -291,21 +336,42 @@ fn klein_parallel_block<'g>(
     let (q, k) = attn.qk_norm_rope(q, k, cos, sin, cfg.eps)?;
     let attended = attention.apply(&attn, layer, q, &[(k, v)])?;
     let combined = blk.add(attn.sub("to_out").linear("0", attn.reshape(attended, [total_rows, d])?, d)?, ff_out)?;
-    if matches!(mod3.rows, Rows::PerBatch) {
-        blk.reshape(blk.gate_residual(blk.reshape(x, [batch, seq, d])?, blk.reshape(combined, [batch, seq, d])?, mod3.gate, mod3.rows, GateMode::Linear)?, [total_rows, d])
+    let out = if matches!(mod3.rows, Rows::PerBatch) {
+        blk.reshape(blk.gate_residual(blk.reshape(x, [batch, seq, d])?, blk.reshape(combined, [batch, seq, d])?, mod3.gate, mod3.rows, GateMode::Linear)?, [total_rows, d])?
     } else {
-        blk.gate_residual(x, combined, mod3.gate, mod3.rows, GateMode::Linear)
-    }
+        blk.gate_residual(x, combined, mod3.gate, mod3.rows, GateMode::Linear)?
+    };
+    let k_bg = attn.gather_rows(k, frozen_indices, 1)?;
+    let v_bg = attn.gather_rows(v, frozen_indices, 1)?;
+    Ok(vec![out, k_bg, v_bg])
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_mode_blocks<'g>(
-    ops: &Ops<'g>, collection: &str, mut h: Value<'g>, mod_row: Value<'g>,
+    ops: &Ops<'g>, collection: &str, h: Value<'g>, mod_row: Value<'g>,
     cos: Value<'g>, sin: Value<'g>, attention: &DenseAttention, cfg: &Flux3KleinConfig,
 ) -> Result<Value<'g>> {
+    run_mode_blocks_with_bg_kv(ops, collection, h, mod_row, cos, sin, &[], attention, cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mode_blocks_with_bg_kv<'g>(
+    ops: &Ops<'g>, collection: &str, mut h: Value<'g>, mod_row: Value<'g>,
+    cos: Value<'g>, sin: Value<'g>, bg_kv: &[(Value<'g>, Value<'g>)],
+    attention: &DenseAttention, cfg: &Flux3KleinConfig,
+) -> Result<Value<'g>> {
+    if !bg_kv.is_empty() && bg_kv.len() != cfg.num_mode_blocks {
+        return Err(AuthorError::InvalidShape {
+            op: "flux3_klein::run_mode_blocks_with_bg_kv".into(),
+            detail: format!("bg_kv len {} != num_mode_blocks {}", bg_kv.len(), cfg.num_mode_blocks),
+        });
+    }
     let mod3 = slice_mod(ops, mod_row, cfg.dim)?;
     for idx in 0..cfg.num_mode_blocks {
-        h = ops.block(idx, collection, |blk| klein_parallel_block(blk, h, mod3, cos, sin, 1, idx, attention, cfg))?;
+        let kv_bg = bg_kv.get(idx).copied();
+        h = ops.block(idx, collection, |blk| {
+            klein_parallel_block_with_bg_kv(blk, h, mod3, cos, sin, 1, idx, kv_bg, attention, cfg)
+        })?;
     }
     Ok(h)
 }
@@ -329,11 +395,31 @@ fn run_joint_blocks_and_head<'g>(
     single_mod_img: Value<'g>, single_mod_txt: Value<'g>, mod_final: Value<'g>,
     cos_joint: Value<'g>, sin_joint: Value<'g>, attention: &DenseAttention, cfg: &Flux3KleinConfig,
 ) -> Result<Value<'g>> {
+    run_joint_blocks_and_head_with_bg_kv(
+        ops, img_h, txt_h, ref_pair, single_mod_img, single_mod_txt, mod_final, cos_joint,
+        sin_joint, &[], attention, cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_joint_blocks_and_head_with_bg_kv<'g>(
+    ops: &Ops<'g>, img_h: Value<'g>, txt_h: Value<'g>, ref_pair: Option<(Value<'g>, Value<'g>)>,
+    single_mod_img: Value<'g>, single_mod_txt: Value<'g>, mod_final: Value<'g>,
+    cos_joint: Value<'g>, sin_joint: Value<'g>, bg_kv_single: &[(Value<'g>, Value<'g>)],
+    attention: &DenseAttention, cfg: &Flux3KleinConfig,
+) -> Result<Value<'g>> {
+    if !bg_kv_single.is_empty() && bg_kv_single.len() != cfg.num_single_blocks {
+        return Err(AuthorError::InvalidShape {
+            op: "flux3_klein::run_joint_blocks_and_head_with_bg_kv".into(),
+            detail: format!("bg_kv_single len {} != num_single_blocks {}", bg_kv_single.len(), cfg.num_single_blocks),
+        });
+    }
     let (d, img_tokens) = (cfg.dim, ops.shape(img_h)?[0]);
     let (mut joint, joint_mod) = build_joint_inputs(ops, img_h, txt_h, ref_pair, single_mod_img, single_mod_txt, d)?;
     for idx in 0..cfg.num_single_blocks {
+        let kv_bg = bg_kv_single.get(idx).copied();
         joint = ops.block(idx, "single_transformer_blocks", |blk| {
-            klein_parallel_block(blk, joint, joint_mod, cos_joint, sin_joint, 1, idx, attention, cfg)
+            klein_parallel_block_with_bg_kv(blk, joint, joint_mod, cos_joint, sin_joint, 1, idx, kv_bg, attention, cfg)
         })?;
     }
     let target_img = ops.reshape(ops.slice(joint, 0, 0, img_tokens)?, [1, img_tokens, d])?;
@@ -508,6 +594,284 @@ pub fn flux3_klein_cached_step_pair<'g>(
         let uncond_v = run_joint_blocks_and_head(ops, img_h, neg_txt, neg_ref_cached, single_mod_img, neg_mod_txt, mod_final, cos_neg, sin_neg, attention, cfg)?;
         Ok(Preds::joint(cond_v, uncond_v))
     }
+}
+
+/// Pruned Level 2 `RegionE` forward pass for distilled (`flow_map`) FLUX.3 Klein (16-step Turbo
+/// default, `cr-744`): computes only the `M_bucket` active image tokens through `mode_blocks.image`
+/// and `single_transformer_blocks` while attending over frozen background `(K_bg, V_bg)` in both
+/// `mode_blocks.image` (`bg_kv_mode`) and `single_transformer_blocks` (`bg_kv_single`).
+#[allow(clippy::too_many_arguments)]
+pub fn flux3_klein_forward_preprojected_with_bg_kv<'g>(
+    ops: &Ops<'g>,
+    cfg: &Flux3KleinConfig,
+    latent: Value<'g>,
+    txt_in: Value<'g>,
+    t_sin: Value<'g>,
+    t_zero_sin: Value<'g>,
+    cos_img_active: Value<'g>,
+    sin_img_active: Value<'g>,
+    cos_cond: Value<'g>,
+    sin_cond: Value<'g>,
+    t_target_sin: Option<Value<'g>>,
+    ref_latents: Option<Value<'g>>,
+    bg_kv_mode: &[(Value<'g>, Value<'g>)],
+    bg_kv_single: &[(Value<'g>, Value<'g>)],
+    attention: &DenseAttention,
+) -> Result<Value<'g>> {
+    let d = cfg.dim;
+    let txt_tokens = ops.shape(txt_in)?[0];
+    let img_act = embed_timestep(ops, t_sin, t_target_sin, d)?;
+    let early_mod_img = ops.sub("early_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let single_mod_img = ops.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let mod_final = ops.sub("norm_out").linear("linear", img_act, 2 * d)?;
+    let img_in = ops.sub("x_embedders").linear("image", latent, d)?;
+
+    let cond_act = embed_timestep(ops, t_zero_sin, t_target_sin, d)?;
+    let early_mod_txt = ops.sub("early_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
+    let single_mod_txt = ops.sub("single_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
+
+    let ref_pre = match ref_latents {
+        Some(rl) => Some((
+            ops.sub("x_embedders").linear("image_cond", rl, d)?,
+            ops.sub("early_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?,
+            ops.sub("single_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?,
+            ops.shape(rl)?[0],
+        )),
+        None => None,
+    };
+
+    let img_h = run_mode_blocks_with_bg_kv(
+        ops, "mode_blocks.image", img_in, early_mod_img, cos_img_active, sin_img_active,
+        bg_kv_mode, attention, cfg,
+    )?;
+    let ref_pair = match ref_pre {
+        Some((ref_in, em, sm, rt)) => Some((
+            run_mode_blocks(
+                ops, "mode_blocks.image_cond", ref_in, em,
+                ops.slice(cos_cond, 0, txt_tokens, rt)?,
+                ops.slice(sin_cond, 0, txt_tokens, rt)?,
+                attention, cfg,
+            )?,
+            sm,
+        )),
+        None => None,
+    };
+    let txt_h = run_mode_blocks(
+        ops, "txt_mode_blocks", txt_in, early_mod_txt,
+        ops.slice(cos_cond, 0, 0, txt_tokens)?,
+        ops.slice(sin_cond, 0, 0, txt_tokens)?,
+        attention, cfg,
+    )?;
+    let cos_joint_active = ops.concat(&[cos_img_active, cos_cond], 0)?;
+    let sin_joint_active = ops.concat(&[sin_img_active, sin_cond], 0)?;
+    run_joint_blocks_and_head_with_bg_kv(
+        ops, img_h, txt_h, ref_pair, single_mod_img, single_mod_txt, mod_final,
+        cos_joint_active, sin_joint_active, bg_kv_single, attention, cfg,
+    )
+}
+
+/// Pruned Level 2 `RegionE` forward pass for Base unguided FLUX.3 Klein (pre-cached text + ref
+/// early-stream states) attending over frozen background `(K_bg, V_bg)`.
+#[allow(clippy::too_many_arguments)]
+pub fn flux3_klein_cached_step_forward_with_bg_kv<'g>(
+    ops: &Ops<'g>,
+    cfg: &Flux3KleinConfig,
+    latent: Value<'g>,
+    t_sin: Value<'g>,
+    txt_hidden: Value<'g>,
+    single_mod_txt: Value<'g>,
+    cos_img_active: Value<'g>,
+    sin_img_active: Value<'g>,
+    cos_cond: Value<'g>,
+    sin_cond: Value<'g>,
+    ref_cached: Option<(Value<'g>, Value<'g>)>,
+    bg_kv_mode: &[(Value<'g>, Value<'g>)],
+    bg_kv_single: &[(Value<'g>, Value<'g>)],
+    attention: &DenseAttention,
+) -> Result<Value<'g>> {
+    let d = cfg.dim;
+    let img_act = embed_timestep(ops, t_sin, None, d)?;
+    let early_mod_img = ops.sub("early_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let single_mod_img = ops.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let mod_final = ops.sub("norm_out").linear("linear", img_act, 2 * d)?;
+    let img_in = ops.sub("x_embedders").linear("image", latent, d)?;
+    let img_h = run_mode_blocks_with_bg_kv(
+        ops, "mode_blocks.image", img_in, early_mod_img, cos_img_active, sin_img_active,
+        bg_kv_mode, attention, cfg,
+    )?;
+    let cos_joint_active = ops.concat(&[cos_img_active, cos_cond], 0)?;
+    let sin_joint_active = ops.concat(&[sin_img_active, sin_cond], 0)?;
+    run_joint_blocks_and_head_with_bg_kv(
+        ops, img_h, txt_hidden, ref_cached, single_mod_img, single_mod_txt, mod_final,
+        cos_joint_active, sin_joint_active, bg_kv_single, attention, cfg,
+    )
+}
+
+/// Prologue for block-by-block `RegionE` background KV capture on distilled (`flow_map`) Klein:
+/// returns `[img_in, early_mod_img, single_mod_img, mod_final, txt_h, single_mod_txt, ref_h?, single_mod_ref?]`.
+#[allow(clippy::too_many_arguments)]
+pub fn flux3_klein_step_prologue_flow_map<'g>(
+    ops: &Ops<'g>,
+    cfg: &Flux3KleinConfig,
+    latent: Value<'g>,
+    txt_in: Value<'g>,
+    t_sin: Value<'g>,
+    t_zero_sin: Value<'g>,
+    t_target_sin: Value<'g>,
+    cos_joint: Value<'g>,
+    sin_joint: Value<'g>,
+    ref_latents: Option<Value<'g>>,
+    attention: &DenseAttention,
+) -> Result<Vec<Value<'g>>> {
+    let d = cfg.dim;
+    let x_bf16 = if ops.dtype(latent)? == DType::Bf16 {
+        latent
+    } else {
+        ops.cast(latent, DType::Bf16)?
+    };
+    let (img_tokens, txt_tokens) = (ops.shape(x_bf16)?[0], ops.shape(txt_in)?[0]);
+    let img_act = embed_timestep(ops, t_sin, Some(t_target_sin), d)?;
+    let early_mod_img = ops.sub("early_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let single_mod_img = ops.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let mod_final = ops.sub("norm_out").linear("linear", img_act, 2 * d)?;
+    let img_in = ops.sub("x_embedders").linear("image", x_bf16, d)?;
+
+    let cond_act = embed_timestep(ops, t_zero_sin, Some(t_target_sin), d)?;
+    let early_mod_txt = ops.sub("early_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
+    let single_mod_txt = ops.sub("single_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
+    let txt_h = run_mode_blocks(
+        ops, "txt_mode_blocks", txt_in, early_mod_txt,
+        ops.slice(cos_joint, 0, img_tokens, txt_tokens)?,
+        ops.slice(sin_joint, 0, img_tokens, txt_tokens)?,
+        attention, cfg,
+    )?;
+    let mut outs = vec![img_in, early_mod_img, single_mod_img, mod_final, txt_h, single_mod_txt];
+    if let Some(rl) = ref_latents {
+        let rt = ops.shape(rl)?[0];
+        let s = img_tokens + txt_tokens;
+        let ref_in = ops.sub("x_embedders").linear("image_cond", rl, d)?;
+        let em = ops.sub("early_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?;
+        let sm = ops.sub("single_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?;
+        let ref_h = run_mode_blocks(
+            ops, "mode_blocks.image_cond", ref_in, em,
+            ops.slice(cos_joint, 0, s, rt)?,
+            ops.slice(sin_joint, 0, s, rt)?,
+            attention, cfg,
+        )?;
+        outs.extend([ref_h, sm]);
+    }
+    Ok(outs)
+}
+
+/// Prologue for block-by-block `RegionE` background KV capture on Base unguided Klein:
+/// returns `[img_in, early_mod_img, single_mod_img, mod_final]`.
+pub fn flux3_klein_step_prologue_cached<'g>(
+    ops: &Ops<'g>,
+    cfg: &Flux3KleinConfig,
+    latent: Value<'g>,
+    t_sin: Value<'g>,
+) -> Result<Vec<Value<'g>>> {
+    let d = cfg.dim;
+    let x_bf16 = if ops.dtype(latent)? == DType::Bf16 {
+        latent
+    } else {
+        ops.cast(latent, DType::Bf16)?
+    };
+    let img_act = embed_timestep(ops, t_sin, None, d)?;
+    let early_mod_img = ops.sub("early_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let single_mod_img = ops.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let mod_final = ops.sub("norm_out").linear("linear", img_act, 2 * d)?;
+    let img_in = ops.sub("x_embedders").linear("image", x_bf16, d)?;
+    Ok(vec![img_in, early_mod_img, single_mod_img, mod_final])
+}
+
+/// Single `mode_blocks.image[idx]` full-canvas pass capturing post-RoPE frozen `(k_bg, v_bg)`.
+/// Returns `[img_h_next, k_bg, v_bg]`.
+#[allow(clippy::too_many_arguments)]
+pub fn flux3_klein_mode_block_capture_bg_kv<'g>(
+    ops: &Ops<'g>,
+    idx: usize,
+    img_h: Value<'g>,
+    early_mod_img: Value<'g>,
+    cos_img: Value<'g>,
+    sin_img: Value<'g>,
+    frozen_indices: Value<'g>,
+    attention: &DenseAttention,
+    cfg: &Flux3KleinConfig,
+) -> Result<Vec<Value<'g>>> {
+    let mod3 = slice_mod(ops, early_mod_img, cfg.dim)?;
+    ops.block(idx, "mode_blocks.image", |blk| {
+        klein_parallel_block_capture_bg_kv(
+            blk, img_h, mod3, cos_img, sin_img, 1, idx, frozen_indices, attention, cfg,
+        )
+    })
+}
+
+/// Concatenate `[img_h, txt_h, ref_h?]` and their expanded single-block modulations for
+/// block-by-block capture: returns `[joint, shift, scale, gate]`.
+pub fn flux3_klein_build_joint_for_capture<'g>(
+    ops: &Ops<'g>,
+    img_h: Value<'g>,
+    txt_h: Value<'g>,
+    ref_pair: Option<(Value<'g>, Value<'g>)>,
+    single_mod_img: Value<'g>,
+    single_mod_txt: Value<'g>,
+    d: usize,
+) -> Result<Vec<Value<'g>>> {
+    let (joint, m) = build_joint_inputs(ops, img_h, txt_h, ref_pair, single_mod_img, single_mod_txt, d)?;
+    Ok(vec![joint, m.shift, m.scale, m.gate])
+}
+
+/// Single `single_transformer_blocks[idx]` full-canvas pass capturing post-RoPE frozen `(k_bg, v_bg)`.
+/// Returns `[joint_next, k_bg, v_bg]`.
+#[allow(clippy::too_many_arguments)]
+pub fn flux3_klein_single_block_capture_bg_kv<'g>(
+    ops: &Ops<'g>,
+    idx: usize,
+    joint: Value<'g>,
+    shift: Value<'g>,
+    scale: Value<'g>,
+    gate: Value<'g>,
+    cos_joint: Value<'g>,
+    sin_joint: Value<'g>,
+    frozen_indices: Value<'g>,
+    attention: &DenseAttention,
+    cfg: &Flux3KleinConfig,
+) -> Result<Vec<Value<'g>>> {
+    let mod3 = ModTriple { shift, scale, gate, rows: Rows::Full };
+    ops.block(idx, "single_transformer_blocks", |blk| {
+        klein_parallel_block_capture_bg_kv(
+            blk, joint, mod3, cos_joint, sin_joint, 1, idx, frozen_indices, attention, cfg,
+        )
+    })
+}
+
+/// Output head (`norm_out` + `proj_out`) + exact F32 Euler step (`x_f32 + dt * v_f32`) matching
+/// [`Request::sample`] for block-by-block RegionE transition/refresh capture steps.
+pub fn flux3_klein_head_and_euler<'g>(
+    ops: &Ops<'g>,
+    x_f32: Value<'g>,
+    joint: Value<'g>,
+    mod_final: Value<'g>,
+    dt: Value<'g>,
+    img_tokens: usize,
+    cfg: &Flux3KleinConfig,
+) -> Result<Value<'g>> {
+    let d = cfg.dim;
+    let target_img = ops.reshape(ops.slice(joint, 0, 0, img_tokens)?, [1, img_tokens, d])?;
+    let final_mod = Mod {
+        scale: ops.slice(mod_final, 1, 0, d)?,
+        shift: Some(ops.slice(mod_final, 1, d, d)?),
+        rows: Rows::PerBatch,
+    };
+    let v = ops.linear(
+        "proj_out",
+        ops.reshape(ops.modulate(target_img, &final_mod, Norm::LAYER, cfg.eps)?, [img_tokens, d])?,
+        cfg.out_channels,
+    )?;
+    let v_f32 = if ops.dtype(v)? == DType::F32 { v } else { ops.cast(v, DType::F32)? };
+    let delta = ops.scale_by(v_f32, dt)?;
+    ops.add(x_f32, delta)
 }
 
 fn record_manifest_graph(cfg: &Flux3KleinConfig, resolver: &dyn WeightResolver) -> Result<OpGraph> {
@@ -701,5 +1065,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rope_row(&comp, 12, half), rope_row(&expected_mid, 0, half));
+    }
+
+    #[test]
+    fn flux3_klein_regione_pruned_forward_binds_cleanly_on_sm89_and_sm120() {
+        let cfg = Flux3KleinConfig {
+            dim: 256, num_heads: 2, head_dim: 128, mlp_ratio: 1.0,
+            in_channels: 128, cond_in_channels: 128, out_channels: 128,
+            joint_attention_dim: 256, timestep_channels: 256,
+            num_mode_blocks: 1, num_single_blocks: 2, eps: 1e-6,
+            rope_theta: 10_000.0, axes_dims_rope: [32, 32, 32, 32], flow_map: true,
+        };
+        let manifest = derive_manifest_from_author_forward(&cfg).unwrap();
+        let mut r = MemoryWeightResolver::new();
+        for t in &manifest.weights {
+            let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+            let enc = if t.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 };
+            r.insert_shaped("model", &t.key, shape, enc).unwrap();
+        }
+        let (m_act, n_bg, txt, refs) = (4usize, 12usize, 8usize, 16usize);
+        let half_hd = cfg.head_dim / 2;
+        let kv_desc = TensorDesc::contiguous(vec![1, n_bg, cfg.num_heads, cfg.head_dim], DType::Bf16);
+        let mut descs = vec![
+            ("latent_active", TensorDesc::contiguous(vec![m_act, cfg.in_channels], DType::Bf16)),
+            ("txt_in", TensorDesc::contiguous(vec![txt, cfg.dim], DType::Bf16)),
+            ("t_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)),
+            ("t_zero_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)),
+            ("t_target_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)),
+            ("cos_img_active", TensorDesc::contiguous(vec![m_act, half_hd], DType::F32)),
+            ("sin_img_active", TensorDesc::contiguous(vec![m_act, half_hd], DType::F32)),
+            ("cos_cond", TensorDesc::contiguous(vec![txt + refs, half_hd], DType::F32)),
+            ("sin_cond", TensorDesc::contiguous(vec![txt + refs, half_hd], DType::F32)),
+            ("ref_latents", TensorDesc::contiguous(vec![refs, cfg.cond_in_channels], DType::Bf16)),
+        ];
+        for _ in 0..(cfg.num_mode_blocks + cfg.num_single_blocks) {
+            descs.push(("k_bg", kv_desc.clone()));
+            descs.push(("v_bg", kv_desc.clone()));
+        }
+        let g = Ops::record(&descs, &r, |ops, ins| {
+            let kv_pairs: Vec<_> = ins[10..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[k, v]| (k, v))
+                .collect();
+            let (bg_mode, bg_single) = kv_pairs.split_at(cfg.num_mode_blocks);
+            flux3_klein_forward_preprojected_with_bg_kv(
+                ops, &cfg, ins[0], ins[1], ins[2], ins[3], ins[5], ins[6], ins[7], ins[8],
+                Some(ins[4]), Some(ins[9]), bg_mode, bg_single, &DenseAttention::default(),
+            )
+        })
+        .unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30, vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0, steps: 4, block_compute_ms_hint: 1.0,
+        };
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let ladder = compile_plan_ladder_prepared(&g, target, &budget, |_, _| Ok(1 << 20)).unwrap();
+            for plan in ladder.plans().unwrap() {
+                bind_cuda_plan(&g, plan).unwrap();
+            }
+        }
     }
 }
