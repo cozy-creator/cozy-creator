@@ -675,8 +675,8 @@ impl Timeline {
             let shot = shot_map[&name_key(shot_id)];
             if shot.prompt.trim().is_empty() {
                 return Err(MediaError::Config(format!(
-                    "Shot `{}` needs a prompt before rendering.",
-                    shot.id
+                    "{} needs a prompt before rendering.",
+                    shot.called()
                 )));
             }
             let is_edit = edit_plates.contains_key(&shot.id);

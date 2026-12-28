@@ -1604,8 +1604,9 @@ fn one_shot_timeline_without_edit_source_matches_rc_direct_render_path() {
                 let text = payload1["prompt"]["text"].as_str().or_else(|| payload1["prompt"].as_str());
                 assert_eq!(text, Some("A red sailboat crosses the harbor."), "{payload1}");
                 assert_eq!((&payload1["seed"], &payload1["steps"]), (&json!(424242), &json!(36)), "{payload1}");
-                assert_eq!((&payload1["first_frame"], &payload1["last_frame"]), (&json!(sha1), &json!(sha2)), "{payload1}");
-                assert_eq!(payload1["duration_s"], json!(6.0), "{payload1}");
+                // H3 makes 158 frames for its 144: the last picture is pinned on the last one that's shown.
+                assert_eq!(payload1["duration_s"], json!(158.0 / 24.0), "{payload1}");
+                assert_eq!(payload1["keyframes"], json!([{"image": sha1, "at_s": 0.0}, {"image": sha2, "at_s": 143.0 / 24.0}]), "{payload1}");
                 assert!(project.folder.walk_now().unwrap().pending.values().all(|p| p.version.of_shot.is_some()));
                 api.down().await.unwrap();
                 continue;

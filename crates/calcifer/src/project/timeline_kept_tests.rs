@@ -95,13 +95,15 @@ impl Film {
     }
 
     /// Its machine has made run `number`'s film.
-    async fn makes(&self, number: u64) {
+    async fn makes(&self, number: u64) { self.makes_a(number, &self.clip).await }
+
+    async fn makes_a(&self, number: u64, clip: &std::path::Path) {
         self.accepted(number).await;
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
         let run = store.run_by_number(number).unwrap().unwrap();
-        let bytes = std::fs::read(&self.clip).unwrap();
+        let bytes = std::fs::read(clip).unwrap();
         self.told.made.lock().unwrap().insert((run.sent_id().as_str().to_owned(), "video".to_owned()), bytes.clone().into());
-        let product = json!({"output": "video", "index": 0, "rev": 1, "length": bytes.len(), "digest": super::folder::hash(&self.clip).unwrap(), "media_type": "video/mp4"});
+        let product = json!({"output": "video", "index": 0, "rev": 1, "length": bytes.len(), "digest": super::folder::hash(clip).unwrap(), "media_type": "video/mp4"});
         let events = store.settle(run.id.as_str(), &serde_json::from_value(json!({"status": "succeeded", "outputs": [product]})).unwrap(), 1).unwrap();
         self.api.calcifer.publish(&run.id, events);
         self.api.calcifer.wake(&run.id);
@@ -424,7 +426,9 @@ fn one_shot_alone_is_made_and_no_shot_is_made_twice() {
         assert!(several.message.contains("once at a time"), "{several:?}");
         // The first anew: the others keep their films, and only the one that shows it is outdated.
         render(one("s1")).await.unwrap();
-        film.makes(4).await;
+        let other = root.path().join("other.mp4");
+        filmed(&other, "testsrc=", 10);
+        film.makes_a(4, &other).await;
         film.is_over().await;
         assert_eq!((film.runs().await, film.versions().len()), (4, 1));
         assert_eq!(film.shown().await.iter().filter(|(_, plays, _)| *plays).map(|(shot, _, suits)| (shot.as_str(), *suits)).collect::<Vec<_>>(), [("s1", true), ("s2", true), ("s3", false)]);

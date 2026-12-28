@@ -15,7 +15,7 @@ use api::{
 use serde_json::{Map, Value, json};
 use strassen_media::timeline::{
     AssemblyPlan, ContinueFrom, FrameSelector, Goes, H3_DEFAULT_GOES, Prepared,
-    RefMediaKind, Shot, ShotEditMode, ShotFramePlan, ShotMedia, ShotRef, ShotTake, TIMELINE_V1,
+    RefMediaKind, Shot, ShotEditMode, ShotFramePlan, ShotKeyframe, ShotMedia, ShotRef, ShotTake, TIMELINE_V1,
     Timeline, TimelineIssue, VideoTrack, extract_bracketed_mentions,
     extract_single_frame_png, is_valid_sha256, materialize_audio_slice, name_key,
     parse_inline_frame_mention, unwrap_single_mention,
@@ -644,11 +644,7 @@ fn sound_along(timeline: &Timeline, shot: &Shot) -> Vec<Along> {
 /// `shots` of asset `i`'s plan as a person calls them.
 pub(super) fn called(doc: &Doc, i: usize, shots: &[String]) -> Vec<String> {
     let plan = doc.assets[i].video_timeline.as_ref().and_then(|value| Timeline::from_value(value).ok());
-    let label = |shot: &String| plan.as_ref().and_then(|plan| plan.shot(shot)?.label.clone()).filter(|label| !label.trim().is_empty());
-    shots.iter().map(|shot| label(shot).unwrap_or_else(|| match shot.strip_prefix("seg").map(|rest| rest.split('_').next().unwrap_or_default()) {
-        Some(number) if number.parse::<u32>().is_ok() => format!("Shot {number}"),
-        _ => shot.clone(),
-    })).collect()
+    shots.iter().map(|id| plan.as_ref().and_then(|plan| plan.shot(id)).map_or_else(|| id.clone(), Shot::called)).collect()
 }
 
 /// What a render of asset `i`'s timeline makes as it stands, and of each of its shots alone. None: it isn't made shot by shot.
@@ -1236,7 +1232,12 @@ pub(super) fn prepare_shot_inputs(
     let fps_f = timeline.fps.as_f64();
     let mut resolved_kfs: Vec<(u32, f64, String)> = Vec::with_capacity(shot.keyframes.len());
     if !is_edit {
-        for kf in &shot.keyframes {
+        // The box's own ends are pinned like any: H3 makes more frames than the shot holds, and its last picture belongs on the last one shown.
+        let ends = box_ends(timeline, node_fields, shot).into_iter().map(|(field, picture)| ShotKeyframe {
+            image: picture.to_owned(),
+            at_s: if field == "first_frame" { 0.0 } else { f64::from(shot.frames - 1) / fps_f },
+        });
+        for kf in &ends.chain(shot.keyframes.iter().cloned()).collect::<Vec<_>>() {
             let frame = (kf.at_s * fps_f).round() as u32;
             let sha = if is_valid_sha256(&kf.image) {
                 kf.image.clone()
@@ -1340,7 +1341,6 @@ pub(super) fn prepare_shot_inputs(
 
     fields.extend(settings(node_fields, shot, has_audio_slice, is_edit));
     if !is_edit {
-        fields.extend(box_ends(timeline, node_fields, shot).into_iter().map(|(field, picture)| (field.to_owned(), json!(picture))));
     }
     if let Some(seed) = explicit_seed {
         fields.insert("seed".into(), json!(seed));

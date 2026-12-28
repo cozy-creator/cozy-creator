@@ -1250,6 +1250,14 @@ pub fn unwrap_single_mention(text: &str) -> Option<&str> {
     Some(inner)
 }
 
+impl Shot {
+    /// As a person calls it: by its label, or `Shot 2` of `seg2` and `seg2_kfqwbmt`.
+    pub fn called(&self) -> String {
+        let number = self.id.strip_prefix("seg").and_then(|rest| rest.split('_').next()?.parse::<u32>().ok());
+        self.label.clone().filter(|label| !label.trim().is_empty()).unwrap_or_else(|| number.map_or_else(|| self.id.clone(), |number| format!("Shot {number}")))
+    }
+}
+
 impl Timeline {
     /// Parse canonical v2 OR seamlessly upgrade legacy v1 JSON into `Timeline` (v2).
     pub fn from_value(value: &Value) -> Result<Self> {
