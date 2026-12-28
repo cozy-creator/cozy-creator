@@ -657,12 +657,15 @@ fn a_prompt_that_isnt_in_its_models_form_isnt_sent() {
         // Retry: by the same seed it'd get the same answer again.
         let seed = |run: &crate::store::RunRow| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["seed"].as_u64();
         assert_eq!(runs("prompt-enhancer/enhance").iter().map(seed).collect::<Vec<_>>(), [None, None]);
+        // The board begins anew with each walk: the first failure may be on it still, or not.
+        let failed = || project.jobs.board().jobs.into_iter().filter(|job| job.asset == "Banner" && job.error.is_some()).map(|job| job.id).collect::<Vec<_>>();
+        let before = failed();
         renders(&api, &project, json!({"names": ["Banner"], "on": []})).await;
         until("it's asked again", &|| runs("prompt-enhancer/enhance").len() == 3).await;
         let again = runs("prompt-enhancer/enhance").into_iter().find(|run| run.state != crate::store::State::Settled).unwrap();
         assert!(seed(&again).is_some_and(|seed| seed > 1), "{:?}", seed(&again));
         api.calcifer.fail(&again.id, v1::Reason { code: "request_refused".into(), message: why.into(), ..Default::default() }).unwrap();
-        until("that render ends", &|| project.jobs.board().jobs.iter().filter(|job| job.asset == "Banner" && job.error.is_some()).count() == 2).await;
+        until("that render ends", &|| failed().iter().any(|id| !before.contains(id))).await;
 
         renders(&api, &project, json!({"names": ["Banner"], "on": [], "no_enhance": true})).await;
         until("the typed words are sent", &|| runs("ideogram").len() == 1).await;
