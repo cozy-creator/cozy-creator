@@ -1995,6 +1995,10 @@ mod tests {
                 let change: Vec<f32> = up.iter().flat_map(|u| down.iter().map(move |d| u * d * strength)).collect();
                 (bytes, change)
             };
+            let added = |bytes: &[u8], change: &[f32]| {
+                let off = minus(&minus(&decode(bytes, rows, cols).unwrap(), &base), change);
+                (dot(&off, &off) / error).sqrt()
+            };
             let size = (dot(&up, &up) * dot(&down, &down) / (rows * cols) as f64).sqrt();
             let weak = (0.01 * step / size) as f32;
             let (bytes, change) = merged(weak);
@@ -2006,10 +2010,12 @@ mod tests {
             assert!(dot(&moved, &moved) < 0.2 * dot(&off, &off), "{encoding}: 5 % more of the LoRA draws other numbers");
             let arrived = dot(&minus(&decode(&bytes, rows, cols).unwrap(), &base), &change) / dot(&change, &change);
             assert!((arrives..1.05).contains(&arrived), "{encoding}: {arrived:.3} of the LoRA arrives");
+            // NVFP4 with scales fitted anew would round the whole weight once more.
+            let more = added(&bytes, &change);
+            assert!(more < 0.4, "{encoding}: a weak LoRA adds {more:.2} of the error of one rounding");
 
             let (bytes, change) = merged(0.3);
-            let off = minus(&minus(&decode(&bytes, rows, cols).unwrap(), &base), &change);
-            let more = (dot(&off, &off) / error).sqrt();
+            let more = added(&bytes, &change);
             assert!(more < 1.6, "{encoding}: a strong LoRA adds {more:.2} of the error of one rounding");
         }
     }
