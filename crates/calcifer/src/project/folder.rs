@@ -1279,7 +1279,7 @@ impl Lock {
             held.name = key.to_owned();
         }
         held.deleted_ms = Some(super::now_ms());
-        let free = (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key");
+        let free = self.free_row(key);
         self.assets.insert(free, held);
         true
     }
@@ -1354,6 +1354,27 @@ impl Lock {
             row.held = pin.filter(|pin| !row.on_record().any(|version| version.files.values().any(|file| file == pin)));
         }
         self.bury(&key);
+    }
+
+    /// Deleted box `id`, `name` until then, is past bringing back, as if deleted at `ended`: the purge takes its files next.
+    pub(crate) fn end(&mut self, name: &str, id: &str, ended: i64) {
+        if let Some(row) = self.buried(name, id, |_| true).cloned().and_then(|at| self.assets.get_mut(&at)) {
+            row.deleted_ms = Some(ended);
+        }
+    }
+
+    /// Take `number` of `name`, set aside, is past bringing back: on a row of its own that no box finds, for the purge.
+    pub(crate) fn end_take(&mut self, name: &str, number: u32, ended: i64) {
+        let held = self.asset_mut(name, "");
+        let Some(at) = held.discarded.iter().position(|take| take.number == number) else { return };
+        let take = held.discarded.remove(at);
+        let row = self.free_row("");
+        self.assets.insert(row, Asset { versions: vec![take], deleted_ms: Some(ended), ..Asset::default() });
+    }
+
+    /// A free key for a row set aside of what went by `key`.
+    fn free_row(&self, key: &str) -> String {
+        (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key")
     }
 
     /// The tombstone row a delete of box `id` (else of `name`) set aside, the latest.

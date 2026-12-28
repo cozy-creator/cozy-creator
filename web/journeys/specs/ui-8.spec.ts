@@ -1,0 +1,76 @@
+import { expect, type Page, test } from "@playwright/test"
+import { createScratchProject, filed, PageHealthGuard, readInspection, runCozy, StepScreenshots, waitForCanvasReady } from "../harness"
+
+const list = (page: Page) => page.getByRole("dialog", { name: "Recently deleted" })
+
+async function at(page: Page, name: "lamp" | "note") {
+  const point = name === "lamp" ? await readInspection(page, (insp) => insp.pointFor("lamp", "body")) : await readInspection(page, (insp) => insp.pointFor("note", "body"))
+  if (!point) throw new Error(`${name} isn't on the canvas`)
+  return point
+}
+
+/** A click on the box, and Delete. */
+async function remove(page: Page, name: "lamp" | "note") {
+  const { x, y } = await at(page, name)
+  await page.mouse.click(x, y)
+  await page.keyboard.press("Delete")
+}
+
+test("UI-8: a deleted box is found under Recently deleted and brought back, whatever was done since, and can be deleted for good", async ({ page }, testInfo) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("ui-8", testInfo)
+  const proj = createScratchProject("ui8_deleted")
+  const get = (name: string) => runCozy(["get", name], proj.projectDir)
+  /** All of it but the revision, which any write moves. */
+  const held = () => get("lamp").replace(/^\s*rev:.*\n/m, "")
+  const there = (name: string) => {
+    try {
+      return get(name).includes(name)
+    } catch {
+      return false
+    }
+  }
+  try {
+    runCozy(["apply", "-f", "-"], proj.projectDir, `${filed(proj, "lamp", "image", "testsrc=size=512x384")}  description: "a brass lamp"\nnote:\n  kind: text\n  text: "Something else"\n`)
+    await page.goto(proj.url)
+    await waitForCanvasReady(page)
+
+    // 1. Somebody deletes a box and goes on with another: Undo's next is that other edit.
+    const before = held()
+    await remove(page, "lamp")
+    await expect.poll(() => there("lamp")).toBe(false)
+    const from = await at(page, "note")
+    await page.mouse.move(from.x, from.y)
+    await page.mouse.down()
+    await page.mouse.move(from.x + 180, from.y + 120, { steps: 12 })
+    await page.mouse.up()
+    await expect(page.getByRole("button", { name: "Undo" })).toHaveAttribute("title", /note/)
+
+    // 2. It's listed with its picture, and comes back as it was.
+    await page.getByRole("button", { name: "Recently deleted" }).click()
+    await expect(list(page).getByText("lamp", { exact: true })).toBeVisible()
+    await expect(list(page).locator(".gone-picture img")).toBeVisible()
+    await expect(list(page)).toContainText(/left/)
+    await shots.snap(page, "listed")
+    await list(page).getByRole("button", { name: "Bring back lamp" }).click()
+    await expect.poll(() => there("lamp")).toBe(true)
+    expect(held()).toBe(before)
+    await expect(list(page)).toContainText("Nothing.")
+    await shots.snap(page, "back")
+
+    // 3. That was an edit: Undo takes it back, and it's listed again.
+    await page.keyboard.press("Escape")
+    await page.getByRole("button", { name: "Undo" }).click()
+    await expect.poll(() => there("lamp")).toBe(false)
+    await page.getByRole("button", { name: "Recently deleted" }).click()
+    await expect(list(page).getByText("lamp", { exact: true })).toBeVisible()
+
+    // 4. Deleted now, it's gone from the list and its file from the project.
+    await list(page).getByRole("button", { name: "Delete lamp now" }).click()
+    await expect(list(page)).toContainText("Nothing.")
+    await shots.snap(page, "gone")
+    health.assertClean("ui-8")
+  } finally {
+    proj.cleanup()
+  }
+})

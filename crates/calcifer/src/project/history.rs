@@ -370,9 +370,56 @@ fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change
     let entry = Entry { uid: super::new_key(), number, at_ms: now_ms(), by, words, edits, changes: composed, undone: None };
     let row = entry.row();
     entries.push(entry);
-    let over = entries.len().saturating_sub(KEPT);
-    let gone = entries.drain(..over).map(|entry| (entry.uid, entry.number)).collect();
+    let gone = drop_oldest(entries);
     (vec![row], gone)
+}
+
+/// All but the last `KEPT`, off `entries`. One that deleted a box stays while the box can still come back: only it has its words and place.
+fn drop_oldest(entries: &mut Vec<Entry>) -> Vec<(String, u64)> {
+    let since = now_ms() - super::purge::window_ms();
+    let (mut over, mut gone) = (entries.len().saturating_sub(KEPT), vec![]);
+    entries.retain(|entry| {
+        let goes = over > 0 && !(entry.at_ms > since && entry.undone.is_none() && entry.changes.iter().any(|change| matches!(change, Change::Asset { before: Some(_), after: None, .. })));
+        if goes {
+            over -= 1;
+            gone.push((entry.uid.clone(), entry.number));
+        }
+        !goes
+    });
+    gone
+}
+
+/// What an entry that stands deleted.
+pub(super) struct Deletion {
+    /// Names it: its entry's `uid` and its place in it.
+    pub id: String,
+    pub at_ms: i64,
+    pub gone: Gone,
+}
+
+pub(super) enum Gone {
+    /// A box, as it was, and where it sat.
+    Box { back: Boxed, card: Option<Card> },
+    Take { name: String, id: String, number: u32, noun: String },
+}
+
+/// What the edits that stand deleted, newest first.
+pub(super) fn deletions(folder: &Folder) -> Vec<Deletion> {
+    let entries = book(folder).entries();
+    let of = |entry: &Entry| -> Vec<Deletion> {
+        let card = |name: &str| entry.changes.iter().find_map(|change| match change {
+            Change::Card { name: of, before: Some(card), after: None } if name_key(of) == name_key(name) => Some(card.clone()),
+            _ => None,
+        });
+        let gone = |change: &Change| match change {
+            Change::Asset { name, before: Some(back), after: None } => Some(Gone::Box { back: back.clone(), card: card(name) }),
+            Change::Take { name, id, number, noun, before: Took::Listed, after: Took::Discarded } => Some(Gone::Take { name: name.clone(), id: id.clone(), number: *number, noun: noun.clone() }),
+            _ => None,
+        };
+        let found = entry.changes.iter().enumerate().filter_map(|(at, change)| Some(Deletion { id: format!("{}.{at}", entry.uid), at_ms: entry.at_ms, gone: gone(change)? }));
+        found.collect()
+    };
+    entries.iter().rev().filter(|entry| entry.undone.is_none()).flat_map(of).collect()
 }
 
 /// The entries after the one `uid` names.
@@ -940,6 +987,7 @@ fn kept(method: &Method, path: &str) -> bool {
         ("PATCH" | "DELETE", ["assets", _]) => true,
         ("PATCH" | "DELETE", ["assets", _, "versions", _]) => true,
         ("PATCH", ["canvas"]) => true,
+        ("POST", ["deleted", _]) => true,
         _ => false,
     }
 }
@@ -1042,8 +1090,7 @@ pub(super) fn prepare_system_entry(
     };
     let row = entry.row();
     entries.push(entry);
-    let over = entries.len().saturating_sub(KEPT);
-    let gone = entries.drain(..over).map(|entry| (entry.uid, entry.number)).collect();
+    let gone = drop_oldest(&mut entries);
     folder.write_ops(vec![row], gone)?;
     Ok(Some(entries))
 }
@@ -1196,6 +1243,53 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
     super::draft_takes::boxes_moved(&project);
     project.asked.notify_one();
     Ok(Json(answer))
+}
+
+/// The history without these `deletions`, so that nothing lists them or brings them back: an entry that did nothing else goes. In the act that ends
+/// them; `committed` once that has.
+pub(super) fn without(folder: &Folder, deletions: &[&str]) -> Result<Vec<Entry>, Error> {
+    let mut entries = Vec::clone(&book(folder).entries());
+    let (mut rows, mut gone) = (vec![], vec![]);
+    entries.retain_mut(|entry| {
+        let of = |at: usize| deletions.contains(&format!("{}.{at}", entry.uid).as_str());
+        let named: Vec<String> = entry.changes.iter().enumerate().filter(|(at, change)| of(*at) && matches!(change, Change::Asset { .. })).map(|(_, change)| name_key(change.name())).collect();
+        let stays: Vec<bool> = entry.changes.iter().enumerate().map(|(at, change)| !(of(at) || matches!(change, Change::Card { name, after: None, .. } if named.contains(&name_key(name))))).collect();
+        if stays.iter().all(|stays| *stays) {
+            return true;
+        }
+        let mut stays = stays.into_iter();
+        entry.changes.retain(|_| stays.next().unwrap_or(true));
+        if entry.changes.is_empty() {
+            gone.push((entry.uid.clone(), entry.number));
+            return false;
+        }
+        entry.words = said_of(&entry.by, &entry.changes, None);
+        rows.push(entry.row());
+        true
+    });
+    folder.write_ops(rows, gone)?;
+    Ok(entries)
+}
+
+/// The take that `deletion` names back on its box, with what else went as it was discarded (its approval, its place in a character's look) and is
+/// still as that left it. An edit of its own: the entry that discarded it stands.
+pub(super) fn bring_take_back(api: &Arc<Api>, project: &Arc<Project>, deletion: &str) -> Result<(), Error> {
+    let gone = || Error::new(Kind::Conflict, "deleted_changed", "That take can't come back: its box changed since.");
+    let now = Now::of(&project.folder, book(&project.folder).entries())?;
+    let (uid, at) = deletion.rsplit_once('.').and_then(|(uid, at)| Some((uid, at.parse::<usize>().ok()?))).ok_or_else(gone)?;
+    let entry = now.entries.iter().find(|entry| entry.uid == uid).ok_or_else(gone)?;
+    let Some(change @ Change::Take { name, noun, .. }) = entry.changes.get(at) else { return Err(gone()) };
+    // Of several discarded at once nothing says which field went with which.
+    let alone = entry.changes.iter().filter(|change| matches!(change, Change::Take { .. })).count() == 1;
+    let with = entry.changes.iter().filter(|other| alone && matches!(other, Change::Fields { name: of, .. } if name_key(of) == name_key(name)));
+    let (left, ..) = now.parted(&Entry { changes: with.chain([change]).cloned().collect(), ..entry.clone() }, Way::Back);
+    let Some((number, name)) = left.changes.iter().find_map(|change| match change {
+        Change::Take { name, id, number, .. } => project.folder.reading_lock(|lock| took(lock, name, id, *number).1).ok().map(|number| (number, name.clone())),
+        _ => None,
+    }) else { return Err(gone()) };
+    taken(api, project, &project.id, &left, Way::Back, false).map_err(|Refusal(why)| why)?;
+    take(&project.folder, &name, number, noun, Took::Discarded, Took::Listed);
+    Ok(())
 }
 
 /// `marked` in place of the entry it was, and what `stands` of that before it.
@@ -1366,6 +1460,31 @@ fn put(api: &Arc<Api>, project: &Arc<Project>, id: &str, change: &Change, way: W
         Change::Renamed { from, to } => {
             let (from, to) = if way == Way::Back { (to, from) } else { (from, to) };
             super::renamed_under(project, id, Rename { from: from.clone(), to: to.clone() }, follows).map(drop)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An entry that deleted a box outstays the 200 only while the box can still come back, so a project doesn't grow by what it deletes.
+    #[test]
+    fn a_deletion_outstays_the_others_only_while_its_box_can_come_back() {
+        let entry = |number: u64, at_ms: i64, deletes: bool| {
+            let change = if deletes {
+                Change::Asset { name: "Boat".into(), before: Some(Boxed::default()), after: None }
+            } else {
+                Change::Renamed { from: "a".into(), to: "b".into() }
+            };
+            Entry { uid: number.to_string(), number, at_ms, by: By { via: "page".into(), client: None }, words: String::new(), edits: vec![], changes: vec![change], undone: None }
+        };
+        let (now, over) = (now_ms(), now_ms() - super::super::purge::window_ms() - 1000);
+        for (deleted, stays) in [(now - 1000, true), (over, false)] {
+            let mut entries: Vec<Entry> = [entry(0, deleted, true)].into_iter().chain((1..=KEPT as u64 + 30).map(|n| entry(n, now, false))).collect();
+            let gone = drop_oldest(&mut entries);
+            assert_eq!(entries.iter().any(|entry| entry.number == 0), stays);
+            assert_eq!((entries.len(), gone.len()), (KEPT, 31));
         }
     }
 }

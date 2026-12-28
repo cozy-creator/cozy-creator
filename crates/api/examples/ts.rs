@@ -111,6 +111,8 @@ fn main() {
     v.visit::<project::History>();
     v.visit::<project::HistoryStep>();
     v.visit::<project::HistoryStepped>();
+    v.visit::<project::Deleted>();
+    v.visit::<project::Restored>();
     v.visit::<hub::Account>();
     v.visit::<hub::Code>();
     v.visit::<hub::Proven>();

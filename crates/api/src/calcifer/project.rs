@@ -2183,6 +2183,48 @@ pub struct Undone {
     pub except: Vec<String>,
 }
 
+/// `GET /v1/projects/{id}/deleted`: what was deleted and can still come back, newest first (cl-1860).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Deleted {
+    pub items: Vec<DeletedItem>,
+}
+
+/// A deleted box, or with `take` one take of a box that's there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DeletedItem {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noun: Option<String>,
+    pub at_ms: i64,
+    /// When its files go for good; none for a take, which stays until the project's space is freed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_ms: Option<i64>,
+    /// What it shows, by hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// How many takes come back with it.
+    pub takes: u32,
+    /// The start of a box's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+}
+
+/// `POST /v1/projects/{id}/deleted/{item}`: what came back, and what it was called if another has its name by now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Restored {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<u32>,
+}
+
 /// `GET /v1/projects/{id}/history`: newest first, and the entries undo and redo would take now.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

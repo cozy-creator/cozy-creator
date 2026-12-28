@@ -852,6 +852,32 @@ export type Cut = { cut: string, path: string, fps: number, cut_at_ms?: number |
 without?: Array<string>, };
 
 /**
+ * `GET /v1/projects/{id}/deleted`: what was deleted and can still come back, newest first (cl-1860).
+ */
+export type Deleted = { items: Array<DeletedItem>, };
+
+/**
+ * A deleted box, or with `take` one take of a box that's there.
+ */
+export type DeletedItem = { id: string, name: string, take?: number | null, noun?: string | null, at_ms: number,
+/**
+ * When its files go for good; none for a take, which stays until the project's space is freed.
+ */
+gone_ms?: number | null,
+/**
+ * What it shows, by hash.
+ */
+file?: string | null,
+/**
+ * How many takes come back with it.
+ */
+takes: number,
+/**
+ * The start of a box's words.
+ */
+words?: string | null, };
+
+/**
  * A dev build by content: a wheel named `<distribution>-<version>-….whl`, or a `cozy` binary and
  * the release it says it is (`cozy --version`), when it says one.
  */
@@ -3376,6 +3402,11 @@ checkpoints: Array<string>, gpus: Array<number>,
  * `host` or `gpu`.
  */
 level: string, };
+
+/**
+ * `POST /v1/projects/{id}/deleted/{item}`: what came back, and what it was called if another has its name by now.
+ */
+export type Restored = { name: string, was?: string | null, take?: number | null, };
 
 /**
  * A run sent again, its machine lost under it or its GPU failed (cl-1132, cl-935): "attempt 2 of 3: stand-r shut down".

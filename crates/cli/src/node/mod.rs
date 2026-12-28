@@ -12,7 +12,7 @@ use api::{
     calcifer::{
         hub::{ModelDetail, ModelExpert},
         node::{self, Applied, Apply as ApplyAsk, Nodes},
-        project::{Asset, AssetDeleted, State},
+        project::{Asset, AssetDeleted, Deleted, DeletedItem, Restored, State},
         tool::{
             self, CatalogTool, CatalogToolField, CatalogToolSlot, Tool, ToolCatalog, Tools,
         },
@@ -138,10 +138,18 @@ pub(crate) struct Diff {
     file: PathBuf,
 }
 
-/// Remove nodes: one edit, which the page's Undo brings back.
+/// Remove nodes: one edit, which the page's Undo or `cozy restore` brings back.
 #[derive(clap::Args, Debug)]
 pub(crate) struct Delete {
     #[arg(value_name = "NAME", required = true)]
+    names: Vec<String>,
+}
+
+/// Bring deleted nodes back with their takes, or with no name list what still can come back.
+#[derive(clap::Args, Debug)]
+pub(crate) struct Restore {
+    /// A deleted node, or `name.N` for its take N.
+    #[arg(value_name = "NAME")]
     names: Vec<String>,
 }
 
@@ -1549,7 +1557,46 @@ pub(crate) async fn delete(ctx: &Context, args: Delete) -> Result<ExitCode, Erro
         return Ok(ExitCode::SUCCESS);
     }
     anstream::println!("deleted: {}", gone.join(", "));
-    anstream::println!("the page's Undo brings {} back", if gone.len() == 1 { "it" } else { "them" });
+    anstream::println!("`cozy restore` brings {} back", if gone.len() == 1 { "it" } else { "them" });
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) async fn restore(ctx: &Context, args: Restore) -> Result<ExitCode, Error> {
+    let project = Project::current(ctx).await?;
+    let deleted: Deleted = project.calcifer.get(&project.at(&["deleted"])).await?;
+    let called = |item: &DeletedItem| item.take.map_or_else(|| item.name.clone(), |take| format!("{}.{take}", item.name));
+    if args.names.is_empty() {
+        if ctx.json {
+            output::json(&deleted);
+            return Ok(ExitCode::SUCCESS);
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.as_millis() as i64);
+        for item in &deleted.items {
+            let left = item.gone_ms.map(|gone| format!(", gone for good in {}", output::span((gone - now) / 1000))).unwrap_or_default();
+            anstream::println!("{}  deleted {} ago{left}", called(item), output::span((now - item.at_ms) / 1000));
+        }
+        if deleted.items.is_empty() {
+            anstream::println!("nothing deleted that can still come back");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let key = |name: &str| name.replace(['_', '-'], " ").to_lowercase();
+    // All of them, or none: a name that isn't there is said before anything comes back.
+    let found = args.names.iter().map(|name| {
+        deleted.items.iter().find(|item| key(&called(item)) == key(name)).ok_or_else(|| Error::new(Kind::NotFound, "deleted_unknown", format!("{name} isn't among what can still come back: nothing restored")).next("cozy restore"))
+    });
+    let mut back: Vec<Restored> = vec![];
+    for item in found.collect::<Result<Vec<_>, _>>()? {
+        back.push(project.calcifer.post(&project.at(&["deleted", &item.id]), &json!({}), Some(&mint_key())).await?);
+    }
+    if ctx.json {
+        output::json(&json!({"restored": back}));
+        return Ok(ExitCode::SUCCESS);
+    }
+    for held in &back {
+        let name = held.take.map_or_else(|| held.name.clone(), |take| format!("{}.{take}", held.name));
+        anstream::println!("restored: {}", held.was.as_ref().map_or_else(|| name.clone(), |was| format!("{was}, as {name}: there's another {was} now")));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
