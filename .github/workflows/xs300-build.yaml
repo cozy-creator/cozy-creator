@@ -1,21 +1,43 @@
 name: xs300-build
-# Throwaway (xs-300): the journeys' program, for a run by hand.
+# Throwaway (xs-300): the RC's tip with the kernels' pins, and the journeys' program, for a run by hand.
 on:
   push:
     branches: ['proof/xs-300-journeys']
     paths: ['.github/workflows/xs300-build.yaml']
 permissions:
   contents: read
+env:
+  TIP: f2cc3d4b7ebcb35da1ba75968b9ad97bee25cc35
+  GH_TOKEN: ${{ github.token }}
 jobs:
-  build:
+  cozy:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.TIP }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
+        with:
+          package-json-file: web/app/package.json
+          install: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo build --locked --bin cozy-journeys --bin cozy-eval && target/debug/cozy-journeys --version
+      - run: bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
+      - run: |
+          set -euo pipefail
+          pnpm --dir web/app install --frozen-lockfile && pnpm --dir web/app build
+          scripts/ci/fetch-verified-kernel-pins.sh "$RUNNER_TEMP/pins.toml" linux-x86_64
+          COZY_KERNEL_PINS_FILE="$RUNNER_TEMP/pins.toml" cargo build --locked --profile rc-dev -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
+          target/rc-dev/cozy --version
+          target/rc-dev/cozy __cozy_runtime --print-kernel-pins | jq -e '.strict == true and (.pins | length) >= 8'
+          cargo build --locked --bin cozy-journeys
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: cozy-journeys
-          path: target/debug/cozy-journeys
+          name: tip
+          path: |
+            target/rc-dev/cozy
+            target/debug/cozy-journeys
           retention-days: 3
