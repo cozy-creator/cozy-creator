@@ -1635,13 +1635,21 @@ impl AuthorSession {
         }
     }
 
+    /// What tells apart the weights that this session's saved chats were read with ([`CheckpointWeightStore::content`]). `None` if they have
+    /// others by now, as between a LoRA's change and its binding: then nothing says whose the chats are.
+    fn bound_content(&self) -> Option<[u8; 32]> {
+        let store = self.weights.as_ref()?;
+        let content = store.content()?;
+        ((store.revision(), store.adapter_digest()) == self.weights_revision_pair()).then_some(content)
+    }
+
     /// Saved chats make way for another model: they leave the card for RAM, the longest unused first, until `bytes` of them have. One
     /// that RAM has no room for is dropped, as it can be read again.
     fn leave_saved_chats(&mut self, bytes: u64) {
         self.forget_ended_messages();
         // The ranks of a gang have to keep a chat together, or lose it together.
-        let weights = self.weights.as_ref().filter(|_| self.backend.process_group().is_none());
-        let Some(weights) = weights.filter(|_| !self.llm_prefix_cache.is_empty()).and_then(|store| store.content()) else {
+        let whole = self.backend.process_group().is_none();
+        let Some(weights) = (whole && !self.llm_prefix_cache.is_empty()).then(|| self.bound_content()).flatten() else {
             // Nobody could tell later whose they are.
             return self.clear_llm_prefix_cache();
         };
@@ -1714,7 +1722,7 @@ impl AuthorSession {
         if saved_chats::is_empty() || self.backend.process_group().is_some() {
             return;
         }
-        let Some(weights) = self.weights.as_ref().and_then(|store| store.content()) else { return };
+        let Some(weights) = self.bound_content() else { return };
         let (weights_revision, adapter_digest) = self.weights_revision_pair();
         for Left { mut chats, mut tensors, .. } in saved_chats::take(&weights) {
             for chat in &mut chats {
