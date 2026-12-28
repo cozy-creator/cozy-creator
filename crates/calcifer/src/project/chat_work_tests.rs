@@ -2138,11 +2138,14 @@ fn what_can_be_read_of_a_saved_walk_goes_on() {
             let (ran, picture, unlisted) = delivers(&chat, run, &made).await;
             let boxed = |chat: &Chat| chat.project.folder.lock().unwrap().asset("shot_1").map_or(0, |held| held.versions.iter().filter(|version| version.files.values().any(|file| *file == ran.1)).count());
             let sent = |chat: &Chat, name: &str| chat.project.folder.walk_now().unwrap().pending.values().find(|pending| pending.asset == name).map(|pending| pending.run);
-            chat.till(|chat| boxed(chat) == 1 && sent(chat, "shot_3") == queued.then_some(run + 2)).await;
-            assert!(picture.exists() && unlisted.is_none() && sent(&chat, "shot_1").is_none() && store.run_by_number(run + 2 + u64::from(queued)).unwrap().is_none(), "{broken}: {unlisted:?}");
-            if broken == "the render of the take on its way" {
-                chat.till(|chat| chat.went_on(&id_of(1))).await;
-            }
+            // The chat that waited for it asks on, too. Which of the two is sent first is open, and each is sent once.
+            let next: BTreeSet<&str> = [("shot_3", queued), ("chat", broken == "the render of the take on its way")].into_iter().filter_map(|(name, goes)| goes.then_some(name)).collect();
+            let goes = |chat: &Chat| chat.project.folder.walk_now().unwrap().pending.into_values().filter(|pending| pending.run > run + 1).map(|pending| pending.asset).collect::<Vec<_>>();
+            chat.till(|chat| boxed(chat) == 1 && sent(chat, "shot_1").is_none() && goes(chat).len() >= next.len()).await;
+            let went = goes(&chat);
+            assert!(went.len() == next.len() && went.iter().all(|name| next.contains(&**name)), "{broken}: {went:?}");
+            assert!(picture.exists() && unlisted.is_none() && store.run_by_number(run + 2 + next.len() as u64).unwrap().is_none(), "{broken}: {unlisted:?}");
+            assert_eq!(chat.went_on(&id_of(1)), next.contains("chat"), "{broken}");
 
             // Its person has seen the warning: that ends, and the rest still goes on.
             assert_eq!(chat.asks(reqwest::Method::DELETE, "warnings/unread", json!({})).await.0, 200, "{broken}");
