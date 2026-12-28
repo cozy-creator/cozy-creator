@@ -6,11 +6,10 @@
 use strassen::prelude::*;
 
 use crate::config::{ConnectorsConfig, LATENT_CHANNELS, Stream, TransformerConfig};
+use crate::positions::Turns;
 
 /// The rows of text that both streams read. Behind the words stand learned registers.
 pub const TEXT_ROWS: usize = 1024;
-
-type Turns<'g> = [Value<'g>; 2];
 
 /// Consecutive tokens of one stream that are equally noisy.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,15 +43,16 @@ struct Attention<'a> {
     theta: f32,
     layer: usize,
     kernel: &'a DenseAttention,
+    /// Of the queries, and of the keys.
+    stripes: [usize; 2],
 }
 
 impl Attention<'_> {
     /// `q` reads `kv`. Queries and keys are normed over all heads at once, and each head has a gate of its own.
-    fn of<'g>(&self, b: Ops<'g>, q: Value<'g>, kv: Value<'g>, turns: Option<(Turns<'g>, Turns<'g>)>) -> Result<Value<'g>> {
+    fn of<'g>(&self, b: Ops<'g>, q: Value<'g>, kv: Value<'g>, turns: Option<[Turns<'g>; 2]>) -> Result<Value<'g>> {
         let Stream { heads, head_dim } = self.stream;
         let inner = self.stream.width();
-        let (rows, columns) = (b.shape(q)?[1], b.shape(kv)?[1]);
-        let split = |y, count, turned: Option<Turns<'g>>| match turned {
+        let split = |y, count, turned: Option<[Value<'g>; 2]>| match turned {
             // Heads turn by different angles, so each head of a token is a row of its own here.
             Some([cos, sin]) => {
                 let y = b.reshape(y, [1, count * heads, 1, head_dim])?;
@@ -60,20 +60,39 @@ impl Attention<'_> {
             }
             None => b.reshape(y, [1, count, heads, head_dim]),
         };
-        let query = split(b.rms_norm_weighted("norm_q", b.linear_bias("to_q", q, inner)?, self.eps)?, rows, turns.map(|t| t.0))?;
-        let key = split(b.rms_norm_weighted("norm_k", b.linear_bias("to_k", kv, inner)?, self.eps)?, columns, turns.map(|t| t.1))?;
-        let value = split(b.linear_bias("to_v", kv, inner)?, columns, None)?;
-        let read = self.kernel.apply(&b, self.layer, query, &[(key, value)])?;
-        let gate = b.two_sigmoid(b.linear_bias("to_gate_logits", q, heads)?)?;
-        let gate = b.expand(b.reshape(gate, [1, rows, heads, 1])?, &[1, rows, heads, head_dim])?;
-        b.sub("to_out").linear_bias("0", b.reshape(b.mul(read, gate)?, [1, rows, inner])?, self.out)
+        let turned = |side: usize, from, rows| turns.map(|turns| turns[side].rows(&b, from, rows)).transpose();
+        let key = in_stripes(&b, kv, self.stripes[1], |kv, from| {
+            let rows = b.shape(kv)?[1];
+            split(b.rms_norm_weighted("norm_k", b.linear_bias("to_k", kv, inner)?, self.eps)?, rows, turned(1, from, rows)?)
+        })?;
+        let value = split(b.linear_bias("to_v", kv, inner)?, b.shape(kv)?[1], None)?;
+        in_stripes(&b, q, self.stripes[0], |q, from| {
+            let rows = b.shape(q)?[1];
+            let query = split(b.rms_norm_weighted("norm_q", b.linear_bias("to_q", q, inner)?, self.eps)?, rows, turned(0, from, rows)?)?;
+            let read = self.kernel.apply(&b, self.layer, query, &[(key, value)])?;
+            let gate = b.two_sigmoid(b.linear_bias("to_gate_logits", q, heads)?)?;
+            let gate = b.expand(b.reshape(gate, [1, rows, heads, 1])?, &[1, rows, heads, head_dim])?;
+            b.sub("to_out").linear_bias("0", b.reshape(b.mul(read, gate)?, [1, rows, inner])?, self.out)
+        })
     }
 }
 
-fn feed_forward<'g>(b: Ops<'g>, x: Value<'g>, bias: bool) -> Result<Value<'g>> {
+/// `of` the tokens of `x` in `stripes` parts, one after the other, with the first token of each: for what gives each token a result
+/// of its own and needs much room for it.
+fn in_stripes<'g>(b: &Ops<'g>, x: Value<'g>, stripes: usize, of: impl Fn(Value<'g>, usize) -> Result<Value<'g>>) -> Result<Value<'g>> {
+    let rows = b.shape(x)?[1];
+    if stripes < 2 || rows < stripes {
+        return of(x, 0);
+    }
+    let step = rows.div_ceil(stripes);
+    let made = (0..rows).step_by(step).map(|from| of(b.slice(x, 1, from, step.min(rows - from))?, from)).collect::<Result<Vec<_>>>()?;
+    b.concat(&made, 1)
+}
+
+fn feed_forward<'g>(b: Ops<'g>, x: Value<'g>, bias: bool, stripes: usize) -> Result<Value<'g>> {
     let width = b.shape(x)?[2];
     let linear = |name, x, out| if bias { b.linear_bias(name, x, out) } else { b.linear(name, x, out) };
-    linear("net.2", b.gelu(linear("net.0.proj", x, 4 * width)?)?, width)
+    in_stripes(&b, x, stripes, |x, _| linear("net.2", b.gelu(linear("net.0.proj", x, 4 * width)?)?, width))
 }
 
 /// Text for picture and for sound, `[1, TEXT_ROWS, width]` each, from all states of `words` tokens, `[1, states, words, width]`.
@@ -101,10 +120,10 @@ pub fn connectors<'g>(ops: &Ops<'g>, c: &ConnectorsConfig, states: Value<'g>, tu
         let mut x = if rows.len() == 1 { words_in } else { o.concat(&rows, 1)? };
         for layer in 0..c.layers {
             x = o.block(layer, "transformer_blocks", |b| {
-                let attention = Attention { stream, out: width, eps: 1e-6, theta: c.rope_theta as f32, layer, kernel };
+                let attention = Attention { stream, out: width, eps: 1e-6, theta: c.rope_theta as f32, layer, kernel, stripes: [1; 2] };
                 let n = b.rms_norm("norm1", x, 1e-6)?;
-                let x = b.add(x, attention.of(b.sub("attn1"), n, n, Some((turns, turns)))?)?;
-                b.add(x, feed_forward(b.sub("ff"), b.rms_norm("norm2", x, 1e-6)?, true)?)
+                let x = b.add(x, attention.of(b.sub("attn1"), n, n, Some([turns; 2]))?)?;
+                b.add(x, feed_forward(b.sub("ff"), b.rms_norm("norm2", x, 1e-6)?, true, 1)?)
             })?;
         }
         Ok(x)
@@ -180,11 +199,16 @@ struct Block<'g, 'a> {
     c: &'a TransformerConfig,
     layer: usize,
     kernel: &'a DenseAttention,
+    stripes: usize,
 }
 
 impl<'g> Block<'g, '_> {
-    fn attention(&self, name: &str, stream: Stream, out: usize, q: Value<'g>, kv: Value<'g>, turns: Option<(Turns<'g>, Turns<'g>)>) -> Result<Value<'g>> {
-        let attention = Attention { stream, out, eps: self.c.eps, theta: self.c.rope_theta as f32, layer: self.layer, kernel: self.kernel };
+    fn attention(&self, name: &str, stream: Stream, out: usize, q: Value<'g>, kv: Value<'g>, turns: Option<[Turns<'g>; 2]>) -> Result<Value<'g>> {
+        // Only the picture has many tokens. Text has no turns.
+        let picture = self.c.video.width();
+        let parts = |many: bool| if many { self.stripes } else { 1 };
+        let stripes = [parts(out == picture), parts(turns.is_some() && self.b.shape(kv)?[2] == picture)];
+        let attention = Attention { stream, out, eps: self.c.eps, theta: self.c.rope_theta as f32, layer: self.layer, kernel: self.kernel, stripes };
         attention.of(self.b.sub(name), q, kv, turns)
     }
 
@@ -192,7 +216,7 @@ impl<'g> Block<'g, '_> {
     fn reads_text(&self, x: Value<'g>, prefix: &str, stream: Stream, side: &Side<'g, '_>, table: &Table<'g, '_>, times: &Times<'g>) -> Result<Value<'g>> {
         let (b, width, eps) = (self.b, stream.width(), self.c.eps);
         let n = table.placed(b, x, 0, 1, Norm::RMS, eps)?;
-        let x = table.add(b, x, self.attention(&format!("{prefix}attn1"), stream, width, n, n, Some((side.turns, side.turns)))?, 2)?;
+        let x = table.add(b, x, self.attention(&format!("{prefix}attn1"), stream, width, n, n, Some([side.turns; 2]))?, 2)?;
         let n = table.placed(b, x, 6, 7, Norm::RMS, eps)?;
         let of_text = Table::new(b, &format!("{prefix}prompt_scale_shift_table"), 2, (0, 2), times.text, width, &[])?;
         let text = of_text.placed(b, side.text, 0, 1, Norm::RMS, 1e-6)?;
@@ -212,7 +236,7 @@ impl<'g> Block<'g, '_> {
         let [of_video, of_audio] = [0, 1].map(|side| Table::new(b, names[side], 5, (0, 4), times[side].between, widths[side], sides[side].parts));
         let (of_video, of_audio) = (of_video?, of_audio?);
         let gate = |side: usize| Table::new(b, names[side], 5, (4, 1), times[side].gate, widths[side], &[]);
-        let along_time = |q: usize, kv: usize| Some((sides[q].time_turns, sides[kv].time_turns));
+        let along_time = |q: usize, kv: usize| Some([sides[q].time_turns, sides[kv].time_turns]);
         let to_video = self.attention(
             "audio_to_video_attn", c.audio, widths[0],
             of_video.placed(b, video, 1, 0, Norm::RMS, eps)?, of_audio.placed(b, audio, 1, 0, Norm::RMS, eps)?, along_time(0, 1),
@@ -226,15 +250,22 @@ impl<'g> Block<'g, '_> {
 
         let ends = |x, side: usize, name, bias| {
             let table: &Table<'g, '_> = &tables[side];
-            table.add(b, x, feed_forward(b.sub(name), table.placed(b, x, 3, 4, Norm::RMS, eps)?, bias)?, 5)
+            table.add(b, x, feed_forward(b.sub(name), table.placed(b, x, 3, 4, Norm::RMS, eps)?, bias, if side == 0 { self.stripes } else { 1 })?, 5)
         };
         Ok([ends(video, 0, "ff", false)?, ends(audio, 1, "audio_ff", true)?])
     }
 }
 
+/// What a step of so many tokens of picture needs on a card at least beside its weights, with what it reads, by the planner with the
+/// tokens in 8 parts. `tests/card.rs` compares them.
+pub fn least_step_bytes(tokens: usize) -> u64 {
+    tokens as u64 * 50_400 + (48 << 20)
+}
+
 /// One step: the velocities of picture and sound, `[1, tokens, 128]` each. `noise` is the step's, `[1]` in F32. The first
-/// `first_frame` tokens of the picture are its first latent frame, which stands for one frame and not for eight.
-pub fn transformer<'g>(ops: &Ops<'g>, c: &TransformerConfig, sides: [Side<'g, '_>; 2], noise: Value<'g>, first_frame: usize, kernel: &DenseAttention) -> Result<[Value<'g>; 2]> {
+/// `first_frame` tokens of the picture are its first latent frame, which stands for one frame and not for eight. Its tokens
+/// go through MLPs, queries and keys in `stripes` parts, for a card with little memory.
+pub fn transformer<'g>(ops: &Ops<'g>, c: &TransformerConfig, sides: [Side<'g, '_>; 2], noise: Value<'g>, first_frame: usize, kernel: &DenseAttention, stripes: usize) -> Result<[Value<'g>; 2]> {
     let streams = [c.video, c.audio];
     let dtype = ops.dtype(sides[0].latents)?;
     let prefix = ["", "audio_"];
@@ -264,7 +295,7 @@ pub fn transformer<'g>(ops: &Ops<'g>, c: &TransformerConfig, sides: [Side<'g, '_
     let times = [video?, audio?];
 
     for layer in 0..c.layers {
-        hidden = ops.block(layer, "transformer_blocks", |b| Block { b, c, layer, kernel }.run(hidden, &sides, &times))?;
+        hidden = ops.block(layer, "transformer_blocks", |b| Block { b, c, layer, kernel, stripes }.run(hidden, &sides, &times))?;
     }
     let ends = |side: usize| {
         let width = streams[side].width();

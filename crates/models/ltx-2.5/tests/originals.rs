@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use ltx_2_5::model::{Part, Side, TEXT_ROWS, connectors, transformer};
-use ltx_2_5::positions::{VideoTurns, along_one_axis, audio_places, video_places};
+use ltx_2_5::positions::{Place, Tables, audio_places, video_places};
 use ltx_2_5::{ConnectorsConfig, TransformerConfig};
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{AuthorSession, CheckpointWeightStore, OperationId, RequestSpec, SafetensorsMountOptions};
@@ -63,14 +63,15 @@ fn text_picture_and_sound_are_the_originals() {
         // The words' states, layer by layer.
         let mut inputs = vec![ready(req.import(input("states", &[1, c.text_states, words, c.text_width])))?];
         let places: Vec<f32> = (0..TEXT_ROWS).map(|row| row as f32).collect();
-        for stream in [c.video, c.audio] {
-            for table in along_one_axis(&places, c.longest, c.rope_theta, stream)? {
-                inputs.push(ready(req.import(table))?);
-            }
+        let tables = [Tables::along_one_axis(&places, c.longest, c.rope_theta, c.video)?, Tables::along_one_axis(&places, c.longest, c.rope_theta, c.audio)?];
+        for table in tables.iter().flat_map(Tables::inputs) {
+            inputs.push(ready(req.import(table.clone()))?);
         }
         let text = ready(req.compute_many(&inputs, |ops, x| {
             let o = ops.slot("connectors")?;
-            Ok(connectors(&o, &c, x[0], [[x[1], x[2]], [x[3], x[4]]], &kernel)?.to_vec())
+            let mut rest = x[1..].iter().copied();
+            let turns = [tables[0].on_card(&o, &mut rest, true)?, tables[1].on_card(&o, &mut rest, true)?];
+            Ok(connectors(&o, &c, x[0], turns, &kernel)?.to_vec())
         }))?;
         for (name, text) in ["video_text", "audio_text"].into_iter().zip(&text) {
             let mut ours = ready(req.readback(text))?.to_f32()?;
@@ -84,30 +85,35 @@ fn text_picture_and_sound_are_the_originals() {
             close(name, &ours, &given(name), share);
         }
 
-        let turns = VideoTurns::new(&video_places(frames, rows, columns, 24.0, 1), t.longest, t.rope_theta, t.video)?;
-        let video_times: Vec<f32> = video_places(frames, rows, columns, 24.0, 1).iter().map(|place| place[0]).collect();
+        let of_step = |places: &[Place]| -> Result<[Tables; 3]> {
+            let times: Vec<f32> = places.iter().map(|place| place[0]).collect();
+            Ok([
+                Tables::along_one_axis(&audio_places(sounds), t.longest[0], t.rope_theta, t.audio)?,
+                Tables::along_one_axis(&times, t.longest[0], t.rope_theta, t.audio)?,
+                Tables::of_video(places, t.longest, t.rope_theta, t.video)?,
+            ])
+        };
+        let tables = of_step(&video_places(frames, rows, columns, 24.0, 1))?;
         let mut inputs = vec![
             ready(req.import(input("video", &[1, tokens, 128])))?,
             ready(req.import(input("audio", &[1, sounds, 128])))?,
             ready(req.import(HostTensor::from_f32(&[0.725], [1])?))?,
         ];
         inputs.extend(text);
-        for table in along_one_axis(&audio_places(sounds), t.longest[0], t.rope_theta, t.audio)?.into_iter().chain(along_one_axis(&video_times, t.longest[0], t.rope_theta, t.audio)?) {
-            inputs.push(ready(req.import(table))?);
-        }
-        for table in turns.inputs() {
+        for table in tables.iter().flat_map(Tables::inputs) {
             inputs.push(ready(req.import(table.clone()))?);
         }
         let first = rows * columns;
         let made = [Part { tokens, noise: 1.0 }];
         let continued = [Part { tokens: first, noise: 0.0 }, Part { tokens: tokens - first, noise: 1.0 }];
-        for (name, parts) in [("plain", &made[..]), ("given", &continued[..])] {
+        for (name, parts, stripes) in [("plain", &made[..], 1), ("given", &continued[..], 4)] {
             let step = ready(req.compute_many(&inputs, |ops, x| {
                 let o = ops.slot("dit")?;
-                let sound = [x[5], x[6]];
-                let video = Side { latents: x[0], text: x[3], parts, turns: turns.on_card(&o, &x[9..])?, time_turns: [x[7], x[8]] };
+                let mut rest = x[5..].iter().copied();
+                let (sound, time_turns) = (tables[0].on_card(&o, &mut rest, true)?, tables[1].on_card(&o, &mut rest, stripes < 2)?);
+                let video = Side { latents: x[0], text: x[3], parts, turns: tables[2].on_card(&o, &mut rest, stripes < 2)?, time_turns };
                 let audio = Side { latents: x[1], text: x[4], parts: &[Part { tokens: sounds, noise: 1.0 }], turns: sound, time_turns: sound };
-                Ok(transformer(&o, &t, [video, audio], x[2], first, &kernel)?.to_vec())
+                Ok(transformer(&o, &t, [video, audio], x[2], first, &kernel, stripes)?.to_vec())
             }))?;
             for (side, ours) in ["video", "audio"].into_iter().zip(&step) {
                 close(&format!("{name} {side}"), &ready(req.readback(ours))?.to_f32()?, &given(&format!("{name}_{side}")), share);

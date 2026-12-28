@@ -8,7 +8,6 @@ use serde_json::Value as Json;
 use strassen::DenoiseGeometry;
 use strassen::adapter::ModelWorkload;
 use strassen::author::CheckpointMount;
-use strassen::prelude::*;
 use strassen_media::fit::FrameGrid;
 use strassen_model::{
     BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount, ModelError, Result as ModelResult, SlotMountKind, TypedEntrypointPackage,
@@ -18,6 +17,7 @@ use tensorfs::format::{COZY_ARCH_LTX_2_5_DIT, Component};
 
 use crate::config::{ConnectorsConfig, FRAMES, PIXELS, TransformerConfig};
 use crate::generate::{FPS, GENERATE_REGISTRATION};
+use crate::model::least_step_bytes;
 use crate::sound::{SpectrogramConfig, VoiceConfig};
 use crate::video_vae::{DecoderConfig, UpsamplerConfig};
 
@@ -72,6 +72,9 @@ pub(crate) struct Voices {
     pub(crate) second: VoiceConfig,
 }
 
+/// 20 s at 1080p need 7 GiB. Up to here a step fits 6 GiB in every shape.
+const LONGEST_AT_1080P: f64 = 12.0;
+
 /// The size nearest to `ratio` with about as many pixels as `resolution` has at 16:9. Half of it has to be whole tokens, so its
 /// sides are multiples of 64.
 fn size(resolution: &str, ratio: f64) -> (usize, usize) {
@@ -102,11 +105,16 @@ fn prepare_generate(input: &GenerateInput, ctx: &TypedPrepareCtx<'_>) -> ModelRe
         return Err(ModelError::InvalidInput("LTX 2.5 makes videos from text alone so far, without pictures, clips or sounds in the prompt".into()));
     }
     let ratio = input.aspect_ratio.as_ref().map_or(16.0 / 9.0, |ratio| ratio.ratio());
+    if input.resolution == "1080p" && input.duration_s > LONGEST_AT_1080P {
+        return Err(ModelError::InvalidInput(format!("LTX 2.5 makes videos of up to {LONGEST_AT_1080P} seconds at 1080p, and of up to 20 at 720p and 540p")));
+    }
     let clip = Clip::new(input.duration_s, size(&input.resolution, ratio));
     let seed = input.seed.unwrap_or(42);
     let (width, height) = clip.size();
     let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint);
-    hints.geometry = Some(DenoiseGeometry::video(width as u32, height as u32, clip.pictures() as u32));
+    let tokens = clip.tokens();
+    let geometry = DenoiseGeometry::video(width as u32, height as u32, clip.pictures() as u32).with_sequence_tokens(tokens as u32, tokens as u32);
+    hints.geometry = Some(geometry.with_length_counts(true).with_beside_steps_bytes(least_step_bytes(tokens)));
     hints.steps_hint = 11;
     hints.output_meta.width = width as u32;
     hints.output_meta.height = height as u32;

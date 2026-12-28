@@ -13,7 +13,7 @@ use strassen_model::{emit_mp4_video, resolve_work_dir};
 use crate::config::{ConnectorsConfig, FRAMES, LATENT_CHANNELS, PIXELS, TransformerConfig};
 use crate::model::{Part, Side, TEXT_ROWS, connectors, transformer};
 use crate::package::{AUDIO_VAE, CONNECTORS, Clip, Plan, TEXT_ENCODER, TRANSFORMER, UPSAMPLER, VAE, VOCODER, Voices};
-use crate::positions::{VideoTurns, along_one_axis, audio_places, video_places};
+use crate::positions::{Tables, audio_places, video_places};
 use crate::sound::{self, SpectrogramConfig};
 use crate::video_vae::{self, DecoderConfig, UpsamplerConfig};
 
@@ -67,12 +67,16 @@ async fn read<'r>(req: &mut Request<'r>, prompt: &str) -> Result<Vec<Tensor<'r>>
     let encoded = req.encode_text(TEXT_ENCODER, &spec).await?;
     let mut inputs = vec![encoded.hidden];
     let places: Vec<f32> = (0..TEXT_ROWS).map(|row| row as f32).collect();
-    for stream in [c.video, c.audio] {
-        for table in along_one_axis(&places, c.longest, c.rope_theta, stream)? {
-            inputs.push(req.import(table).await?);
-        }
+    let tables = [Tables::along_one_axis(&places, c.longest, c.rope_theta, c.video)?, Tables::along_one_axis(&places, c.longest, c.rope_theta, c.audio)?];
+    for table in tables.iter().flat_map(Tables::inputs) {
+        inputs.push(req.import(table.clone()).await?);
     }
-    req.compute_many(&inputs, |ops, x| Ok(connectors(&ops.slot(CONNECTORS)?, &c, x[0], [[x[1], x[2]], [x[3], x[4]]], &kernel)?.to_vec())).await
+    req.compute_many(&inputs, |ops, x| {
+        let (o, mut rest) = (ops.slot(CONNECTORS)?, x[1..].iter().copied());
+        let turns = [tables[0].on_card(&o, &mut rest, true)?, tables[1].on_card(&o, &mut rest, true)?];
+        Ok(connectors(&o, &c, x[0], turns, &kernel)?.to_vec())
+    })
+    .await
 }
 
 /// The latents of picture and sound, `[1, tokens + sounds, 128]`, after the steps through `noises`: from nothing, or from `start`
@@ -90,14 +94,15 @@ async fn refined<'r>(req: &mut Request<'r>, text: &[Tensor<'r>], clip: Clip, sta
 
     let places = video_places(clip.frames, clip.rows, clip.columns, FPS as f64, 1);
     let times: Vec<f32> = places.iter().map(|place| place[0]).collect();
-    let turns = VideoTurns::new(&places, c.longest, c.rope_theta, c.video)?;
-    let of_sound = along_one_axis(&audio_places(sounds), c.longest[0], c.rope_theta, c.audio)?;
-    let of_times = along_one_axis(&times, c.longest[0], c.rope_theta, c.audio)?;
+    let of_sound = Tables::along_one_axis(&audio_places(sounds), c.longest[0], c.rope_theta, c.audio)?;
+    let of_times = Tables::along_one_axis(&times, c.longest[0], c.rope_theta, c.audio)?;
+    let of_places = Tables::of_video(&places, c.longest, c.rope_theta, c.video)?;
     let mut inputs = vec![text[0].clone(), text[1].clone()];
-    for table in of_sound.into_iter().chain(of_times).chain(turns.inputs().iter().cloned()) {
-        inputs.push(req.import(table).await?);
+    for table in [&of_sound, &of_times, &of_places].into_iter().flat_map(Tables::inputs) {
+        inputs.push(req.import(table.clone()).await?);
     }
 
+    let stripes = req.memory_phase(MemoryPhase::PreDenoise { rows: tokens, ffn_dim: 4 * c.video.width() }).ffn_row_stripes;
     let grid = Grid::sigmas(noises.to_vec(), SigmaSpace::Flow)?;
     let sampler = Sampler::new(SamplerKind::EulerAncestral { eta: 1.0 }, grid, PredictionKind::Velocity)?
         .with_noise(NoiseStream::new(Rng::TorchCpu, seed, 0))
@@ -106,11 +111,15 @@ async fn refined<'r>(req: &mut Request<'r>, text: &[Tensor<'r>], clip: Clip, sta
     req.sample(x, &sampler, &inputs, |ops, x, step, i| {
         let o = ops.slot(TRANSFORMER)?;
         let x = o.cast(x, DType::Bf16)?;
-        let sound = [i[2], i[3]];
-        let video = Side { latents: o.slice(x, 1, 0, tokens)?, text: i[0], parts: &whole, turns: turns.on_card(&o, &i[6..])?, time_turns: [i[4], i[5]] };
+        let mut rest = i[2..].iter().copied();
+        // In parts, each takes its rows when it needs them.
+        let sound = of_sound.on_card(&o, &mut rest, true)?;
+        let time_turns = of_times.on_card(&o, &mut rest, stripes < 2)?;
+        let turns = of_places.on_card(&o, &mut rest, stripes < 2)?;
+        let video = Side { latents: o.slice(x, 1, 0, tokens)?, text: i[0], parts: &whole, turns, time_turns };
         let audio = Side { latents: o.slice(x, 1, tokens, sounds)?, text: i[1], parts: &one, turns: sound, time_turns: sound };
         let noise = o.reshape(step.sigma(), [1])?;
-        o.concat(&transformer(&o, &c, [video, audio], noise, clip.rows * clip.columns, &kernel)?, 1)
+        o.concat(&transformer(&o, &c, [video, audio], noise, clip.rows * clip.columns, &kernel, stripes)?, 1)
     })
     .await
 }

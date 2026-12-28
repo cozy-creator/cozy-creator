@@ -357,7 +357,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "ltx-2.5",
     function: "generate",
     title: "LTX 2.5",
-    summary: "LTX 2.5: a video of up to 20 seconds with its sound, from text.",
+    summary: "LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds.",
     runtime: "strassen",
     output: "video",
     internal: false,
@@ -908,7 +908,7 @@ export interface Ideogram46QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text. */
+/** Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds. */
 export interface Ltx25GenerateRequest {
   prompt?: ModelPromptInput;
   duration_s?: number;

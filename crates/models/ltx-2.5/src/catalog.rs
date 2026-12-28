@@ -8,7 +8,7 @@ use cozy_plugin_spec::{
 use crate::shared::RATIO_4_EXTRA_JSON;
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "LTX 2.5: a video of up to 20 seconds with its sound, from text.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
+#[cozy(entrypoint = "generate", summary = "LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
     #[cozy(default)]
     pub prompt: PromptInput,

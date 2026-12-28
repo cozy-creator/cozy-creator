@@ -380,7 +380,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "ltx-2.5",
         "function": "generate",
         "title": "LTX 2.5",
-        "summary": "LTX 2.5: a video of up to 20 seconds with its sound, from text.",
+        "summary": "LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds.",
         "runtime": "strassen",
         "output": "video",
         "internal": False,
@@ -1010,7 +1010,7 @@ class Ideogram46QuantizeRequest(TypedDict, total=False):
 
 
 class Ltx25GenerateRequest(TypedDict, total=False):
-    """Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text."""
+    """Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds."""
 
     prompt: PromptInput
     duration_s: float

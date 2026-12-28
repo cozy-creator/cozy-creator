@@ -287,7 +287,7 @@ A model's `forward()` is recorded into an `OpGraph`, and everything after that w
 | `_/birefnet` | `birefnet` | Foreground matting |
 | `_/flux.3-klein` | `flux-3-klein` | Rectified-flow image, turbo and full, with LoRAs |
 | `_/ideogram-4-6` | `ideogram-4-6` | 12-step CFG-free single-stream image DiT with native 4×4 references (up to 16 MP) & Snapback editing |
-| `_/ltx-2.5` | `ltx-2-5` | Video with sound from text, up to 20 s: 8 steps at half the size, the latents doubled, 3 steps at full size; Gemma 4 reads the text |
+| `_/ltx-2.5` | `ltx-2-5` | Video with sound from text, up to 20 s, at 1080p 12 s: 8 steps at half the size, the latents doubled, 3 steps at full size; Gemma 4 reads the text |
 | `_/qwen-image-2` | `qwen-image-2` | Qwen-VL conditioned image generation and multi-reference edit, Restore upscaling |
 | `_/minimax-h3`, companion `_/orbit` | `minimax-h3` | Joint video and stereo audio, upscale, 360° orbit around one source picture |
 | `_/minimax-h3-image` | `minimax-h3` | Still images from H3 |

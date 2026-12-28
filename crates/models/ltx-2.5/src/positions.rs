@@ -42,67 +42,106 @@ fn turns(shares: &[f32], frequencies: &[f32]) -> [Vec<f32>; 2] {
     [angles().map(|a| bf16(a.cos())).collect(), angles().map(|a| bf16(a.sin())).collect()]
 }
 
-/// Tables for tokens along one axis, `[tokens * heads, head_dim / 2]`.
-pub fn along_one_axis(places: &[f32], longest: f32, theta: f64, stream: crate::Stream) -> Result<[HostTensor; 2]> {
-    let half = stream.width() / 2;
-    let shares: Vec<f32> = places.iter().map(|place| place / longest).collect();
-    let [cos, sin] = turns(&shares, &frequencies(theta, half));
-    let shape = [places.len() * stream.heads, stream.head_dim / 2];
-    Ok([HostTensor::from_f32(&cos, shape)?, HostTensor::from_f32(&sin, shape)?])
-}
-
-/// Tables for tokens in a video. Every coordinate comes up in many tokens, so the card gets each once, and puts the rows together
-/// itself ([`VideoTurns::on_card`]): 134 MB for 8,160 tokens don't go over the bus that way.
-pub struct VideoTurns {
+/// Tables of turns for a stream's tokens. A coordinate comes up in many tokens, so the card gets each once, with which of them each
+/// token has, and puts the rows together itself ([`Turns::rows`]): 880 MB for the 53,680 tokens of 20 s at 720p don't go over the bus
+/// that way.
+pub struct Tables {
     /// By axis: cosines and sines of its coordinates, and which of them each token has. Then what unturned pairs have for a cosine.
     inputs: Vec<HostTensor>,
+    axes: usize,
     tokens: usize,
     stream: crate::Stream,
 }
 
-impl VideoTurns {
-    pub fn new(places: &[Place], longest: [f32; 3], theta: f64, stream: crate::Stream) -> Result<Self> {
-        let frequencies = frequencies(theta, stream.width() / 6);
+impl Tables {
+    /// For tokens in a video: the stream's frequencies go round time, line and column.
+    pub fn of_video(places: &[Place], longest: [f32; 3], theta: f64, stream: crate::Stream) -> Result<Self> {
+        let axis = |axis: usize| (places.iter().map(|place| place[axis]).collect(), longest[axis]);
+        Self::new(&[axis(0), axis(1), axis(2)], theta, stream)
+    }
+
+    pub fn along_one_axis(places: &[f32], longest: f32, theta: f64, stream: crate::Stream) -> Result<Self> {
+        Self::new(&[(places.to_vec(), longest)], theta, stream)
+    }
+
+    fn new(axes: &[(Vec<f32>, f32)], theta: f64, stream: crate::Stream) -> Result<Self> {
+        let (half, tokens) = (stream.width() / 2, axes[0].0.len());
+        let frequencies = frequencies(theta, half / axes.len());
         let mut inputs = Vec::new();
-        for axis in 0..3 {
-            let mut own: Vec<f32> = places.iter().map(|place| place[axis]).collect();
+        for (places, longest) in axes {
+            let mut own = places.clone();
             own.sort_by(f32::total_cmp);
             own.dedup();
-            let which = places.iter().flat_map(|place| (own.partition_point(|x| *x < place[axis]) as i32).to_le_bytes()).collect();
-            let shares: Vec<f32> = own.iter().map(|x| x / longest[axis]).collect();
+            let which = places.iter().flat_map(|place| (own.partition_point(|x| x < place) as i32).to_le_bytes()).collect();
+            let shares: Vec<f32> = own.iter().map(|x| x / longest).collect();
             for table in turns(&shares, &frequencies) {
                 inputs.push(HostTensor::from_f32(&table, [own.len(), frequencies.len()])?);
             }
-            inputs.push(HostTensor::from_raw(TensorDesc::contiguous([places.len()], DType::I32), which)?);
+            inputs.push(HostTensor::from_raw(TensorDesc::contiguous([tokens], DType::I32), which)?);
         }
-        let still = stream.width() / 2 - 3 * frequencies.len();
+        let still = half - axes.len() * frequencies.len();
         if still > 0 {
             inputs.push(HostTensor::from_f32(&vec![1.0; still], [1, still])?);
         }
-        Ok(Self { inputs, tokens: places.len(), stream })
+        Ok(Self { inputs, axes: axes.len(), tokens, stream })
     }
 
     pub fn inputs(&self) -> &[HostTensor] {
         &self.inputs
     }
 
-    /// `[cos, sin]`, each `[tokens * heads, head_dim / 2]`, from the [`Self::inputs`].
-    pub fn on_card<'g>(&self, ops: &Ops<'g>, inputs: &[Value<'g>]) -> Result<[Value<'g>; 2]> {
-        let (tokens, each) = (self.tokens, self.stream.width() / 6);
+    /// Takes its [`Self::inputs`] from the front of `inputs`. With `once` all rows are made now and stay for the whole step.
+    pub fn on_card<'g>(&self, ops: &Ops<'g>, inputs: &mut impl Iterator<Item = Value<'g>>, once: bool) -> Result<Turns<'g>> {
+        let own: Vec<Value<'g>> = inputs.take(self.inputs.len()).collect();
+        let mut axes = [None; 3];
+        for (axis, values) in axes.iter_mut().zip(own.chunks_exact(3)) {
+            *axis = Some([values[0], values[1], values[2]]);
+        }
+        let mut turns = Turns { axes, still: own.get(3 * self.axes).copied(), tokens: self.tokens, stream: self.stream, all: None };
+        if once {
+            turns.all = Some(turns.rows(ops, 0, self.tokens)?);
+        }
+        Ok(turns)
+    }
+}
+
+/// [`Tables`] on the card.
+#[derive(Clone, Copy)]
+pub struct Turns<'g> {
+    axes: [Option<[Value<'g>; 3]>; 3],
+    still: Option<Value<'g>>,
+    tokens: usize,
+    stream: crate::Stream,
+    all: Option<[Value<'g>; 2]>,
+}
+
+impl<'g> Turns<'g> {
+    /// `[cos, sin]` of `count` tokens, each `[count * heads, head_dim / 2]`.
+    pub fn rows(&self, ops: &Ops<'g>, from: usize, count: usize) -> Result<[Value<'g>; 2]> {
+        let crate::Stream { heads, head_dim } = self.stream;
+        let whole = (from, count) == (0, self.tokens);
         let table = |which: usize| {
-            let rows = inputs[..9].chunks(3).map(|axis| ops.gather_rows(axis[which], axis[2], 0)).collect::<Result<Vec<_>>>()?;
-            // One frequency after the other, and of each one time, line, column.
-            let by_axis = ops.reshape(ops.concat(&rows, 1)?, [tokens, 3, each])?;
-            let mut table = ops.reshape(ops.permute(by_axis, &[0, 2, 1])?, [tokens, 3 * each])?;
-            // Frequencies that don't divide by three leave the first pairs unturned.
-            if let Some(&ones) = inputs.get(9) {
+            if let Some(all) = self.all {
+                return if whole { Ok(all[which]) } else { ops.slice(all[which], 0, from * heads, count * heads) };
+            }
+            let of_axis = |axis: &[Value<'g>; 3]| ops.gather_rows(axis[which], if whole { axis[2] } else { ops.slice(axis[2], 0, from, count)? }, 0);
+            let rows = self.axes.iter().flatten().map(of_axis).collect::<Result<Vec<_>>>()?;
+            let mut table = rows[0];
+            if rows.len() > 1 {
+                // One frequency after the other, and of each one time, line, column.
+                let each = ops.shape(table)?[1];
+                let by_axis = ops.reshape(ops.concat(&rows, 1)?, [count, rows.len(), each])?;
+                table = ops.reshape(ops.permute(by_axis, &[0, 2, 1])?, [count, rows.len() * each])?;
+            }
+            // Frequencies that the axes can't share evenly leave the first pairs unturned.
+            if let Some(ones) = self.still {
                 let still = ops.shape(ones)?[1];
                 table = match which {
-                    0 => ops.concat(&[ops.expand(ones, &[tokens, still])?, table], 1)?,
+                    0 => ops.concat(&[ops.expand(ones, &[count, still])?, table], 1)?,
                     _ => ops.pad(table, &[(0, 0), (still, 0)])?,
                 };
             }
-            ops.reshape(table, [tokens * self.stream.heads, self.stream.head_dim / 2])
+            ops.reshape(table, [count * heads, head_dim / 2])
         };
         Ok([table(0)?, table(1)?])
     }
