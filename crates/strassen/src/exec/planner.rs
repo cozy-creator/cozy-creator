@@ -300,6 +300,9 @@ fn value_byte_lens(graph: &OpGraph) -> Result<BTreeMap<ValId, u64>, PlanError> {
         .collect()
 }
 
+/// How often a tight step whose results may take their operands' places is packed, at 10 ms for a step of 3,000 values.
+const PACKED_AGAIN: usize = 12;
+
 fn allocate_arena_from_byte_lens(
     graph: &OpGraph,
     choices: &[KernelChoice],
@@ -580,23 +583,30 @@ fn allocate_arena_from_byte_lens(
 
     // 3. Best-fit interval coloring in 1D checked byte space.
     let mut slices = place(&items, base_va, align_bytes)?;
-    let mut other_orders = Vec::new();
     if pack_again {
         // Among values of about the same size, those that live longest first: short ones between them leave holes.
         let mut others = items.clone();
         others.sort_by_key(|item| (std::cmp::Reverse((item.len.max(1).ilog2(), item.last_use - item.first_def, item.len)), item.first_def));
-        other_orders.push(others);
-    }
-    if over_operands {
-        // From the end of the step to its start: what is joined from large values finds its place first, and they lie around it.
-        let mut others = items.clone();
-        others.sort_by_key(|item| std::cmp::Reverse((item.first_def, item.len)));
-        other_orders.push(others);
-    }
-    for others in other_orders {
         let packed = place(&others, base_va, align_bytes)?;
         if highest_end(&packed)? < highest_end(&slices)? {
             (items, slices) = (others, packed);
+        }
+    }
+    if over_operands {
+        // From the end of the step to its start: what is joined from large values finds its place first, and they lie around it.
+        // What then stands out at the top gets its place before all others, a few times: it's what found no gap. H3's 15 s by a
+        // clip of 15 s take 5.2 GiB that way instead of 5.9 (cr-732).
+        let mut order = items.clone();
+        order.sort_by_key(|item| std::cmp::Reverse((item.first_def, item.len)));
+        for _ in 0..PACKED_AGAIN {
+            let packed = place(&order, base_va, align_bytes)?;
+            let ends = packed.iter().map(ArenaSlice::end).collect::<Result<Vec<_>, _>>()?;
+            let Some(highest) = (0..ends.len()).max_by_key(|&at| ends[at]) else { break };
+            if ends[highest] < highest_end(&slices)? {
+                (items, slices) = (order.clone(), packed);
+            }
+            let first = order.remove(highest);
+            order.insert(0, first);
         }
     }
     let mut value_slices: BTreeMap<ValId, ArenaSlice> = BTreeMap::new();
