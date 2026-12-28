@@ -876,7 +876,9 @@ export class CanvasStore {
         this.patchUiById(id, {
           here: undefined,
           hereWords: undefined,
-          timelineOpen: undefined,
+          focusTab: undefined,
+          tabBadge: undefined,
+          focusedShotId: undefined,
           characterLook: undefined,
           characterDraft: undefined,
           characterPreview: undefined,
@@ -1675,7 +1677,7 @@ export class CanvasStore {
       this.updateRecord(id, (cur) => ({
         ...cur,
         render: clearWatchOverlay(cur.render),
-        ui: { ...cur.ui, hereWords: true, timelineOpen: undefined },
+        ui: { ...cur.ui, hereWords: true },
       }))
       return created.draft
     }
@@ -1711,7 +1713,7 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined },
+      ui: { ...cur.ui, hereWords: true },
     }))
     return created.draft
   }
@@ -1729,7 +1731,6 @@ export class CanvasStore {
     if (!target) return
     const onDraft = Boolean(rec.ui.hereWords) && !watched(rec)
     if (onDraft && curState.activeDraftId === draftId) {
-      if (rec.ui.timelineOpen) this.patchUiById(id, { timelineOpen: undefined })
       this.focusing = key
       return
     }
@@ -1747,7 +1748,7 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined },
+      ui: { ...cur.ui, hereWords: true },
     }))
   }
 
@@ -1777,7 +1778,7 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({
             ...cur,
             render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: true, timelineOpen: undefined },
+            ui: { ...cur.ui, hereWords: true },
           }))
         } else {
           this.notify(key)
@@ -1797,7 +1798,7 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({
             ...cur,
             render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: undefined, timelineOpen: undefined, viewed: undefined },
+            ui: { ...cur.ui, hereWords: undefined, viewed: undefined },
           }))
         } else {
           this.notify(key)
@@ -1822,7 +1823,6 @@ export class CanvasStore {
       ui: {
         ...cur.ui,
         hereWords: true,
-        timelineOpen: undefined,
       },
     }))
   }
@@ -2572,6 +2572,36 @@ export class CanvasStore {
     const nextFetching = snapshot.fetching.get(asset.name)
     // A take this page showed before Calcifer had it (a crop) is there already.
     const nextSlid = renderRes.slid !== undefined && !prev.asset?.prefixes?.some((held) => held.number === renderRes.slid) ? renderRes.slid : cur.ui.slid
+    let nextTabBadge = cur.ui.tabBadge
+    if (cur.ui.here && asset.kind === "video" && !asset.timeline) {
+      const currentTab = cur.ui.focusTab ?? "video"
+      let videoBadge = nextTabBadge?.video
+      let chatBadge = nextTabBadge?.chat
+      if (currentTab === "chat") {
+        if (asset.standing === "making" || nextQueued) {
+          videoBadge = "working"
+        } else if (
+          assetChanged &&
+          (JSON.stringify(prevAsset?.fields?.video_timeline) !== JSON.stringify(asset.fields?.video_timeline) ||
+            prevLatest?.number !== latest?.number)
+        ) {
+          videoBadge = "updated"
+        } else if (videoBadge === "working") {
+          videoBadge = undefined
+        }
+      } else {
+        if (asset.work?.some((w) => Boolean(w.asks))) {
+          chatBadge = "asks"
+        } else if (asset.work?.length) {
+          chatBadge = "working"
+        } else if (chatBadge === "working") {
+          chatBadge = undefined
+        }
+      }
+      if (videoBadge !== nextTabBadge?.video || chatBadge !== nextTabBadge?.chat) {
+        nextTabBadge = videoBadge || chatBadge ? { ...(videoBadge ? { video: videoBadge } : {}), ...(chatBadge ? { chat: chatBadge } : {}) } : undefined
+      }
+    }
     const uiChanged =
       Boolean(cur.ui.queued) !== nextQueued ||
       cur.ui.noRoom !== nextNoRoom ||
@@ -2581,7 +2611,8 @@ export class CanvasStore {
       warningsChanged ||
       cur.ui.viewed !== nextViewed ||
       cur.ui.hereWords !== nextHereWords ||
-      cur.ui.slid !== nextSlid
+      cur.ui.slid !== nextSlid ||
+      cur.ui.tabBadge !== nextTabBadge
     const nextRun = renderRes.updateRun ? renderRes.nextRun : cur.run
     const recordChanged =
       uiChanged ||
@@ -2603,6 +2634,7 @@ export class CanvasStore {
             viewed: nextViewed,
             hereWords: nextHereWords,
             slid: nextSlid,
+            tabBadge: nextTabBadge,
           }
         : cur.ui
 
@@ -3255,6 +3287,37 @@ export class CanvasStore {
     return held
   }
 
+  /** Switch Focus tab between `Video` and `Chat`, clearing the newly active tab's badge (`cl-1847`). */
+  setFocusTab(name: string, tab: "video" | "chat", shotId?: string) {
+    const rec = this.get(name)
+    if (!rec) return
+    const curBadge = rec.ui.tabBadge
+    const nextVideo = tab === "video" ? undefined : curBadge?.video
+    const nextChat = tab === "chat" ? undefined : curBadge?.chat
+    const nextBadge = nextVideo || nextChat ? { ...(nextVideo ? { video: nextVideo } : {}), ...(nextChat ? { chat: nextChat } : {}) } : undefined
+    this.patchUiById(rec.id, {
+      focusTab: tab,
+      tabBadge: nextBadge,
+      ...(shotId !== undefined ? { focusedShotId: shotId } : {}),
+    })
+  }
+
+  /** Set or clear live inactive-tab status pills on a video node. */
+  setTabBadge(name: string, patch: Partial<NonNullable<NodeUiState["tabBadge"]>>) {
+    const rec = this.get(name)
+    if (!rec) return
+    const merged = { ...rec.ui.tabBadge, ...patch }
+    const cleaned =
+      merged.video || merged.chat
+        ? { ...(merged.video ? { video: merged.video } : {}), ...(merged.chat ? { chat: merged.chat } : {}) }
+        : undefined
+    this.patchUiById(rec.id, { tabBadge: cleaned })
+  }
+
+  /** Persist composer draft across empty-timeline quick-prompt bar and the `Chat` tab. */
+  setDirectorDraft(name: string, text: string) {
+    this.patchUi(name, { directorDraft: text || undefined })
+  }
   videoTakes(besides: string): Array<{ name: string; number: number }> {
     const out: Array<{ name: string; number: number }> = []
     for (const rec of this.activeRecords()) {
@@ -3282,7 +3345,6 @@ export class CanvasStore {
       ui: {
         ...cur.ui,
         hereWords: words || undefined,
-        timelineOpen: undefined,
         viewed: undefined,
         ...(asset.fields?.character ? { characterDraft: false } : {}),
       },
@@ -3990,7 +4052,7 @@ export class CanvasStore {
     this.patchUiById(rec.id, {
       viewed: wasViewed ? undefined : rec.ui.viewed,
       ...(wasPreview ? { characterPreview: undefined } : {}),
-      ...(backToDraft ? { hereWords: true, timelineOpen: undefined } : {}),
+      ...(backToDraft && asset.kind !== "video" ? { hereWords: true } : {}),
     })
     if (backToDraft && canDraftNewTake(asset)) {
       this.ensureDraftForId(rec.id, true)

@@ -1,0 +1,879 @@
+// Pure dependency DAG, topological generation schedule, DFS/Kahn cycle detection,
+// drag-reorder seam repair, and Option 2 SVG Bezier arc geometry (`cl-1847` §2.6 & §4).
+import { formatFramePoint, framePointOf } from "../ranges"
+import { mentionsIn } from "../text"
+import {
+  ARC_LANE_HEIGHT,
+  clipsForShot,
+  editSourcesUnder,
+  MAX_SHOT_FRAMES,
+  parseShotFrameRef,
+  rateOf,
+  resolveSelectorFrame,
+  shotById,
+  shotDisplayLabel,
+  shotNameKey,
+  type ContinueFrom,
+  type FrameSelector,
+  type Shot,
+  type ShotBuildStatus,
+  type TimelineClip,
+  type VideoPlanV2,
+  type VideoTrack,
+} from "./videoPlan"
+
+export type DepEdgeKind = "continue_from" | "frame_ref"
+export type FrameRefSource = "keyframe" | "ref" | "prompt"
+
+export interface DepEdge {
+  /** Stable key identifying this exact dependency edge. */
+  readonly id: string
+  /** Upstream shot that must finish first. */
+  readonly fromShot: string
+  /** Downstream shot consuming `fromShot`. */
+  readonly toShot: string
+  readonly kind: DepEdgeKind
+  readonly carriedFrames?: number
+  readonly sourceKind?: FrameRefSource
+  readonly selector?: FrameSelector
+  readonly refIndex?: number
+  readonly keyframeIndex?: number
+  readonly keyframeAtS?: number
+  /** Canonical JSON field path matching Rust `dag.rs` diagnostics. */
+  readonly fieldPath: string
+}
+
+export interface DependencyGraph {
+  readonly shotIds: readonly string[]
+  readonly edges: readonly DepEdge[]
+  readonly upstreamByShot: ReadonlyMap<string, readonly DepEdge[]>
+  readonly downstreamByShot: ReadonlyMap<string, readonly DepEdge[]>
+  /** Shots placed as 2+ split clip slices on the timeline (`Razor` linked clips). */
+  readonly linkedClipGroups: ReadonlyMap<string, readonly TimelineClip[]>
+}
+
+export interface CycleDiagnostics {
+  /** Elementary cycle `[s_0, s_1, ..., s_0]`. */
+  readonly cycleShots: readonly string[]
+  /** Every dependency edge connecting consecutive shots in `cycleShots`. */
+  readonly participatingEdges: readonly DepEdge[]
+}
+
+export type ScheduleResult =
+  | {
+      readonly ok: true
+      readonly waves: readonly (readonly string[])[]
+      readonly order: readonly string[]
+      readonly edges: readonly DepEdge[]
+    }
+  | {
+      readonly ok: false
+      readonly cycle: CycleDiagnostics
+      readonly edges: readonly DepEdge[]
+    }
+
+export type ArcRole = "upstream" | "downstream" | "downstream_transitive" | "linked" | "cycle"
+export type ArcKind = "continue_from" | "frame_ref" | "linked_clip"
+
+export interface ArcGeometry {
+  readonly id: string
+  readonly role: ArcRole
+  readonly kind: ArcKind
+  readonly fromShot: string
+  readonly toShot: string
+  readonly x1: number
+  readonly y1: number
+  readonly x2: number
+  readonly y2: number
+  readonly cy: number
+  readonly d: string
+  readonly midX: number
+  readonly midY: number
+  readonly label: string
+  readonly showLabel: boolean
+  /** Underlying dependency edge (absent for `linked_clip` sibling arcs). */
+  readonly edge?: DepEdge
+}
+
+/** Deterministic sort key `(earliest_clip_at, shot_id)` matching Rust `dag.rs`. */
+function shotSortKeys(plan: VideoPlanV2): Map<string, readonly [number, string]> {
+  const earliest = new Map<string, number>()
+  for (const clip of plan.clips) {
+    const key = shotNameKey(clip.shot_id)
+    const prev = earliest.get(key)
+    earliest.set(key, prev === undefined ? clip.at : Math.min(prev, clip.at))
+  }
+  const map = new Map<string, readonly [number, string]>()
+  for (const shot of plan.shots) {
+    map.set(shot.id, [earliest.get(shotNameKey(shot.id)) ?? Number.MAX_SAFE_INTEGER, shot.id])
+  }
+  return map
+}
+
+function compareSortKeys(a: readonly [number, string], b: readonly [number, string]): number {
+  return a[0] - b[0] || a[1].localeCompare(b[1])
+}
+
+/** Extract all intra-timeline shot dependency edges (`continue_from`, `refs`, `keyframes`, `prompt`) plus linked clip groups. */
+export function buildDependencyGraph(plan: VideoPlanV2): DependencyGraph {
+  const canonicalByKey = new Map<string, string>()
+  for (const shot of plan.shots) {
+    canonicalByKey.set(shotNameKey(shot.id), shot.id)
+  }
+
+  const edges: DepEdge[] = []
+  const upstreamByShot = new Map<string, DepEdge[]>()
+  const downstreamByShot = new Map<string, DepEdge[]>()
+  for (const shot of plan.shots) {
+    upstreamByShot.set(shot.id, [])
+    downstreamByShot.set(shot.id, [])
+  }
+
+  const pushEdge = (edge: DepEdge) => {
+    edges.push(edge)
+    upstreamByShot.get(edge.toShot)?.push(edge)
+    downstreamByShot.get(edge.fromShot)?.push(edge)
+  }
+
+  plan.shots.forEach((shot, si) => {
+    if (shot.continue_from) {
+      const fromShot = canonicalByKey.get(shotNameKey(shot.continue_from.shot_id))
+      if (fromShot) {
+        pushEdge({
+          id: `continue:${fromShot}->${shot.id}`,
+          fromShot,
+          toShot: shot.id,
+          kind: "continue_from",
+          carriedFrames: shot.continue_from.carried_frames ?? 22,
+          fieldPath: `shots[${si}].continue_from`,
+        })
+      }
+    }
+
+    ;(shot.refs ?? []).forEach((ref, ri) => {
+      if (ref.kind === "shot_frame") {
+        const fromShot = canonicalByKey.get(shotNameKey(ref.shot_id))
+        if (fromShot) {
+          pushEdge({
+            id: `ref:${ri}:${fromShot}->${shot.id}`,
+            fromShot,
+            toShot: shot.id,
+            kind: "frame_ref",
+            sourceKind: "ref",
+            selector: ref.selector,
+            refIndex: ri,
+            fieldPath: `shots[${si}].refs[${ri}]`,
+          })
+        }
+      } else if (ref.kind === "mention") {
+        const parsed = parseShotFrameRef(plan, ref.mention)
+        if (parsed) {
+          pushEdge({
+            id: `ref-mention:${ri}:${parsed.shot.id}->${shot.id}`,
+            fromShot: parsed.shot.id,
+            toShot: shot.id,
+            kind: "frame_ref",
+            sourceKind: "ref",
+            selector: parsed.selector,
+            refIndex: ri,
+            fieldPath: `shots[${si}].refs[${ri}].mention`,
+          })
+        }
+      }
+    })
+
+    ;(shot.keyframes ?? []).forEach((kf, ki) => {
+      const parsed = parseShotFrameRef(plan, kf.image)
+      if (parsed) {
+        pushEdge({
+          id: `kf:${ki}:${parsed.shot.id}->${shot.id}`,
+          fromShot: parsed.shot.id,
+          toShot: shot.id,
+          kind: "frame_ref",
+          sourceKind: "keyframe",
+          selector: parsed.selector,
+          keyframeIndex: ki,
+          keyframeAtS: kf.at_s,
+          fieldPath: `shots[${si}].keyframes[${ki}].image`,
+        })
+      }
+    })
+
+    const promptSeen = new Set<string>()
+    for (const mention of mentionsIn(shot.prompt)) {
+      const fp = framePointOf(mention)
+      if (!fp) continue
+      const fromShot = canonicalByKey.get(shotNameKey(fp.base))
+      if (!fromShot) continue
+      const dedupeKey = `${fromShot}:${fp.rawSelector}`
+      if (promptSeen.has(dedupeKey)) continue
+      promptSeen.add(dedupeKey)
+      pushEdge({
+        id: `prompt:${dedupeKey}->${shot.id}`,
+        fromShot,
+        toShot: shot.id,
+        kind: "frame_ref",
+        sourceKind: "prompt",
+        selector: fp.selector,
+        fieldPath: `shots[${si}].prompt`,
+      })
+    }
+  })
+
+  const linkedClipGroups = new Map<string, TimelineClip[]>()
+  for (const shot of plan.shots) {
+    const slices = clipsForShot(plan, shot.id)
+    if (slices.length > 1) {
+      linkedClipGroups.set(shot.id, slices)
+    }
+  }
+
+  return {
+    shotIds: plan.shots.map((s) => s.id),
+    edges,
+    upstreamByShot,
+    downstreamByShot,
+    linkedClipGroups,
+  }
+}
+
+/**
+ * Compute deterministic topological generation waves via Kahn's algorithm, decoupled from editorial
+ * playback order. Returns exact elementary `CycleDiagnostics` whenever a cycle exists.
+ */
+export function topoSchedule(plan: VideoPlanV2, prebuilt?: DependencyGraph): ScheduleResult {
+  const graph = prebuilt ?? buildDependencyGraph(plan)
+  const sortKeys = shotSortKeys(plan)
+  const cmp = (a: string, b: string) =>
+    compareSortKeys(sortKeys.get(a) ?? [Number.MAX_SAFE_INTEGER, a], sortKeys.get(b) ?? [Number.MAX_SAFE_INTEGER, b])
+
+  const inDegree = new Map<string, number>()
+  const downstream = new Map<string, Set<string>>()
+  const uniqueArcs = new Set<string>()
+  for (const id of graph.shotIds) {
+    inDegree.set(id, 0)
+    downstream.set(id, new Set())
+  }
+
+  for (const edge of graph.edges) {
+    const arcKey = `${edge.fromShot}\u0000${edge.toShot}`
+    if (uniqueArcs.has(arcKey)) continue
+    uniqueArcs.add(arcKey)
+    inDegree.set(edge.toShot, (inDegree.get(edge.toShot) ?? 0) + 1)
+    downstream.get(edge.fromShot)?.add(edge.toShot)
+  }
+
+  let wave = [...inDegree.entries()]
+    .filter(([, deg]) => deg === 0)
+    .map(([id]) => id)
+    .sort(cmp)
+
+  const waves: string[][] = []
+  const order: string[] = []
+  const placed = new Set<string>()
+
+  while (wave.length > 0) {
+    const nextWave: string[] = []
+    for (const u of wave) {
+      placed.add(u)
+      order.push(u)
+    }
+    for (const u of wave) {
+      for (const v of downstream.get(u) ?? []) {
+        const nextDeg = Math.max(0, (inDegree.get(v) ?? 0) - 1)
+        inDegree.set(v, nextDeg)
+        if (nextDeg === 0) nextWave.push(v)
+      }
+    }
+    waves.push(wave)
+    nextWave.sort(cmp)
+    wave = nextWave
+  }
+
+  if (order.length === graph.shotIds.length) {
+    return { ok: true, waves, order, edges: graph.edges }
+  }
+
+  // Exact elementary cycle extraction among unplaced nodes (walking upstream inside the Kahn remainder
+  // guarantees we always hit a cycle and never a dead-end sink downstream of a cycle).
+  const unplaced = new Set(graph.shotIds.filter((id) => !placed.has(id)))
+  const upstreamUnplaced = new Map<string, string[]>()
+  for (const arcKey of uniqueArcs) {
+    const [u, v] = arcKey.split("\u0000")
+    if (unplaced.has(u!) && unplaced.has(v!)) {
+      const list = upstreamUnplaced.get(v!) ?? []
+      list.push(u!)
+      upstreamUnplaced.set(v!, list)
+    }
+  }
+  for (const preds of upstreamUnplaced.values()) preds.sort(cmp)
+
+  const start = [...unplaced].sort(cmp)[0]!
+  const stack: string[] = [start]
+  let cycleShots: string[] = []
+  while (true) {
+    const cur = stack[stack.length - 1]!
+    const prev = upstreamUnplaced.get(cur)?.[0]
+    if (!prev) break
+    const pos = stack.indexOf(prev)
+    if (pos >= 0) {
+      cycleShots = [...stack.slice(pos).reverse(), stack[pos]!]
+      // Fix forward order: stack walked backwards (to -> from), so reversing gives `from -> to -> ... -> from`.
+      const forward = stack.slice(pos).reverse()
+      cycleShots = [...forward, forward[0]!]
+      break
+    }
+    stack.push(prev)
+  }
+
+  const cycleArcSet = new Set<string>()
+  for (let i = 0; i + 1 < cycleShots.length; i++) {
+    cycleArcSet.add(`${cycleShots[i]}\u0000${cycleShots[i + 1]}`)
+  }
+  const participatingEdges = graph.edges.filter((e) => cycleArcSet.has(`${e.fromShot}\u0000${e.toShot}`))
+
+  return {
+    ok: false,
+    cycle: { cycleShots, participatingEdges },
+    edges: graph.edges,
+  }
+}
+
+/** Convenience wrapper returning `CycleDiagnostics` if `plan` has a cycle, else `null`. */
+export function findCycles(plan: VideoPlanV2, prebuilt?: DependencyGraph): CycleDiagnostics | null {
+  const result = topoSchedule(plan, prebuilt)
+  return result.ok ? null : result.cycle
+}
+
+/** Check whether adding a directed dependency `fromShot -> toShot` would introduce a cycle. */
+export function wouldCreateCycle(
+  plan: VideoPlanV2,
+  candidate: { readonly fromShot: string; readonly toShot: string },
+): CycleDiagnostics | null {
+  const from = shotById(plan, candidate.fromShot)
+  const to = shotById(plan, candidate.toShot)
+  if (!from || !to) return null
+  if (from.id === to.id) {
+    return {
+      cycleShots: [from.id, from.id],
+      participatingEdges: [],
+    }
+  }
+  const graph = buildDependencyGraph(plan)
+  const syntheticEdge: DepEdge = {
+    id: `candidate:${from.id}->${to.id}`,
+    fromShot: from.id,
+    toShot: to.id,
+    kind: "frame_ref",
+    fieldPath: "candidate",
+  }
+  const upstreamByShot = new Map(graph.upstreamByShot)
+  upstreamByShot.set(to.id, [...(upstreamByShot.get(to.id) ?? []), syntheticEdge])
+  const downstreamByShot = new Map(graph.downstreamByShot)
+  downstreamByShot.set(from.id, [...(downstreamByShot.get(from.id) ?? []), syntheticEdge])
+  return findCycles(plan, {
+    ...graph,
+    edges: [...graph.edges, syntheticEdge],
+    upstreamByShot,
+    downstreamByShot,
+  })
+}
+
+/** Direct and transitive downstream blast radius for `shotId` (excluding `shotId` itself). */
+export function downstreamShots(
+  graph: DependencyGraph,
+  shotId: string,
+): { readonly direct: ReadonlySet<string>; readonly transitive: ReadonlySet<string> } {
+  const direct = new Set<string>()
+  const transitive = new Set<string>()
+  for (const edge of graph.downstreamByShot.get(shotId) ?? []) {
+    if (edge.toShot !== shotId) direct.add(edge.toShot)
+  }
+  const queue = [...direct]
+  const visited = new Set<string>([shotId, ...direct])
+  while (queue.length > 0) {
+    const cur = queue.shift()!
+    for (const edge of graph.downstreamByShot.get(cur) ?? []) {
+      if (!visited.has(edge.toShot)) {
+        visited.add(edge.toShot)
+        transitive.add(edge.toShot)
+        queue.push(edge.toShot)
+      }
+    }
+  }
+  return { direct, transitive }
+}
+
+/** Direct and transitive upstream inputs for `shotId` (excluding `shotId` itself). */
+export function upstreamShots(
+  graph: DependencyGraph,
+  shotId: string,
+): { readonly direct: ReadonlySet<string>; readonly transitive: ReadonlySet<string> } {
+  const direct = new Set<string>()
+  const transitive = new Set<string>()
+  for (const edge of graph.upstreamByShot.get(shotId) ?? []) {
+    if (edge.fromShot !== shotId) direct.add(edge.fromShot)
+  }
+  const queue = [...direct]
+  const visited = new Set<string>([shotId, ...direct])
+  while (queue.length > 0) {
+    const cur = queue.shift()!
+    for (const edge of graph.upstreamByShot.get(cur) ?? []) {
+      if (!visited.has(edge.fromShot)) {
+        visited.add(edge.fromShot)
+        transitive.add(edge.fromShot)
+        queue.push(edge.fromShot)
+      }
+    }
+  }
+  return { direct, transitive }
+}
+
+/** Compute live `waitingOn` blocking upstream shot IDs for every shot in `plan`. */
+export function waitingOnShots(
+  plan: VideoPlanV2,
+  graph: DependencyGraph,
+  statusByShot: ReadonlyMap<string, ShotBuildStatus>,
+): Map<string, string[]> {
+  const map = new Map<string, string[]>()
+  for (const shot of plan.shots) {
+    const blockers: string[] = []
+    const seen = new Set<string>()
+    for (const edge of graph.upstreamByShot.get(shot.id) ?? []) {
+      if (edge.fromShot === shot.id || seen.has(edge.fromShot)) continue
+      const st = statusByShot.get(edge.fromShot) ?? "draft"
+      if (st !== "ready") {
+        seen.add(edge.fromShot)
+        blockers.push(edge.fromShot)
+      }
+    }
+    if (blockers.length > 0) map.set(shot.id, blockers)
+  }
+  return map
+}
+
+/** True when `u` and `v` have adjoining clips on the same track (`clipU.end === clipV.at`). */
+function areAdjoiningOnSameTrack(plan: VideoPlanV2, u: string, v: string): boolean {
+  const uKey = shotNameKey(u)
+  const vKey = shotNameKey(v)
+  for (const cu of plan.clips) {
+    if (shotNameKey(cu.shot_id) !== uKey) continue
+    const end = cu.at + (cu.out - cu.in)
+    if (
+      plan.clips.some(
+        (cv) => shotNameKey(cv.shot_id) === vKey && (cv.track ?? "V1") === (cu.track ?? "V1") && cv.at === end,
+      )
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Toggle `Hard Cut` <-> `Continue from <Prev>` at an adjoining V1 seam, running instant cycle & edit-source checks. */
+export function toggleSeamContinuity(
+  plan: VideoPlanV2,
+  prevClipId: string,
+  nextClipId: string,
+): { readonly ok: boolean; readonly plan: VideoPlanV2; readonly enabled: boolean; readonly message?: string } {
+  const prevClip = plan.clips.find((c) => c.id === prevClipId)
+  const nextClip = plan.clips.find((c) => c.id === nextClipId)
+  if (!prevClip || !nextClip) return { ok: false, plan, enabled: false, message: "Seam clips not found." }
+  const prevShot = shotById(plan, prevClip.shot_id)
+  const nextShot = shotById(plan, nextClip.shot_id)
+  if (!prevShot || !nextShot) return { ok: false, plan, enabled: false, message: "Shot not found." }
+
+  const currentlyOn = Boolean(
+    nextShot.continue_from && shotNameKey(nextShot.continue_from.shot_id) === shotNameKey(prevShot.id),
+  )
+  if (currentlyOn) {
+    return {
+      ok: true,
+      enabled: false,
+      plan: {
+        ...plan,
+        shots: plan.shots.map((s) => (s.id === nextShot.id ? { ...s, continue_from: null } : s)),
+      },
+    }
+  }
+
+  if (nextClip.in !== 0) {
+    return { ok: false, plan, enabled: false, message: "Continue motion requires a clip starting at frame 0." }
+  }
+  if (editSourcesUnder(plan, nextClip).length > 0) {
+    return { ok: false, plan, enabled: false, message: "Continue motion cannot be used on an Edit Source shot." }
+  }
+  if (prevShot.frames < 22) {
+    return { ok: false, plan, enabled: false, message: "Previous shot must be at least 22 frames to continue motion." }
+  }
+
+  const cycle = wouldCreateCycle(plan, { fromShot: prevShot.id, toShot: nextShot.id })
+  if (cycle) {
+    const chain = cycle.cycleShots.map((id) => shotDisplayLabel(shotById(plan, id) ?? { id, frames: 1, prompt: "" })).join(" → ")
+    return {
+      ok: false,
+      plan,
+      enabled: false,
+      message: `Can't continue from ${shotDisplayLabel(prevShot)}: would create a cycle (${chain}).`,
+    }
+  }
+
+  const carried = 22 as const
+  const maxFrames = MAX_SHOT_FRAMES - carried
+  const clampedFrames = Math.min(nextShot.frames, maxFrames)
+  const continueFrom: ContinueFrom = { shot_id: prevShot.id, carried_frames: carried }
+  const nextPlan: VideoPlanV2 = {
+    ...plan,
+    shots: plan.shots.map((s) =>
+      s.id === nextShot.id
+        ? {
+            ...s,
+            frames: clampedFrames,
+            continue_from: continueFrom,
+            // Drop any keyframe pinned at frame 0 since frame 0 is owned by carried latents
+            keyframes: s.keyframes?.filter((kf) => Math.round(kf.at_s * rateOf(plan)) > 0),
+          }
+        : s,
+    ),
+    clips: plan.clips.map((c) =>
+      shotNameKey(c.shot_id) === shotNameKey(nextShot.id) && c.out > clampedFrames
+        ? { ...c, out: clampedFrames }
+        : c,
+    ),
+  }
+  return { ok: true, enabled: true, plan: nextPlan }
+}
+
+/**
+ * Reorder/move `clipId` to `(targetAt, targetTrack)` without overlaps:
+ * - Auto-clears `continue_from` on any shot whose previously adjoining `(A -> B)` pair is separated.
+ * - If a cycle involves a `continue_from` seam, auto-clears that seam to Hard Cut and reports it for toast + Undo.
+ */
+export function reorderClipWithSeamRepair(
+  plan: VideoPlanV2,
+  clipId: string,
+  targetAt: number,
+  targetTrack: VideoTrack,
+): {
+  readonly plan: VideoPlanV2
+  readonly clearedSeams: readonly { readonly shotId: string; readonly prevShotId: string; readonly reason: string }[]
+  readonly remainingCycle: CycleDiagnostics | null
+} {
+  const moving = plan.clips.find((c) => c.id === clipId)
+  if (!moving) return { plan, clearedSeams: [], remainingCycle: findCycles(plan) }
+
+  const movingLen = moving.out - moving.in
+  const clampedAt = Math.max(0, Math.round(targetAt))
+
+  // Reposition clips on `targetTrack` cleanly without overlaps:
+  // Any clip starting at or overlapping the drop point shifts right to keep editorial timeline non-overlapping.
+  const othersOnTarget = plan.clips
+    .filter((c) => c.id !== clipId && (c.track ?? "V1") === targetTrack)
+    .sort((a, b) => a.at - b.at)
+
+  const before: TimelineClip[] = []
+  const after: TimelineClip[] = []
+  for (const c of othersOnTarget) {
+    const mid = c.at + (c.out - c.in) / 2
+    if (mid < clampedAt + movingLen / 2 && c.at < clampedAt) {
+      before.push(c)
+    } else {
+      after.push(c)
+    }
+  }
+
+  let cursor = 0
+  const placedOnTarget: TimelineClip[] = []
+  for (const c of before) {
+    const at = Math.max(cursor, c.at)
+    placedOnTarget.push({ ...c, at })
+    cursor = at + (c.out - c.in)
+  }
+  const movedAt = Math.max(cursor, clampedAt)
+  const placedMoving: TimelineClip = { ...moving, track: targetTrack, at: movedAt }
+  placedOnTarget.push(placedMoving)
+  cursor = movedAt + movingLen
+  for (const c of after) {
+    const at = Math.max(cursor, c.at)
+    placedOnTarget.push({ ...c, at })
+    cursor = at + (c.out - c.in)
+  }
+
+  const otherTrackClips = plan.clips.filter((c) => c.id !== clipId && (c.track ?? "V1") !== targetTrack)
+  const nextClips = [...otherTrackClips, ...placedOnTarget]
+  const maxEnd = nextClips.reduce((m, c) => Math.max(m, c.at + (c.out - c.in)), 0)
+  let nextPlan: VideoPlanV2 = {
+    ...plan,
+    frames: Math.max(plan.frames, maxEnd),
+    clips: nextClips,
+  }
+
+  const clearedSeams: Array<{ shotId: string; prevShotId: string; reason: string }> = []
+  const nextShots: Shot[] = nextPlan.shots.map((shot) => {
+    if (!shot.continue_from) return shot
+    const prevId = shot.continue_from.shot_id
+    const prevShot = shotById(nextPlan, prevId)
+    const stillAdjoining = areAdjoiningOnSameTrack(nextPlan, prevId, shot.id)
+    const onV2Only = clipsForShot(nextPlan, shot.id).every((c) => (c.track ?? "V1") === "V2")
+    if (!stillAdjoining || onV2Only) {
+      const prevLabel = prevShot ? shotDisplayLabel(prevShot) : prevId
+      const curLabel = shotDisplayLabel(shot)
+      clearedSeams.push({
+        shotId: shot.id,
+        prevShotId: prevId,
+        reason: `Cleared 'Continue from ${prevLabel}' on ${curLabel} after moving it.`,
+      })
+      return { ...shot, continue_from: null }
+    }
+    return shot
+  })
+  nextPlan = { ...nextPlan, shots: nextShots }
+
+  // If a cycle remains and includes a continue_from edge, auto-clear that seam to Hard Cut.
+  let cycle = findCycles(nextPlan)
+  let guard = 0
+  while (cycle && guard++ < 8) {
+    const contEdge = cycle.participatingEdges.find((e) => e.kind === "continue_from")
+    if (!contEdge) break
+    const chain = cycle.cycleShots
+      .map((id) => shotDisplayLabel(shotById(nextPlan, id) ?? { id, frames: 1, prompt: "" }))
+      .join(" → ")
+    clearedSeams.push({
+      shotId: contEdge.toShot,
+      prevShotId: contEdge.fromShot,
+      reason: `Switched ${shotDisplayLabel(shotById(nextPlan, contEdge.toShot) ?? { id: contEdge.toShot, frames: 1, prompt: "" })} seam to Hard Cut to avoid a cycle (${chain}).`,
+    })
+    nextPlan = removeDependencyEdge(nextPlan, contEdge)
+    cycle = findCycles(nextPlan)
+  }
+
+  return { plan: nextPlan, clearedSeams, remainingCycle: cycle }
+}
+
+/** Remove one concrete dependency edge (`continue_from`, `refs[i]`, `keyframes[i]`, or `<shot:t>` prompt mention). */
+export function removeDependencyEdge(plan: VideoPlanV2, edge: DepEdge): VideoPlanV2 {
+  const fromKey = shotNameKey(edge.fromShot)
+  const toKey = shotNameKey(edge.toShot)
+  return {
+    ...plan,
+    shots: plan.shots.map((shot) => {
+      if (shotNameKey(shot.id) !== toKey) return shot
+      if (edge.kind === "continue_from") {
+        return { ...shot, continue_from: null }
+      }
+      if (edge.sourceKind === "ref" && edge.refIndex !== undefined && shot.refs) {
+        const nextRefs = shot.refs.filter((_, i) => i !== edge.refIndex)
+        return { ...shot, refs: nextRefs.length ? nextRefs : undefined }
+      }
+      if (edge.sourceKind === "keyframe" && edge.keyframeIndex !== undefined && shot.keyframes) {
+        const nextKfs = shot.keyframes.filter((_, i) => i !== edge.keyframeIndex)
+        return { ...shot, keyframes: nextKfs.length ? nextKfs : undefined }
+      }
+      if (edge.sourceKind === "prompt") {
+        const cleaned = shot.prompt
+          .replace(/<([^<>\s]+)>/g, (full, inner: string) => {
+            const fp = framePointOf(inner)
+            if (fp && shotNameKey(fp.base) === fromKey) return ""
+            return full
+          })
+          .replace(/[ \t]{2,}/g, " ")
+          .trim()
+        return { ...shot, prompt: cleaned }
+      }
+      return shot
+    }),
+  }
+}
+
+/** Resolve pixel X coordinate of a specific shot frame on its placed clips (or primary clip center). */
+function clipAnchorX(
+  plan: VideoPlanV2,
+  shotId: string,
+  scale: number,
+  mode: "start" | "end" | "center" | { readonly frame: number },
+): number | null {
+  const slices = clipsForShot(plan, shotId)
+  if (!slices.length) return null
+  if (typeof mode === "object") {
+    const containing = slices.find((c) => mode.frame >= c.in && mode.frame <= c.out)
+    const clip = containing ?? slices[0]!
+    const localOffset = Math.max(0, Math.min(clip.out - clip.in, mode.frame - clip.in))
+    const rawX = (clip.at + localOffset) * scale
+    const minX = clip.at * scale + 6
+    const maxX = Math.max(minX, (clip.at + (clip.out - clip.in)) * scale - 6)
+    return Math.max(minX, Math.min(maxX, rawX))
+  }
+  const first = slices[0]!
+  const last = slices[slices.length - 1]!
+  if (mode === "start") return first.at * scale + 4
+  if (mode === "end") return Math.max(last.at * scale + 4, (last.at + (last.out - last.in)) * scale - 4)
+  return (first.at + (first.out - first.in) / 2) * scale
+}
+
+function makeBezierArc(
+  x1: number,
+  x2: number,
+  y: number,
+  isShortSeam: boolean,
+  staggerIndex: number,
+): { readonly cy: number; readonly d: string; readonly midX: number; readonly midY: number } {
+  const dx = Math.abs(x2 - x1)
+  const baseApex = isShortSeam ? 14 : Math.max(20, Math.min(40, 18 + Math.sqrt(dx) * 1.35))
+  const stagger = staggerIndex === 0 ? 0 : (staggerIndex % 2 === 1 ? 1 : -1) * Math.ceil(staggerIndex / 2) * 4
+  const apex = Math.max(10, Math.min(y - 4, baseApex + stagger))
+  const cy = Math.max(4, y - apex)
+  const d = `M ${x1.toFixed(1)} ${y.toFixed(1)} C ${x1.toFixed(1)} ${cy.toFixed(1)}, ${x2.toFixed(1)} ${cy.toFixed(1)}, ${x2.toFixed(1)} ${y.toFixed(1)}`
+  // At t = 0.5 on cubic Bezier with vertical tangents (x1,y)-(x1,cy)-(x2,cy)-(x2,y):
+  // midX = (x1 + x2) / 2, midY = 0.25 * y + 0.75 * cy
+  return {
+    cy,
+    d,
+    midX: (x1 + x2) / 2,
+    midY: 0.25 * y + 0.75 * cy,
+  }
+}
+
+/**
+ * Option 2 SVG Bezier arc derivation (`cl-1847` §4):
+ * - Zero clutter when idle (returns `[]` unless a cycle error exists!).
+ * - When `activeShotId` is hovered/selected: emits incoming upstream arcs (teal), outgoing downstream
+ *   blast-radius arcs (amber, direct + transitive in `blastRadiusMode`), and linked sibling-slice arcs
+ *   (`linked_clip`, violet/select) connecting Razor slices of `activeShotId`.
+ */
+export function deriveArcGeometries(
+  plan: VideoPlanV2,
+  graph: DependencyGraph,
+  options: {
+    readonly activeShotId: string | null
+    readonly blastRadiusMode?: boolean
+    readonly scale: number
+    readonly laneHeight?: number
+  },
+): ArcGeometry[] {
+  const { activeShotId, blastRadiusMode = false, scale, laneHeight = ARC_LANE_HEIGHT } = options
+  if (!(scale > 0)) return []
+
+  const fps = rateOf(plan)
+  const cycle = findCycles(plan, graph)
+  const arcs: ArcGeometry[] = []
+  const seenKeys = new Set<string>()
+  let staggerCounter = 0
+
+  const addDepArc = (edge: DepEdge, role: Exclude<ArcRole, "linked">) => {
+    const dedupe = `${role}:${edge.id}`
+    if (seenKeys.has(dedupe)) return
+    const fromShot = shotById(plan, edge.fromShot)
+    const toShot = shotById(plan, edge.toShot)
+    if (!fromShot || !toShot) return
+
+    const x1 =
+      edge.kind === "continue_from"
+        ? clipAnchorX(plan, fromShot.id, scale, "end")
+        : edge.selector
+          ? clipAnchorX(plan, fromShot.id, scale, { frame: resolveSelectorFrame(fromShot, edge.selector, fps) })
+          : clipAnchorX(plan, fromShot.id, scale, "center")
+    const x2 =
+      edge.kind === "continue_from"
+        ? clipAnchorX(plan, toShot.id, scale, "start")
+        : edge.sourceKind === "keyframe" && edge.keyframeAtS !== undefined
+          ? clipAnchorX(plan, toShot.id, scale, { frame: Math.round(edge.keyframeAtS * fps) })
+          : clipAnchorX(plan, toShot.id, scale, "center")
+    if (x1 === null || x2 === null) return
+
+    seenKeys.add(dedupe)
+    const isShortSeam = edge.kind === "continue_from" && Math.abs(x2 - x1) < 40
+    const geom = makeBezierArc(x1, x2, laneHeight, isShortSeam, staggerCounter++)
+    const fromLabel = shotDisplayLabel(fromShot)
+    const toLabel = shotDisplayLabel(toShot)
+    const label =
+      role === "cycle"
+        ? "⚠ Cycle"
+        : edge.kind === "continue_from"
+          ? role === "downstream" || role === "downstream_transitive"
+            ? `Blast: ${toLabel}`
+            : "Continue"
+          : role === "downstream" || role === "downstream_transitive"
+            ? `Blast: ${toLabel}`
+            : `${fromLabel} @ ${edge.selector ? formatFramePoint(edge.selector) : "frame"}`
+
+    arcs.push({
+      id: dedupe,
+      role,
+      kind: edge.kind,
+      fromShot: edge.fromShot,
+      toShot: edge.toShot,
+      x1,
+      y1: laneHeight,
+      x2,
+      y2: laneHeight,
+      ...geom,
+      label,
+      showLabel: role === "cycle" || Math.abs(x2 - x1) >= 84,
+      edge,
+    })
+  }
+
+  // Always show cycle errors even when idle
+  if (cycle) {
+    for (const edge of cycle.participatingEdges) {
+      addDepArc(edge, "cycle")
+    }
+  }
+
+  if (!activeShotId) return arcs
+
+  // Incoming upstream edges targeting `activeShotId`
+  for (const edge of graph.upstreamByShot.get(activeShotId) ?? []) {
+    if (cycle?.participatingEdges.some((ce) => ce.id === edge.id)) continue
+    addDepArc(edge, "upstream")
+  }
+
+  // Outgoing downstream edges from `activeShotId`
+  const directDown = graph.downstreamByShot.get(activeShotId) ?? []
+  for (const edge of directDown) {
+    if (cycle?.participatingEdges.some((ce) => ce.id === edge.id)) continue
+    addDepArc(edge, "downstream")
+  }
+
+  // Transitive blast-radius hops when hovering Regenerate shot
+  if (blastRadiusMode) {
+    const blast = downstreamShots(graph, activeShotId)
+    const frontier = [...blast.direct, ...blast.transitive]
+    for (const srcId of frontier) {
+      for (const edge of graph.downstreamByShot.get(srcId) ?? []) {
+        if (cycle?.participatingEdges.some((ce) => ce.id === edge.id)) continue
+        addDepArc(edge, "downstream_transitive")
+      }
+    }
+  }
+
+  // Linked Razor sibling-slice arcs connecting consecutive slices of `activeShotId`
+  const linkedSlices = graph.linkedClipGroups.get(activeShotId)
+  if (linkedSlices && linkedSlices.length > 1) {
+    const shot = shotById(plan, activeShotId)
+    const label = shot ? `${shotDisplayLabel(shot)} · linked` : "Linked slice"
+    for (let i = 0; i + 1 < linkedSlices.length; i++) {
+      const a = linkedSlices[i]!
+      const b = linkedSlices[i + 1]!
+      const x1 = (a.at + (a.out - a.in) / 2) * scale
+      const x2 = (b.at + (b.out - b.in) / 2) * scale
+      const geom = makeBezierArc(x1, x2, laneHeight, false, staggerCounter++)
+      arcs.push({
+        id: `linked:${activeShotId}:${a.id}->${b.id}`,
+        role: "linked",
+        kind: "linked_clip",
+        fromShot: activeShotId,
+        toShot: activeShotId,
+        x1,
+        y1: laneHeight,
+        x2,
+        y2: laneHeight,
+        ...geom,
+        label,
+        showLabel: Math.abs(x2 - x1) >= 84,
+      })
+    }
+  }
+
+  return arcs
+}

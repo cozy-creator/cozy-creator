@@ -154,7 +154,9 @@ export function useFocusCameraController({
       store.patchUi(held.name, {
         here: undefined,
         hereWords: undefined,
-        timelineOpen: undefined,
+        focusTab: undefined,
+        tabBadge: undefined,
+        focusedShotId: undefined,
         characterLook: undefined,
         characterDraft: undefined,
         characterPreview: undefined,
@@ -182,7 +184,9 @@ export function useFocusCameraController({
             store.patchUi(cmd.name, {
               here: undefined,
               hereWords: undefined,
-              timelineOpen: undefined,
+              focusTab: undefined,
+              tabBadge: undefined,
+              focusedShotId: undefined,
               characterLook: undefined,
               characterDraft: undefined,
               characterPreview: undefined,
@@ -213,18 +217,23 @@ export function useFocusCameraController({
           const inFlight = activeTakes.length > 0 || Boolean(view.asset.making?.length)
           const hasRendered = Boolean(view.asset.prefixes?.some((version) => !version.failure) || view.asset.sha256)
           const chat = Boolean(store.chatOf(cmd.name))
-          const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character
+          const isGenerativeVideo = view.asset.kind === "video" && !view.asset.timeline
+          const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character && !isGenerativeVideo
           if (words) {
             store.focusing = cmd.name
             store.ensureDraftForLive(cmd.name)
           } else {
             store.prefetchVersionInputs(cmd.name)
           }
-          store.patchUi(cmd.name, { here: true, hereWords: words || undefined })
-          if (!words && !hasRendered && !chat && activeTakes.length > 0) {
+          store.patchUi(cmd.name, {
+            here: true,
+            hereWords: words || undefined,
+            ...(isGenerativeVideo ? { focusTab: "video" as const } : {}),
+          })
+          if (!words && !hasRendered && !chat && !isGenerativeVideo && activeTakes.length > 0) {
             store.watchTake(cmd.name, activeTakes[activeTakes.length - 1].id, false, true)
           }
-          if (store.writeOnOpen === cmd.name) {
+          if (store.writeOnOpen === cmd.name && !isGenerativeVideo) {
             const openedView = store.get(cmd.name) ?? view
             const number = shownOf(openedView)?.number
             if (number !== undefined) store.editFrom(cmd.name, number)

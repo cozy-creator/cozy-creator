@@ -13,6 +13,7 @@ import {
   aspectOf,
   faceOf,
   madeHere,
+  orbitOf,
   paints,
   ratioOf,
   shownOf,
@@ -49,8 +50,8 @@ export type InFrameMode = "text_asset" | "in_frame" | "none"
 /**
  * Mutually-exclusive primary surface modes for `CardBody`, in strict precedence order:
  * `video_editor` > `failed_take` > `crop_edit_target` > `crop_own_image`
- * > `image_editing` > `image_viewing` > `video_editing` > `video_playing`
- * > `text_note` > `text_tool` > `media_card`.
+ * > `image_editing` > `image_viewing` > `video_director_chat` > `video_timeline`
+ * > `video_playing` > `text_note` > `text_tool` > `media_card`.
  */
 export type CardSurfaceMode =
   | { readonly kind: "video_editor"; readonly showSettings: boolean }
@@ -81,8 +82,10 @@ export type CardSurfaceMode =
       readonly kind: "image_viewing"
       readonly isWatching: boolean
     }
+  | { readonly kind: "video_director_chat" }
   | {
-      readonly kind: "video_editing"
+      readonly kind: "video_timeline"
+      readonly isWatching: boolean
     }
   | {
       readonly kind: "video_playing"
@@ -265,37 +268,47 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
         : undefined
 
   const face = faceOf(view)
+  const isGenerativeVideo = Boolean(
+    here &&
+      asset?.kind === "video" &&
+      !asset.timeline &&
+      !failedTake &&
+      !(shown && (orbitOf(shown) || onlyHere(shown.sha256))),
+  )
   // Belt-and-suspenders guard (Owner decision 2026-12-18): while watching a rendering/queued take,
-  // prompts and draft parameter controls are NEVER editable.
+  // prompts and draft parameter controls are NEVER editable. Generative video nodes use the immediate
+  // Timeline / Director Chat workspace (`cl-1847`) rather than legacy draft-word overlays.
   const editing =
     here &&
     !isWatching &&
-    (asset?.kind === "image" || (asset?.kind === "video" && !asset.timeline) || canDraftNewTake(asset)
+    !isGenerativeVideo &&
+    (asset?.kind === "image" || canDraftNewTake(asset)
       ? isEditingWords
       : asset?.timeline
         ? face === "edit"
         : Boolean(asset?.tool) || isEditingWords)
 
   const looking = here && asset?.kind !== "image" && !isEditingWords && paints(view, tools)
-  // Under it: its fields and Render, or what it says (Status). Hidden while cropping.
-  // Asset descriptions are intentionally omitted from the UI for now (Owner decision 2026-12-18).
+  // Under it: its fields and Render, or what it says (Status). Hidden while cropping or in Video Timeline/Director Chat.
   const under =
     here &&
     !isCropping &&
+    !isGenerativeVideo &&
     Boolean(asset) &&
     !cut &&
     !failedTake &&
     (asset?.kind !== "image" || editing) &&
     !(asset?.kind === "video" && !asset.timeline && !editing)
 
-  // Any other video plays on the same transport and track, its segments on it (cl-965).
+  // Plays true for a focused generative video when showing rendered footage (not watching a pending render).
   const plays = Boolean(asset?.kind === "video" && !asset.timeline && !editing && !failedTake && !isWatching)
 
-  // Its fields show under it, Render first (cl-938).
+  // Its fields show under it, Render first (cl-938). Generative video nodes expose only Quality & Turbo in the header.
   const fielded =
     here &&
     !isCropping &&
     !isWatching &&
+    !isGenerativeVideo &&
     Boolean(asset?.tool) &&
     (canDraftNewTake(asset)
       ? editing
@@ -335,8 +348,8 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
         }
       : null
 
-  const showCorner = Boolean(drawn && asset && editing)
-  const inFrameMode: InFrameMode = !here
+  const showCorner = Boolean(drawn && asset && editing && !isGenerativeVideo)
+  const inFrameMode: InFrameMode = !here || isGenerativeVideo
     ? "none"
     : asset?.kind === "text" && !asset.tool
       ? "text_asset"
@@ -373,8 +386,10 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     surface = { kind: "image_editing", editTarget: editTargetImg }
   } else if (asset?.kind === "image") {
     surface = { kind: "image_viewing", isWatching }
-  } else if (asset?.kind === "video" && editing) {
-    surface = { kind: "video_editing" }
+  } else if (isGenerativeVideo && view.ui.focusTab === "chat") {
+    surface = { kind: "video_director_chat" }
+  } else if (isGenerativeVideo) {
+    surface = { kind: "video_timeline", isWatching }
   } else if (asset?.kind === "video") {
     surface = { kind: "video_playing", plays, isWatching }
   } else if (asset?.kind === "text" && !asset.tool) {
@@ -386,7 +401,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
   }
 
   const footerRoom =
-    cut || isCropping
+    cut || isCropping || isGenerativeVideo
       ? 0
       : fielded
         ? (asset?.kind === "image" || asset?.kind === "video") && !asset.timeline
@@ -405,12 +420,13 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     here && "here",
     view.ui.hot && "hot",
     cut && "edits",
-    plays && "plays",
+    isGenerativeVideo && "planning",
+    !isGenerativeVideo && plays && "plays",
   ]
     .filter(Boolean)
     .join(" ")
 
-  const showTakeDetails = Boolean(here && !isCropping && !isEditingWords && !cut)
+  const showTakeDetails = Boolean(here && !isCropping && !isEditingWords && !cut && !isGenerativeVideo)
 
   return {
     surface,
@@ -432,24 +448,25 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     savedFramePill,
     inFrameMode,
     showCorner,
-    showFocusActions: !cut,
-    showToolLine: Boolean(here && !isCropping && asset?.tool && (isEditingWords || cut)),
+    showFocusActions: !cut && !isGenerativeVideo,
+    showToolLine: Boolean(here && !isCropping && !isGenerativeVideo && asset?.tool && (isEditingWords || cut)),
     showTakeDetails,
     inspectedVersion: showTakeDetails ? (failedTake?.number ?? shown?.number) : undefined,
-    showShapeLine: Boolean(here && !isCropping && asset && asset.kind !== "image" && !isEditingWords && !looking),
+    showShapeLine: Boolean(here && !isCropping && !isGenerativeVideo && asset && asset.kind !== "image" && !isEditingWords && !looking),
     refusedMessage: view.ui.refused || undefined,
     showTakesRail: Boolean(here && asset && (asset.kind !== "text" || asset.tool)),
-    showStandaloneSlowNotice: Boolean(here && !isCropping && asset && !under && view.ui.slowOpen),
+    showStandaloneSlowNotice: Boolean(here && !isCropping && !isGenerativeVideo && asset && !under && view.ui.slowOpen),
     showUnder: Boolean(under && asset),
     showUnderBody: Boolean(asset && (asset.kind !== "text" || asset.tool)),
-    showBar: Boolean(asset && asset.kind !== "image" && !editing),
+    showBar: Boolean(asset && asset.kind !== "image" && !editing && !isGenerativeVideo),
     showAssetEdit: Boolean(
       !isWatching &&
         !looking &&
+        !isGenerativeVideo &&
         asset?.tool &&
         (canDraftNewTake(asset) ? editing : asset.kind !== "image" || editing),
     ),
-    showTakeName: Boolean(asset && asset.kind !== "image" && !isEditingWords),
+    showTakeName: Boolean(asset && asset.kind !== "image" && !isEditingWords && !isGenerativeVideo),
     showStatus: !looking,
     hasRefs,
     hasTakes,

@@ -10,20 +10,22 @@ import { LET_GO, type LetGo } from "./carry"
 import type { CarriedFile } from "./CanvasStore"
 import { downloadable } from "./Media"
 import { lookupTool } from "./autoRoute"
+import { fieldsOf, optionWord } from "./controls"
 import { isRenderAsked } from "./state"
 import { caretToEnd } from "./MentionText"
 import { NameField } from "./NameField"
-import { onlyHere } from "./pageFiles"
 import { isDraftMode, makingRun, orbitOf, shownOf, takeScope, takingOf, valueIn, viewedFailedVersion, watched } from "./shown"
 import { RunDone, RunFace, useArriving } from "./RunFace"
 import { WhyItFailed } from "./FailedTakePanel"
 import { StateDot, viewState } from "./StateDot"
 import { noHash } from "./text"
+import { isVideoTimelineNode } from "./timeline/VideoTimeline"
+import { ensurePlanV2 } from "./timeline/videoPlan"
 import { useSignal } from "../ui/signal"
 import "./FocusedViewport.css"
 
 /** What's on a focused item rather than its background: full screen, all of it (cl-1080). */
-const OWN = ".character-main, .focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .plan-status-area, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
+const OWN = ".character-main, .focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .plan-status-area, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .shot-inspector, .dep-arc-lane, .director-chat, .timeline-quick-prompt, .pin-frame-popover, .video-focus-tabs, .video-minimal-controls, button, input, textarea, select, [contenteditable]"
 const own = (element: Element) => Boolean(element.closest(OWN))
 
 type Dropping = Pick<HTMLAttributes<HTMLElement>, "onDragEnter" | "onDragOver" | "onDragLeave" | "onDrop">
@@ -65,18 +67,35 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     }
   }, [shown])
   // Hidden while it enters, nothing in it can take the caret: once shown, its words do, typing going on from what they say (a prompt is
-  // MentionText's `plaintext-only`).
+  // MentionText's `plaintext-only`). For brand-new empty video nodes (0 shots, 0 rendered takes, Video tab), focus the timeline quick-prompt bar (cl-1847 §1.1).
   const hereWords = Boolean(view?.ui.hereWords)
+  const focusTab = view?.ui.focusTab ?? "video"
+  const isEmptyNewVideo = Boolean(
+    view &&
+      isVideoTimelineNode(view) &&
+      focusTab === "video" &&
+      !view.asset?.prefixes?.some((v) => !v.failure) &&
+      !view.asset?.sha256 &&
+      (() => {
+        const p = ensurePlanV2(valueIn(view, "video_timeline"))
+        return !p.invalid && p.plan.shots.length === 0
+      })(),
+  )
   const draftState = useDraftTakes(name)
   const activeDraftMade = draftState.drafts.find((draft) => draft.id === draftState.activeDraftId)?.createdAt
   useEffect(() => {
-    if (entering || !shown || !hereWords || store.get(name)?.ui.draftName !== undefined) return
+    if (entering || !shown || (!hereWords && !isEmptyNewVideo) || store.get(name)?.ui.draftName !== undefined) return
     let frame = 0
     const place = () => {
-      if (store.focusEntering.get() || !store.get(name)?.ui.hereWords || store.get(name)?.ui.draftName !== undefined) return true
+      const current = store.get(name)
+      if (store.focusEntering.get() || current?.ui.draftName !== undefined) return true
       const active = document.activeElement
       if (active instanceof HTMLElement && element.current?.contains(active) && (active.isContentEditable || ["INPUT", "TEXTAREA"].includes(active.tagName))) return true
-      const words = element.current?.querySelector<HTMLElement>(".focus-body [contenteditable]:not([contenteditable='false']), .focus-body textarea")
+      const selector = isEmptyNewVideo
+        ? ".timeline-quick-prompt [contenteditable]:not([contenteditable='false'])"
+        : ".focus-body [contenteditable]:not([contenteditable='false']), .focus-body textarea"
+      if (!isEmptyNewVideo && !current?.ui.hereWords) return true
+      const words = element.current?.querySelector<HTMLElement>(selector)
       if (!words) return false
       words.focus({ preventScroll: true })
       if (words.isContentEditable) caretToEnd(words)
@@ -84,7 +103,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     }
     if (!place()) frame = requestAnimationFrame(() => { place() })
     return () => cancelAnimationFrame(frame)
-  }, [entering, shown, hereWords, activeDraftMade, name, store])
+  }, [entering, shown, hereWords, isEmptyNewVideo, activeDraftMade, name, store])
   useEffect(() => {
     const held = element.current
     if (!held) return
@@ -115,7 +134,15 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   if (!view?.asset && !view?.entity) return null
   const viewedFile = shownOf(view)
   const failedTake = viewedFailedVersion(view)
-  const video = view.asset?.kind === "video" && !view.asset.timeline && !failedTake && !(viewedFile && (orbitOf(viewedFile) || onlyHere(viewedFile.sha256)))
+  const video = isVideoTimelineNode(view) && !orbitOf(viewedFile)
+  const videoToolFields = video && view.asset ? fieldsOf(view.asset, tools) : []
+  // Owner decision (2026-12-28): strictly ONLY Quality and Turbo appear on generative video nodes.
+  const qualityField = videoToolFields.find((f) => f.field === "quality")
+  const turboField = videoToolFields.find((f) => f.field === "turbo")
+  const qualityValue = qualityField ? (valueIn(view, "quality") ?? qualityField.default ?? "") : ""
+  const turboValue = turboField ? Boolean(valueIn(view, "turbo") ?? turboField.default) : false
+  const videoBadge = focusTab === "chat" ? (view.ui.tabBadge?.video ?? (view.asset?.standing === "making" || view.ui.queued ? "working" : undefined)) : undefined
+  const chatBadge = focusTab === "video" ? view.ui.tabBadge?.chat : undefined
   const version = viewedFile?.number ?? failedTake?.number
   // An Edit is never written as a take: what it shows is its cut, its versions joined from it (cl-957).
   const writing = isDraftMode(view) && !watched(view) && !view.asset?.timeline
@@ -200,13 +227,99 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
             </button>
           )}
         </div>
-        {video && !writing && !watched(view) && (
-          <div className="video-mode canvas-control" role="group" aria-label="Video view">
-            {["Player", "Timeline"].map((label, i) => (
-              <button type="button" key={label} className="tb" aria-pressed={!!view.ui.timelineOpen === !!i}
-                onClick={() => store.patchUi(name, { timelineOpen: !!i })}>{label}</button>
-            ))}
-          </div>
+        {video && (
+          <>
+            <div
+              className="video-focus-tabs canvas-control"
+              role="tablist"
+              aria-label="Video workspace"
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                  e.preventDefault()
+                  const next = focusTab === "video" ? "chat" : "video"
+                  store.setFocusTab(name, next)
+                  const nextBtn = e.currentTarget.querySelector<HTMLButtonElement>(`#tab-${next}`)
+                  nextBtn?.focus()
+                }
+              }}
+            >
+              <button
+                id="tab-video"
+                type="button"
+                role="tab"
+                className="video-focus-tab"
+                aria-selected={focusTab === "video"}
+                aria-controls="panel-video"
+                tabIndex={focusTab === "video" ? 0 : -1}
+                onClick={() => store.setFocusTab(name, "video")}
+              >
+                <span>Video</span>
+                <span className="tab-badge-slot" aria-hidden={!videoBadge}>
+                  {videoBadge === "working" && (
+                    <span className="tab-badge-dot working" title="Shots are rendering on GPU" />
+                  )}
+                  {videoBadge === "updated" && (
+                    <span className="tab-badge-dot updated" title="Timeline updated" />
+                  )}
+                </span>
+              </button>
+              <button
+                id="tab-chat"
+                type="button"
+                role="tab"
+                className="video-focus-tab"
+                aria-selected={focusTab === "chat"}
+                aria-controls="panel-chat"
+                tabIndex={focusTab === "chat" ? 0 : -1}
+                onClick={() => store.setFocusTab(name, "chat")}
+              >
+                <span>Chat</span>
+                <span className="tab-badge-slot" aria-hidden={!chatBadge}>
+                  {chatBadge === "working" && (
+                    <span className="tab-badge-dot working" title="Qwen-4 Director is working" />
+                  )}
+                  {chatBadge === "asks" && (
+                    <span className="tab-badge-asks" title="Qwen-4 has a question or render request">1</span>
+                  )}
+                  {chatBadge === "updated" && (
+                    <span className="tab-badge-dot chat-updated" title="New Director reply" />
+                  )}
+                </span>
+              </button>
+            </div>
+            {(qualityField || turboField) && (
+              <div className="video-minimal-controls canvas-control" role="group" aria-label="Video quality settings">
+                {qualityField && qualityField.options && qualityField.options.length > 0 && (
+                  <label className="video-minimal-control">
+                    <span>Quality</span>
+                    <select
+                      aria-label="Quality"
+                      value={String(qualityValue)}
+                      onChange={(e) => void store.setField(name, "quality", e.target.value)}
+                    >
+                      {qualityField.options.map((opt) => (
+                        <option key={String(opt)} value={String(opt)}>
+                          {optionWord(qualityField, opt)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {turboField && (
+                  <label className="video-minimal-control">
+                    <span>Turbo</span>
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      aria-label="Turbo"
+                      checked={turboValue}
+                      onChange={(e) => void store.setField(name, "turbo", e.target.checked)}
+                    />
+                  </label>
+                )}
+              </div>
+            )}
+          </>
         )}
         {canDownload && viewedFile && store.projectId && (
           <button

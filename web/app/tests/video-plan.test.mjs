@@ -45,11 +45,23 @@ registerHooks({
 })
 
 const {
+  addShotAndClip,
   classifySavedPlan,
+  clipsForShot,
+  computeLaneLayout,
   digestOf,
+  ensurePlanV2,
+  findSnapFrame,
   initialPlan,
+  initialPlanV2,
+  makeIndependentShot,
+  moveKeyframe,
+  pinKeyframe,
   planAsV1View,
   rateOf,
+  razorSplitAtFrame,
+  razorSplitClip,
+  removeKeyframe,
   sourceFrames,
   spanAt,
   splitAt,
@@ -58,6 +70,15 @@ const {
   validPlanV1,
   validPlanV2,
 } = await import("../src/canvas/timeline/videoPlan.ts")
+const {
+  angleOf,
+  formatFramePoint,
+  framePointOf,
+  framePointToken,
+  rangeOf,
+  rawBaseOf,
+  splitRolePrefix,
+} = await import("../src/canvas/ranges.ts")
 
 const SHA1 = "a".repeat(64)
 
@@ -227,5 +248,182 @@ describe("videoPlan: sourceFrames, initialPlan, validPlan, and splitAt", () => {
       }),
       false,
     )
+  })
+})
+
+describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes, lane layout & <segN:t> parsing", () => {
+  it("rejects unsupported future timeline versions non-destructively while upgrading v1 cleanly", () => {
+    assert.deepEqual(ensurePlanV2({ version: 99, fps: { num: 24, den: 1 }, frames: 240 }), { invalid: true })
+
+    const v1 = initialPlan(makeTake({ frames: 240 }), 10)
+    const { plan: withSpan } = splitAt(v1, 120, true)
+    const res = ensurePlanV2(withSpan)
+    assert.equal(res.invalid, false)
+    assert.equal(res.migratedFromV1, true)
+    assert.equal(res.plan.version, 2)
+    assert.equal(res.plan.shots.length, 1)
+  })
+
+  it("Razor splits a Shot into linked slices sharing shot_id, and Make independent shot clones & remaps keyframes", () => {
+    const empty = initialPlanV2(undefined, 20)
+    const { plan: p1, shotId, clipId } = addShotAndClip(empty, {
+      at: 0,
+      frames: 360, // 15s @ 24fps
+      label: "Shot A",
+      prompt: "Tracking shot through rain",
+      keyframes: [
+        { image: "<HeroStart>", at_s: 0.0 },
+        { image: "<MidPose>", at_s: 6.0 },
+        { image: "<EndPose>", at_s: 12.5 },
+      ],
+    })
+
+    // Razor split at 10.0s (frame 240)
+    const split = razorSplitClip(p1, clipId, 240)
+    assert.ok(split)
+    const slices = clipsForShot(split.plan, shotId)
+    assert.equal(slices.length, 2)
+    assert.equal(slices[0].shot_id, shotId)
+    assert.equal(slices[1].shot_id, shotId)
+    assert.deepEqual([slices[0].in, slices[0].out], [0, 240])
+    assert.deepEqual([slices[1].in, slices[1].out], [240, 360])
+    assert.equal(split.plan.shots.length, 1, "Razor split must not duplicate Shot or trigger re-render")
+
+    // razorSplitAtFrame splits whichever clip covers the playhead
+    const splitAgain = razorSplitAtFrame(split.plan, 120)
+    assert.ok(splitAgain)
+    assert.equal(clipsForShot(splitAgain.plan, shotId).length, 3)
+
+    // Make independent shot on slice 2 ([240, 360) -> 5.0s) remaps only keyframes in [10.0s, 15.0s] shifted by -10.0s
+    const detached = makeIndependentShot(split.plan, split.rightClipId)
+    assert.ok(detached)
+    assert.notEqual(detached.newShotId, shotId)
+    const origShot = detached.plan.shots.find((s) => s.id === shotId)
+    const newShot = detached.plan.shots.find((s) => s.id === detached.newShotId)
+    assert.ok(origShot && newShot)
+    assert.notEqual(newShot.color, origShot.color)
+    assert.equal(newShot.frames, 120)
+    assert.deepEqual(newShot.keyframes, [{ image: "<EndPose>", at_s: 2.5 }])
+    // Original sibling slice stays bound to original Shot with all 3 original keyframes intact
+    assert.equal(origShot.keyframes?.length, 3)
+    assert.equal(clipsForShot(detached.plan, shotId).length, 1)
+    assert.equal(clipsForShot(detached.plan, detached.newShotId).length, 1)
+  })
+
+  it("enforces cr-757 keyframe pinning invariants (<= 16 cap, distinct frames, continuation at_s > 0, safe sliding)", () => {
+    const base = initialPlanV2(undefined, 15)
+    const { plan: p1, shotId } = addShotAndClip(base, { at: 0, frames: 240, prompt: "Shot 1" })
+
+    const r1 = pinKeyframe(p1, shotId, { image: "<Start>", at_s: 0 })
+    assert.equal(r1.ok, true)
+    // Duplicate quantized frame rejected (0.01s rounds to frame 0 at 24fps)
+    const dup = pinKeyframe(r1.plan, shotId, { image: "<Dup>", at_s: 0.01 })
+    assert.equal(dup.ok, false)
+
+    // Fill to 16 keyframes cleanly, then reject #17
+    let cur = r1.plan
+    for (let i = 1; i < 16; i++) {
+      const next = pinKeyframe(cur, shotId, { image: `<KF${i}>`, at_s: i * 0.5 })
+      assert.equal(next.ok, true)
+      cur = next.plan
+    }
+    const overCap = pinKeyframe(cur, shotId, { image: "<KF17>", at_s: 9.0 })
+    assert.equal(overCap.ok, false)
+
+    // Sliding keyframe avoids colliding with an occupied frame
+    const moved = moveKeyframe(r1.plan, shotId, 0, 2.5)
+    assert.equal(moved.ok, true)
+    assert.equal(moved.at_s, 2.5)
+    const removed = removeKeyframe(moved.plan, shotId, 0)
+    assert.equal(removed.shots[0].keyframes, undefined)
+
+    // Continuation shot forbids pinning keyframe at frame 0 (at_s == 0.0)
+    const { plan: p2, shotId: contId } = addShotAndClip(p1, {
+      at: 240,
+      frames: 120,
+      prompt: "Shot 2",
+      continueFrom: { shot_id: shotId, carried_frames: 22 },
+    })
+    assert.equal(pinKeyframe(p2, contId, { image: "<Zero>", at_s: 0 }).ok, false)
+    assert.equal(pinKeyframe(p2, contId, { image: "<Later>", at_s: 1.0 }).ok, true)
+  })
+
+  it("computes multi-track 1:1 lane layout with fixed 44px arc lane and auto-revealed V2/Edit/Audio tracks", () => {
+    const empty = initialPlanV2(undefined, 15)
+    const idleLayout = computeLaneLayout(empty)
+    assert.equal(idleLayout.byId.ruler.height, 30)
+    assert.equal(idleLayout.byId.arcs.height, 44)
+    assert.equal(idleLayout.byId.V2.visible, false)
+    assert.equal(idleLayout.byId.V2.height, 0)
+    assert.equal(idleLayout.byId.V1.visible, true)
+    assert.equal(idleLayout.byId.V1.height, 76)
+    assert.equal(idleLayout.byId.edit_source.visible, false)
+    assert.equal(idleLayout.byId.audio.visible, false)
+
+    // Lifting a clip toward V2 reveals V2 without altering the 44px arc lane
+    const liftingLayout = computeLaneLayout(empty, { draggingToV2: true })
+    assert.equal(liftingLayout.byId.arcs.height, 44)
+    assert.equal(liftingLayout.byId.V2.visible, true)
+    assert.equal(liftingLayout.byId.V2.height, 48)
+
+    // Full multi-track plan shows all 4 media tracks in strict top-to-bottom order
+    const full = {
+      ...empty,
+      shots: [{ id: "seg1", frames: 120, prompt: "A" }],
+      clips: [
+        { id: "c1", shot_id: "seg1", track: "V1", at: 0, in: 0, out: 120 },
+        { id: "c2", shot_id: "seg1", track: "V2", at: 24, in: 0, out: 60 },
+      ],
+      edit_sources: [{ id: "es1", at: 0, in: 0, out: 120, sha256: `sha256:${SHA1}` }],
+      audio_tracks: [{ id: "au1", at: 0, in_s: 0, out_s: 10, sha256: `sha256:${SHA1}` }],
+    }
+    const fullLayout = computeLaneLayout(full)
+    assert.equal(fullLayout.byId.V2.y, 74)
+    assert.equal(fullLayout.byId.V1.y, 122)
+    assert.equal(fullLayout.byId.edit_source.y, 198)
+    assert.equal(fullLayout.byId.audio.y, 250)
+    assert.equal(fullLayout.totalHeight, 296)
+
+    // Snap helper snaps within 8px radius and stays raw outside
+    assert.deepEqual(findSnapFrame(119, 4, [120], 8), { frame: 120, snapped: true })
+    assert.deepEqual(findSnapFrame(110, 4, [120], 8), { frame: 110, snapped: false })
+  })
+
+  it("parses <segN:t> and <Video:t> single-frame selectors without breaking ranges, angles, or role prefixes", () => {
+    assert.deepEqual(framePointOf("seg1:7.2s"), {
+      base: "seg1",
+      selector: { by: "seconds", at_s: 7.2 },
+      rawSelector: "7.2s",
+    })
+    assert.deepEqual(framePointOf("seg1:172"), {
+      base: "seg1",
+      selector: { by: "frame", frame: 172 },
+      rawSelector: "172",
+    })
+    assert.deepEqual(framePointOf("seg1:last"), {
+      base: "seg1",
+      selector: { by: "last" },
+      rawSelector: "last",
+    })
+    assert.deepEqual(framePointOf("Video1.2:4.5s"), {
+      base: "Video1.2",
+      selector: { by: "seconds", at_s: 4.5 },
+      rawSelector: "4.5s",
+    })
+    assert.equal(formatFramePoint({ by: "seconds", at_s: 7.2 }), "0:07.2")
+    assert.equal(framePointToken("seg1", { by: "seconds", at_s: 7.2 }), "seg1:7.2s")
+    assert.equal(rawBaseOf("seg1:7.2s"), "seg1")
+
+    // Must not confuse single-frame selectors with slot prefixes, frame ranges, or orbit angles
+    assert.deepEqual(splitRolePrefix("seg1:7.2s"), { role: { kind: "reference" }, rest: "seg1:7.2s" })
+    assert.deepEqual(splitRolePrefix("edit:Video1"), { role: { kind: "edit" }, rest: "Video1" })
+    assert.deepEqual(splitRolePrefix("first-frame:Hero"), {
+      role: { kind: "slot", raw: "first-frame", key: "first_frame" },
+      rest: "Hero",
+    })
+    assert.equal(framePointOf("Video1:48-120"), null)
+    assert.ok(rangeOf("Video1:48-120"))
+    assert.equal(framePointOf("orbit:90deg"), null)
+    assert.ok(angleOf("orbit:90deg"))
   })
 })

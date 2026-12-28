@@ -203,8 +203,17 @@ export interface NodeUiState {
   readonly characterPreview?: string
   readonly characterSheet?: "body" | "face"
   readonly seek?: { readonly at: number; readonly ask: number }
-  /** The expanded timeline is a local view of this node, never an authored edit. */
-  readonly timelineOpen?: boolean
+  /** Active Focus tab for generative video nodes (`cl-1847`: defaults to `"video"`). */
+  readonly focusTab?: "video" | "chat"
+  /** Subtle live status pills rendered on the inactive Video/Chat Focus tab. */
+  readonly tabBadge?: {
+    readonly video?: "working" | "updated"
+    readonly chat?: "working" | "updated" | "asks"
+  }
+  /** Preserved composer handoff between the empty-timeline quick-prompt bar and the `Chat` tab. */
+  readonly directorDraft?: string
+  /** Target shot ID requested when jumping from a `Chat` diff chip back to the `Video` tab. */
+  readonly focusedShotId?: string
   readonly preview?: { readonly url: string; readonly sha256?: string }
   readonly draftName?: string
   readonly aspect?: number

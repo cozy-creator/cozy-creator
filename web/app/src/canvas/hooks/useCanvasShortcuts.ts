@@ -95,6 +95,40 @@ const SHORTCUTS: readonly ShortcutEntry[] = [
     },
   },
   {
+    id: "video-focus-tab-mod",
+    allowWhileTyping: true,
+    // Mod+` flips Video <-> Chat even when typing inside a shot script or director composer (`cl-1847` §1.1).
+    match: (ctx) => {
+      if (!ctx.here || !ctx.command || ctx.event.altKey) return false
+      if (ctx.event.code !== "Backquote" && ctx.event.key !== "`") return false
+      const asset = ctx.store.get(ctx.here)?.asset
+      return Boolean(asset?.kind === "video" && !asset.timeline)
+    },
+    run: (ctx) => {
+      const rec = ctx.store.get(ctx.here!)
+      if (!rec) return false
+      ctx.event.preventDefault()
+      const nextTab = (rec.ui.focusTab ?? "video") === "video" ? "chat" : "video"
+      ctx.store.setFocusTab(ctx.here!, nextTab)
+    },
+  },
+  {
+    id: "video-focus-tab-plain",
+    // Tab (outside form controls/text inputs) flips Video <-> Chat on focused video nodes (`cl-1847` §1.1).
+    match: (ctx) => {
+      if (!ctx.here || ctx.command || ctx.event.altKey || ctx.event.shiftKey || ctx.event.key !== "Tab") return false
+      const asset = ctx.store.get(ctx.here)?.asset
+      return Boolean(asset?.kind === "video" && !asset.timeline)
+    },
+    run: (ctx) => {
+      const rec = ctx.store.get(ctx.here!)
+      if (!rec) return false
+      ctx.event.preventDefault()
+      const nextTab = (rec.ui.focusTab ?? "video") === "video" ? "chat" : "video"
+      ctx.store.setFocusTab(ctx.here!, nextTab)
+    },
+  },
+  {
     id: "focused-rename",
     match: (ctx) => Boolean(ctx.here) && isFocusedRenameShortcut(ctx.event),
     run: (ctx) => {
@@ -208,6 +242,7 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
         !view ||
         !asset ||
         isDraftMode(view) ||
+        (asset.kind === "video" && !asset.timeline) ||
         store.chatOf(name) ||
         event.target instanceof HTMLSelectElement ||
         !["ArrowLeft", "ArrowRight", "Enter"].includes(event.key)

@@ -54,6 +54,18 @@
   --scrim: color-mix(in srgb, var(--card) 84%, transparent);
   /* What's selected on the canvas, and what's under the pointer there: Figma's blue (Paul, 11-16). */
   --select: #0d99ff;
+  /* Option 2 timeline dependency arcs & shot identity palette (cl-1847). */
+  --dep-upstream: #0b7285;
+  --dep-downstream: #d9480f;
+  --dep-linked: #6741d9;
+  --shot-0: #3b6e8c;
+  --shot-1: #5a7d4c;
+  --shot-2: #9b6b32;
+  --shot-3: #7d4f82;
+  --shot-4: #3a7d72;
+  --shot-5: #a14d5a;
+  --shot-6: #5d6396;
+  --shot-7: #8a6c2e;
   --tint: #4d3b2e12;
   --tint2: #4d3b2e20;
   --mark: #5f4e3fa6;
@@ -123,6 +135,17 @@
   --state-unseen: #4ade80;
   --state-failed: #f0625d;
   --select: #0d99ff;
+  --dep-upstream: #22b8cf;
+  --dep-downstream: #f59f00;
+  --dep-linked: #9775fa;
+  --shot-0: #4dabf7;
+  --shot-1: #69db7c;
+  --shot-2: #ffa94d;
+  --shot-3: #da77f2;
+  --shot-4: #38d9a9;
+  --shot-5: #ff8787;
+  --shot-6: #748ffc;
+  --shot-7: #ffd43b;
   --tint: #ffffff0d;
   --tint2: #ffffff14;
   --mark: #ffffff38;
