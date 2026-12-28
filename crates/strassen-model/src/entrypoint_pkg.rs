@@ -156,7 +156,7 @@ where
 
 /// Resolve `(checkpoint, component_name)` for a VAE slot (`vae_slot`, `"transformer"`, `dit_slot`,
 /// trying exact then leaf match in order) and enforce `cozytensors/2`.
-pub fn resolve_vae_checkpoint_component<'a>(
+pub(crate) fn resolve_vae_checkpoint_component<'a>(
     weights: &'a WeightSlots, vae_slot: &'a str, dit_slot: &str,
 ) -> Result<(&'a Arc<tensorfs::store::Checkpoint>, &'a str)> {
     let ckpt = [vae_slot, "transformer", dit_slot]
@@ -252,6 +252,76 @@ pub struct EntrypointSlotMount {
     /// Whether missing this slot is fatal (`true`) or cleanly skipped (`false`).
     pub required: bool,
     pub kind: SlotMountKind,
+}
+
+impl EntrypointSlotMount {
+    /// Declarative builder for a required `cozytensors/2` [`SlotMountKind::CheckpointComponent`]
+    /// slot matching `expected_arch` (defaults `weight_slot = slot_name`,
+    /// `preferred_components = [slot_name]`, `allow_fallback_component = false`).
+    pub fn checkpoint_component(slot: impl Into<String>, expected_arch: &'static str) -> Self {
+        let slot = slot.into();
+        Self {
+            slot_name: slot.clone(),
+            weight_slot: slot.clone(),
+            fallback_weight_slots: Vec::new(),
+            required: true,
+            kind: SlotMountKind::CheckpointComponent {
+                preferred_components: vec![slot],
+                expected_arch: Some(expected_arch),
+                allow_fallback_component: false,
+                align_dense_float_to: None,
+                key_filter: None,
+                validate_config_json: None,
+                extract_slot_config: None,
+            },
+        }
+    }
+
+    pub fn with_weight_slot(mut self, weight_slot: impl Into<String>) -> Self {
+        self.weight_slot = weight_slot.into();
+        self
+    }
+
+    pub fn with_fallbacks(mut self, fallbacks: &[&str]) -> Self {
+        self.fallback_weight_slots = fallbacks.iter().map(|&s| s.to_owned()).collect();
+        self
+    }
+
+    pub fn with_align_dense_float(mut self, rule: fn(&str) -> strassen::prelude::DType) -> Self {
+        if let SlotMountKind::CheckpointComponent {
+            align_dense_float_to,
+            ..
+        } = &mut self.kind
+        {
+            *align_dense_float_to = Some(rule);
+        }
+        self
+    }
+
+    pub fn with_key_filter(mut self, filter: fn(&str) -> bool) -> Self {
+        if let SlotMountKind::CheckpointComponent { key_filter, .. } = &mut self.kind {
+            *key_filter = Some(filter);
+        }
+        self
+    }
+
+    pub fn with_config_extractor<C, E>(
+        mut self,
+        extract: fn(&tensorfs::format::Component) -> std::result::Result<C, E>,
+    ) -> Self
+    where
+        C: serde::Serialize + 'static,
+        E: std::fmt::Display + 'static,
+    {
+        if let SlotMountKind::CheckpointComponent {
+            extract_slot_config,
+            ..
+        } = &mut self.kind
+        {
+            *extract_slot_config = Some(slot_config_extractor(extract));
+        }
+        self
+    }
 }
 
 /// Declarative mount plan executed once per warm [`crate::HostAuthorSession`] by the host.
