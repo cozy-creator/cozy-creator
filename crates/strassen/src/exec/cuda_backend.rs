@@ -1517,6 +1517,12 @@ pub struct LiveExecBackend {
     /// Plans that need more lack memory in the next so many tries, and nothing says how much.
     #[cfg(test)]
     pub(crate) inject_oom_above: Option<(u64, u32, Memory)>,
+    /// Of those, the ones with something that travels lack RAM.
+    #[cfg(test)]
+    pub(crate) inject_no_ram_to_travel: bool,
+    /// How much travels in the graphs of those tries, and how many nodes they have.
+    #[cfg(test)]
+    pub(crate) refused_plans: Vec<(usize, usize)>,
     /// Optional one-shot unplanned-allocation injection (negative control).
     pub inject_unplanned_alloc_at_node: Option<NodeId>,
     /// Compares a captured graph that followed its inputs with a new capture, node by node.
@@ -1701,6 +1707,10 @@ impl LiveExecBackend {
             inject_oom_once_at_node: None,
             #[cfg(test)]
             inject_oom_above: None,
+            #[cfg(test)]
+            inject_no_ram_to_travel: false,
+            #[cfg(test)]
+            refused_plans: Vec::new(),
             inject_unplanned_alloc_at_node: None,
             check_followed_graphs: false,
             inject_node_left_as_it_was: false,
@@ -9648,6 +9658,8 @@ impl ExecBackend for LiveExecBackend {
             && plan.peak_total_vram_bytes > *bytes
         {
             *tries -= 1;
+            self.refused_plans.push((graph.travels.len(), graph.nodes.len()));
+            let memory = if self.inject_no_ram_to_travel && !graph.travels.is_empty() { &Memory::Ram } else { &*memory };
             return Err(ExecError::OutOfMemory {
                 location: "prepare".to_owned(),
                 requested_bytes: 1,

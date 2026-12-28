@@ -289,6 +289,15 @@ pub fn resolve_h3_vae_tile_batch_size(
     TiledVaePlan::balanced_tile_batch(tiles, raw_batch)
 }
 
+/// The tokens of a picture that go through the decoder at once: as many as four of a video's tiles have, which fits at 6 GiB.
+pub(crate) const PICTURE_TOKENS_AT_ONCE: usize = 4 * 1797;
+
+/// How many tiles of `seq_len` tokens that is. A picture's rounding depends on it, so it doesn't follow the memory that happens to be free:
+/// the same request gave another picture the second time (cr-724).
+fn picture_tile_batch(seq_len: usize, tiles: usize) -> usize {
+    TiledVaePlan::balanced_tile_batch(tiles, PICTURE_TOKENS_AT_ONCE / seq_len.max(1))
+}
+
 pub fn estimate_h3_video_decode_working_set_bytes(
     cfg: &H3ViTDecoderConfig,
     pix_h: usize,
@@ -772,7 +781,6 @@ pub async fn decode_h3_vit_image_rgb8(
     shape: &[usize],
     act_dtype: DType,
     use_tiling: bool,
-    free_vram_bytes: u64,
     min_free_vram_bytes: u64,
 ) -> Result<Rgb8FrameChunk> {
     if shape.len() < 4 || shape[0] != 1 {
@@ -784,7 +792,7 @@ pub async fn decode_h3_vit_image_rgb8(
     cfg.latent_stats()?.denormalize_slice_in_place(&mut z_denorm, 1)?;
     const WHAT: &str = "H3's picture decoder";
     let (pix, h, w) = in_fp16_or_bf16(req, slot, "decoder.transformer_blocks.0.attn.to_q.weight", WHAT, async |req, slot| {
-        decode_picture(req, slot, cfg, &z_denorm, shape, act_dtype, use_tiling, free_vram_bytes, min_free_vram_bytes)
+        decode_picture(req, slot, cfg, &z_denorm, shape, act_dtype, use_tiling, min_free_vram_bytes)
             .await
             .map_err(|e| e.into_author_error(WHAT))
     })
@@ -810,7 +818,6 @@ async fn decode_picture(
     shape: &[usize],
     act_dtype: DType,
     use_tiling: bool,
-    free_vram_bytes: u64,
     min_free_vram_bytes: u64,
 ) -> Result<((Vec<f32>, usize, usize), bool)> {
     let mut tile_ctx = H3VaeTileContext::new();
@@ -838,7 +845,7 @@ async fn decode_picture(
     };
     let seq_len =
         frames * max_th.div_ceil(ratio).max(1) * max_tw.div_ceil(ratio).max(1) + cfg.num_suffix_tokens();
-    let tile_batch_size = resolve_h3_vae_tile_batch_size(cfg, seq_len, num_tiles, free_vram_bytes);
+    let tile_batch_size = picture_tile_batch(seq_len, num_tiles);
     let plan = TiledVaePlan {
         pix_h,
         pix_w,
@@ -889,6 +896,13 @@ mod tests {
     use strassen::exec::OpKind;
 
     use super::*;
+
+    #[test]
+    fn a_pictures_tiles_go_in_batches_of_a_fixed_size() {
+        let picture = 16 * 16 + H3ViTDecoderConfig::ph3_image_3d().num_suffix_tokens();
+        assert_eq!(picture_tile_batch(picture, 25), 25); // 1 MP
+        assert_eq!(picture_tile_batch(picture, 121), 25); // 4 MP, in five even parts
+    }
 
     #[test]
     fn tile_batch_size_balances_splits_and_saturates_80g_datacenter_grids() {
@@ -1167,7 +1181,7 @@ mod tests {
             host.run_request_with(&mut env, 1, &(&cfg, tiled), |req, (c, tiled)| {
                 Box::pin(async move {
                     let (z, shape) = (vec![0.0; latent_ch * h_lat * w_lat], [1, latent_ch, h_lat, w_lat]);
-                    let made = decode_h3_vit_image_rgb8(req, slot, c, &z, &shape, DType::Bf16, *tiled, 1 << 30, 0).await;
+                    let made = decode_h3_vit_image_rgb8(req, slot, c, &z, &shape, DType::Bf16, *tiled, 0).await;
                     made.map(|made| made.data).map_err(|e| e.into_author_error("picture"))
                 })
             })

@@ -684,7 +684,7 @@ impl New {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -706,7 +706,7 @@ pub(super) mod tests {
     const WIDTH: usize = 8;
     const HIDDEN: usize = 16;
 
-    pub(in crate::exec) fn numbers(count: usize, seed: u32) -> Vec<f32> {
+    pub(crate) fn numbers(count: usize, seed: u32) -> Vec<f32> {
         (0..count as u32).map(|i| ((i + 1).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 8) as f32 / (1 << 23) as f32 - 1.0).collect()
     }
 

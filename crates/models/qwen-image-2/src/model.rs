@@ -651,6 +651,23 @@ mod plan_tests {
         [pass.with_leaving(made), step.with_in_place(read)]
     }
 
+    /// On a card that has 160 MiB less than a 6 GB card says it has (cr-741).
+    #[test]
+    fn a_step_gets_through_on_a_card_with_less_than_it_says() {
+        let space = |graph: &OpGraph, node: &strassen::exec::graph::OpNode| match &node.op {
+            OpKind::Linear { .. } => graph.value_desc(node.inputs[0]).unwrap().numel().unwrap() as u64,
+            _ => 1 << 20,
+        };
+        for (megapixels, references) in [(1, 1), (4, 0), (4, 1), (1, 5)] {
+            let (pass, step, _) = graphs(WeightEncoding::Int8, megapixels, references);
+            for graph in held_once(pass, step).map(OpGraph::with_room_beside) {
+                let needs = strassen::exec::finer::gets_through(&graph, 5_003 << 20, (5_003 - 160) << 20, false, space);
+                eprintln!("{megapixels} MP, {references} references: {:?} MiB", needs.map(|needs| needs >> 20));
+                assert!(needs.is_some());
+            }
+        }
+    }
+
     #[test]
     fn a_references_keys_and_values_are_held_once() {
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;

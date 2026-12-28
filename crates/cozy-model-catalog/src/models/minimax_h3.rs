@@ -1051,7 +1051,8 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_router_priority(100)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(GENERATE_CALLS)
-        .with_estimate(EstimateSpec { size: &[("seconds", "double(request.duration_s) + (request.pickup != null ? double(request.carried_frames) / 24.0 : 0.0)"), ("steps", "request.turbo ? 8.0 : (request.steps != null ? double(request.steps) : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
+        // Each picture it's pinned to is one latent frame more in a step, of which 17 frames have five.
+        .with_estimate(EstimateSpec { size: &[("seconds", "min(double(request.duration_s) + (request.pickup != null ? double(request.carried_frames) / 24.0 : 0.0), 15.0) + double(size(request.keyframes) + (request.first_frame != null ? 1 : 0) + (request.last_frame != null ? 1 : 0)) * 17.0 / 5.0 / 24.0"), ("steps", "request.turbo ? 8.0 : (request.steps != null ? double(request.steps) : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(size.seconds / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<Ref2vaSegmentInput>(OutputKind::Video)
         .with_slots(REF2VA_SEGMENT_SLOTS)

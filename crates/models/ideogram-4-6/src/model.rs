@@ -878,6 +878,20 @@ mod tests {
         decode_f32_slice(&out.outputs[&out_id], desc.dtype).unwrap()
     }
 
+    /// On a card that has 160 MiB less than a 6 GB card says it has (cr-741): 4 MP from four references.
+    #[test]
+    fn a_step_gets_through_on_a_card_with_less_than_it_says() {
+        let cfg = Ideogram46Config::dev();
+        let mut r = MemoryWeightResolver::new();
+        for t in derive_manifest_from_author_forward(&cfg).unwrap().weights {
+            let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+            let enc = if t.quantizable { strassen::exec::WeightEncoding::Int8 } else { strassen::exec::WeightEncoding::Bf16 };
+            r.insert_shaped("model", &t.key, shape, enc).unwrap();
+        }
+        let step = record_ideogram46_step_graph(&cfg, 1, 512 + 4 * 4_096, 16_384, DType::Bf16, &r).unwrap();
+        assert!(strassen::exec::finer::gets_through(&step, 5_003 << 20, (5_003 - 160) << 20, false, |_, _| 1 << 20).is_some());
+    }
+
     #[test]
     fn manifest_counts_block_groups_and_real_diffusers_config_json() {
         let dev = Ideogram46Config::dev();

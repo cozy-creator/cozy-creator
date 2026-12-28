@@ -23,6 +23,7 @@ pub mod ggml_types;
 mod gpu_merge;
 pub mod graph;
 pub mod graphlets;
+pub mod finer;
 pub mod heads;
 pub mod kernels;
 pub mod kv_cache;
