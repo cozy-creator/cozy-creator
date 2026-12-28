@@ -452,7 +452,7 @@ export function canonicalPlanJson(value: unknown): string {
 export function shotDisplayLabel(shot: Shot, index = 0): string {
   const trimmed = shot.label?.trim()
   if (trimmed) return trimmed
-  const segMatch = /^seg(\d+)$/i.exec(shot.id)
+  const segMatch = /^seg(\d+)(?:_[a-z]+)?$/i.exec(shot.id)
   if (segMatch) return `Shot ${segMatch[1]}`
   const partMatch = /^.+__p(\d+)$/i.exec(shot.id)
   if (partMatch) return `Shot ${partMatch[1]}`
@@ -461,20 +461,20 @@ export function shotDisplayLabel(shot: Shot, index = 0): string {
   return shot.id || `Shot ${index + 1}`
 }
 
-export function nextShotId(plan: VideoPlanV2): string {
-  const used = new Set(plan.shots.map((s) => shotNameKey(s.id)))
-  for (let n = 1; ; n++) {
-    const candidate = `seg${n}`
-    if (!used.has(shotNameKey(candidate))) return candidate
-  }
+/** A few letters that no other page or computer makes up at the same moment, and that no removed shot had. */
+function ownLetters(): string {
+  const letters = "bcdfghjkmnpqrstvwxyz"
+  return Array.from(crypto.getRandomValues(new Uint8Array(7)), (n) => letters[n % letters.length]).join("")
 }
 
-export function nextClipId(plan: VideoPlanV2): string {
-  const used = new Set(plan.clips.map((c) => c.id))
-  for (let n = 1; ; n++) {
-    const candidate = `clip-${n}`
-    if (!used.has(candidate)) return candidate
-  }
+/** `seg3_kdqmwrt`: shown as Shot 3, and its own for good. */
+export function nextShotId(plan: VideoPlanV2): string {
+  const last = Math.max(0, ...plan.shots.map((s) => Number(/^seg(\d+)(?:_|$)/i.exec(s.id)?.[1] ?? 0)))
+  return `seg${last + 1}_${ownLetters()}`
+}
+
+export function nextClipId(): string {
+  return `clip_${ownLetters()}`
 }
 
 export function nextShotColor(plan: VideoPlanV2): number {
@@ -675,7 +675,7 @@ export function addShotAndClip(
   const maxFrames = opts.continueFrom ? MAX_SHOT_FRAMES - (carried || 22) : MAX_DRAWN_SHOT_FRAMES
   const frames = Math.max(1, Math.min(maxFrames, Math.round(opts.frames ?? DEFAULT_SHOT_FRAMES)))
   const shotId = nextShotId(plan)
-  const clipId = nextClipId(plan)
+  const clipId = nextClipId()
   const color = nextShotColor(plan)
   const avoidEditSources = track === "V1" && !opts.editMode
   let defaultAt = plan.clips
@@ -742,7 +742,7 @@ export function razorSplitClip(
   const len = target.out - target.in
   const offset = Math.round(splitFrame) - target.at
   if (offset <= 0 || offset >= len) return null
-  const rightClipId = nextClipId(plan)
+  const rightClipId = nextClipId()
   const leftClip: TimelineClip = {
     ...target,
     out: target.in + offset,

@@ -475,11 +475,22 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
       rawSelector: "7.2s",
     })
     assert.equal(baseOf("first-frame:seg1:7.2s"), "seg1")
-    const { plan: pRole } = addShotAndClip(initialPlanV2(), { frames: 240, prompt: "A" })
-    const parsedRole = parseShotFrameRef(pRole, "<first-frame:seg1:7.2s>")
+    const { plan: pRole, shotId: roleShot } = addShotAndClip(initialPlanV2(), { frames: 240, prompt: "A" })
+    const parsedRole = parseShotFrameRef(pRole, `<first-frame:${roleShot}:7.2s>`)
     assert.ok(parsedRole)
-    assert.equal(parsedRole.shot.id, "seg1")
+    assert.equal(parsedRole.shot.id, roleShot)
     assert.deepEqual(parsedRole.selector, { by: "seconds", at_s: 7.2 })
+  })
+
+  it("gives a shot an id that nobody else gives, and none again that was removed", () => {
+    const one = addShotAndClip(initialPlanV2(), { frames: 120, prompt: "A" })
+    const [here, there] = [1, 2].map(() => addShotAndClip(one.plan, { frames: 120, prompt: "B" }))
+    assert.notEqual(here.shotId, there.shotId, "two pages that add a shot at the same moment")
+    assert.notEqual(here.clipId, there.clipId)
+    const again = addShotAndClip(removeClip(here.plan, here.clipId), { frames: 120, prompt: "C" })
+    assert.notEqual(again.shotId, here.shotId, "a removed shot's films aren't the next one's")
+    assert.deepEqual(here.plan.shots.map((shot) => shotDisplayLabel(shot)), ["Shot 1", "Shot 2"])
+    assert.equal(validPlanV2(here.plan), true)
   })
 
   it("maintains tight plan.frames on brand-new video happy path (no uncovered [120, 360) gap) and detects real gaps", () => {
@@ -518,9 +529,12 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
   })
 
   it("resolves finished shot films from asset.films (plays, suits, offset, orphans, render counts) and formats plain labels", () => {
+    const s1 = addShotAndClip(initialPlanV2(), { frames: 120, prompt: "Shot 1" })
+    const s2 = addShotAndClip(s1.plan, { frames: 120, prompt: "Shot 2" })
+    const s3 = addShotAndClip(s2.plan, { frames: 120, prompt: "Shot 3" })
     const f1 = {
       id: "film-1",
-      shot: "seg1",
+      shot: s1.shotId,
       number: 1,
       plays: true,
       suits: true,
@@ -531,7 +545,7 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
     }
     const f2 = {
       id: "film-2",
-      shot: "seg2",
+      shot: s2.shotId,
       number: 2,
       plays: true,
       suits: false,
@@ -550,21 +564,18 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
       main: { output: "video", path: "/v1/files/f3.mp4", sha256: "3".repeat(64), field: "video", frames: 120, fps: 24 },
     }
 
-    const s1 = addShotAndClip(initialPlanV2(), { frames: 120, prompt: "Shot 1" })
-    const s2 = addShotAndClip(s1.plan, { frames: 120, prompt: "Shot 2" })
-    const s3 = addShotAndClip(s2.plan, { frames: 120, prompt: "Shot 3" })
     const allFilms = [f1, f2, orphan]
 
-    assert.equal(playingFilmForShot(allFilms, "seg1")?.id, "film-1")
-    assert.equal(playingFilmForShot(allFilms, "seg1")?.offset, 22)
-    assert.equal(playingFilmForShot(allFilms, "seg2")?.suits, false)
-    assert.equal(playingFilmForShot(allFilms, "seg3"), undefined)
-    assert.deepEqual(filmsForShot(allFilms, "seg1").map((f) => f.id), ["film-1"])
+    assert.equal(playingFilmForShot(allFilms, s1.shotId)?.id, "film-1")
+    assert.equal(playingFilmForShot(allFilms, s1.shotId)?.offset, 22)
+    assert.equal(playingFilmForShot(allFilms, s2.shotId)?.suits, false)
+    assert.equal(playingFilmForShot(allFilms, s3.shotId), undefined)
+    assert.deepEqual(filmsForShot(allFilms, s1.shotId).map((f) => f.id), ["film-1"])
     assert.deepEqual(orphanedFilms(s3.plan, allFilms).map((f) => f.id), ["film-3"])
 
     // Only seg1 has plays && suits; seg2 (stale) and seg3 (unrendered) need rendering
     assert.equal(readyShotCount(s3.plan, allFilms), 1)
-    assert.deepEqual(shotsNeedingRender(s3.plan, allFilms).map((s) => s.id), ["seg2", "seg3"])
+    assert.deepEqual(shotsNeedingRender(s3.plan, allFilms).map((s) => s.id), [s2.shotId, s3.shotId])
 
     // Canonical plan JSON matches across key order / undefined fields to prevent phantom Undo on no-op drops
     const copyReordered = {
@@ -609,15 +620,15 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
     const s1 = addShotAndClip(initialPlanV2(), { frames: 120, prompt: "Shot 1" })
     const s2 = addShotAndClip(s1.plan, {
       frames: 120,
-      prompt: "Match <first-frame:seg1:2.0s> and <seg1:last> lighting",
-      continueFrom: { shot_id: "seg1", carried_frames: 22 },
+      prompt: `Match <first-frame:${s1.shotId}:2.0s> and <${s1.shotId}:last> lighting`,
+      continueFrom: { shot_id: s1.shotId, carried_frames: 22 },
       refs: [
-        { kind: "shot_frame", shot_id: "seg1", selector: { by: "last" } },
-        { kind: "mention", mention: "<first-frame:seg1:1.0s>" },
+        { kind: "shot_frame", shot_id: s1.shotId, selector: { by: "last" } },
+        { kind: "mention", mention: `<first-frame:${s1.shotId}:1.0s>` },
         { kind: "mention", mention: "<Hero>" },
       ],
       keyframes: [
-        { image: "<seg1:2.0s>", at_s: 1.0 },
+        { image: `<${s1.shotId}:2.0s>`, at_s: 1.0 },
         { image: "<Hero>", at_s: 2.0 },
       ],
     })
