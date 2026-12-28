@@ -3246,6 +3246,8 @@ fn end_if_gone(api: &Api, root: &FsPath) -> bool {
         targets
     };
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
+        // What goes on for it ends with it (cl-1833).
+        project.stops();
         api.projects.open.lock().expect("projects lock").remove(&project.id);
         crate::events::project_closed(&project.id);
     }
@@ -3303,6 +3305,8 @@ fn force_close(api: &Arc<Api>, root: &FsPath, why: &str) {
         if project_id(root).is_none_or(|id| !api.calcifer.ends_by_lock(&id)) { end_unrecorded(api, root); }
     }
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
+        // What goes on for it ends with it (cl-1833).
+        project.stops();
         api.projects.open.lock().expect("projects lock").remove(&project.id);
         crate::events::project_closed(&project.id);
     }

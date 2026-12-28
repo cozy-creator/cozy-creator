@@ -245,7 +245,7 @@ impl TiledVaePlan {
 
 /// 1D interior-edge feather weights (`cosine = false`: linear `(i+0.5)/ov`; `cosine = true`:
 /// raised cosine `0.5 * (1 - cos(pi * (i+0.5)/ov))`), strictly positive and partition-of-unity.
-pub fn feather_1d(len: usize, left_overlap: usize, right_overlap: usize, cosine: bool) -> Vec<f32> {
+pub(crate) fn feather_1d(len: usize, left_overlap: usize, right_overlap: usize, cosine: bool) -> Vec<f32> {
     let mut w = vec![1.0_f32; len];
     let half = len / 2;
     let ramp = |i: usize, ov: usize| {

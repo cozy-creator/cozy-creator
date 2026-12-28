@@ -44,17 +44,16 @@ pub use config::{
     v4_6_turbo_12_timesteps,
 };
 pub use entrypoints::{
-    IdeogramResolvedLayout, default_guidance, default_steps, detect_ideogram46_outlier_qk_layers,
-    ideogram46_latent_noise_spec, ideogram46_taps, ideogram46_text_encode_request, package,
+    IdeogramResolvedLayout, default_guidance, default_steps, ideogram46_latent_noise_spec,
+    ideogram46_taps, ideogram46_text_encode_request, package,
 };
 pub use model::{
-    derive_manifest_from_author_forward, ideogram46_compute_mrope_cos_sin,
-    ideogram46_conditioning_forward, ideogram46_final_layer_forward, ideogram46_full_forward,
+    ideogram46_compute_mrope_cos_sin, ideogram46_conditioning_forward,
+    ideogram46_final_layer_forward, ideogram46_full_forward,
     ideogram46_latent_nchw_to_ref_tokens_ops, ideogram46_latent_norm_host_tensors,
     ideogram46_output_position_ids, ideogram46_patchify_ref_norm_f32,
     ideogram46_reference_position_ids, ideogram46_rope_host_tensors,
     ideogram46_sequence_position_ids, ideogram46_sinusoidal_embedding_f32,
     ideogram46_sinusoidal_host_tensor, ideogram46_step_forward,
     ideogram46_tokens_to_latent_nchw_ops, ideogram46_unpatchify_denorm_f32,
-    record_ideogram46_full_graph, record_ideogram46_step_graph,
 };

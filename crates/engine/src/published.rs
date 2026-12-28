@@ -510,7 +510,8 @@ impl Publisher {
             ));
         }
         let import = crate::activity::Import::new(&choice.source, job.caller.sent_as());
-        let made = self.make(ModelSource::Named(&choice.source), choice, providers, Some(&Loads::of(slot, &choice.components)), job.ends(&self.machine), &|stage, moved, total| {
+        let only_held = crate::ahead::only_held(&self.store, job.caller.sent_as());
+        let made = self.make(ModelSource::Named(&choice.source), choice, providers, Some(&Loads::of(slot, &choice.components)), only_held, job.ends(&self.machine), &|stage, moved, total| {
             import.moved(stage, moved, total);
             job.set(format!("{stage} for {path}"), moved, total)
         })?;
@@ -609,14 +610,15 @@ impl Publisher {
         stop: &Stop,
         progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Refused> {
-        self.make(source, choice, providers, None, stop, progress)
+        self.make(source, choice, providers, None, false, stop, progress)
             .map_err(|(code, message)| Refused { code, message, locked: None })
     }
 
     /// A provider source or a written file made into a local model as `choice` asks (`make_source`), one maker per source; `to_run`: for a
-    /// run's slot, so one that can't run is refused before its weights are downloaded.
+    /// run's slot, so one that can't run is refused before its weights are downloaded. `only_held`: one that isn't here yet isn't made.
+    #[allow(clippy::too_many_arguments)]
     fn make(&self, source: ModelSource<'_>, choice: &stored::ModelChoice, providers: &Providers,
-        to_run: Option<&Loads>, stop: &Stop, progress: &(dyn Fn(&str, u64, u64) + Sync),
+        to_run: Option<&Loads>, only_held: bool, stop: &Stop, progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Failure> {
         let _inventory = crate::held_models::ModelChange;
         let (source, written) = match source {
@@ -631,7 +633,7 @@ impl Publisher {
         let mut sorted = choice.profiles.clone();
         sorted.sort();
         let key = json!([source, sorted, choice.trained_on, choice.archs]).to_string();
-        self.making.at(&key, || make_source(&self.store, (source, written), choice, providers, to_run, stop, progress))
+        self.making.at(&key, || make_source(&self.store, (source, written), choice, providers, to_run, only_held, stop, progress))
     }
 
     /// `named` from its Hub into the store, its ref recording the pull: its tree and header (now: a
@@ -2159,7 +2161,7 @@ impl Publisher {
                 // A slot the call may never read: a definite answer why it did not bind fails the
                 // call only when its function reads it. A Hub that doesn't answer is waited for
                 // (`patiently`), and a cancel ends the plan.
-                Err(failure) if may_stay_unbound(slot, &mains) && !matches!(failure.0, CANCELED | UNREACHABLE) => {
+                Err(failure) if may_stay_unbound(slot, &mains) && !matches!(failure.0, CANCELED | UNREACHABLE | crate::ahead::COMES_WITH_RENDER) => {
                     let (parameter, refusal) = unbound_slot(slot, &choices, failure);
                     let why = crate::private_io::openly(&service.engine, &request.run, format_args!(": {parameter}: {}", refusal.1));
                     tracing::info!(run = %job.caller, code = refusal.0, "an on-demand slot is unbound{why}");
@@ -2471,16 +2473,22 @@ pub(crate) fn served(source: &str, providers: &Providers, stop: &Stop) -> Result
     })
 }
 
+fn comes_with_render() -> Failure {
+    (crate::ahead::COMES_WITH_RENDER, crate::ahead::COMES_WITH_RENDER_SAID.to_owned())
+}
+
 /// `source` imported into a local model as `choice` asks (normalized at ingest, design §6), or the one already
 /// made from its pinned spelling in the same format by the same converter tables: a moving revision is read again,
 /// a pinned one is reused. A `written` file is pinned by its object, its digest and name: its path
 /// is this machine's alone.
+#[allow(clippy::too_many_arguments)]
 fn make_source(
     store: &Store,
     (source, written): (&str, Option<&str>),
     choice: &stored::ModelChoice,
     providers: &Providers,
     to_run: Option<&Loads>,
+    only_held: bool,
     stop: &Stop,
     progress: &(dyn Fn(&str, u64, u64) + Sync),
 ) -> Result<Made, Failure> {
@@ -2523,6 +2531,9 @@ fn make_source(
     if let Some(local) = held.filter(|local| store.holds(&local.header)) {
         crate::storage::transport(store, "import", named, &format!("header={} reused", local.header.id()));
         return Ok(made(local.header));
+    }
+    if only_held {
+        return Err(comes_with_render());
     }
     // What the import downloaded, for its transport line.
     let downloaded = std::sync::atomic::AtomicU64::new(0);
@@ -3425,6 +3436,9 @@ fn apply_adapters(
             })?;
             // An adapter is small and its view composes from all of it (its α are read): it comes whole. A list item's comes while it
             // plans, ahead of Render, and stops when its list drops it before it is in line (`ahead::admit`, cl-1281).
+            if crate::ahead::only_held(store, job.caller.sent_as()) && !publisher.pulled_whole(&named, None) {
+                return Err(comes_with_render());
+            }
             let _download = job.within(crate::activity::Kind::Download, &adapter.model);
             publisher.ensure(source, &named, job.order, job.stop.as_ref(), &|d, t| job.bytes(d, t))?;
             named.header()?.id()
@@ -3432,7 +3446,7 @@ fn apply_adapters(
             // A provider-source LoRA (civitai://, hf://) is made here, normalized at ingest.
             let import = crate::activity::Import::new(&adapter.source, job.caller.sent_as());
             let asked = stored::ModelChoice { profiles: adapter.profiles.clone(), ..Default::default() };
-            let made = publisher.make(ModelSource::Named(&adapter.source), &asked, providers, None, job.ends(&publisher.machine), &|stage, moved, total| {
+            let made = publisher.make(ModelSource::Named(&adapter.source), &asked, providers, None, crate::ahead::only_held(store, job.caller.sent_as()), job.ends(&publisher.machine), &|stage, moved, total| {
                 import.moved(stage, moved, total);
                 job.set(format!("{stage} for an adapter of {}", grant.slot), moved, total)
             })?;

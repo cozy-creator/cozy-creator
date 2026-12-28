@@ -179,8 +179,9 @@ pub fn estimate_invoke_activation_working_set(
             |(fewest, most)| (fewest.into(), most.into()),
         );
         let h = (hidden_dim as u64).max(256);
-        // Bytes for each token and third of its width, with the MLP whole and cut. MiniMax H3 is the only model that states
-        // its tokens; its attention is 4/3 as wide as the rest. Whole, it takes 124 KB a token at 5,376 (measured, cr-590).
+        // Bytes for each token and third of its width, with the MLP whole and cut. For models that state their tokens these are
+        // MiniMax H3's, whose attention is 4/3 as wide as the rest; LTX 2.5 and SeedVR2 state their need beside them
+        // (`beside_steps_bytes`). Whole, H3 takes 124 KB a token at 5,376 (measured, cr-590).
         // Cut, attention needs the most. On one card it goes by up to 8 groups of heads (`strassen::exec::heads`,
         // `least_step_bytes`). On several cards it's whole: the hidden rows, Q, K, V and the result, 68 KB, and in 8 bits copies of
         // Q, K and V, together 90 (measured, cr-619). Sol adds a scale for each row, and two bytes and a bit for each pair of
