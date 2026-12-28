@@ -1139,7 +1139,7 @@ pub(crate) async fn read(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<(Stri
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::response::IntoResponse;
     use serde_json::json;
@@ -1156,11 +1156,11 @@ mod tests {
         (root, api)
     }
 
-    fn sample_wasm() -> Vec<u8> {
+    pub(crate) fn sample_wasm() -> Vec<u8> {
         vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
     }
 
-    fn sample_interface() -> Value {
+    pub(crate) fn sample_interface() -> Value {
         json!({
             "format": "cozy.package.interface/1",
             "application": "acme_filter:app",
