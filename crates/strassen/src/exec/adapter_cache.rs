@@ -1840,25 +1840,27 @@ mod tests {
         for ((row, blk), at) in [((0, 3), 3), ((1, 0), 16), ((32, 1), 5), ((127, 3), 511), ((0, 4), 512), ((128, 0), 1024)] {
             assert_eq!(nvfp4_scale_at(row, blk, 6), at, "({row}, {blk})");
         }
-        let (n, k) = (130, 96);
-        let rows: Vec<u8> = (0..n * 6).map(|i| (i % 127) as u8).collect();
-        let mut card = vec![0; nvfp4_scale_bytes(n as u64, k as u64).unwrap() as usize];
-        nvfp4_scales_in_order(&rows, n, k, &mut card).unwrap();
-        assert!((0..n * 6).all(|i| card[nvfp4_scale_at(i / 6, i % 6, 6)] == rows[i]));
-        assert!(nvfp4_scales_in_order(&rows[1..], n, k, &mut card).is_err());
+        for (n, blocks) in [(130, 6), (256, 8)] {
+            let k = blocks * 16;
+            let rows: Vec<u8> = (0..n * blocks).map(|i| (i % 127) as u8).collect();
+            let mut card = vec![0; nvfp4_scale_bytes(n as u64, k as u64).unwrap() as usize];
+            nvfp4_scales_in_order(&rows, n, k, &mut card).unwrap();
+            assert!((0..n * blocks).all(|i| card[nvfp4_scale_at(i / blocks, i % blocks, blocks)] == rows[i]));
+            assert!(nvfp4_scales_in_order(&rows[1..], n, k, &mut card).is_err());
 
-        // The ring's readers take it in pieces, from a file that has it in two.
-        let mut file = tempfile::tempfile().unwrap();
-        std::io::Write::write_all(&mut file, &[&[9; 7], &rows[500..], &rows[..500]].concat()).unwrap();
-        let (file, rest) = (Arc::new(file), rows.len() - 500);
-        let pieces = vec![(Arc::clone(&file), 7 + rest as u64, 500), (file, 7, rest)];
-        let scales = crate::exec::cuda_backend::Nvfp4ScaleFile::new(n, k, pieces).unwrap();
-        for piece in [64, 1000, 1024, 5000] {
-            let mut out = vec![0xAA; card.len()];
-            for (nth, out) in out.chunks_mut(piece).enumerate() {
-                scales.read(nth * piece, out).unwrap();
+            // The ring's readers take it in pieces, from a file that has it in two.
+            let mut file = tempfile::tempfile().unwrap();
+            std::io::Write::write_all(&mut file, &[&[9; 7], &rows[500..], &rows[..500]].concat()).unwrap();
+            let (file, rest) = (Arc::new(file), rows.len() - 500);
+            let pieces = vec![(Arc::clone(&file), 7 + rest as u64, 500), (file, 7, rest)];
+            let scales = crate::exec::cuda_backend::Nvfp4ScaleFile::new(n, k, pieces).unwrap();
+            for piece in [64, 1000, 1024, 5000] {
+                let mut out = vec![0xAA; card.len()];
+                for (nth, out) in out.chunks_mut(piece).enumerate() {
+                    scales.read(nth * piece, out).unwrap();
+                }
+                assert_eq!(out, card, "in pieces of {piece}");
             }
-            assert_eq!(out, card, "in pieces of {piece}");
         }
     }
 
