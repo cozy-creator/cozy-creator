@@ -1098,18 +1098,19 @@ impl Unwritten {
 }
 
 /// Preserves the prior run's prompt metadata when retrying a direct run via `request_again`.
-/// When `ask.rewriter.is_none() && !ask.no_enhance`, `prepare_scoped` did not run a fresh rewrite
-/// (setting `submit.prompt.rewriter = Some("off")` for `ask.plain`), so keep `asked.rewriter`
-/// intact instead of clobbering it with `Some("off")`.
+/// Always keeps `asked.rewriter` intact unless `ask.no_enhance` explicitly opts out (matching
+/// pre-`cl-1844` `submit.prompt = asked` semantics even when `project/mod.rs` supplies a
+/// deferred `ask.rewriter = Some("qwen4")` for a run canceled before its rewrite), while keeping
+/// any freshly populated `submit.prompt.inferred_params` from a synchronous pre-placement rewrite.
 fn merge_asked_prompt(
     submit: &mut SubmitRun,
     asked: api::calcifer::AskedPrompt,
     ask: &RunRequest,
 ) {
-    if submit.prompt.typed.is_empty() {
+    if !asked.typed.is_empty() {
         submit.prompt.typed = asked.typed;
     }
-    if ask.rewriter.is_none() && !ask.no_enhance {
+    if !ask.no_enhance {
         submit.prompt.rewriter = asked.rewriter;
     }
     if submit.prompt.inferred_params.is_empty() {
@@ -4901,7 +4902,9 @@ pub(crate) mod tests {
         }
 
         // 2. Retrying an unwritten direct run (`plain: true, rewriter: Some("qwen4")`) where
-        //    `prepare_scoped` ran a fresh pre-placement rewrite keeps the fresh rewrite metadata.
+        //    `prepare_scoped` ran a fresh pre-placement rewrite preserves `asked.rewriter` (`None`
+        //    when the user never pinned an explicit rewriter, matching `a_run_canceled_before_its_prompt_is_rewritten_ends_its_rewrite`)
+        //    while keeping the freshly populated `inferred_params` (and `submit.prompt.typed` when `asked.typed` is empty).
         let mut fresh_submit = make_submit(
             Some("qwen4"),
             BTreeMap::from([("prompt".into(), "freshly rewritten".into())]),
@@ -4912,7 +4915,7 @@ pub(crate) mod tests {
             .insert("edit".into(), serde_json::json!("head_swap"));
         let empty_asked = ::api::calcifer::AskedPrompt {
             typed: BTreeMap::new(),
-            rewriter: Some("official".into()),
+            rewriter: None,
             inferred_params: BTreeMap::new(),
         };
         let retry_unwritten = RunRequest {
@@ -4923,7 +4926,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         merge_asked_prompt(&mut fresh_submit, empty_asked, &retry_unwritten);
-        assert_eq!(fresh_submit.prompt.rewriter.as_deref(), Some("qwen4"));
+        assert_eq!(fresh_submit.prompt.rewriter.as_deref(), None);
         assert_eq!(
             fresh_submit.prompt.typed.get("prompt").map(String::as_str),
             Some("freshly rewritten")

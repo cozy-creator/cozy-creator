@@ -2173,9 +2173,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 "duration_s",
-                "carried_frames",
                 "hear_source_audio",
                 "generate_audio",
+                "carried_frames",
             ]
         );
         assert_ne!(gen_pickup_rw.cache_key, gen_unset_rw.cache_key);
