@@ -205,6 +205,9 @@ pub struct CharacterCropRequest {
     pub y: i64,
     pub width: i64,
     pub height: i64,
+    /// How wide the picture gets, with the rectangle in its middle. None: as wide as the rectangle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas: Option<i64>,
 }
 
 impl ModelRequest for CharacterCropRequest {

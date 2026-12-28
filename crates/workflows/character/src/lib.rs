@@ -369,7 +369,25 @@ fn crop_input(source: &Image, rect: CropRect) -> Result<CropInput> {
         y: rect.y,
         width: rect.width,
         height: rect.height,
+        canvas: None,
     })
+}
+
+/// The front and the back of a body sheet, each on a canvas of 3:4, the shape its new view is asked for in. The halves of a trimmed sheet are
+/// narrower, and in the room beside such a one the model draws the person once more, as before (`cl-1829`).
+fn old_views(body: &Image) -> Result<[CropInput; 2]> {
+    let (front, back) = split_side_by_side_bounds(body.width(), body.height())?;
+    let view = |rect: CropRect| -> Result<CropInput> {
+        Ok(CropInput { canvas: Some(rect.height / 4 * 3), ..crop_input(body, rect)? })
+    };
+    Ok([view(front)?, view(back)?])
+}
+
+/// Rows in the middle of wider ones, with the first pixel's color beside them, which in a sheet is the background.
+fn widen_rgba8(rgba: &[u8], width: usize, canvas: usize) -> Vec<u8> {
+    let left = (canvas - width) / 2;
+    let ground = |pixels: usize| rgba[..4].repeat(pixels);
+    rgba.chunks_exact(width * 4).flat_map(|row| [ground(left), row.to_vec(), ground(canvas - width - left)].concat()).collect()
 }
 
 fn stitch_rgba8_side_by_side(
@@ -650,9 +668,9 @@ async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
     }
     let body = req.staged_image("source-0")?;
     let face = req.staged_image("source-1")?;
-    let (left_box, right_box) = split_side_by_side_bounds(body.width(), body.height())?;
-    let old_front = req.spawn(CROP, crop_input(&body, left_box)?).await?;
-    let old_back = req.spawn(CROP, crop_input(&body, right_box)?).await?;
+    let [front, back] = old_views(&body)?;
+    let old_front = req.spawn(CROP, front).await?;
+    let old_back = req.spawn(CROP, back).await?;
     let neutral_face = if let Some(neutral_box) =
         look_neutral_face_crop_rect(face.width(), face.height())?
     {
@@ -711,8 +729,10 @@ async fn crop(req: &mut Request<'_>, input: CropInput) -> Result<Image> {
         region,
     )
     .map_err(invalid)?;
+    let canvas = input.canvas.unwrap_or_default().max(input.width);
+    let pixels = widen_rgba8(&pixels, input.width as usize, canvas as usize);
     req.image_from_host(
-        HostImage::from_rgba8(input.width, input.height, pixels)?,
+        HostImage::from_rgba8(canvas, input.height, pixels)?,
         &ImageEncode::rgba_png(),
     )
     .await
@@ -1203,5 +1223,18 @@ mod tests {
             "group shot in chosen.body must fail validation"
         );
         assert_eq!(group_body.locate_calls, vec![1, 2]);
+    }
+
+    /// The halves of a trimmed sheet stand in the middle of a view's shape, on the sheet's own background (`cl-1829`).
+    #[test]
+    fn a_look_starts_from_views_in_the_shape_of_the_new_ones() {
+        let sheet = |width| Image::from_handle("source-0", "image/png", width, 2332, [7; 32], 1, None).unwrap();
+        let cut = |width| old_views(&sheet(width)).unwrap().map(|view| (view.x, view.width, view.height, view.canvas));
+        assert_eq!(cut(1712), [(0, 856, 2332, Some(1749)), (856, 856, 2332, Some(1749))]);
+
+        let (ground, figure) = ([250, 251, 252, 255], [40, 90, 30, 255]);
+        let row = [ground, figure, ground].concat();
+        assert_eq!(widen_rgba8(&row.repeat(2), 3, 6), [ground, ground, figure, ground, ground, ground].concat().repeat(2));
+        assert_eq!(widen_rgba8(&row, 3, 3), row, "as wide as it is");
     }
 }

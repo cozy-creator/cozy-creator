@@ -42,6 +42,8 @@ pub struct CropInput {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+    /// How wide the picture gets, with the rectangle in its middle. None: as wide as the rectangle.
+    pub canvas: Option<u32>,
 }
 
 /// Each is made for every request.

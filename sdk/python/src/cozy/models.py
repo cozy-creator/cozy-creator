@@ -780,6 +780,7 @@ class CharacterCropRequest(TypedDict, total=False):
     y: int
     width: int
     height: int
+    canvas: int | None
 
 
 class CharacterLookRequest(TypedDict, total=False):

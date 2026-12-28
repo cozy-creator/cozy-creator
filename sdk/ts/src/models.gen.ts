@@ -756,6 +756,8 @@ export interface CharacterCropRequest {
   y: number;
   width: number;
   height: number;
+  /** How wide the picture gets, with the rectangle in its middle. None: as wide as the rectangle. */
+  canvas?: number | null;
 }
 
 /** Request payload for `character/look`: Edit an approved character sheet to give the same person a new outfit. */
