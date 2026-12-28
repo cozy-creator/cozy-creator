@@ -724,7 +724,7 @@ impl Document {
 
     /// `rows` into the document as they stand here: a Cozy before cl-1873 had two rows of one box, and wrote the emptied one over what the box has. That one
     /// gave the box's numbers anew, so where a take here has the number of one gone for good, the gone one gets another: `<box.1>` stays what it is. And
-    /// each take gets its own time, not that of the save that wrote it as gone.
+    /// each take gets its own time, if that's before the save that wrote it as gone.
     pub(super) fn mend_rows(&mut self, rows: &BTreeMap<String, Asset>, files: &BTreeMap<String, File>) -> Result<(), Error> {
         let mut next = (*self.projection).clone();
         let assets = records_mut(&mut next, "assets");
@@ -736,7 +736,7 @@ impl Document {
                 let mut last = versions.values().map(number).max().unwrap_or(0).max(held.last_number().into());
                 for (id, version) in versions.iter_mut() {
                     match held.on_record().find(|take| take.id == *id) {
-                        Some(take) if take.created_at_ms.is_some() => version["created_at_ms"] = json!(take.created_at_ms),
+                        Some(take) => version["created_at_ms"] = json!(version["created_at_ms"].as_i64().into_iter().chain(take.created_at_ms).min()),
                         None if has(number(version)) => {
                             last += 1;
                             version["original_number"] = json!(last);
