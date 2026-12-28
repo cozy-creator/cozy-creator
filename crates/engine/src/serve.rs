@@ -490,7 +490,7 @@ fn run_machine(
                     // Never abort live non-GPU CPU/install runs on idle-exit timeout (`P0-5`).
                     // Returning `false` tells `ArbiterClient` to clear its park fence and wake
                     // `NodeScheduler` for any queued GPU work (`P1-2`).
-                    match park_service.stop() {
+                    match park_service.stop_unused() {
                         Ok(true) => crate::machine::supervise::leave(0),
                         Ok(false) => {
                             tracing::info!(

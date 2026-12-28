@@ -488,6 +488,20 @@ impl Service {
     pub(crate) fn keeps_warm(&self) -> bool {
         self.pool().is_some_and(|pool| pool.keeps_warm())
     }
+    /// [`Self::stop`] for a machine that nobody uses. A thread may work for a project just then, as one that the lease's return woke:
+    /// it's waited for. A job, or a thread that doesn't move any more, ends that.
+    pub(crate) fn stop_unused(&self) -> io::Result<bool> {
+        let projects = self.engine.projects();
+        loop {
+            let left = crate::private_io::wait_out(&projects, || !crate::private_io::working(&projects) || !self.idle().unwrap_or(false));
+            if self.stop()? {
+                return Ok(true);
+            }
+            if !left.is_empty() || !self.idle()? {
+                return Ok(false);
+            }
+        }
+    }
     pub(crate) fn stop(&self) -> io::Result<bool> {
         let mut stopped = self.stopped.lock().unwrap();
         // Whoever still waits for a project's folder keeps the store open, so the next start would find it taken.
