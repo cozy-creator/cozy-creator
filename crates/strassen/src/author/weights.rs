@@ -1131,7 +1131,7 @@ impl CheckpointWeightStore {
         }
         let path = checkpoint.chunk_path(chunk);
         let named = |e: std::io::Error| std::io::Error::new(e.kind(), format!("'{}': {e}", path.display()));
-        let file = match File::open(&path) {
+        let file = match cozytensors::store::open_blob(&path) {
             Err(e) if fetch && e.kind() == std::io::ErrorKind::NotFound => checkpoint.chunk(chunk).map_err(std::io::Error::other)?,
             file => file.map_err(named)?,
         };

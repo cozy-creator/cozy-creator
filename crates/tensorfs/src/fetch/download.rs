@@ -57,6 +57,7 @@ use super::Tier;
 use crate::store::{Partial, Store, Stretch};
 use crate::err::{refuse, Code, Refusal, Result};
 use crate::format::ObjectRef;
+use crate::sha256::{hex, Sha256};
 
 /// A range: 16 MiB. A request to R2 for never-read bytes pays a fixed start, so 4 MiB ranges moved
 /// 3-4 MB/s each and 8 MiB about 7.5 (11-04). A dripping one is shared out by stealing (`STEAL`).
@@ -2190,8 +2191,74 @@ impl Shared {
         if self.store.reuse(&task.object).map_err(crate::store::Error::refusal)? {
             return Ok(Tier::Local);
         }
+        // Only a model's files are ever linked: anything else that's large comes from its origin.
+        if let Some(volume) = self.volume.clone().filter(|volume| volume.is_shared() && task.model.load(Ordering::Acquire)) {
+            if let Some(why) = volume.gone().await {
+                return refuse(Code::IO_FAILED, why);
+            }
+            if volume.links(&task.object) && self.link(task, &volume).await? {
+                return Ok(Tier::Volume);
+            }
+        }
         let admission = self.admit(task, &claim).await?;
         self.through_tiers(task, &claim, admission, permit).await
+    }
+
+    /// `task`'s object as a link to its file in `volume`, a shared folder, once that file's bytes are seen to be the object's. False: it
+    /// isn't there whole, or can't be linked.
+    async fn link(&self, task: &Task, volume: &VolumeOrigin) -> Result<bool> {
+        let (path, length) = (volume.blob(&task.object), task.object.length);
+        let silent = || refuse(Code::TRANSFER_FAILED, format!("{}: no step in {} s", path.display(), VOLUME_STALL.as_secs()));
+        let _reading = self.volume_reads.acquire().await;
+        task.enter(Phase::Volume);
+        let opening = path.clone();
+        let open = move || -> std::io::Result<_> {
+            let file = std::fs::File::open(opening)?;
+            let metadata = file.metadata()?;
+            Ok((file, metadata.modified()?, metadata.is_file() && metadata.len() == length))
+        };
+        let (mut file, modified) = match blocking(Some(volume), open, tokio::time::sleep(VOLUME_STALL)).await {
+            Some(Ok((file, modified, true))) => (file, modified),
+            Some(_) => return Ok(false),
+            None => return silent(),
+        };
+        let (mut hash, mut buffer, mut left) = (Sha256::new(), vec![0; STEP], length);
+        while left > 0 {
+            let want = left.min(STEP as u64) as usize;
+            let step = move || {
+                let read = file.read_exact(&mut buffer[..want]).map(|()| hash.update(&buffer[..want]));
+                (file, hash, buffer, read)
+            };
+            let Some((was_file, was_hash, was_buffer, read)) = blocking(Some(volume), step, tokio::time::sleep(VOLUME_STALL)).await else {
+                return silent();
+            };
+            (file, hash, buffer) = (was_file, was_hash, was_buffer);
+            if let Err(error) = read {
+                tracing::warn!("{}: can't be read, so it's downloaded: {error}", path.display());
+                return Ok(false);
+            }
+            left -= want as u64;
+            task.gained(want as u64);
+            self.stats.volume_read.fetch_add(want as u64, Ordering::Relaxed);
+        }
+        let found = hex(&hash.finish());
+        if found != task.object.sha256 {
+            tracing::warn!("{} is damaged, so it's downloaded: its bytes hash to {found}", path.display());
+            return Ok(false);
+        }
+        let (store, object) = (Arc::clone(&self.store), task.object.clone());
+        let linked = tokio::task::spawn_blocking(move || store.link(&object, &path, modified)).await;
+        match linked.map_err(|error| Refusal { code: Code::IO_FAILED, detail: error.to_string() })? {
+            Ok(()) => Ok(true),
+            // Changed as it was read, or here by now.
+            Err(crate::store::Error::Io { source, .. }) if matches!(source.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists) => Ok(false),
+            Err(crate::store::Error::Io { source, .. }) if matches!(source.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) => {
+                tracing::warn!("this disk takes no links, so shared models are copied: {source}");
+                volume.copies();
+                Ok(false)
+            }
+            Err(error) => Err(error.refusal()),
+        }
     }
 
     /// The object's door, with what an earlier fetch left: those bytes count as here already.
@@ -2224,7 +2291,7 @@ impl Shared {
     /// The object from the volume, else the origin.
     async fn through_tiers(self: &Arc<Self>, task: &Arc<Task>, claim: &Claim, mut admission: Arriving, permit: Slot) -> Result<Tier> {
         let mut replace = false;
-        if let Some(volume) = self.volume.clone().filter(VolumeOrigin::answering) {
+        if let Some(volume) = self.volume.clone().filter(|volume| volume.answering() && !volume.links(&task.object)) {
             let _reading = self.volume_reads.acquire().await;
             if volume.answering() {
                 task.enter(Phase::Volume);

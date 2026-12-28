@@ -241,10 +241,14 @@ pub(crate) fn local(store: &Store, model: &str) -> io::Result<Option<Local>> {
 }
 
 /// Names `header` (with its source's model `files`, in lane `lane`) the local model
-/// `local/<name>`: a new commit, replacing what the name held.
+/// `local/<name>`: a new commit, replacing what the name held. It's kept here for good, so what of it is only linked, from the folder of
+/// shared models, is copied in first.
 pub(crate) fn set_local(store: &Store, name: &str, header: &ObjectRef, files: &BTreeMap<String, ObjectRef>, lane: &str) -> io::Result<ObjectRef> {
     let tree = Tree::of(lane, header.clone(), files).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let tree = store.put_tree(&tree).map_err(io_error)?;
+    for object in store.closure(&tree).map_err(io_error)?.iter().filter(|object| store.is_link(&object.sha256)) {
+        store.own(object).map_err(io_error)?;
+    }
     let model = format!("local/{name}");
     store
         .update_ref(&model, |_| { let mut model = Model::new(&model); model.add_checkpoint(tree.clone()); Some(model) })

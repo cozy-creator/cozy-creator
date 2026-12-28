@@ -51,6 +51,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use cozytensors::store::{open_blob, stat_blob};
 use platform::durable::{self, create_dir_below, DiskClass, FileId};
 
 use crate::err::{Code, Refusal};
@@ -942,10 +943,10 @@ impl Store {
     }
 
     /// Admits everything `src` yields. With `expect`, an object already here is reused without
-    /// reading `src`.
+    /// reading `src`. What's put is this store's own: where only a link was (`link`), its bytes come in.
     pub fn put(&self, src: impl Read, expect: Option<&ObjectRef>) -> Result<ObjectRef> {
         if let Some(expect) = expect {
-            if self.reuse(expect)? {
+            if !self.is_link(&expect.sha256) && self.reuse(expect)? {
                 return Ok(expect.clone());
             }
         }
@@ -955,7 +956,7 @@ impl Store {
     /// Admits `src` and atomically pins the blob under `gc_read` (zero GC window before rooting).
     /// With `expect`, an existing object is verified and pinned without reading `src`.
     pub fn put_pinned(&self, src: impl Read, expect: Option<&ObjectRef>) -> Result<(ObjectRef, StorePin)> {
-        if let Some(expect) = expect {
+        if let Some(expect) = expect.filter(|expect| !self.is_link(&expect.sha256)) {
             if let Some(pin) = self.pin_if_present(expect)? { return Ok((expect.clone(), pin)); }
         }
         self.admit_stream(src, expect)?.finish_pinned()
@@ -967,7 +968,7 @@ impl Store {
 
     /// Admits `path` and atomically pins it under `gc_read` (skips opening `path` if `expect` exists).
     pub fn put_file_pinned(&self, path: &Path, expect: Option<&ObjectRef>) -> Result<(ObjectRef, StorePin)> {
-        if let Some(expect) = expect {
+        if let Some(expect) = expect.filter(|expect| !self.is_link(&expect.sha256)) {
             if let Some(pin) = self.pin_if_present(expect)? { return Ok((expect.clone(), pin)); }
         }
         self.put_pinned(File::open(path).map_err(fail("open", path))?, expect)
@@ -975,7 +976,62 @@ impl Store {
 
     /// Whether `object` is here whole, without touching it: a look (a listing), not a use.
     pub fn holds(&self, object: &ObjectRef) -> bool {
-        self.path(object).is_ok_and(|path| fs::metadata(path).is_ok_and(|m| m.len() == object.length))
+        self.path(object).is_ok_and(|path| stat_blob(&path).is_ok_and(|m| m.len() == object.length))
+    }
+
+    /// Whether `object` is a file of this store's own, whole.
+    pub fn owns(&self, object: &ObjectRef) -> bool {
+        self.path(object).is_ok_and(|path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == object.length))
+    }
+
+    /// Whether `object` was put here, by its place alone: its file, or a link (`link`), whose folder isn't looked at. For what mustn't
+    /// wait for that folder; `holds` says whether it can be read now.
+    pub fn placed(&self, object: &ObjectRef) -> bool {
+        self.owns(object) || self.is_link(&object.sha256)
+    }
+
+    /// Whether what's at the object `sha256`'s place is a link (`link`), and no file of this store's own.
+    pub fn is_link(&self, sha256: &str) -> bool {
+        self.blob(sha256).is_ok_and(|path| fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()))
+    }
+
+    /// `object` here as a link to `file`, in a folder of models that others keep and this store never writes: nothing is copied, and it
+    /// takes no room. The caller hashed `file`, which had `modified` as its time of change before that; changed since, it's absent here
+    /// (`cozytensors::store::stat_blob`). An error where this disk has no such links.
+    #[cfg(feature = "net")]
+    pub(crate) fn link(&self, object: &ObjectRef, file: &Path, modified: std::time::SystemTime) -> Result<()> {
+        let path = self.path(object)?;
+        let shard = path.parent().expect("a blob has a shard");
+        create_dir_below(&self.root, shard).map_err(fail("create", shard))?;
+        let gc = self.gc_read();
+        if self.is_link(&object.sha256) {
+            // Moved aside and looked at, not removed: a file of this store's own may have taken its place just now, and stays.
+            let aside = self.root.join("tmp").join(format!("link-{}", object.sha256));
+            fs::rename(&path, &aside).map_err(fail("move aside", &path))?;
+            if !fs::symlink_metadata(&aside).map_err(fail("look at", &aside))?.is_symlink() {
+                return fs::rename(&aside, &path).map_err(fail("put back", &path));
+            }
+            fs::remove_file(&aside).map_err(fail("remove", &aside))?;
+        }
+        durable::symlink_dated(file, &path, modified).map_err(|e| fail("link", &path)(e.into()))?;
+        // A disk that keeps times less finely than the folder's would never find its link fitting.
+        if fs::symlink_metadata(&path).and_then(|link| link.modified()).map_err(fail("look at", &path))? != modified {
+            fs::remove_file(&path).map_err(fail("remove", &path))?;
+            return Err(fail("link", &path)(io::ErrorKind::Unsupported.into()));
+        }
+        drop(gc);
+        stat_blob(&path).map(drop).map_err(fail("look at", &path))
+    }
+
+    /// Where `object`'s bytes are as a file of this store's own: what's a link here (`link`) is copied in first. For what a person
+    /// keeps, or is handed as a file.
+    pub fn own(&self, object: &ObjectRef) -> Result<PathBuf> {
+        let path = self.path(object)?;
+        if self.is_link(&object.sha256) {
+            let kept_by_others = |_| invalid(&path, "its file is in the folder of shared models (machine.base_store), which isn't there now or changed");
+            self.put(self.file(object).map_err(kept_by_others)?, Some(object))?;
+        }
+        Ok(path)
     }
 
     /// True when `object` is here whole. The one presence check (offline reads, the Fetcher,
@@ -985,7 +1041,7 @@ impl Store {
     /// fail their own digest and that is not currently held or leased.
     pub fn reuse(&self, object: &ObjectRef) -> Result<bool> {
         let path = self.path(object)?;
-        let mut file = match File::open(&path) {
+        let mut file = match open_blob(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(fail("open", &path)(error)),
@@ -1031,14 +1087,17 @@ impl Store {
     /// `Store::file()` reader.
     pub(super) fn open_blob(&self, sha256: &str) -> Result<File> {
         let path = self.blob(sha256)?;
-        let file = match File::open(&path) {
+        let file = match open_blob(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(Error::Absent(sha256.to_owned()))
             }
             Err(error) => return Err(fail("open", &path)(error)),
         };
-        file.lock_shared().map_err(fail("lock", &path))?;
+        // A link's file isn't this store's to lock, and goes on being read once the link is gone.
+        if !self.is_link(sha256) {
+            file.lock_shared().map_err(fail("lock", &path))?;
+        }
         Ok(file)
     }
 
@@ -1094,9 +1153,9 @@ impl Store {
     }
 
     /// Names a finished temp `blob` of `object`, unless a whole copy is there already; a damaged
-    /// one is replaced.
+    /// one is replaced, and so is a link (`link`).
     fn install(&self, temp: &Path, blob: &Path, object: &ObjectRef) -> Result<()> {
-        if self.reuse(object)? {
+        if !self.is_link(&object.sha256) && self.reuse(object)? {
             let _ = fs::remove_file(temp);
             return Ok(());
         }

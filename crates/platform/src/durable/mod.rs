@@ -582,6 +582,12 @@ pub fn symlink(target: &Path, link: &Path) -> Result<()> {
     sys::symlink(target, link)
 }
 
+/// A symlink whose own time of change is `modified`: what it points to was seen as it was then, and a reader can tell that it's still
+/// the same. Refused on Windows, whose links need a privilege.
+pub fn symlink_dated(target: &Path, link: &Path, modified: std::time::SystemTime) -> Result<()> {
+    sys::symlink_dated(target, link, modified)
+}
+
 fn create_new(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .write(true)

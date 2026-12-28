@@ -3775,6 +3775,7 @@ impl Runs {
         let hold = crate::storage::hold_components(store, &checkpoint.id().sha256, components)
             .or_else(|_| crate::storage::hold_checkpoint(store, &checkpoint.id().sha256))?;
         let _ = hold.extend(wanted.iter().map(|o| o.sha256.clone()));
+        self.publisher.machine().answers(&wanted).map_err(crate::access::failed)?;
         let absent: Vec<ObjectRef> = wanted
             .into_iter()
             .filter(|object| !store.holds(object))
@@ -3837,7 +3838,7 @@ impl Runs {
                         loop {
                             let states = machine.fetching(&remote, &absent);
                             let done: u64 = (absent.iter().zip(states))
-                                .map(|(object, state)| match store.holds(object) {
+                                .map(|(object, state)| match store.placed(object) {
                                     true => object.length,
                                     false => state.map_or(0, |state| state.reached.min(object.length)),
                                 })

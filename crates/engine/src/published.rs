@@ -797,10 +797,10 @@ impl Publisher {
                     return Err(refuse(format!("{} is not in the Hub's grant for {}", still_unlisted.id(), tree.id())));
                 }
             }
-            let lacks = || rest_refs.iter().filter(|o| !self.store.holds(o));
-            let absent: u64 = lacks().map(|o| o.length).sum();
+            let lacks = self.machine.lacks(&rest_refs).map_err(failed)?;
+            let absent: u64 = lacks.iter().map(|o| o.length).sum();
             if let Some(room) = room {
-                let (under_way, cut) = aside(&mut lacks());
+                let (under_way, cut) = aside(&mut lacks.iter());
                 room(absent.saturating_sub(under_way), cut).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
             }
             let order = origin::priority::with_absent(order, absent);
@@ -867,10 +867,10 @@ impl Publisher {
         // Room for all it lacks first, the machine's own way: one object's at a time freed only a bake or a LoRA, never an
         // idle executor's models, and parallel admissions took it before the next (derived-disk 43857521603).
         let chunks = storage::chunks(&held, components.unwrap_or(&[]));
-        let lacks = || chunks.iter().filter(|o| !self.store.holds(o));
-        let absent: u64 = lacks().map(|o| o.length).sum();
+        let lacks = self.machine.lacks(&chunks).map_err(failed)?;
+        let absent: u64 = lacks.iter().map(|o| o.length).sum();
         if let Some(room) = room {
-            let (under_way, cut) = aside(&mut lacks());
+            let (under_way, cut) = aside(&mut lacks.iter());
             room(absent.saturating_sub(under_way), cut).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
         }
         // Re-band class-0 queued-root pulls (e.g. small LoRA adapters during resolve) by their exact
@@ -891,7 +891,8 @@ impl Publisher {
     fn pulled_whole(&self, named: &Named, components: Option<&[String]>) -> bool {
         let Ok(header) = named.header() else { return false };
         let structure = self.store.holds(header) && named.tree.as_ref().is_none_or(|tree| self.store.holds(tree));
-        structure && (components == Some(&[]) || crate::access::whole(&self.store, &header.id(), components.unwrap_or(&[])))
+        structure && (components == Some(&[]) || crate::access::whole(&self.store, &header.id(), components.unwrap_or(&[]))
+            && self.machine.still(&header.id(), components.unwrap_or(&[])))
     }
 
     /// `named` downloaded whole at `order`, as a request's weights are: what a caller asked for

@@ -307,8 +307,10 @@ impl WriterHandle {
 
     pub fn put_bytes_pinned(&self, bytes: &[u8]) -> Result<(ObjectRef, StorePin)> {
         let obj = ObjectRef::of(bytes);
-        if let Some(pin) = self.store.pin_if_present(&obj)? {
-            return Ok((obj, pin));
+        if !self.store.is_link(&obj.sha256) {
+            if let Some(pin) = self.store.pin_if_present(&obj)? {
+                return Ok((obj, pin));
+            }
         }
         self.enforce_budget(obj.length)?;
         self.store.put_pinned(bytes, Some(&obj))

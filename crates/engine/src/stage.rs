@@ -154,7 +154,7 @@ pub(crate) fn ordered(store: &Store, selected: &[(String, Vec<String>)]) -> Vec<
     components.sort_by_key(|(bytes, _)| *bytes);
     let mut seen = HashSet::new();
     let mut chunks: Vec<Chunk> = (components.into_iter().flat_map(|(_, objects)| objects))
-        .filter(|object| seen.insert(object.sha256.clone()) && store.holds(object))
+        .filter(|object| seen.insert(object.sha256.clone()) && store.placed(object))
         .map(|object| Chunk { table: last.contains(&object.sha256), object })
         .collect();
     chunks.sort_by_key(|chunk| chunk.table);
