@@ -23,7 +23,7 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::place::{Pixels, Sums, place_of};
+use crate::place::{Lies, Pixels, Sums, place_of};
 use crate::{MediaError, Result};
 
 /// Maximum relative aspect-ratio difference before framing counts as changed (`keep.py::RATIO_TOLERANCE`).
@@ -36,11 +36,6 @@ pub const KEEP_MEASURE_SIDE: usize = 512;
 /// framing stays lie within 1.3 %, ones framed anew begin at 2.7 % (cr-667: 184 results of all image models, each with its original). Move it only
 /// with new measurements.
 pub const KEEP_MAX_MOVE: f64 = 0.02;
-/// How far the parts of the result may scatter around their common place, as a part of the longer side. Beyond it the place is a guess, as with a
-/// photo made into a painting: 0.21 and 0.33 %, against at most 0.13 % in 150 others (cr-667).
-pub const KEEP_MAX_SCATTER: f64 = 0.0017;
-/// With fewer blocks that have anything to compare, the result is taken to lie where the original did: a blank wall, a calm sea.
-const FEWEST_BLOCKS: usize = 24;
 /// How much of the picture has to have changed in particular for an even change beside it to be drift. Of 44 local edits the least is 0.23 %, a pair
 /// of glasses; wishes for the whole picture that are smaller than [`KEEP_EVEN_DELTA_E`] had none, but those were only two (cr-667).
 pub const KEEP_IN_PARTICULAR: f64 = 0.001;
@@ -154,7 +149,6 @@ pub struct KeepUnchangedConfig {
     pub max_upscale: f64,
     pub measure_side: usize,
     pub max_move: f64,
-    pub max_scatter: f64,
     pub changed_delta_e: f32,
     pub still_delta_e: f32,
     pub global_fraction: f64,
@@ -178,7 +172,6 @@ impl Default for KeepUnchangedConfig {
             max_upscale: KEEP_MAX_UPSCALE,
             measure_side: KEEP_MEASURE_SIDE,
             max_move: KEEP_MAX_MOVE,
-            max_scatter: KEEP_MAX_SCATTER,
             changed_delta_e: KEEP_CHANGED_DELTA_E,
             still_delta_e: KEEP_STILL_DELTA_E,
             global_fraction: KEEP_GLOBAL_FRACTION,
@@ -401,32 +394,24 @@ fn compute_keep_plan(
     let bytes = |chw: &[f32]| (0..hw).into_par_iter().flat_map_iter(|i| (0..3).map(move |c| (chw[c * hw + i].clamp(0.0, 1.0) * 255.0).round() as u8)).collect::<Vec<u8>>();
     let (original, painted) = (bytes(&source), bytes(output));
     let pixels = |data| Pixels { data, width, height, channels: 3 };
-    let mut place = place_of(pixels(&original), pixels(&painted), [0.0; 2]);
-    let size = [width as f64, height as f64];
-    let px = place.off([width, height], [0.0; 2]);
-    let off = [px[0] / size[0], px[1] / size[1]];
-    let anew = place.blocks >= FEWEST_BLOCKS && (!place.found() || off[0].hypot(off[1]) > cfg.max_move);
-    // An outpaint's original comes back in any case, so where it was put is the best guess.
-    if anew && outpaint_mask.is_some() {
-        place.blocks = 0;
-    }
-    let (sx, sy, tx, ty) = if place.blocks < FEWEST_BLOCKS || px[0].max(px[1]) <= 0.5 {
+    let place = place_of(pixels(&original), pixels(&painted), [0.0; 2]);
+    let lies = place.lies([width, height], [0.0; 2], cfg.max_move);
+    // An outpaint's original comes back in any case, so if it isn't found, where it was put is the best guess.
+    let there = lies == Lies::There || (lies == Lies::NotThere && outpaint_mask.is_none());
+    let (sx, sy, tx, ty) = if !there || place.off([width, height], [0.0; 2]).iter().all(|px| *px <= 0.5) {
         (1.0, 1.0, 0.0, 0.0)
     } else {
-        let [tx, ty] = [0, 1].map(|c| 2.0 * place.shift[c] / size[c] + place.scale[c] - 1.0);
+        let [tx, ty] = [(0, width), (1, height)].map(|(c, side)| 2.0 * place.shift[c] / side as f64 + place.scale[c] - 1.0);
         (place.scale[0], place.scale[1], tx, ty)
     };
     let aligned_identity = sx == 1.0 && sy == 1.0 && tx == 0.0 && ty == 0.0;
     let scale = (sx * sy).sqrt();
     let shift = (tx * (width as f64) * 0.5, ty * (height as f64) * 0.5);
     let left_alone = |reason: &str| Ok(KeepPlan::Bypass { reason: reason.into(), scale, shift });
-    if place.blocks >= FEWEST_BLOCKS {
-        if anew {
-            return left_alone("the framing changed");
-        }
-        if outpaint_mask.is_none() && place.scatter > cfg.max_scatter * width.max(height) as f64 {
-            return left_alone("the edit changed most of the picture");
-        }
+    match lies {
+        Lies::NotThere if outpaint_mask.is_none() => return left_alone("the framing changed"),
+        Lies::AboutThere if outpaint_mask.is_none() => return left_alone("the edit changed most of the picture"),
+        _ => {}
     }
 
     // 6. What changed evenly, and what in particular.
