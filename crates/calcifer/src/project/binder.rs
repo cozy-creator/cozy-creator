@@ -2978,16 +2978,23 @@ mod tests {
         assert_eq!(face_refs, vec![json!(hash('a')), json!(hash('b'))]);
 
         // An edit that shows no more than faces goes without the body sheet and what's said of the clothes (xs-294).
-        for (slug, function) in [("minimax-h3-image", "generate"), ("qwen-image-2", "image"), ("flux-3-klein", "image")] {
+        // Only a model that's measured for it (`face_alone`) is offered that, and no edit that gives its picture another frame.
+        let plain = Map::from_iter([("prompt".to_owned(), json!(raw_prompt))]);
+        for (slug, function, able) in [("minimax-h3-image", "generate", true), ("qwen-image-2", "image", false), ("flux-3-klein", "image", false)] {
             let builtin = api::builtins::find(slug).unwrap();
             let iface = builtin.interface();
             let mut call = Call {
-                name: "headlock", tool: function, package: builtin.package, title: builtin.spec.title, reserved: &[], fields: &fields, own: None, gone: &gone,
+                name: "headlock", tool: function, package: builtin.package, title: builtin.spec.title, reserved: &[], fields: &plain, own: None, gone: &gone,
                 callable: iface.callables.iter().find(|c| c.name == function).unwrap(), doc: &doc, lock: &lock, stand: &stand, pickup: None, inline: &[], enhanced: None,
             };
             let whole = crate::enhance::compile_project_prompt(&call).unwrap().unwrap();
             assert!(whole.prompt.contains("leather armor") && whole.media.len() == 4, "{slug}: {whole:?}");
-            let close = json!(crate::enhance::compile_faces(&call, &whole).unwrap());
+            let Some(close) = crate::enhance::compile_faces(&call, &whole) else {
+                assert!(!able, "{slug}");
+                continue;
+            };
+            assert!(able && crate::enhance::compile_faces(&Call { fields: &fields, ..call }, &whole).is_none(), "{slug}");
+            let close = json!(close);
             assert_eq!(close["asked"], raw_prompt);
             let rewrite = EnhancedPrompt { prompt: close["prompt"].as_str().map(str::to_owned), faces: true, ..Default::default() };
             call.enhanced = Some(&rewrite);

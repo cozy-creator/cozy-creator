@@ -214,7 +214,8 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting: PromptingSpec {
         dialect: "natural",
         edit_first: true,
-        capabilities: &["t2i", "edit", "ref", "typography"],
+        // `face_alone`: an edit that shows no more of a person than their face goes better with only their face sheet, measured (xs-294).
+        capabilities: &["t2i", "edit", "ref", "typography", "face_alone"],
         styles: &["realistic", "cinematic", "illustration", "editorial"],
         supports_negative: false,
         recommended: Some(RecommendedDefaultsSpec {

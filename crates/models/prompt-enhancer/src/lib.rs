@@ -682,9 +682,8 @@ pub mod ops {
                 let env = ChildCallEnvelope::new(question)
                     .with_models(build_child_model_override("model", &checkpoint, &input.loras))
                     .with_saved(saved_files.clone());
-                let answer = req.spawn(QWEN4_ASK_OP, env).await?;
-                // Anything but a clear `face` leaves the request as it is.
-                faces = answer.raw_text().trim().trim_matches(|c: char| !c.is_alphabetic()).eq_ignore_ascii_case("face");
+                // Anything but a clear `face` leaves the request as it is, a question that failed too.
+                faces = req.spawn(QWEN4_ASK_OP, env).await.is_ok_and(|answer| answer.raw_text().trim().trim_matches(|c: char| !c.is_alphabetic()).eq_ignore_ascii_case("face"));
                 if faces {
                     canonical.prompt = close.prompt;
                     canonical.media = parse_canonical_media(&close.media);

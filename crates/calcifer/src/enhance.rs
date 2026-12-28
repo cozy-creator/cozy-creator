@@ -582,7 +582,16 @@ impl EnhancerService {
             if own {
                 without_unknown_seed(&api, &place, &target, &mut input).await;
             }
-            EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, ..place }, &target, input).await?)
+            let (project, on, placed, hub, priority, cancel, turn) =
+                (place.project.clone(), place.on.clone(), place.placed, place.hub.clone(), place.priority, place.cancel.clone(), place.turn.clone());
+            let reply = match vlm::run_json_call(&api, Place { in_line, ..place }, &target, input.clone()).await {
+                // A machine kept at an earlier Cozy doesn't know the choice: it gets the request as it's written.
+                Err(refused) if refused.message.contains("`faces`") && input.remove("faces").is_some() => {
+                    vlm::run_json_call(&api, Place { project, on, placed, hub, priority, cancel, in_line: None, turn }, &target, input).await?
+                }
+                reply => reply?,
+            };
+            EnhancerPackageReply::from_result_value(&reply)
         })
         .await
     }
@@ -929,9 +938,15 @@ pub(crate) fn compile_project_prompt(
     Ok(canonical(call.callable, &bound.payload, call.fields, edits))
 }
 
-/// What Qwen4 may rewrite instead of `whole`, which `call` compiled to. None: it edits no picture, or no Character's body sheet goes with it.
+/// What Qwen4 may rewrite instead of `whole`, which `call` compiled to. None: its model isn't known to go better so (`face_alone`), it edits no
+/// picture or gives it another frame, which may show more of a person than Qwen4 sees, or no Character's body sheet goes with it.
 pub(crate) fn compile_faces(call: &binder::Call<'_>, whole: &CanonicalPrompt) -> Option<Faces> {
     whole.media.iter().find(|one| one.role == "edit").filter(|one| one.kind == "image")?;
+    let framed = call.fields.get(binder::EDIT_FRAME_FIELD).is_some_and(|frame| !frame.is_null());
+    let able = ::api::guides::for_tool(call.package, None, None).is_some_and(|guide| guide.capabilities.iter().any(|can| can == "face_alone"));
+    if framed || !able {
+        return None;
+    }
     let faces = EnhancedPrompt { faces: true, ..Default::default() };
     let bound = binder::bind(&binder::Call { enhanced: Some(&faces), ..*call }).ok()?;
     let close = canonical(call.callable, &bound.payload, call.fields, None).filter(|close| close.media.len() < whole.media.len())?;
