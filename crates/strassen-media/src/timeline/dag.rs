@@ -211,7 +211,7 @@ impl Timeline {
 
         let mut wave: Vec<String> = in_degree
             .iter()
-            .filter(|(_, &deg)| deg == 0)
+            .filter(|(_, deg)| **deg == 0)
             .map(|(id, _)| id.clone())
             .collect();
         wave.sort_by(|a, b| sort_keys[a].cmp(&sort_keys[b]));
