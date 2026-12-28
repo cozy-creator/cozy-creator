@@ -2616,7 +2616,7 @@ impl Calcifer {
         self.progress_waiting(id, progress, None)
     }
 
-    /// `progress`, its run waiting on downloads with `waited` ms left (cl-1205): its time left is at least theirs.
+    /// `progress`, its run waiting on downloads with `waited` ms left (cl-1205), which come before its own.
     fn progress_waiting(&self, id: &RunId, mut progress: Progress, waited: Option<f64>) -> bool {
         let entered = {
             let mut live = lock(&self.live);
@@ -2631,8 +2631,8 @@ impl Calcifer {
                 let at = if progress.at_ms > 0 { progress.at_ms as f64 } else { received };
                 clock.moving(&progress, at);
                 clock.observe(&progress, at, received);
-                if let Some(ms) = waited {
-                    clock.waits(at, ms);
+                if !progress.waiting_on.is_empty() {
+                    clock.waits(received, waited);
                 }
                 time_left(clock, &mut progress);
             }
@@ -2644,7 +2644,8 @@ impl Calcifer {
     }
 
     /// Its time left as it counts down between reports: said again when its second moves.
-    fn tick(&self, id: &RunId) {
+    /// `machine` says anew what the downloads it waits on have left, as the run itself says nothing meanwhile (cl-1832).
+    fn tick(&self, id: &RunId, machine: &str) {
         let ask = {
             let mut live = lock(&self.live);
             live.get_mut(id).is_some_and(|live| {
@@ -2658,9 +2659,14 @@ impl Calcifer {
         if ask {
             self.slow_so_far(id);
         }
+        let waits_on = lock(&self.live).get(id).and_then(|live| Some(live.progress.as_ref()?.waiting_on.clone())).unwrap_or_default();
+        let waited = self.machines().and_then(|machines| machines.downloads_left_ms(machine, &waits_on));
         let progress = {
             let mut live = lock(&self.live);
             let Some(Live { progress: Some(progress), clock: Some(clock), .. }) = live.get_mut(id) else { return };
+            if !waits_on.is_empty() && progress.waiting_on == waits_on {
+                clock.waits(store::now_ms() as f64, waited);
+            }
             let was = progress.eta_s;
             time_left(clock, progress);
             if progress.eta_s == was {
@@ -4154,7 +4160,7 @@ impl Calcifer {
                 tokio::select! {
                     next = stream.next() => next,
                     _ = ticks.tick() => {
-                        self.tick(id);
+                        self.tick(id, machine);
                         continue;
                     }
                     _ = wake.notified() => {
@@ -4360,7 +4366,7 @@ impl Calcifer {
                     // still says where it got to and when (run 14868, `encoding prompt`).
                     let stage = p.stage.clone();
                     let progress = progress_of(p, frame.at_ms);
-                    // Waiting on downloads, its time left is at least theirs, as its machine says (cl-1205).
+                    // Waiting on downloads, theirs comes first, as its machine says (cl-1205).
                     let waited = self.machines().and_then(|machines| machines.downloads_left_ms(machine, &progress.waiting_on));
                     let entered = self.progress_waiting(id, progress, waited);
                     if entered {
@@ -5229,10 +5235,10 @@ fn time_left(clock: &mut eta::Clock, progress: &mut Progress) {
     let shown = clock.shown(store::now_ms() as f64);
     progress.eta_s = shown.map(|(left, ..)| left);
     progress.eta_confidence = shown.map(|(_, confidence, _)| confidence);
-    // Not known while it waits for GPUs its machine can't time (cl-1247), which is no first run.
+    // Not known while it waits for GPUs its machine can't time (cl-1247) or for a download nobody has timed: that is no first run.
     progress.eta_basis = match shown {
         Some((.., basis)) => Some(basis),
-        None if clock.gpus_unknown() => None,
+        None if clock.wait_unknown() => None,
         None => Some(::api::calcifer::EtaBasis::FirstRun),
     };
 }
