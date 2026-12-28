@@ -1757,31 +1757,32 @@ pub fn pad_temporal_latents_f32(
 pub const DEFAULT_ROI_RECEPTIVE_FIELD_HALO_PX: usize = 64;
 /// Default minimum normalized RMS L2 per-latent-cell diff threshold (`0.50`) for strong active
 /// cores after subtracting per-channel 25%-trimmed mean (IQM) background DC bias.
-pub const DEFAULT_ROI_CELL_ENERGY_THRESHOLD: f32 = 0.50;
+pub const DEFAULT_ROI_CELL_ENERGY_THRESHOLD: f32 = 0.70;
 /// Default minimum lower hysteresis & subtle-drift per-cell energy threshold (`0.25`). Connected
 /// cells above the effective subtle threshold expand active cores to capture soft cast shadows,
 /// while widespread background energy above it triggers global-edit auto-bypass.
 pub const DEFAULT_ROI_SUBTLE_CELL_ENERGY_THRESHOLD: f32 = 0.25;
 /// Default additive margin above the DC-centered median background noise floor (`p50_energy`)
-/// required for a cell to qualify as a strong active core (`0.30`).
-pub const DEFAULT_ROI_BG_CORE_MARGIN: f32 = 0.30;
+/// required for a cell to qualify as a strong active core (`0.35`).
+pub const DEFAULT_ROI_BG_CORE_MARGIN: f32 = 0.35;
 /// Default additive margin above the DC-centered median background noise floor (`p50_energy`)
-/// used for cast-shadow hysteresis expansion and inactive subtle-tail checks (`0.15`).
-pub const DEFAULT_ROI_BG_SUBTLE_MARGIN: f32 = 0.15;
+/// used for cast-shadow hysteresis expansion and inactive subtle-tail checks (`0.22`).
+pub const DEFAULT_ROI_BG_SUBTLE_MARGIN: f32 = 0.22;
 /// Default maximum RMS channel mean shift before auto-bypassing to `AllTiles` (`0.70`).
 /// Calibrated on live RTX 5090 `minimax-h3-image` 4 MP edits: 6-step distilled localized/no-edit
-/// runs exhibit `~0.45` intrinsic latent mean drift vs `H3VaeEncoder`, while global color/lighting
-/// shifts measure `1.15–1.35`.
+/// runs exhibit `~0.35–0.45` intrinsic latent mean drift vs `H3VaeEncoder`, while global
+/// color/lighting shifts measure `1.14–1.35`.
 pub const DEFAULT_ROI_MAX_GLOBAL_MEAN_SHIFT: f32 = 0.70;
 /// Default maximum single-channel normalized mean shift before auto-bypassing to `AllTiles`
 /// (`1.60`), preventing 24/32-channel RMS dilution of 1-2 channel exposure/tint shifts while
-/// accommodating `~1.09` intrinsic distilled-DiT single-channel DC bias (vs `2.78–3.43` on global
-/// relights).
+/// accommodating `~0.85–1.09` intrinsic distilled-DiT single-channel DC bias (vs `2.44–3.43` on
+/// global relights).
 pub const DEFAULT_ROI_MAX_CHANNEL_MEAN_SHIFT: f32 = 1.60;
 /// Default maximum DC-centered mean per-cell energy across skipped (`!dilated`) background cells
-/// (`0.45`), guarding against zero-mean global relights while tolerating distilled-DiT + stochastic
-/// VAE posterior background noise.
-pub const DEFAULT_ROI_MAX_INACTIVE_MEAN_ENERGY: f32 = 0.45;
+/// (`0.65`). Calibrated on live RTX 5090 `minimax-h3-image` 4 MP edits: 6-step distilled
+/// localized/no-edit runs measure `p50 ≈ 0.50` (`p90 ≈ 0.70`) from DiT + stochastic VAE posterior
+/// noise, while global relights measure `p50 ≈ 1.09` (`p90 ≈ 1.40`).
+pub const DEFAULT_ROI_MAX_INACTIVE_MEAN_ENERGY: f32 = 0.65;
 /// Default maximum fraction of skipped (`!dilated`) background cells exceeding the effective
 /// subtle energy threshold before auto-bypassing to `AllTiles` (`0.25`).
 pub const DEFAULT_ROI_MAX_INACTIVE_SUBTLE_FRACTION: f64 = 0.25;
@@ -3273,7 +3274,7 @@ mod tests {
         assert!(tint_sel.stats().max_channel_mean_shift > cfg.max_channel_mean_shift);
 
         // 12a. Background / inactive-cell subtle-relight bypass (widespread > 50% subtle drift
-        //      between max_inactive_mean_energy=0.45 and cell_energy_threshold=0.50).
+        //      between max_inactive_mean_energy=0.65 and cell_energy_threshold=0.70).
         let mut z_subtle_bg = z_corner.clone();
         for ch in 0..c {
             for y in 0..h_lat {
@@ -3281,7 +3282,7 @@ mod tests {
                     if y < 4 && x < 4 {
                         continue;
                     }
-                    let sign = if (y + x) % 2 == 0 { 0.48 } else { -0.48 };
+                    let sign = if (y + x) % 2 == 0 { 0.67 } else { -0.67 };
                     z_subtle_bg[(ch * h_lat + y) * w_lat + x] += sign;
                 }
             }
@@ -3368,10 +3369,11 @@ mod tests {
             for y in 0..h4 {
                 for x in 0..w4 {
                     let idx = (ch * h4 + y) * w4 + x;
-                    let noise = if (y + x + ch) % 2 == 0 { 0.24 } else { -0.24 };
+                    // Realistic RTX 5090 H3-Image background noise floor (`p50 ≈ 0.50`).
+                    let noise = if (y + x + ch) % 2 == 0 { 0.50 } else { -0.50 };
                     z_h3_bowtie[idx] += dc + noise;
                     if (56..68).contains(&y) && (56..68).contains(&x) {
-                        z_h3_bowtie[idx] += if (y + x + ch) % 3 == 0 { 2.1 } else { -1.8 };
+                        z_h3_bowtie[idx] += if (y + x + ch) % 3 == 0 { 2.5 } else { -2.2 };
                     }
                 }
             }
