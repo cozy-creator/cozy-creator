@@ -1177,9 +1177,9 @@ pub(crate) fn compile_project_bundle(
     };
     let mut raw_call = *call;
     raw_call.enhanced = None;
-    // Bind with `own: None` so Stage 2B wrapping does NOT pre-wrap before Qwen-4 sees the raw prompt.
-    raw_call.own = None;
-    let bound = binder::bind(&raw_call)?;
+    // Preserve `call.own` project-box semantics (leftover fields, legacy toggles, `<self.N>`,
+    // deleted-box mention cleanup) while skipping Stage 2B direct-form wrapping (`cl-1851`).
+    let bound = binder::bind_raw(&raw_call)?;
     let plate = file_at(&bound.payload, "plate").and_then(|file| match file.strip_prefix(binder::CUT) {
         Some(n) => bound.cuts.get(n.parse::<usize>().ok()?).map(|cut| format!("{} {}", cut.source, cut.range)),
         None => file.starts_with("sha256:").then(|| file.to_owned()),

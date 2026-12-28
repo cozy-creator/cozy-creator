@@ -870,9 +870,15 @@ async fn two_boxes(api: &Arc<Api>, project: &Project) {
 #[test]
 fn a_take_that_is_ready_waits_for_no_rewrite() {
     deep(async {
+        let direct_words = format!(
+            "subject_definitions:\n- <Performer>: reference\n\ndetailed_description:\n[Shot 1] {WORDS}"
+        );
         for (end, words) in [
             (Some(Ok(json!({"prompt": REWRITTEN}))), Some(REWRITTEN)),
-            (Some(Err(Error::new(Kind::Conflict, "refused", "It can't be rewritten."))), Some(WORDS)),
+            (
+                Some(Err(Error::new(Kind::Conflict, "refused", "It can't be rewritten."))),
+                Some(direct_words.as_str()),
+            ),
             (None, None),
         ] {
             let root = tempfile::tempdir().unwrap();

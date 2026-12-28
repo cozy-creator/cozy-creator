@@ -8257,7 +8257,7 @@ impl Walk {
             let omitted_references = std::mem::take(&mut bound.omitted_references);
             let prompt = AskedPrompt {
                 typed: (active_enhanced.as_ref())
-                    .and_then(|_| binder::bind(&binder::Call { enhanced: None, ..call }).ok())
+                    .and_then(|_| binder::bind_raw(&binder::Call { enhanced: None, ..call }).ok())
                     .map(|typed| crate::enhance::typed_words(&typed.payload, &bound.payload))
                     .unwrap_or_default(),
                 rewriter: chosen_rewriter,

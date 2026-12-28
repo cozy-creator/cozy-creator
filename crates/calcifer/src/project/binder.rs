@@ -188,6 +188,9 @@ struct Binder<'a> {
     edited_keys: BTreeSet<String>,
     /// Bound before it's sent (`foreseen`): a mention of a box with no file yet goes as its kind, with no file.
     foreseen: bool,
+    /// Skip Stage 2B direct-form wrapping (`PromptForm::Json` / `PromptForm::H3Sections`) while
+    /// preserving full project-box `call.own` semantics (`bind_raw`, `cl-1851`).
+    skip_direct_form_wrap: bool,
     /// Names that reached a typed prompt or slot, including explicit slot mentions.
     used_inline: BTreeSet<String>,
     /// A named run must fail if the prompt's limit would discard an attachment.
@@ -220,6 +223,7 @@ impl<'a> Binder<'a> {
             text_edits: vec![],
             edited_keys: BTreeSet::new(),
             foreseen,
+            skip_direct_form_wrap: false,
             used_inline: BTreeSet::new(),
             inline_overflow: None,
             character_error: None,
@@ -315,12 +319,25 @@ pub(crate) fn validate_edit_frame_value(call_name: &str, value: &Value) -> Resul
 
 /// `call` bound. Err: nothing sensible can be sent, said free before any machine is involved.
 pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
+    bind_with(call, false)
+}
+
+/// Bind `call` preserving full project-box `call.own` semantics (leftover fields, legacy toggles,
+/// `<self.N>`, deleted-box mention cleanup), but skipping Stage 2B direct-form wrapping
+/// (`PromptForm::Json` / `PromptForm::H3Sections`) so callers extracting the raw typed prompt
+/// (`compile_project_bundle`, `AskedPrompt.typed`) never receive pre-wrapped JSON or H3 sections.
+pub(crate) fn bind_raw(call: &Call) -> Result<Bound, Error> {
+    bind_with(call, true)
+}
+
+fn bind_with(call: &Call, skip_direct_form_wrap: bool) -> Result<Bound, Error> {
     if let Some(asset) = call.own.and_then(|i| call.doc.assets.get(i))
         && super::migrate::request_vocab::meaning_step(&asset.target, &asset.inputs).is_some_and(|step| step > call.doc.vocab)
     {
         return Err(Error::new(Kind::Unavailable, "request_migration_pending", "Reopen the project to finish upgrading its request fields."));
     }
     let mut binder = Binder::new(call, false);
+    binder.skip_direct_form_wrap = skip_direct_form_wrap;
     binder.scan_edited();
     binder.fields()?;
     if let Some(message) = binder.character_error {
@@ -671,8 +688,9 @@ pub(crate) fn is_blank_single_image_outpaint_refs(
         && strassen_media::edit_frame::is_blank_edit_prompt(prompt_text)
 }
 
-/// Returns the semantic human prompt for `call` with `<text_box>` mentions expanded cycle-safely
-/// and ONLY declared top-level `<slot:asset>` mentions stripped, preserving `<ashlyn>`,
+/// Returns the semantic human prompt for `call` with `<text_box>` mentions expanded cycle-safely,
+/// declared top-level `<slot:asset>` and missing/deleted project-box mentions stripped, and
+/// `<self.N>` normalized to the box's canonical semantic ID, preserving `<ashlyn>`,
 /// `<Edit:Photo>`, `<Face:ashlyn>`, `<Photo>` verbatim (zero premature slot-label baking, `cl-1851`).
 pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
     let primary = primary_prompt_field(call.callable)?;
@@ -686,11 +704,32 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
         let Some(mention) = binder.mention_of(inner) else {
             return PromptAction::Keep;
         };
+        if let Some(j) = binder.box_of(&mention)
+            && call.doc.assets[j].character().is_some()
+        {
+            return PromptAction::Keep;
+        }
         if let MentionRole::Slot(raw_prefix) = mention.role {
             let slot_key = graph::slot_field_key(raw_prefix);
             if binder.declared_slot(&slot_key).is_some() {
                 return PromptAction::Strip;
             }
+        }
+        if binder.kind_of(&mention).is_none() {
+            if is_bare_self(inner) || call.own.is_none() {
+                return PromptAction::Keep;
+            }
+            return PromptAction::Strip;
+        }
+        if name_key(mention.name) == SELF
+            && let Some(j) = binder.box_of(&mention)
+        {
+            let resolved = format!(
+                "<{}{}>",
+                mention.written_prefix(),
+                mention.spelled(&call.doc.assets[j].name)
+            );
+            return PromptAction::Words(resolved);
         }
         PromptAction::Keep
     });
@@ -1919,7 +1958,12 @@ impl<'a> Binder<'a> {
         // on structured-form models (`Json` like Ideogram 4.6, `H3Sections` like MiniMax-H3)
         // when enhancement is skipped (`cl-1851`). Direct `cozy run` (`own.is_none()`) runs Stage 2B
         // once in `runs/mod.rs` guarded by `!ask.plain`.
-        if is_primary && self.call.own.is_some() && !self.foreseen && form != PromptForm::Words {
+        if is_primary
+            && self.call.own.is_some()
+            && !self.foreseen
+            && !self.skip_direct_form_wrap
+            && form != PromptForm::Words
+        {
             let preserve_blank_edit = is_blank_single_image_outpaint_refs(
                 self.call.fields.get(EDIT_FRAME_FIELD),
                 text,
@@ -3127,7 +3171,7 @@ mod tests {
                 gone:&gone,pickup:None,inline:&[],enhanced:enhanced.as_ref()})
         };
         let text = "<Alice> greets <Bob> in <edit:Plate>. <Alice> smiles.";
-        let bound = run(text, Some("Two people in a park"), BTreeSet::new()).unwrap();
+        let bound = run(text, None, BTreeSet::new()).unwrap();
         let wire = &bound.payload["prompt"];
         let ordered = wire["references"].as_array().unwrap().iter().map(|r| r["file"].clone()).collect::<Vec<_>>();
         // Canonical sheet order (`cl-1851`): edit plate first, then each character's `body` before `face`.
@@ -3137,6 +3181,17 @@ mod tests {
         assert!(prompt.contains("distinct coat") && !prompt.contains("old coat"));
         assert!(prompt.lines().any(|l| l.starts_with("<Subject 1>") && l.contains("<Picture 2>") && l.contains("<Picture 3>")));
         assert!(prompt.lines().any(|l| l.starts_with("<Subject 2>") && l.contains("<Picture 4>") && l.contains("<Picture 5>")));
+        // Stage 3 (`cl-1851`) never discards rewrites via prose-scraping; character sheet pairs
+        // still follow edit promotion in canonical `body` before `face` order.
+        let rewritten = run(text, Some("Two people in a park"), BTreeSet::new()).unwrap();
+        let rewritten_refs = rewritten.payload["prompt"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["file"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(rewritten_refs, ['e','b','a','d','c'].map(|c| json!(hash(c))));
+        assert_eq!(rewritten.payload["prompt"]["text"], json!("Two people in a park"));
         assert_eq!(run("<plate> at dusk", None, BTreeSet::new()).unwrap().payload["prompt"]["text"], "<plate> at dusk");
         assert!(run("<Alice> meets <Alice.Winter>", None, BTreeSet::new()).is_err());
         assert!(run("<Bob>", None, BTreeSet::from([hash('d')])).is_err());
@@ -5896,7 +5951,7 @@ mod tests {
         assert!(!bound_slot.payload.contains_key("last_frame"));
         assert_eq!(
             bound_slot.payload["prompt"]["text"],
-            json!("Camera pushes forward through mist.")
+            json!("integrated_multimodal_description:\n[Shot 1] Camera pushes forward through mist.")
         );
         assert!(
             bound_slot
@@ -6353,5 +6408,202 @@ mod tests {
             let sent = bound(callable, json!({"prompt": "Extend <edit:src>", "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}}), every.clone());
             assert_ne!(sent.payload["edit_frame"].get("preserve_interior"), Some(&json!(true)), "{package}");
         }
+    }
+
+    #[test]
+    fn bind_raw_preserves_project_box_own_semantics_without_stage_2b_wrapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let sha_self = format!("sha256:{}", "a".repeat(64));
+        let mut lock = Lock::default();
+        lock.files.insert(
+            sha_self.clone(),
+            folder::File {
+                sha256: sha_self.clone(),
+                path: "files/self_v1.png".into(),
+                here: true,
+                width: 1024,
+                height: 1024,
+                ..Default::default()
+            },
+        );
+        lock.asset_mut("Shot", "image").versions.push(folder::Version {
+            number: 1,
+            files: Files::from([("image".into(), sha_self.clone())]),
+            ..Default::default()
+        });
+        let written = Written {
+            head: vec![],
+            boxes: vec![Boxed {
+                id: "shot-id".into(),
+                name: "Shot".into(),
+                at: None,
+                fields: vec![
+                    ("node_kind".into(), json!("image")),
+                    ("tool".into(), json!("minimax-h3/generate")),
+                    (
+                        "prompt".into(),
+                        json!("Continue from <Edit:self.1> walking past <Fog> at dusk."),
+                    ),
+                    ("negative_prompt".into(), json!("Avoid <Fog> and glare")),
+                    ("leftover_field".into(), json!(42)),
+                    ("keep_unchanged".into(), json!(true)),
+                ],
+            }],
+        };
+        let doc = Doc::of(&folder, &written, &lock).unwrap();
+        let stand = doc.stand(&lock);
+        let gone = BTreeSet::new();
+
+        // 1. MiniMax-H3 (`PromptForm::H3Sections`): `compile_project_bundle` and `bind_raw`
+        //    must preserve `own: Some(0)` semantics (leftover field ignored with warning, legacy
+        //    toggle stripped silently, `<Edit:self.1>` resolved to `Shot.1`, deleted `<Fog>`
+        //    stripped from both prompt and negative_prompt) WITHOUT Stage 2B H3Sections wrapping.
+        let h3 = api::builtins::find("minimax-h3").unwrap();
+        let h3_iface = h3.interface();
+        let h3_gen = h3_iface.callables.iter().find(|c| c.name == "generate").unwrap();
+        let h3_fields = doc.inputs_of(0);
+        let h3_call = Call {
+            name: "Shot",
+            tool: "minimax-h3/generate",
+            package: h3.package,
+            title: h3.spec.title,
+            callable: h3_gen,
+            fields: &h3_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(0),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        };
+        let (bundle, canon) = crate::enhance::compile_project_bundle(&h3_call, &[])
+            .expect("compile_project_bundle must not fail on project-box leftover fields or legacy toggles")
+            .expect("bundle compiled");
+        assert_eq!(bundle.available_assets.len(), 1);
+        assert_eq!(bundle.available_assets[0].id, "Shot.1");
+        assert_eq!(bundle.available_assets[0].asset, sha_self);
+        assert!(bundle.available_assets[0].locked_edit);
+        assert_eq!(bundle.human_prompt, "Continue from <edit:Shot.1> walking past at dusk.");
+        assert!(!bundle.human_prompt.contains("<Fog>"));
+        assert!(!bundle.human_prompt.contains("subject_definitions:"));
+        assert_eq!(canon.media.len(), 1);
+        assert_eq!(canon.media[0].asset, sha_self);
+        assert_eq!(canon.media[0].role, "edit");
+
+        let h3_raw = bind_raw(&h3_call).expect("bind_raw must succeed on project box");
+        let h3_raw_text = h3_raw.payload["prompt"]["text"].as_str().unwrap();
+        assert_eq!(h3_raw_text, "Continue from <Shot.1> walking past at dusk.");
+        assert!(!h3_raw_text.contains("subject_definitions:"));
+        assert!(h3_raw.warnings.iter().any(|w| w.contains("leftover_field")));
+
+        let h3_direct = bind(&h3_call).expect("direct bind must still apply Stage 2B wrapping");
+        let h3_direct_text = h3_direct.payload["prompt"]["text"].as_str().unwrap();
+        assert!(
+            h3_direct_text.starts_with("subject_definitions:\n- <Shot.1>: edit\n\ndetailed_description:\n[Shot 1] "),
+            "unexpected direct H3 text: {h3_direct_text}"
+        );
+
+        let h3_enhanced = EnhancedPrompt {
+            prompt: Some("subject_definitions:\n- <Shot.1>: hero\n\ndetailed_description:\n[Shot 1] Rewritten dusk walk.".into()),
+            ..Default::default()
+        };
+        let h3_sent = bind(&Call { enhanced: Some(&h3_enhanced), ..h3_call }).unwrap();
+        let asked_typed = crate::enhance::typed_words(&h3_raw.payload, &h3_sent.payload);
+        assert_eq!(
+            asked_typed.get("prompt").map(String::as_str),
+            Some("Continue from <Shot.1> walking past at dusk."),
+            "AskedPrompt.typed must stay unwrapped, not Stage 2B H3Sections"
+        );
+
+        // 2. FLUX.3 Klein (`generate` declares `negative_prompt`): verify deleted-box mention
+        //    `<Fog>` in `negative_prompt` is stripped cleanly in both `PromptBundle` and
+        //    `CanonicalPrompt` (proving `call.own` is preserved, not switched to direct-run mode).
+        let klein = api::builtins::find("flux.3-klein").unwrap();
+        let klein_iface = klein.interface();
+        let klein_gen = klein_iface.callables.iter().find(|c| c.name == "generate").unwrap();
+        let klein_call = Call {
+            name: "Shot",
+            tool: "flux.3-klein/generate",
+            package: klein.package,
+            title: klein.spec.title,
+            callable: klein_gen,
+            fields: &h3_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(0),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        };
+        let (klein_bundle, klein_canon) = crate::enhance::compile_project_bundle(&klein_call, &[])
+            .expect("compile_project_bundle must succeed on Klein project box")
+            .expect("klein bundle compiled");
+        assert_eq!(klein_bundle.negative_prompt.as_deref(), Some("Avoid and glare"));
+        assert_eq!(klein_canon.negative_prompt.as_deref(), Some("Avoid and glare"));
+
+        // 3. Ideogram 4.6 (`PromptForm::Json`): `bind_raw` leaves `AskedPrompt.typed` as raw user
+        //    words instead of wrapping into `instruction_caption` JSON, while `bind` still wraps.
+        let ideo = api::builtins::find("ideogram-4-6").unwrap();
+        let ideo_iface = ideo.interface();
+        let ideo_gen = ideo_iface.callables.iter().find(|c| c.name == "generate").unwrap();
+        let ideo_call = Call {
+            name: "Shot",
+            tool: "ideogram-4-6/generate",
+            package: ideo.package,
+            title: ideo.spec.title,
+            callable: ideo_gen,
+            fields: &h3_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(0),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        };
+        let ideo_raw = bind_raw(&ideo_call).expect("bind_raw must succeed on Ideogram project box");
+        let ideo_raw_text = ideo_raw.payload["prompt"]["text"].as_str().unwrap();
+        assert!(
+            !ideo_raw_text.trim_start().starts_with('{'),
+            "bind_raw must not Stage-2B wrap into Ideogram JSON: {ideo_raw_text}"
+        );
+        assert_eq!(ideo_raw_text, "Continue from image 1 walking past at dusk.");
+
+        let ideo_direct = bind(&ideo_call).expect("direct Ideogram bind must Stage-2B wrap");
+        let ideo_json: Value =
+            serde_json::from_str(ideo_direct.payload["prompt"]["text"].as_str().unwrap())
+                .expect("direct Ideogram bind must emit valid JSON");
+        assert_eq!(
+            ideo_json["instruction_caption"]["high_level_instruction"],
+            json!("Continue from image 1 walking past at dusk.")
+        );
+
+        let ideo_enhanced = EnhancedPrompt {
+            prompt: Some(
+                json!({
+                    "instruction_caption": {
+                        "high_level_instruction": "Rewritten dusk walk of <Shot.1>."
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        };
+        let ideo_sent = bind(&Call { enhanced: Some(&ideo_enhanced), ..ideo_call }).unwrap();
+        let ideo_asked_typed = crate::enhance::typed_words(&ideo_raw.payload, &ideo_sent.payload);
+        assert_eq!(
+            ideo_asked_typed.get("prompt").map(String::as_str),
+            Some("Continue from image 1 walking past at dusk."),
+            "AskedPrompt.typed on Ideogram must stay unwrapped"
+        );
     }
 }

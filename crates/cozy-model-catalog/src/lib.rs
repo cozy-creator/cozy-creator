@@ -615,7 +615,7 @@ mod tests {
             ("_/minimax-h3", &["subject_definitions:", "retention_analysis:", "\"references\"", "```json"]),
             ("_/minimax-h3-image", &["MiniMax-H3-Image", "<Subject 1>", "\"references\"", "```json"]),
             ("_/p-h3-image", &["P-H3-Image", "Edit <edit_asset>.", "\"references\"", "```json"]),
-            ("_/ltx-2.5", &["LTX-2.5", "\"references\"", "\"prompt\"", "```json"]),
+            ("_/ltx-2.5", &["LTX 2.5", "\"references\"", "\"prompt\"", "```json"]),
         ];
         for &(id, expected_tokens) in required {
             let spec = find_spec(id).unwrap_or_else(|| panic!("missing catalog spec for {id}"));

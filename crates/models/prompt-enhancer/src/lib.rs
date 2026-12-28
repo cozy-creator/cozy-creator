@@ -438,7 +438,8 @@ fn build_qwen4_user_prompt(
                 tags.push(format!("group: {}", safe_group.trim()));
             }
             if !asset.kind.eq_ignore_ascii_case("image") {
-                tags.push(format!("kind: {}", asset.kind));
+                let safe_kind = asset.kind.replace("<__media__>", "");
+                tags.push(format!("kind: {}", safe_kind.trim()));
             }
             tags.push(format!("role: {}", asset.role.as_str()));
             if asset.locked_edit {
