@@ -3441,9 +3441,7 @@ struct DispatchedRank {
 
 fn cancel_gang_peers(ranks: &[DispatchedRank], failed_rank: u32) {
     for peer in ranks.iter().filter(|r| r.rank != failed_rank) {
-        let _ = peer.client.send_wire(&WireCommand::Cancel(Cancel {
-            request_id: peer.job_id.to_string(),
-        }));
+        let _ = peer.client.send_cancel(&peer.canceled, peer.job_id);
     }
 }
 

@@ -10743,6 +10743,13 @@ mod option_b_pool_tests {
         fn journal(&self) -> rusqlite::Connection {
             rusqlite::Connection::open_with_flags(self.dir.path().join("exec/execution/executions.sqlite3"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap()
         }
+        fn invokes(&self, count: usize) {
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while self.scopes.lock().unwrap().len() < count {
+                assert!(Instant::now() < until, "worker did not reach invoke #{count}");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
         fn comes_to(&self, id: &str, state: State) {
             let until = Instant::now() + std::time::Duration::from_secs(10);
             while self.service.engine.get(id).unwrap().state != state {
@@ -11238,6 +11245,7 @@ mod option_b_pool_tests {
         let mut refusals = short.lock().unwrap();
         let run = machine.asks("canceled", OneGpu::GENERATION);
         machine.comes_to(&run, State::Running);
+        machine.invokes(1);
         machine.service.engine.cancel(&run, "u").unwrap();
         refusals.push((GIB, 5 * GIB));
         drop(refusals);
@@ -11267,6 +11275,7 @@ mod option_b_pool_tests {
         let answer = answers.lock().unwrap();
         let run = machine.asks("canceled", OneGpu::GENERATION);
         machine.comes_to(&run, State::Running);
+        machine.invokes(1);
         machine.service.engine.cancel(&run, "u").unwrap();
         drop(answer);
         machine.ends_with_its_worker(&run, State::Canceled);
