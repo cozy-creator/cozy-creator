@@ -694,14 +694,14 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
+    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
     write: WriteInTurn,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)
   }
 
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
-  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_span" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
+  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
   }
 

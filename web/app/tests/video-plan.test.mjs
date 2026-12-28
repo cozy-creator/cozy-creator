@@ -44,7 +44,7 @@ registerHooks({
   },
 })
 
-const { digestOf, initialPlan, rateOf, sourceFrames, spanAt, splitAt, validPlan } = await import(
+const { digestOf, initialPlan, planAsV1View, rateOf, sourceFrames, spanAt, splitAt, upgradePlan, validPlan, validPlanV2 } = await import(
   "../src/canvas/timeline/videoPlan.ts"
 )
 
@@ -122,5 +122,46 @@ describe("videoPlan: sourceFrames, initialPlan, validPlan, and splitAt", () => {
     assert.equal(toggled.plan.generate[0].cut, false)
     assert.equal(spanAt(toggled.plan, 24)?.id, toggled.selected)
     assert.equal(spanAt(toggled.plan, 10), undefined)
+  })
+
+  it("validates canonical v2 plans and upgrades v1 plans into v2 cleanly", () => {
+    const v1 = initialPlan(makeTake({ frames: 240 }), 10)
+    const { plan: withSpan } = splitAt(v1, 120, true)
+    const v2 = upgradePlan(withSpan)
+    assert.equal(v2.version, 2)
+    assert.equal(v2.edit_sources?.length, 1)
+    assert.equal(v2.shots.length, 1)
+    assert.equal(v2.clips.length, 1)
+    assert.equal(validPlanV2(v2), true)
+    assert.equal(validPlan(v2), true)
+
+    const projected = planAsV1View(v2)
+    assert.equal(projected.version, 1)
+    assert.equal(projected.generate.length, 1)
+
+    // Rejects >362 frames and overlapping V2 clips
+    assert.equal(
+      validPlanV2({
+        version: 2,
+        fps: { num: 24, den: 1 },
+        frames: 480,
+        shots: [{ id: "s1", frames: 363, prompt: "too long" }],
+        clips: [],
+      }),
+      false,
+    )
+    assert.equal(
+      validPlanV2({
+        version: 2,
+        fps: { num: 24, den: 1 },
+        frames: 240,
+        shots: [{ id: "b1", frames: 120, prompt: "B1" }],
+        clips: [
+          { id: "c1", shot_id: "b1", track: "V2", at: 0, in: 0, out: 120 },
+          { id: "c2", shot_id: "b1", track: "V2", at: 60, in: 0, out: 120 },
+        ],
+      }),
+      false,
+    )
   })
 })

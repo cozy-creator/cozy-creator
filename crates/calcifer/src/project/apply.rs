@@ -190,10 +190,27 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
                 Some(kind) => wrote.kind = Some(kind.to_owned()),
                 None => told.error(path, format!("kind is image, video, audio, text or edit, not {value}")),
             },
-            VIDEO_TIMELINE => match super::video_timeline::parse(value) {
-                Ok(_) => wrote.video_timeline = Some(value.clone()),
-                Err(why) => told.error(path, why.into_message()),
-            },
+            VIDEO_TIMELINE => {
+                let issues = super::video_timeline::validate_issues(value);
+                if issues.is_empty() {
+                    wrote.video_timeline = Some(value.clone());
+                } else {
+                    for issue in issues {
+                        let field_path = if issue.path.is_empty() {
+                            path.clone()
+                        } else {
+                            format!("{path}.{}", issue.path)
+                        };
+                        told.errors.push(node::Said {
+                            path: field_path,
+                            message: issue.message,
+                            code: issue.code.to_owned(),
+                            remedy: issue.remedy.unwrap_or_default(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
             ASSET_TYPE => match value {
                 Value::Null => wrote.asset_type = FieldPresence::Null,
                 value => match format::asset_type(Some(value)) {

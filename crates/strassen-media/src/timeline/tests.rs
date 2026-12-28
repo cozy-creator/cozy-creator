@@ -1,0 +1,514 @@
+//! Targeted invariant tests for `video_timeline` v2 schema, v1 -> v2 upgrade,
+//! DAG topological wave sorting, 5-tier cycle breaking, H3 pickup rounding-down math,
+//! and double-audio suppression (`cl-1845` §6.1).
+use serde_json::json;
+
+use super::*;
+
+fn sha(ch: char) -> String {
+    format!("sha256:{}", ch.to_string().repeat(64))
+}
+
+fn fps24() -> Rate {
+    Rate { num: 24, den: 1 }
+}
+
+fn shot(id: &str, frames: u32, prompt: &str) -> Shot {
+    Shot {
+        id: id.into(),
+        label: None,
+        color: None,
+        frames,
+        prompt: prompt.into(),
+        continue_from: None,
+        refs: vec![],
+        keyframes: vec![],
+        edit_mode: None,
+        hear_source_audio: None,
+        generate_audio: None,
+        seed: None,
+        quality: None,
+        turbo: None,
+        take: None,
+        take_history: vec![],
+    }
+}
+
+fn clip(id: &str, shot_id: &str, track: VideoTrack, at: u32, start: u32, end: u32) -> Clip {
+    Clip {
+        id: id.into(),
+        shot_id: shot_id.into(),
+        track,
+        at,
+        start,
+        end,
+        audio_mode: None,
+        audio_gain_db: None,
+    }
+}
+
+#[test]
+fn v1_to_v2_upgrade_covers_source_multi_span_segments_and_long_splits() {
+    let v1 = json!({
+        "version": 1,
+        "fps": { "num": 24, "den": 1 },
+        "frames": 720,
+        "source": { "at": 0, "in": 0, "out": 240, "sha256": sha('a') },
+        "generate": [
+            { "id": "edit_1", "start": 120, "end": 240, "cut": true, "prompt": "Fog" },
+            { "id": "gen_1", "start": 240, "end": 480, "cut": true, "prompt": "Walk" },
+            { "id": "gen_2", "start": 480, "end": 720, "cut": false, "prompt": "Continue" }
+        ]
+    });
+    let v2 = Timeline::from_value(&v1).expect("v1 upgrades cleanly");
+    assert_eq!(v2.version, TIMELINE_V2);
+    assert_eq!(v2.edit_sources.len(), 1);
+    assert_eq!(v2.shots.len(), 3);
+    assert_eq!(v2.shots[0].edit_mode, Some(ShotEditMode::VfxEdit));
+    assert_eq!(v2.shots[1].continue_from, None);
+    assert_eq!(
+        v2.shots[2].continue_from,
+        Some(ContinueFrom {
+            shot_id: "gen_1".into(),
+            carried_frames: 22,
+            out_frame: None
+        })
+    );
+    v2.validate().expect("upgraded v2 is valid");
+
+    // Legacy >362-frame undivided v1 span splits cleanly along H3 cadence.
+    let v1_long = json!({
+        "version": 1,
+        "fps": { "num": 24, "den": 1 },
+        "frames": 1440,
+        "generate": [
+            { "id": "long", "start": 0, "end": 1440, "cut": true, "prompt": "A minute walk" }
+        ]
+    });
+    let v2_long = Timeline::from_value(&v1_long).expect("long v1 upgrades");
+    assert_eq!(v2_long.shots.len(), 5);
+    assert!(v2_long.shots.iter().all(|s| s.frames <= MAX_SHOT_FRAMES_H3));
+    assert_eq!(v2_long.shots[0].continue_from, None);
+    for i in 1..5 {
+        assert_eq!(
+            v2_long.shots[i].continue_from.as_ref().map(|c| c.shot_id.as_str()),
+            Some(v2_long.shots[i - 1].id.as_str())
+        );
+    }
+    v2_long.validate().expect("split long v1 validates as v2");
+
+    // Malformed v1 draft (overlapping spans) is still refused.
+    let bad = json!({
+        "version": 1,
+        "fps": { "num": 24, "den": 1 },
+        "frames": 240,
+        "generate": [
+            { "id": "a", "start": 0, "end": 140, "cut": true, "prompt": "A" },
+            { "id": "b", "start": 100, "end": 240, "cut": true, "prompt": "B" }
+        ]
+    });
+    assert!(Timeline::from_value(&bad).is_err());
+}
+
+#[test]
+fn validation_catches_all_structural_invariants_with_exact_codes() {
+    let mut tl = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 600,
+        shots: vec![
+            shot("s1", 363, "too long"),
+            Shot {
+                continue_from: Some(ContinueFrom {
+                    shot_id: "s1".into(),
+                    carried_frames: 24, // invalid carried_frames
+                    out_frame: None,
+                }),
+                keyframes: (0..17)
+                    .map(|i| ShotKeyframe {
+                        image: sha('b'),
+                        at_s: f64::from(i) / 24.0,
+                    })
+                    .collect(),
+                ..shot("s2", 120, "bad")
+            },
+            Shot {
+                keyframes: vec![
+                    ShotKeyframe { image: sha('c'), at_s: 1.0 },
+                    ShotKeyframe { image: sha('d'), at_s: 1.01 }, // quantizes to same frame 24
+                ],
+                ..shot("s3", 120, "dup kf and bare <s1>")
+            },
+        ],
+        clips: vec![
+            clip("c1", "s2", VideoTrack::V1, 0, 0, 120),
+            clip("c2", "s3", VideoTrack::V1, 60, 0, 120), // overlaps V1 and crosses edit source
+        ],
+        edit_sources: vec![EditSourceClip {
+            id: "es1".into(),
+            at: 100,
+            start: 0,
+            end: 200,
+            take_id: None,
+            sha256: sha('e'),
+            source_mention: None,
+            retain_audio: true,
+        }],
+        audio_tracks: vec![],
+    };
+
+    let codes: Vec<&str> = tl.validate_detailed().iter().map(|i| i.code).collect();
+    assert!(codes.contains(&"shot_frames_out_of_range"), "{codes:?}");
+    assert!(codes.contains(&"invalid_carried_frames"), "{codes:?}");
+    assert!(codes.contains(&"too_many_keyframes"), "{codes:?}");
+    assert!(codes.contains(&"duplicate_keyframe_frame"), "{codes:?}");
+    assert!(codes.contains(&"overlapping_clips"), "{codes:?}");
+    assert!(codes.contains(&"clip_crosses_edit_source"), "{codes:?}");
+    assert!(codes.contains(&"shot_ref_needs_frame_selector"), "{codes:?}");
+
+    // Continued shot exceeding `362 - carried_frames` (340 for 22 carried).
+    tl.shots = vec![
+        shot("a", 240, "A"),
+        Shot {
+            continue_from: Some(ContinueFrom {
+                shot_id: "a".into(),
+                carried_frames: 22,
+                out_frame: None,
+            }),
+            ..shot("b", 341, "B")
+        },
+    ];
+    tl.clips.clear();
+    tl.edit_sources.clear();
+    let issues = tl.validate_detailed();
+    assert!(
+        issues.iter().any(|i| i.code == "continued_shot_too_long"),
+        "{issues:?}"
+    );
+}
+
+#[test]
+fn dag_topological_wave_sort_renders_forward_referenced_master_before_opening_closeup() {
+    let mut cu_open = shot(
+        "cu_open",
+        120,
+        "Close-up matching lighting of <master:2.0s>",
+    );
+    cu_open.refs.push(ShotRef::ShotFrame {
+        shot_id: "master".into(),
+        selector: FrameSelector::Seconds { at_s: 2.0 },
+        label: Some("Room lighting".into()),
+        subject: None,
+    });
+    cu_open.keyframes.push(ShotKeyframe {
+        image: "<master:last>".into(),
+        at_s: 4.95,
+    });
+
+    let master = shot("master", 360, "Wide diner establishing shot");
+
+    let mut broll_rain = shot("broll_rain", 120, "Neon reflections on wet asphalt");
+    broll_rain.refs.push(ShotRef::ShotFrame {
+        shot_id: "master".into(),
+        selector: FrameSelector::Frame { frame: 24 },
+        label: None,
+        subject: None,
+    });
+
+    let tl = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 600,
+        shots: vec![cu_open, master, broll_rain],
+        clips: vec![
+            clip("c1", "cu_open", VideoTrack::V1, 0, 0, 120),
+            clip("c2", "master", VideoTrack::V1, 120, 0, 240),
+            clip("c3", "master", VideoTrack::V1, 360, 240, 360),
+            clip("c4", "broll_rain", VideoTrack::V2, 240, 0, 120),
+        ],
+        edit_sources: vec![],
+        audio_tracks: vec![],
+    };
+
+    tl.validate().expect("forward-ref DAG is valid");
+    let sched = tl.schedule().expect("schedule succeeds");
+    assert_eq!(
+        sched.waves,
+        vec![
+            vec!["master".to_owned()],
+            vec!["cu_open".to_owned(), "broll_rain".to_owned()],
+        ]
+    );
+    assert_eq!(sched.order, vec!["master", "cu_open", "broll_rain"]);
+    assert_eq!(
+        tl.downstream_closure("master"),
+        BTreeSet::from(["master".into(), "cu_open".into(), "broll_rain".into()])
+    );
+    assert_eq!(
+        tl.downstream_closure("cu_open"),
+        BTreeSet::from(["cu_open".into()])
+    );
+}
+
+#[test]
+fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
+    // Self-loop
+    let mut self_loop = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 120,
+        shots: vec![shot("s1", 120, "Look at <s1:last>")],
+        clips: vec![clip("c1", "s1", VideoTrack::V1, 0, 0, 120)],
+        edit_sources: vec![],
+        audio_tracks: vec![],
+    };
+    let err = self_loop.schedule().unwrap_err();
+    assert_eq!(err.cycle_shots, vec!["s1", "s1"]);
+    assert_eq!(err.participating_edges.len(), 1);
+    let broken = self_loop.break_cycles(None);
+    assert_eq!(broken.len(), 1);
+    assert!(self_loop.schedule().is_ok());
+
+    // Tier 1: severed continue_motion seam (shots separated after drag-reorder) beats intact KeyframeRef.
+    let mut tier1 = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 360,
+        shots: vec![
+            Shot {
+                keyframes: vec![ShotKeyframe {
+                    image: "<s2:last>".into(),
+                    at_s: 0.0,
+                }],
+                ..shot("s1", 120, "Shot 1")
+            },
+            Shot {
+                continue_from: Some(ContinueFrom {
+                    shot_id: "s1".into(),
+                    carried_frames: 22,
+                    out_frame: None,
+                }),
+                ..shot("s2", 120, "Shot 2")
+            },
+            shot("s3", 120, "Spacer"),
+        ],
+        // s1 at [0..120), s3 at [120..240), s2 at [240..360) -> s1 -> s2 is NO LONGER adjoining!
+        clips: vec![
+            clip("c1", "s1", VideoTrack::V1, 0, 0, 120),
+            clip("c3", "s3", VideoTrack::V1, 120, 0, 120),
+            clip("c2", "s2", VideoTrack::V1, 240, 0, 120),
+        ],
+        edit_sources: vec![],
+        audio_tracks: vec![],
+    };
+    let b1 = tier1.break_cycles(None);
+    assert_eq!(b1.len(), 1);
+    assert_eq!((b1[0].from_shot.as_str(), b1[0].to_shot.as_str()), ("s1", "s2"));
+    assert!(tier1.shot("s2").unwrap().continue_from.is_none());
+    assert_eq!(tier1.shot("s1").unwrap().keyframes.len(), 1);
+    assert!(tier1.schedule().is_ok());
+
+    // Tier 2: newly introduced edge vs `prior` breaks before pre-existing intact continue_motion.
+    let prior = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 240,
+        shots: vec![
+            shot("s1", 120, "Shot 1"),
+            Shot {
+                continue_from: Some(ContinueFrom {
+                    shot_id: "s1".into(),
+                    carried_frames: 22,
+                    out_frame: None,
+                }),
+                ..shot("s2", 120, "Shot 2")
+            },
+        ],
+        clips: vec![
+            clip("c1", "s1", VideoTrack::V1, 0, 0, 120),
+            clip("c2", "s2", VideoTrack::V1, 120, 0, 120),
+        ],
+        edit_sources: vec![],
+        audio_tracks: vec![],
+    };
+    let mut tier2 = prior.clone();
+    // User just pinned `<s2:last>` as a keyframe on `s1`, closing `s1 -> s2 -> s1`.
+    tier2.shots[0].keyframes.push(ShotKeyframe {
+        image: "<s2:last>".into(),
+        at_s: 0.0,
+    });
+    let b2 = tier2.break_cycles(Some(&prior));
+    assert_eq!(b2.len(), 1);
+    assert_eq!((b2[0].from_shot.as_str(), b2[0].to_shot.as_str()), ("s2", "s1"));
+    assert!(tier2.shot("s2").unwrap().continue_from.is_some());
+    assert!(tier2.shot("s1").unwrap().keyframes.is_empty());
+
+    // Tier 3: without `prior`, intact ContinueMotion beats KeyframeRef (converts to hard cut).
+    let mut tier3 = prior.clone();
+    tier3.shots[0].keyframes.push(ShotKeyframe {
+        image: "<s2:last>".into(),
+        at_s: 0.0,
+    });
+    let b3 = tier3.break_cycles(None);
+    assert_eq!(b3.len(), 1);
+    assert_eq!((b3[0].from_shot.as_str(), b3[0].to_shot.as_str()), ("s1", "s2"));
+    assert!(tier3.shot("s2").unwrap().continue_from.is_none());
+    assert_eq!(tier3.shot("s1").unwrap().keyframes.len(), 1);
+
+    // Tier 4: TrayRef beats PromptRef beats KeyframeRef.
+    let mut tier4 = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 360,
+        shots: vec![
+            Shot {
+                keyframes: vec![ShotKeyframe {
+                    image: "<s3:last>".into(),
+                    at_s: 0.0,
+                }],
+                ..shot("s1", 120, "Shot 1")
+            },
+            Shot {
+                refs: vec![ShotRef::ShotFrame {
+                    shot_id: "s1".into(),
+                    selector: FrameSelector::Last,
+                    label: None,
+                    subject: None,
+                }],
+                ..shot("s2", 120, "Shot 2")
+            },
+            shot("s3", 120, "Shot 3 referencing <s2:last>"),
+        ],
+        clips: vec![
+            clip("c1", "s1", VideoTrack::V1, 0, 0, 120),
+            clip("c2", "s2", VideoTrack::V1, 120, 0, 120),
+            clip("c3", "s3", VideoTrack::V1, 240, 0, 120),
+        ],
+        edit_sources: vec![],
+        audio_tracks: vec![],
+    };
+    let b4 = tier4.break_cycles(None);
+    assert_eq!(b4.len(), 1);
+    assert_eq!((b4[0].from_shot.as_str(), b4[0].to_shot.as_str()), ("s1", "s2"));
+    assert!(tier4.shot("s2").unwrap().refs.is_empty());
+
+    // Tier 5: equal-strength PromptRef cycle breaks latest editorial target (`s2` at 120 > `s1` at 0).
+    let mut tier5 = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 240,
+        shots: vec![
+            shot("s1", 120, "Look at <s2:last>"),
+            shot("s2", 120, "Look at <s1:last>"),
+        ],
+        clips: vec![
+            clip("c1", "s1", VideoTrack::V1, 0, 0, 120),
+            clip("c2", "s2", VideoTrack::V1, 120, 0, 120),
+        ],
+        edit_sources: vec![],
+        audio_tracks: vec![],
+    };
+    let b5 = tier5.break_cycles(None);
+    assert_eq!(b5.len(), 1);
+    assert_eq!((b5[0].from_shot.as_str(), b5[0].to_shot.as_str()), ("s1", "s2"));
+    assert!(tier5.schedule().is_ok());
+}
+
+#[test]
+fn h3_frame_plan_guards_short_shots_and_pickup_rounding_down_across_every_frame_count() {
+    // Mirrors `crates/models/minimax-h3/src/plugin_video_req.rs:1178` (`pickup_sample_frames`).
+    let pickup_sample_frames = |duration_s: f64, carry: u32| -> u32 {
+        let chunks = (duration_s * 24.0 / 17.0).round() as u32;
+        let most = (362 - carry) / 17;
+        carry + chunks.min(most) * 17
+    };
+
+    // Standalone: every `F in 1..=362` produces `wire_duration_s >= 0.5 && <= 15.0` and aligns >= F.
+    for f in 1..=362 {
+        let plan = ShotFramePlan::for_standalone(f, &H3_DEFAULT_GOES).unwrap();
+        let dur_s = plan.wire_duration_s(24).unwrap();
+        assert!((dur_s.round() as u32) >= 1 && (dur_s.round() as u32) <= 15, "F={f} dur={dur_s}");
+        let raw_frames = (dur_s * 24.0).round() as u32;
+        let h3_aligned = H3_DEFAULT_GOES.grid.align_clamped(raw_frames);
+        assert_eq!(h3_aligned, plan.total_model_frames, "F={f}");
+        assert!(h3_aligned >= f, "F={f} aligned={h3_aligned}");
+    }
+
+    // Continued: every `C in {22, 39, 56}` and `F in 1..=(362 - C)` never rounds down!
+    // Specifically verify the notorious `F = 240` (10.0s -> 14*17 = 238 < 240 bug) produces 255 new frames!
+    let p240 = ShotFramePlan::for_continued(240, 22, &H3_DEFAULT_GOES).unwrap();
+    assert_eq!(p240.new_model_frames, 255);
+    assert_eq!(p240.total_model_frames, 277);
+    assert!((p240.wire_duration_s(24).unwrap() - 255.0 / 24.0).abs() < 1e-9);
+
+    for carry in VALID_CARRIED_FRAMES {
+        for f in 1..=(362 - carry) {
+            let plan = ShotFramePlan::for_continued(f, carry, &H3_DEFAULT_GOES).unwrap();
+            let dur_s = plan.wire_duration_s(24).unwrap();
+            let sampled = pickup_sample_frames(dur_s, carry);
+            assert_eq!(sampled, plan.total_model_frames, "carry={carry} F={f}");
+            let new_frames = sampled - carry;
+            assert!(
+                new_frames >= f && sampled >= 124 && sampled <= 362,
+                "carry={carry} F={f} sampled={sampled} new={new_frames}"
+            );
+        }
+    }
+}
+
+#[test]
+fn assembly_plan_suppresses_double_audio_only_when_unmuted_audio_track_overlaps_copy_through_shot() {
+    let mut s_copy = shot("s_copy", 120, "Lipsync copy-through");
+    s_copy.hear_source_audio = Some(true);
+    s_copy.generate_audio = Some(false);
+
+    let mut s_gen = shot("s_gen", 120, "Generates own voice over music");
+    s_gen.hear_source_audio = Some(true);
+    s_gen.generate_audio = Some(true);
+
+    let tl = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 240,
+        shots: vec![s_copy, s_gen],
+        clips: vec![
+            clip("c1", "s_copy", VideoTrack::V1, 0, 0, 120),
+            clip("c2", "s_gen", VideoTrack::V1, 120, 0, 120),
+        ],
+        edit_sources: vec![],
+        audio_tracks: vec![AudioTrackClip {
+            id: "song".into(),
+            lane: 0,
+            at: 0,
+            start_s: 0.0,
+            end_s: 10.0,
+            take_id: None,
+            sha256: sha('f'),
+            source_mention: Some("<Song>".into()),
+            feed_to_model: true,
+            gain_db: 0.0,
+            muted: false,
+        }],
+    };
+    let plan = tl.compile_assembly(&H3_DEFAULT_GOES).unwrap();
+    // [0..120) suppressed to Silence because s_copy has hear_source_audio=true && generate_audio=false.
+    // [120..240) kept as Shot("s_gen") because generate_audio=true.
+    assert_eq!(plan.bed_audio.len(), 2);
+    assert_eq!(plan.bed_audio[0].source, AudioPieceSource::Silence);
+    assert_eq!(plan.bed_audio[0].len(), 120);
+    assert_eq!(
+        plan.bed_audio[1].source,
+        AudioPieceSource::Shot { shot_id: "s_gen".into() }
+    );
+    assert_eq!(plan.audio_lanes.len(), 1);
+
+    // When AudioTrackClip is muted (guide/click track), do NOT suppress shot audio.
+    let mut tl_muted = tl;
+    tl_muted.audio_tracks[0].muted = true;
+    let plan_muted = tl_muted.compile_assembly(&H3_DEFAULT_GOES).unwrap();
+    assert_eq!(
+        plan_muted.bed_audio[0].source,
+        AudioPieceSource::Shot { shot_id: "s_copy".into() }
+    );
+    assert!(plan_muted.audio_lanes.is_empty());
+}

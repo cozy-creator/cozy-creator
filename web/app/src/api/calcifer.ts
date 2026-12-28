@@ -3809,7 +3809,11 @@ pasted?: Array<[number, number]>,
  */
 character_look?: string | null,
 /**
- * Render the selected edit by stable span ID, keeping the source outside the interval.
+ * Render/regenerate one shot in a v2 `video_timeline` (plus its transitive dependents and composite assembly).
+ */
+video_shot?: string | null,
+/**
+ * Legacy v1 alias for `video_shot`: render one saved span by stable ID.
  */
 video_span?: string | null,
 /**

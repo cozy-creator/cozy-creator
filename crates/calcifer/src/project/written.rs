@@ -405,9 +405,52 @@ pub(super) fn rename_field_mentions(key: &str, value: &mut Value, renamed: &dyn 
     match key {
         ENHANCED => {}
         VIDEO_TIMELINE => {
+            // Collect local v2 shot IDs: inside a timeline, shot IDs shadow canvas node names (`cl-1845` §2.3).
+            let shot_ids: std::collections::BTreeSet<String> = value
+                .get("shots")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.get("id").and_then(Value::as_str))
+                .map(name_key)
+                .collect();
+            let guarded = |inner: &str| {
+                let read = mention(inner)?;
+                if shot_ids.contains(&name_key(read.name)) {
+                    return None;
+                }
+                renamed(inner)
+            };
+            // Legacy v1 spans
             for span in value.get_mut("generate").and_then(Value::as_array_mut).into_iter().flatten() {
                 if let Some(prompt) = span.get_mut("prompt") {
-                    mentions_renamed(prompt, renamed);
+                    mentions_renamed(prompt, &guarded);
+                }
+            }
+            // Canonical v2 shots
+            for shot in value.get_mut("shots").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(prompt) = shot.get_mut("prompt") {
+                    mentions_renamed(prompt, &guarded);
+                }
+                for r in shot.get_mut("refs").and_then(Value::as_array_mut).into_iter().flatten() {
+                    if r.get("kind").and_then(Value::as_str) == Some("mention")
+                        && let Some(m) = r.get_mut("mention")
+                    {
+                        mentions_renamed(m, &guarded);
+                    }
+                }
+                for kf in shot.get_mut("keyframes").and_then(Value::as_array_mut).into_iter().flatten() {
+                    if let Some(image) = kf.get_mut("image") {
+                        mentions_renamed(image, &guarded);
+                    }
+                }
+            }
+            // Time-aligned Edit Source & Audio tracks always name canvas nodes (`source_mention`).
+            for key in ["edit_sources", "audio_tracks"] {
+                for clip in value.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
+                    if let Some(m) = clip.get_mut("source_mention") {
+                        mentions_renamed(m, renamed);
+                    }
                 }
             }
         }
@@ -611,5 +654,70 @@ mod tests {
             after["flux.3-klein/image"]["prompt"],
             json!("A cinematic portrait of <hero> in rain")
         );
+    }
+
+    #[test]
+    fn renamed_respects_local_shot_id_shadowing_in_v2_video_timeline() {
+        let mut written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed { id: "a".into(), name: "Hero".into(), fields: vec![], at: None },
+                Boxed { id: "b".into(), name: "master".into(), fields: vec![], at: None },
+                Boxed { id: "c".into(), name: "Theme".into(), fields: vec![], at: None },
+                Boxed {
+                    id: "d".into(),
+                    name: "Movie".into(),
+                    fields: vec![(
+                        VIDEO_TIMELINE.into(),
+                        json!({
+                            "version": 2,
+                            "fps": {"num": 24, "den": 1},
+                            "frames": 240,
+                            "shots": [
+                                {
+                                    "id": "master",
+                                    "frames": 120,
+                                    "prompt": "Wide shot of <Hero>."
+                                },
+                                {
+                                    "id": "cu_open",
+                                    "frames": 120,
+                                    "prompt": "Close-up of <Hero> matching <master:2.0s>.",
+                                    "refs": [
+                                        {"kind": "mention", "mention": "<Hero>"},
+                                        {"kind": "mention", "mention": "<master:last>"},
+                                        {"kind": "shot_frame", "shot_id": "master", "selector": {"by": "last"}}
+                                    ],
+                                    "keyframes": [
+                                        {"image": "<Hero>", "at_s": 0.0},
+                                        {"image": "<master:last>", "at_s": 4.95}
+                                    ]
+                                }
+                            ],
+                            "clips": [],
+                            "edit_sources": [{"id": "es1", "at": 0, "in": 0, "out": 120, "sha256": format!("sha256:{}", "a".repeat(64)), "source_mention": "<master>"}],
+                            "audio_tracks": [{"id": "a1", "lane": 0, "at": 0, "in_s": 0.0, "out_s": 5.0, "sha256": format!("sha256:{}", "b".repeat(64)), "source_mention": "<Theme>"}]
+                        }),
+                    )],
+                    at: None,
+                },
+            ],
+        };
+        // Renaming canvas `Hero` -> `Protagonist` and `Theme` -> `NoirTheme` updates canvas mentions.
+        written.renamed("Hero", "Protagonist").unwrap();
+        written.renamed("Theme", "NoirTheme").unwrap();
+        // Renaming canvas `master` -> `CanvasMaster` MUST NOT touch local shot `<master:...>` refs,
+        // while still updating `edit_sources[].source_mention` (which always points to a canvas node).
+        written.renamed("master", "CanvasMaster").unwrap();
+        let tl = written.get("Movie").unwrap().get(VIDEO_TIMELINE).unwrap();
+        assert_eq!(tl["shots"][0]["prompt"], json!("Wide shot of <Protagonist>."));
+        assert_eq!(tl["shots"][1]["prompt"], json!("Close-up of <Protagonist> matching <master:2.0s>."));
+        assert_eq!(tl["shots"][1]["refs"][0]["mention"], json!("<Protagonist>"));
+        assert_eq!(tl["shots"][1]["refs"][1]["mention"], json!("<master:last>"));
+        assert_eq!(tl["shots"][1]["refs"][2]["shot_id"], json!("master"));
+        assert_eq!(tl["shots"][1]["keyframes"][0]["image"], json!("<Protagonist>"));
+        assert_eq!(tl["shots"][1]["keyframes"][1]["image"], json!("<master:last>"));
+        assert_eq!(tl["edit_sources"][0]["source_mention"], json!("<CanvasMaster>"));
+        assert_eq!(tl["audio_tracks"][0]["source_mention"], json!("<NoirTheme>"));
     }
 }
