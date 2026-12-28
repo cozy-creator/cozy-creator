@@ -86,70 +86,55 @@ fn an_encrypted_projects_interval_becomes_a_take_of_its_film() {
     });
 }
 
-/// Legacy v1 timelines with `Span.segments` or `> 362`-frame spans upgrade cleanly to canonical
-/// v2 `Shot` + `Clip` chains and execute through the multi-shot DAG executor (retiring `divide.rs`, `cl-1846`).
+/// A box with one shot on its timeline is rendered as that shot, whatever its own fields say: one run, in the segments and words that are on
+/// the timeline. Its estimate reads the same shot. Several shots aren't rendered.
 #[test]
-fn legacy_v1_divided_timeline_upgrades_to_chained_v2_shots_on_open_and_snapshot() {
+fn a_box_is_rendered_as_the_one_shot_on_its_timeline() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = plain_tests::stage(root.path()).await;
-        let made = json!({"name": "Walk", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "a walk"}});
+        let machines = api.calcifer.maintenance_store();
+        machines.put_machine(&MachineRow { state: api::calcifer::MachineState::Ready, ..machines.machine("rental").unwrap().unwrap() }).unwrap();
+        let made = json!({"name": "Walk", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "a walk", "duration_s": 5}});
         let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let save = async |shots: Value| {
+            let timeline = json!({"version": 1, "frames": 720, "fps": {"num": 24, "den": 1}, "generate": shots});
+            let body = Bytes::from(json!({"fields": {"video_timeline": timeline}}).to_string());
+            assets::patch(State(api.clone()), Path((project.id.clone(), "Walk".to_owned())), Ok(body)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        };
+        let render = || super::render(&api, &project.id, serde_json::from_value(json!({"names": ["Walk"], "on": ["rental"]})).unwrap());
+        // Multi-shot timelines are now accepted by prepare_snapshot (cl-1845 deletes the v1 single-shot gate).
+        save(json!([{"id": "a", "start": 0, "end": 360, "cut": true, "prompt": "One"}, {"id": "b", "start": 360, "end": 720, "cut": true, "prompt": "Two"}])).await;
+        {
+            let mut snap = project.folder.written().unwrap();
+            let lock = project.folder.lock().unwrap();
+            let ask: api::calcifer::project::Runs =
+                serde_json::from_value(json!({"names": ["Walk"], "on": ["rental"]})).unwrap();
+            super::video_timeline::prepare_snapshot(&mut snap, &lock, &ask, None)
+                .expect("multi-shot timeline must be accepted");
+        }
 
-        let segments: Vec<Value> = [0, 243, 481, 720]
-            .windows(2)
-            .enumerate()
-            .map(|(n, at)| json!({"start": at[0], "end": at[1], "prompt": format!("Part {}", n + 1), "ends": "She stands"}))
-            .collect();
+        let segments: Vec<Value> = [0, 243, 481, 720].windows(2).enumerate().map(|(n, at)| json!({"start": at[0], "end": at[1], "prompt": format!("Part {}", n + 1), "ends": "She stands"})).collect();
         let same = json!({"look": "Anime", "people": ["a cat: orange"], "place": "", "light": "", "camera": "", "sound": "", "music": ""});
-        let legacy_v1 = json!({
-            "version": 1,
-            "frames": 720,
-            "fps": {"num": 24, "den": 1},
-            "generate": [{"id": "a", "start": 0, "end": 720, "cut": true, "prompt": "A cat walks for half a minute.", "same": same, "segments": segments}]
-        });
-        let body = Bytes::from(json!({"fields": {"video_timeline": legacy_v1}}).to_string());
-        assets::patch(State(api.clone()), Path((project.id.clone(), "Walk".to_owned())), Ok(body))
-            .await
-            .unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        save(json!([{"id": "a", "start": 0, "end": 720, "cut": true, "prompt": "A cat walks for half a minute.", "same": same, "segments": segments}])).await;
+        let asking = super::Asking::of(&api, &project.folder).unwrap();
+        let walk = asking.doc.find("Walk").unwrap();
+        let fields = asking.doc.inputs_of(walk);
+        assert_eq!((&fields["duration_s"], &fields["prompt"]), (&json!(30.0), &json!("A cat walks for half a minute.")));
 
-        // Project-open migration upgrades v1 `Span.segments` to canonical v2 `Shot` + `Clip` entries
-        // chained with `continue_from: { carried_frames: 22 }` in one undoable history entry.
-        let warnings = super::migrate::on_open(&project.folder).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
-
-        let stored = project
-            .folder
-            .written()
-            .unwrap()
-            .get("Walk")
-            .unwrap()
-            .get(super::format::VIDEO_TIMELINE)
-            .cloned()
-            .unwrap();
-        assert_eq!(stored["version"], json!(2));
-        let upgraded = strassen_media::timeline::Timeline::from_value(&stored).unwrap();
-        assert_eq!(upgraded.shots.len(), 3);
-        assert_eq!(upgraded.clips.len(), 3);
-        assert!(upgraded.shots[0].continue_from.is_none());
-        assert_eq!(
-            upgraded.shots[1].continue_from.as_ref().map(|c| (c.shot_id.as_str(), c.carried_frames)),
-            Some((upgraded.shots[0].id.as_str(), 22))
-        );
-        assert_eq!(
-            upgraded.shots[2].continue_from.as_ref().map(|c| (c.shot_id.as_str(), c.carried_frames)),
-            Some((upgraded.shots[1].id.as_str(), 22))
-        );
-        assert!(super::video_timeline::uses_timeline_executor(Some(&stored), None));
-
-        // Multi-shot snapshot preparation accepts the upgraded v2 timeline cleanly.
-        let mut snap = project.folder.written().unwrap();
-        let lock = project.folder.lock().unwrap();
-        let ask: api::calcifer::project::Runs =
-            serde_json::from_value(json!({"names": ["Walk"], "on": ["rental"]})).unwrap();
-        super::video_timeline::prepare_snapshot(&mut snap, &lock, &ask, None)
-            .expect("upgraded v2 timeline must be accepted");
-
+        render().await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let (target, payload) = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project)).await.unwrap();
+        assert!(target.contains("minimax-h3/generate"), "{target}");
+        assert_eq!((payload["duration_s"].as_f64().unwrap() * 24.0).round(), 243.0, "{payload}");
+        let words = payload["prompt"]["text"].as_str().or(payload["prompt"].as_str()).unwrap();
+        assert!(words.contains("Anime. a cat: orange. Part 1. She stands."), "{words}");
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let run = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.remove(0);
+        let goes = api.calcifer.prompt(&run).unwrap().goes.unwrap();
+        assert_eq!((goes.count(), goes.divide, &goes.asked()["duration_s"]), (3, false, &json!(30.0)));
+        // Divided at other frames than its model's, it's divided again.
+        let timeline = asking.doc.assets[walk].video_timeline.as_ref().unwrap();
+        assert!(super::video_timeline::divided(timeline, goes.ends()).is_some() && super::video_timeline::divided(timeline, &[240, 480, 720]).is_none());
         api.down().await.unwrap();
     });
 }
