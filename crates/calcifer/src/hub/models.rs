@@ -88,6 +88,9 @@ pub(super) async fn search(
         return Err(Refusal(Error::new(Kind::Usage, "catalog_role_invalid", "The role must be model or lora.")));
     }
     let q = ask.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    if q.is_some_and(::api::model_ref::a_source) {
+        return Ok(Json(ModelSearch::default()));
+    }
     let family = ask.family.as_deref().map(str::trim).filter(|family| !family.is_empty());
     let include_expert = wants_expert(ask.include_expert, ask.include.as_deref());
     // A role is the Hub's own listing, a family's by its label too: paged there, no header read (Paul 11-12).

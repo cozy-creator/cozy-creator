@@ -511,57 +511,40 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
             "cached master & broll_rain must NOT re-run on isolated cu_open regen"
         );
 
-        // Now regenerate upstream `master` via `video_shot: "master"`:
-        // Wave 0 re-renders `master` (#5), clears `master` from `forced`, and Wave 1 re-renders
-        // `cu_open` & `broll_rain` (#6, #7) hashing `master`'s real new video_sha256 (NOT "pending:...").
+        // Now `master` alone: the two that show it keep their films until the video is rendered again, and it isn't put together of old and new.
         let regen_master = json!({"names": ["Movie"], "video_shot": "master", "on": ["rental"]});
         super::render(&api, &project.id, serde_json::from_value(regen_master).unwrap())
             .await
             .unwrap_or_else(|refused| panic!("{:?}", refused.0));
         wait_for_runs(5).await;
-        complete_run(5, &master_mp4).await;
+        let master_anew = root.path().join("master-anew.mp4");
+        filmed(&master_anew, "testsrc=", 10);
+        complete_run(5, &master_anew).await;
+        let is_over = async || {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !project.folder.walk_now().unwrap().walk.asks.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await; }
+            }).await.expect("the render is over");
+        };
+        is_over().await;
+        let made = || (store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len(), project.folder.lock().unwrap().asset("Movie").unwrap().versions.len());
+        assert_eq!(made(), (5, 2));
+
+        // The whole video: Wave 1 makes `cu_open` & `broll_rain` (#6, #7) from `master`'s new film.
+        let whole = || super::render(&api, &project.id, serde_json::from_value(json!({"names": ["Movie"], "on": ["rental"]})).unwrap());
+        whole().await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
         wait_for_runs(7).await;
         for num in [6u64, 7u64] {
             let r = store.run_by_number(num).unwrap().unwrap();
             let p: Value = serde_json::from_str(r.spec.payload.as_ref().unwrap().get()).unwrap();
-            if p["prompt"].to_string().contains("Close-up") {
-                complete_run(num, &cu_mp4).await;
-            } else {
-                complete_run(num, &broll_mp4).await;
-            }
+            complete_run(num, if p["prompt"].to_string().contains("Close-up") { &cu_mp4 } else { &broll_mp4 }).await;
         }
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while project.folder.lock().unwrap().asset("Movie").map_or(0, |a| a.versions.len()) < 3 {
-                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
-                    panic!("master regen failed: {}", error.message);
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        is_over().await;
+        assert_eq!(made(), (7, 3));
 
-        // A follow-up full render MUST execute 0 GPU runs (all 3 shots fresh — proving `forced` was
-        // cleared between waves so downstream takes did not persist `"pending:..."` digests!).
-        let followup = json!({"names": ["Movie"], "on": ["rental"]});
-        super::render(&api, &project.id, serde_json::from_value(followup).unwrap())
-            .await
-            .unwrap_or_else(|refused| panic!("{:?}", refused.0));
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while project.folder.lock().unwrap().asset("Movie").map_or(0, |a| a.versions.len()) < 4 {
-                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
-                    panic!("followup render failed: {}", error.message);
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len(),
-            7,
-            "follow-up full render after upstream `--video-shot master` must hit 100% cache (0 GPU runs)"
-        );
+        // Rendered once more, nothing is made, and the same video is no new take.
+        whole().await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        is_over().await;
+        assert_eq!(made(), (7, 3));
         api.down().await.unwrap();
     });
 }
@@ -797,15 +780,8 @@ fn remote_stays_latents_register_in_lock_and_enable_wave1_latent_pickup() {
             .await
             .unwrap_or_else(|refused| panic!("{:?}", refused.0));
         tokio::time::timeout(Duration::from_secs(60), async {
-            while project.folder.lock().unwrap().asset("Film").map_or(0, |a| a.versions.len()) < 2 {
-                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
-                    panic!("followup render failed: {}", error.message);
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+            while !project.folder.walk_now().unwrap().walk.asks.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await.expect("the render is over");
         assert_eq!(
             store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len(),
             2,
@@ -1482,6 +1458,850 @@ fn calcifer_serves_legacy_v1_divided_timeline_as_lossless_v2() {
             }
         }
 
+        api.down().await.unwrap();
+    });
+}
+
+/// An old plan's one plain shot goes the ordinary way with its box's `seed`, `steps`, `first_frame` and `last_frame`, and Qwen4 rewrites it.
+/// A shot of a new plan gets the same settings, and its words as they stand: its film is kept by its shot, so that a second shot doesn't make it again.
+#[test]
+fn one_shot_timeline_without_edit_source_matches_rc_direct_render_path() {
+    deep(async {
+        let v1_plan = json!({
+            "version": 1,
+            "fps": { "num": 24, "den": 1 },
+            "frames": 144,
+            "generate": [
+                { "id": "s1", "start": 0, "end": 144, "cut": true, "prompt": "A red sailboat crosses the harbor." }
+            ]
+        });
+        let v2_plan = json!({
+            "version": 2,
+            "fps": { "num": 24, "den": 1 },
+            "frames": 144,
+            "shots": [
+                { "id": "s1", "frames": 144, "prompt": "A red sailboat crosses the harbor." }
+            ],
+            "clips": [
+                { "id": "c1", "shot_id": "s1", "track": "V1", "at": 0, "in": 0, "out": 144 }
+            ]
+        });
+
+        for (label, timeline) in [("v1", v1_plan), ("v2", v2_plan)] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, sha1) = plain_tests::stage(root.path()).await;
+
+            let png2 = root.path().join("end.png");
+            let bytes2 =
+                strassen_media::encode_png_rgb(&[0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255], 2, 2)
+                    .unwrap();
+            std::fs::write(&png2, &bytes2).unwrap();
+            let sha2 = project.folder.keep(&png2).unwrap();
+            let ending = json!({"name": "Ending", "exact": true, "kind": "image"});
+            let _ = assets::create(
+                State(api.clone()),
+                Path(project.id.clone()),
+                Ok(Bytes::from(ending.to_string())),
+            )
+            .await
+            .unwrap();
+            project
+                .folder
+                .update_lock(|lock| {
+                    lock.asset_mut("Ending", "image").versions.push(Version {
+                        number: 1,
+                        files: [("image".to_owned(), sha2.clone())].into(),
+                        ..Default::default()
+                    });
+                })
+                .unwrap();
+
+            let scene = json!({
+                "name": "Scene",
+                "exact": true,
+                "tool": "minimax-h3/generate",
+                "fields": {
+                    "prompt": "ignored box prompt",
+                    "duration_s": 5,
+                    "seed": 424242,
+                    "steps": 36,
+                    "turbo": false,
+                    "first_frame": "<Performer>",
+                    "last_frame": "<Ending>",
+                    "rewriter": "qwen4",
+                    "video_timeline": timeline
+                }
+            });
+            let _ = assets::create(
+                State(api.clone()),
+                Path(project.id.clone()),
+                Ok(Bytes::from(scene.to_string())),
+            )
+            .await
+            .unwrap();
+
+            let ask = json!({"names": ["Scene"], "on": ["rental"]});
+            super::render(&api, &project.id, serde_json::from_value(ask).unwrap())
+                .await
+                .unwrap_or_else(|refused| panic!("{label}: {:?}", refused.0));
+
+            let (target1, payload1) =
+                tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project))
+                    .await
+                    .unwrap_or_else(|_| panic!("{label}: no enhance run recorded"));
+            if label == "v2" {
+                assert!(target1.contains("minimax-h3/generate"), "{target1}");
+                let text = payload1["prompt"]["text"].as_str().or_else(|| payload1["prompt"].as_str());
+                assert_eq!(text, Some("A red sailboat crosses the harbor."), "{payload1}");
+                assert_eq!((&payload1["seed"], &payload1["steps"]), (&json!(424242), &json!(36)), "{payload1}");
+                // H3 makes 158 frames for its 144: the last picture is pinned on the last one that's shown.
+                assert_eq!(payload1["duration_s"], json!(158.0 / 24.0), "{payload1}");
+                assert_eq!(payload1["keyframes"], json!([{"image": sha1, "at_s": 0.0}, {"image": sha2, "at_s": 143.0 / 24.0}]), "{payload1}");
+                assert!(project.folder.walk_now().unwrap().pending.values().all(|p| p.version.of_shot.is_some()));
+                api.down().await.unwrap();
+                continue;
+            }
+            assert!(
+                target1.contains("prompt-enhancer/enhance"),
+                "{label}: expected prompt-enhancer/enhance, got {target1} ({payload1})"
+            );
+            assert_eq!(
+                payload1["prompt"],
+                json!("A red sailboat crosses the harbor."),
+                "{label}: {payload1}"
+            );
+            assert_eq!(payload1["mode"], json!("qwen4"), "{label}: {payload1}");
+
+            // Settle Qwen-4 rewrite so the direct H3 render dispatches as run #2.
+            let store = api.projects.store(&api, &project.id).await.unwrap();
+            let run1 = store.run_by_number(1).unwrap().unwrap();
+            let enhanced_text = "A wooden red sailboat glides across the sunlit harbor.";
+            store.place(run1.id.as_str(), "rental").unwrap();
+            store.mark_sent(run1.id.as_str(), "rental").unwrap();
+            let running = api::machine::RunState {
+                id: run1.id.to_string(),
+                number: run1.number,
+                state: "running".into(),
+                ..Default::default()
+            };
+            store.accept(run1.id.as_str(), "rental", &running).unwrap();
+            api.calcifer.ended_here(
+                &run1.id,
+                Ok(json!({
+                    "prompt": enhanced_text,
+                    "rewriter": "qwen4",
+                    "rewriter_label": "Qwen-4",
+                    "checkpoint": "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1"
+                })),
+            );
+
+            let run2 = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
+                        panic!("{label}: render failed before run 2: {}", error.message);
+                    }
+                    if let Some(run) = store.run_by_number(2).unwrap() {
+                        return run;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{label}: run 2 never recorded"));
+
+            assert!(
+                run2.target.contains("minimax-h3/generate"),
+                "{label}: expected minimax-h3/generate, got {}",
+                run2.target
+            );
+            let p2: Value =
+                serde_json::from_str(run2.spec.payload.as_ref().unwrap().get()).unwrap();
+            assert_eq!(p2["seed"], json!(424242), "{label}: {p2}");
+            assert_eq!(p2["steps"], json!(36), "{label}: {p2}");
+            assert_eq!(p2["first_frame"], json!(sha1), "{label}: {p2}");
+            assert_eq!(p2["last_frame"], json!(sha2), "{label}: {p2}");
+            assert_eq!(p2["duration_s"], json!(6.0), "{label}: {p2}");
+            let prompt_text = p2["prompt"]["text"]
+                .as_str()
+                .or_else(|| p2["prompt"].as_str())
+                .unwrap_or_default();
+            assert!(
+                prompt_text.contains(enhanced_text),
+                "{label}: expected enhanced prompt in {p2}"
+            );
+            assert!(
+                project
+                    .folder
+                    .walk_now()
+                    .unwrap()
+                    .pending
+                    .values()
+                    .all(|p| p.version.of_shot.is_none()),
+                "{label}: 1-shot direct render must not spawn timeline shot runs"
+            );
+
+            api.down().await.unwrap();
+        }
+    });
+}
+
+/// R2: A saved v1 character-swap edit upgraded via `into_v2` leaves `edit_mode` open (`None`) so
+/// the box's own `edit: "character_swap"` field is sent (NOT hardcoded `"vfx_edit"`).
+#[test]
+fn upgraded_v1_character_swap_preserves_box_edit_mode() {
+    if !strassen_media::ffmpeg_available() || !strassen_media::ffprobe_available() {
+        eprintln!("Skipping v1 character_swap edit_mode test, requires ffmpeg and ffprobe.");
+        return;
+    }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let src_mp4 = root.path().join("src.mp4");
+        filmed(&src_mp4, "testsrc2=", 10);
+        let src_sha = project.folder.keep(&src_mp4).unwrap();
+
+        let v1_edit = json!({
+            "version": 1,
+            "fps": { "num": 24, "den": 1 },
+            "frames": 240,
+            "source": { "at": 0, "in": 0, "out": 240, "sha256": src_sha },
+            "generate": [
+                { "id": "swap_1", "start": 0, "end": 120, "cut": true, "prompt": "Replace with <Performer>." }
+            ]
+        });
+        let box_def = json!({
+            "name": "Swap",
+            "exact": true,
+            "tool": "minimax-h3/edit",
+            "fields": {
+                "edit": "character_swap",
+                "video_timeline": v1_edit
+            }
+        });
+        let _ = assets::create(
+            State(api.clone()),
+            Path(project.id.clone()),
+            Ok(Bytes::from(box_def.to_string())),
+        )
+        .await
+        .unwrap();
+
+        // Served v2 must keep `edit_mode` omitted so the box's `edit` field stands.
+        let doc = super::Doc::load(&project.folder).unwrap();
+        let idx = doc.find("Swap").unwrap();
+        let served = doc.flat_fields(idx).remove(super::format::VIDEO_TIMELINE).unwrap();
+        assert_eq!(served["version"], json!(2));
+        assert!(
+            served["shots"][0].get("edit_mode").is_none(),
+            "v1->v2 upgrade must leave shot edit_mode unset: {served}"
+        );
+
+        let ask = json!({"names": ["Swap"], "on": ["rental"]});
+        super::render(&api, &project.id, serde_json::from_value(ask).unwrap())
+            .await
+            .unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let (target, payload) =
+            tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project))
+                .await
+                .unwrap();
+        assert!(target.contains("minimax-h3/edit"), "{target}");
+        assert_eq!(
+            payload["edit"],
+            json!("character_swap"),
+            "upgraded v1 edit must preserve box's `edit: character_swap`: {payload}"
+        );
+
+        // Changing the box's `edit` mode from `character_swap` to `head_swap` invalidates the shot digest.
+        let lock = project.folder.lock().unwrap();
+        let stand = doc.stand(&lock);
+        let tl = super::video_timeline::parse(&served).unwrap().unwrap();
+        let order = tl.schedule().unwrap().order;
+        let says_char = super::video_timeline::shots_now(
+            &tl,
+            &order,
+            &doc,
+            &lock,
+            &stand,
+            idx,
+            &Default::default(), None,
+        );
+        drop(lock);
+        assets::patch(
+            State(api.clone()),
+            Path((project.id.clone(), "Swap".to_owned())),
+            Ok(Bytes::from(json!({"fields": {"edit": "head_swap"}}).to_string())),
+        )
+        .await
+        .unwrap();
+        let doc2 = super::Doc::load(&project.folder).unwrap();
+        let lock2 = project.folder.lock().unwrap();
+        let stand2 = doc2.stand(&lock2);
+        let idx2 = doc2.find("Swap").unwrap();
+        let says_head = super::video_timeline::shots_now(
+            &tl,
+            &order,
+            &doc2,
+            &lock2,
+            &stand2,
+            idx2,
+            &Default::default(), None,
+        );
+        assert_ne!(
+            says_char.says["swap_1"].inputs, says_head.says["swap_1"].inputs,
+            "changing box `edit` mode must invalidate film digest when shot `edit_mode` is None"
+        );
+        api.down().await.unwrap();
+    });
+}
+
+/// R3: Rendering a box that has a v2 timeline with `"Pick up from here"` (`take.pickup`) bypasses
+/// the timeline executor and dispatches the pickup continuation request directly (zero shot runs).
+#[test]
+fn pickup_on_box_with_v2_timeline_bypasses_timeline_executor() {
+    if !strassen_media::ffmpeg_available() || !strassen_media::ffprobe_available() {
+        eprintln!("Skipping timeline pickup bypass test, requires ffmpeg and ffprobe.");
+        return;
+    }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let clip_mp4 = root.path().join("take1.mp4");
+        filmed(&clip_mp4, "testsrc2=", 5);
+        let clip_sha = project.folder.keep(&clip_mp4).unwrap();
+        {
+            let mut lock = project.folder.lock().unwrap();
+            project.folder.measure(&mut lock).unwrap();
+        }
+
+        let v2_timeline = json!({
+            "version": 2,
+            "fps": { "num": 24, "den": 1 },
+            "frames": 240,
+            "shots": [
+                { "id": "s1", "frames": 120, "prompt": "Timeline shot one." },
+                { "id": "s2", "frames": 120, "prompt": "Timeline shot two." }
+            ],
+            "clips": [
+                { "id": "c1", "shot_id": "s1", "track": "V1", "at": 0, "in": 0, "out": 120 },
+                { "id": "c2", "shot_id": "s2", "track": "V1", "at": 120, "in": 0, "out": 120 }
+            ]
+        });
+        let box_def = json!({
+            "name": "Film",
+            "exact": true,
+            "tool": "minimax-h3/generate",
+            "fields": {
+                "prompt": "The ferry sails on into the fog.",
+                "duration_s": 5,
+                "video_timeline": v2_timeline
+            }
+        });
+        let _ = assets::create(
+            State(api.clone()),
+            Path(project.id.clone()),
+            Ok(Bytes::from(box_def.to_string())),
+        )
+        .await
+        .unwrap();
+        project
+            .folder
+            .update_lock(|lock| {
+                lock.asset_mut("Film", "video").versions.push(Version {
+                    number: 1,
+                    files: [("video".to_owned(), clip_sha.clone())].into(),
+                    ..Default::default()
+                });
+            })
+            .unwrap();
+
+        let ask = json!({
+            "names": ["Film"],
+            "on": ["rental"],
+            "no_enhance": true,
+            "pickup": { "take": "<Film.1>", "out_frame": 120 }
+        });
+        super::render(&api, &project.id, serde_json::from_value(ask).unwrap())
+            .await
+            .unwrap_or_else(|refused| panic!("{:?}", refused.0));
+
+        let (target, payload) =
+            tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project))
+                .await
+                .unwrap();
+        assert!(target.contains("minimax-h3/generate"), "{target}");
+        assert_eq!(payload["pickup"]["take"]["file"], json!(clip_sha), "{payload}");
+        assert_eq!(payload["pickup"]["out_frame"], json!(120), "{payload}");
+        let prompt_text = payload["prompt"]["text"]
+            .as_str()
+            .or_else(|| payload["prompt"].as_str())
+            .unwrap_or_default();
+        assert!(
+            prompt_text.contains("The ferry sails on into the fog."),
+            "pickup must send the box's prompt directly, not timeline shots: {payload}"
+        );
+        assert!(
+            project
+                .folder
+                .walk_now()
+                .unwrap()
+                .pending
+                .values()
+                .all(|p| p.version.of_shot.is_none()),
+            "pickup render must create zero timeline shot runs"
+        );
+        assert!(
+            project.folder.lock().unwrap().asset("Film").unwrap().films.is_empty(),
+            "pickup render must create zero timeline shot films"
+        );
+        api.down().await.unwrap();
+    });
+}
+
+/// R6: Mentions inside `video_timeline` shots (`prompt`, `refs`, `keyframes`, `edit_sources`,
+/// `audio_tracks`) are real reads of the video box (`Doc::resolve`): rendering `<Hero>` and the
+/// video box together waits for `<Hero>` and delivers the newly rendered Hero to the timeline shot.
+#[test]
+fn timeline_mentions_register_as_reads_and_wait_for_upstream_box() {
+    if !strassen_media::ffmpeg_available() || !strassen_media::ffprobe_available() {
+        eprintln!("Skipping timeline reads ordering test, requires ffmpeg and ffprobe.");
+        return;
+    }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let told =
+            vault::locking_tests::silent_machine(&api, "rental", root.path().join("rental.key"))
+                .await;
+
+        let sidekick_png = root.path().join("sidekick.png");
+        let start_png = root.path().join("start.png");
+        let hero_png = root.path().join("hero.png");
+        std::fs::write(
+            &sidekick_png,
+            strassen_media::encode_png_rgb(&[0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0], 2, 2)
+                .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &start_png,
+            strassen_media::encode_png_rgb(&[255, 255, 0, 255, 255, 0, 255, 255, 0, 255, 255, 0], 2, 2)
+                .unwrap(),
+        )
+        .unwrap();
+        let hero_bytes =
+            strassen_media::encode_png_rgb(&[255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0], 2, 2)
+                .unwrap();
+        std::fs::write(&hero_png, &hero_bytes).unwrap();
+        let sidekick_sha = project.folder.keep(&sidekick_png).unwrap();
+        let start_sha = project.folder.keep(&start_png).unwrap();
+        let hero_sha = super::folder::hash(&hero_png).unwrap();
+
+        for (name, tool, prompt) in [
+            ("Hero", Some("minimax-h3-image/generate"), Some("A silver-armored knight.")),
+            ("Sidekick", None, None),
+            ("StartImg", None, None),
+        ] {
+            let mut obj = json!({"name": name, "exact": true, "kind": "image"});
+            if let Some(t) = tool {
+                obj["tool"] = json!(t);
+            }
+            if let Some(p) = prompt {
+                obj["fields"] = json!({"prompt": p});
+            }
+            let _ = assets::create(
+                State(api.clone()),
+                Path(project.id.clone()),
+                Ok(Bytes::from(obj.to_string())),
+            )
+            .await
+            .unwrap();
+        }
+        project
+            .folder
+            .update_lock(|lock| {
+                lock.asset_mut("Sidekick", "image").versions.push(Version {
+                    number: 1,
+                    files: [("image".to_owned(), sidekick_sha.clone())].into(),
+                    ..Default::default()
+                });
+                lock.asset_mut("StartImg", "image").versions.push(Version {
+                    number: 1,
+                    files: [("image".to_owned(), start_sha.clone())].into(),
+                    ..Default::default()
+                });
+            })
+            .unwrap();
+
+        let timeline = json!({
+            "version": 2,
+            "fps": { "num": 24, "den": 1 },
+            "frames": 240,
+            "shots": [
+                {
+                    "id": "s1",
+                    "frames": 120,
+                    "prompt": "<Hero> stands on the pier.",
+                    "refs": [{ "kind": "mention", "mention": "<Sidekick>" }],
+                    "keyframes": [{ "image": "<StartImg>", "at_s": 0.0 }]
+                },
+                {
+                    "id": "s2",
+                    "frames": 120,
+                    "prompt": "Match <s1:last> as fog rolls in."
+                }
+            ],
+            "clips": [
+                { "id": "c1", "shot_id": "s1", "track": "V1", "at": 0, "in": 0, "out": 120 },
+                { "id": "c2", "shot_id": "s2", "track": "V1", "at": 120, "in": 0, "out": 120 }
+            ]
+        });
+        let applied = apply::apply(
+            State(api.clone()),
+            Path(project.id.clone()),
+            Ok(Bytes::from(
+                json!({"nodes": {"Movie": {"kind": "video", "video_timeline": timeline}}}).to_string(),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(applied.errors.is_empty(), "{applied:?}");
+
+        // Static dependency graph (`Doc::resolve`): Hero, Sidekick, StartImg are all upstream reads,
+        // while local shot mention `<s1:last>` is NOT flagged as an unread canvas mention.
+        let doc = super::Doc::load(&project.folder).unwrap();
+        let (hero_i, sidekick_i, start_i, movie_i) = (
+            doc.find("Hero").unwrap(),
+            doc.find("Sidekick").unwrap(),
+            doc.find("StartImg").unwrap(),
+            doc.find("Movie").unwrap(),
+        );
+        assert!(doc.upstream[movie_i].contains(&hero_i), "{:?}", doc.upstream[movie_i]);
+        assert!(doc.upstream[movie_i].contains(&sidekick_i), "{:?}", doc.upstream[movie_i]);
+        assert!(doc.upstream[movie_i].contains(&start_i), "{:?}", doc.upstream[movie_i]);
+        let lock = project.folder.lock().unwrap();
+        let stand = doc.stand(&lock);
+        let reads = doc.reads_of(movie_i, &stand[movie_i].reads);
+        for (name, place) in [
+            ("Hero", "video_timeline.shots[0].prompt"),
+            ("Sidekick", "video_timeline.shots[0].refs[0].mention"),
+            ("StartImg", "video_timeline.shots[0].keyframes[0].image"),
+        ] {
+            assert!(
+                reads.iter().any(|r| r.name == name && r.at.iter().any(|p| p == place)),
+                "expected read {name} at {place}, got {reads:?}"
+            );
+        }
+        assert!(
+            doc.missing_names(movie_i, &[], &lock).is_empty(),
+            "local shot ref <s1:last> must not appear missing: {:?}",
+            doc.missing_names(movie_i, &[], &lock)
+        );
+        drop(lock);
+
+        // Render `Hero` and `Movie` in the same go: `Movie` MUST wait for `Hero`!
+        let ask = json!({"names": ["Hero", "Movie"], "on": ["rental"], "no_enhance": true});
+        super::render(&api, &project.id, serde_json::from_value(ask).unwrap())
+            .await
+            .unwrap_or_else(|refused| panic!("{:?}", refused.0));
+
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let run1 = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
+                    panic!("render failed before Hero accepted: {}", error.message);
+                }
+                if let Some(run) = store.run_by_number(1).unwrap()
+                    && run.state == crate::store::State::Accepted
+                {
+                    return run;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Hero run #1 never accepted");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let active_runs = store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0;
+        assert_eq!(
+            active_runs.len(),
+            1,
+            "Movie must wait for Hero before dispatching any timeline shot: {:?}",
+            active_runs.iter().map(|r| &r.target).collect::<Vec<_>>()
+        );
+        assert!(run1.target.contains("minimax-h3-image/generate"), "{}", run1.target);
+
+        // Complete `Hero` with the freshly rendered PNG.
+        told.made.lock().unwrap().insert(
+            (run1.sent_id().as_str().to_owned(), "image".to_owned()),
+            hero_bytes.clone().into(),
+        );
+        let hero_prod = json!({
+            "output": "image", "index": 0, "rev": 1,
+            "length": hero_bytes.len(),
+            "digest": hero_sha, "media_type": "image/png"
+        });
+        let events = store
+            .settle(
+                run1.id.as_str(),
+                &serde_json::from_value(json!({"status": "succeeded", "outputs": [hero_prod]})).unwrap(),
+                1,
+            )
+            .unwrap();
+        api.calcifer.publish(&run1.id, events);
+        api.calcifer.wake(&run1.id);
+
+        // Once Hero lands, Movie's Wave 0 shot `s1` dispatches and receives the newly rendered Hero!
+        let run2 = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
+                    panic!("render failed before Movie shot 1 dispatched: {}", error.message);
+                }
+                if let Some(run) = store.run_by_number(2).unwrap() {
+                    return run;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Movie shot 1 never dispatched after Hero landed");
+        assert!(run2.target.contains("minimax-h3/generate"), "{}", run2.target);
+        let p2: Value = serde_json::from_str(run2.spec.payload.as_ref().unwrap().get()).unwrap();
+        assert!(
+            p2.to_string().contains(&hero_sha),
+            "Movie shot s1 must receive newly rendered Hero {hero_sha}: {p2}"
+        );
+        assert!(
+            p2.to_string().contains(&sidekick_sha),
+            "Movie shot s1 must receive Sidekick ref {sidekick_sha}: {p2}"
+        );
+        assert!(
+            p2.to_string().contains(&start_sha),
+            "Movie shot s1 must receive StartImg keyframe {start_sha}: {p2}"
+        );
+        api.down().await.unwrap();
+    });
+}
+
+/// R7: Upgrading an undivided 30s v1 shot keeps it undivided without duplicating the full story,
+/// and upgrading a v1 draft whose span crosses an edit-source edge splits cleanly so both upgraded
+/// plans validate and save back cleanly (e.g. when switching the box's tool).
+#[test]
+fn v1_undivided_long_shot_and_source_edge_crossing_upgrade_and_save_cleanly() {
+    if !strassen_media::ffmpeg_available() || !strassen_media::ffprobe_available() {
+        eprintln!("Skipping R7 save round-trip test, requires ffmpeg and ffprobe.");
+        return;
+    }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+
+        // 1. Undivided 30-second v1 shot stays a single undivided shot and saves back cleanly.
+        let story = "A lone traveler crosses the bridge, meets an owl, and enters the castle.";
+        let v1_undivided = json!({
+            "version": 1,
+            "fps": { "num": 24, "den": 1 },
+            "frames": 720,
+            "generate": [
+                { "id": "long", "start": 0, "end": 720, "cut": true, "prompt": story }
+            ]
+        });
+        let applied = apply::apply(
+            State(api.clone()),
+            Path(project.id.clone()),
+            Ok(Bytes::from(
+                json!({"nodes": {"LongScene": {"kind": "video", "video_timeline": v1_undivided}}}).to_string(),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(applied.errors.is_empty(), "{applied:?}");
+
+        let doc = super::Doc::load(&project.folder).unwrap();
+        let served_long = doc
+            .flat_fields(doc.find("LongScene").unwrap())
+            .remove(super::format::VIDEO_TIMELINE)
+            .unwrap();
+        assert_eq!(served_long["version"], json!(2));
+        assert_eq!(served_long["shots"].as_array().unwrap().len(), 1, "{served_long}");
+        assert_eq!(served_long["shots"][0]["frames"], json!(720), "{served_long}");
+        assert_eq!(served_long["shots"][0]["prompt"], json!(story), "{served_long}");
+        assets::patch(
+            State(api.clone()),
+            Path((project.id.clone(), "LongScene".to_owned())),
+            Ok(Bytes::from(
+                json!({"fields": {"tool": "minimax-h3/generate", "video_timeline": served_long}})
+                    .to_string(),
+            )),
+        )
+        .await
+        .unwrap_or_else(|refused| panic!("saving upgraded undivided 30s shot failed: {:?}", refused.0));
+
+        // 2. Old v1 draft whose shot runs past the edge of its edit source upgrades & saves cleanly.
+        let src_mp4 = root.path().join("src10.mp4");
+        filmed(&src_mp4, "testsrc2=", 10);
+        let src_sha = project.folder.keep(&src_mp4).unwrap();
+        let v1_crossing = json!({
+            "version": 1,
+            "fps": { "num": 24, "den": 1 },
+            "frames": 300,
+            "source": { "at": 0, "in": 0, "out": 240, "sha256": src_sha },
+            "generate": [
+                { "id": "s1", "start": 120, "end": 260, "cut": true, "prompt": "Fog rolls across the harbor." }
+            ]
+        });
+        let applied2 = apply::apply(
+            State(api.clone()),
+            Path(project.id.clone()),
+            Ok(Bytes::from(
+                json!({"nodes": {"CrossScene": {"kind": "video", "video_timeline": v1_crossing}}}).to_string(),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(applied2.errors.is_empty(), "{applied2:?}");
+
+        let doc2 = super::Doc::load(&project.folder).unwrap();
+        let served_cross = doc2
+            .flat_fields(doc2.find("CrossScene").unwrap())
+            .remove(super::format::VIDEO_TIMELINE)
+            .unwrap();
+        assert_eq!(served_cross["version"], json!(2));
+        let parsed = super::video_timeline::parse(&served_cross).unwrap().unwrap();
+        assert_eq!(parsed.shots.len(), 2, "{served_cross}");
+        assert_eq!(
+            parsed.clips.iter().map(|c| (c.at, c.end_at())).collect::<Vec<_>>(),
+            vec![(120, 240), (240, 260)]
+        );
+        assets::patch(
+            State(api.clone()),
+            Path((project.id.clone(), "CrossScene".to_owned())),
+            Ok(Bytes::from(
+                json!({"fields": {"tool": "minimax-h3/edit", "video_timeline": served_cross}})
+                    .to_string(),
+            )),
+        )
+        .await
+        .unwrap_or_else(|refused| panic!("saving upgraded crossing draft failed: {:?}", refused.0));
+
+        api.down().await.unwrap();
+    });
+}
+
+/// R8: `edit_plate` compares shot IDs canonically (case- and `_`/`-`-insensitive), so a shot
+/// `Seg_1` whose clip references `seg-1` over an edit source invalidates its film when the source changes.
+#[test]
+fn edit_plate_matches_shot_ids_canonically_for_film_invalidation() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let sha_a = format!("sha256:{}", "a".repeat(64));
+        let sha_b = format!("sha256:{}", "b".repeat(64));
+        let vid_sha = format!("sha256:{}", "c".repeat(64));
+
+        let make_plan = |source_sha: &str| {
+            super::video_timeline::parse(&json!({
+                "version": 2,
+                "fps": { "num": 24, "den": 1 },
+                "frames": 120,
+                "edit_sources": [
+                    { "id": "es1", "at": 0, "in": 0, "out": 120, "sha256": source_sha }
+                ],
+                "shots": [
+                    { "id": "Seg_1", "frames": 120, "prompt": "Add rain." }
+                ],
+                "clips": [
+                    { "id": "c1", "shot_id": "seg-1", "track": "V1", "at": 0, "in": 0, "out": 120 }
+                ]
+            }))
+            .unwrap()
+            .unwrap()
+        };
+
+        let made = json!({"name": "Movie", "exact": true, "kind": "video", "fields": {}});
+        let _ = assets::create(
+            State(api.clone()),
+            Path(project.id.clone()),
+            Ok(Bytes::from(made.to_string())),
+        )
+        .await
+        .unwrap();
+
+        let tl_a = make_plan(&sha_a);
+        let tl_b = make_plan(&sha_b);
+        let order = tl_a.schedule().unwrap().order;
+        let doc = super::Doc::load(&project.folder).unwrap();
+        let idx = doc.find("Movie").unwrap();
+        let lock0 = project.folder.lock().unwrap();
+        let stand = doc.stand(&lock0);
+        let first = super::video_timeline::shots_now(
+            &tl_a,
+            &order,
+            &doc,
+            &lock0,
+            &stand,
+            idx,
+            &Default::default(), None,
+        );
+        let says_a = first.says["Seg_1"].clone();
+        drop(lock0);
+
+        project
+            .folder
+            .update_lock(|lock| {
+                let held = lock.asset_mut("Movie", "video");
+                held.list(Version {
+                    id: super::new_key(),
+                    number: super::folder::FILMS + 1,
+                    files: [("video".to_owned(), vid_sha.clone())].into(),
+                    of_shot: Some(super::folder::OfShot {
+                        shot: "Seg_1".into(),
+                        made_for: std::collections::BTreeMap::from([(says_a.key(), says_a.clone())]),
+                        seq: 1,
+                        frames: 120,
+                        holds: 120,
+                        offset: 0,
+                        carry: 0,
+                        asked: "ask-1".into(),
+                    }),
+                    ..Default::default()
+                });
+            })
+            .unwrap();
+
+        let lock1 = project.folder.lock().unwrap();
+        let same_src = super::video_timeline::shots_now(
+            &tl_a,
+            &order,
+            &doc,
+            &lock1,
+            &stand,
+            idx,
+            &Default::default(), None,
+        );
+        assert!(
+            same_src.plays.contains_key("Seg_1"),
+            "unchanged source must reuse film for Seg_1"
+        );
+        let changed_src = super::video_timeline::shots_now(
+            &tl_b,
+            &order,
+            &doc,
+            &lock1,
+            &stand,
+            idx,
+            &Default::default(), None,
+        );
+        assert_ne!(
+            says_a.inputs, changed_src.says["Seg_1"].inputs,
+            "changing edit source must change film digest for Seg_1/seg-1"
+        );
+        assert!(
+            !changed_src.plays.contains_key("Seg_1"),
+            "changing edit source must invalidate cached film and trigger re-render"
+        );
         api.down().await.unwrap();
     });
 }

@@ -1,8 +1,10 @@
 //! Canonical `video_timeline` v2 planning, validation, which film each shot plays, J8-safe frame extraction, edit-plate / audio-slice materialization, and multi-track
 //! assembly (`cl-1845`).
 //!
-//! Legacy single-shot gates (`one()`, `shot()`) have been deleted: every v2 timeline and every
-//! multi-shot or edit-source timeline executes wave-by-wave via the topological DAG scheduler.
+//! Plain single-shot timelines without edit sources, audio tracks, cutaways, refs, keyframes, or
+//! per-shot overrides route through the ordinary direct render path (preserving RC parity); all
+//! multi-shot, edit-source, cutaway, audio, and single-shot-targeted renders execute wave-by-wave
+//! via the topological DAG scheduler.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -12,8 +14,8 @@ use api::{
 };
 use serde_json::{Map, Value, json};
 use strassen_media::timeline::{
-    AssemblyPlan, ContinueFrom, FrameSelector, Goes, H3_DEFAULT_GOES, Prepared, RefMediaKind,
-    Shot, ShotEditMode, ShotFramePlan, ShotMedia, ShotRef, ShotTake, TIMELINE_V1,
+    AssemblyPlan, ContinueFrom, FrameSelector, Goes, H3_DEFAULT_GOES, Prepared,
+    RefMediaKind, Shot, ShotEditMode, ShotFramePlan, ShotKeyframe, ShotMedia, ShotRef, ShotTake, TIMELINE_V1,
     Timeline, TimelineIssue, VideoTrack, extract_bracketed_mentions,
     extract_single_frame_png, is_valid_sha256, materialize_audio_slice, name_key,
     parse_inline_frame_mention, unwrap_single_mention,
@@ -63,6 +65,21 @@ pub(super) fn served(value: &Value) -> Value {
     }
 }
 
+/// An old plan `held` with `splices` made at `path` of it as it's served, or saying `to` there. None: it's no old plan, or that isn't words of its.
+pub(super) fn typed_on_old(held: Option<&Value>, path: &str, splices: &[super::crdt::Splice], to: Option<&str>) -> Option<Value> {
+    let steps = path.strip_prefix(VIDEO_TIMELINE)?.strip_prefix('.')?;
+    let held = held.filter(|held| held.get("version").and_then(Value::as_u64) == Some(u64::from(TIMELINE_V1)))?;
+    let mut plan = served(held);
+    let leaf = steps.split('.').try_fold(&mut plan, |at, step| match at {
+        Value::Array(items) => items.get_mut(step.parse::<usize>().ok()?),
+        Value::Object(map) => map.get_mut(step),
+        _ => None,
+    })?;
+    let words = to.map_or_else(|| super::crdt::spliced(leaf.as_str().unwrap_or_default(), splices), str::to_owned);
+    *leaf = Value::String(words);
+    Some(plan)
+}
+
 /// In-place `served()` upgrade for a serialized field map (e.g. take `Version.fields` or `Draft.fields`).
 pub(super) fn upgrade_fields_map(fields: &mut Map<String, Value>) {
     if let Some(tl) = fields.get_mut(VIDEO_TIMELINE) {
@@ -86,11 +103,40 @@ pub(super) fn validate_issues(value: &Value) -> Vec<TimelineIssue> {
     }
 }
 
-/// True when a render of this video node should execute through the canonical v2 multi-shot DAG executor.
+/// The words and length of the one shot of a plan that goes the ordinary way, as its box does: an old plan's one shot that edits nothing, whatever its
+/// length, and a long one that nobody has divided. It keeps all of the box's settings, and Qwen4 rewrites and divides it.
+fn plain_shot(value: &Value) -> Option<(String, f64)> {
+    let (words, frames) = match value.get("version").and_then(Value::as_u64) == Some(u64::from(TIMELINE_V1)) {
+        true => {
+            let [span] = value.get("generate").and_then(Value::as_array)?.as_slice() else { return None };
+            if value.get("source").is_some_and(|source| !source.is_null()) { return None }
+            (span.get("prompt")?.as_str()?.to_owned(), span.get("end")?.as_u64()?.checked_sub(span.get("start")?.as_u64()?)?)
+        }
+        false => {
+            let plan = Timeline::from_value(value).ok()?;
+            let shot = plan.one_long_shot()?;
+            (shot.prompt.clone(), shot.frames.into())
+        }
+    };
+    let rate = |part: &str| value["fps"][part].as_u64().filter(|&n| n > 0);
+    Some((words, frames as f64 * rate("den")? as f64 / rate("num")? as f64))
+}
+
+/// Whether box `held`'s plan goes the ordinary way (`plain_shot`).
+pub(super) fn is_plain(held: Option<&Value>) -> bool {
+    held.is_some_and(|value| plain_shot(value).is_some())
+}
+
+/// Whether a render of this box makes the shots of its timeline one by one.
 pub(super) fn uses_timeline_executor(value: Option<&Value>, target_shot: Option<&str>) -> bool {
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return target_shot.is_some();
     };
+    // An old plan without a shot was never rendered: its box's own words are.
+    let old = value.get("version").and_then(Value::as_u64) == Some(u64::from(TIMELINE_V1));
+    if plain_shot(value).is_some() || old && value.get("generate").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+        return false;
+    }
     if target_shot.is_some() {
         return true;
     }
@@ -261,6 +307,71 @@ pub(super) fn check(
     Ok(())
 }
 
+/// A box whose plan goes the ordinary way is rendered with that shot's words and length, whatever its own fields say.
+pub(super) fn shoot(api: &crate::api::Api, held: &mut super::written::Boxed) -> Result<(), Error> {
+    let Some((words, seconds)) = held.get(VIDEO_TIMELINE).and_then(plain_shot) else { return Ok(()) };
+    let length = |tool: &str| {
+        let (_, _, function, interface) = super::vlm_routes::resolve_tool_interface(api, tool)?;
+        interface
+            .callables
+            .into_iter()
+            .find(|callable| callable.name == function)?
+            .goes_on
+            .map(|goes| goes.length)
+    };
+    let Some(length) = held.get("tool").and_then(Value::as_str).and_then(length) else {
+        return Ok(());
+    };
+    held.set("prompt", json!(words));
+    held.set(&length, json!(seconds));
+    Ok(())
+}
+
+/// What happens in each segment of a legacy v1 divided long shot. Retired in Phase 2 (`cl-1846`).
+pub(super) fn divided(timeline: &Value, ends: &[u32]) -> Option<api::calcifer::goes::Divided> {
+    use api::calcifer::goes::{Divided, Same, Segment};
+    plain_shot(timeline)?;
+    let span = timeline.get("generate")?.as_array()?.first()?;
+    let span_start = u32::try_from(span.get("start")?.as_u64()?).ok()?;
+    let segments_val = span.get("segments")?;
+    let segments_raw: Vec<strassen_media::timeline::Segment> =
+        serde_json::from_value(segments_val.clone()).ok()?;
+    if !segments_raw
+        .iter()
+        .map(|s| s.end.saturating_sub(span_start))
+        .eq(ends.iter().copied())
+    {
+        return None;
+    }
+    let same: strassen_media::timeline::Same = span
+        .get("same")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let strassen_media::timeline::Same {
+        look,
+        people,
+        place,
+        light,
+        camera,
+        sound,
+        music,
+    } = same;
+    let segments = segments_raw
+        .into_iter()
+        .map(|part| Segment {
+            happens: part.prompt,
+            ends: part.ends,
+            in_picture: part.in_picture,
+            place_in_picture: part.place_in_picture,
+        })
+        .collect();
+    Some(Divided {
+        same: Same { look, people, place, light, camera, sound, music },
+        segments,
+        warnings: vec![],
+    })
+}
+
 /// Validate and freeze multi-shot / single-shot timeline render requests into the render snapshot
 /// (`written`), replacing the deleted v1 single-shot gate `snapshot()` / `one()` / `shot()`.
 pub(super) fn prepare_snapshot(
@@ -292,10 +403,9 @@ pub(super) fn prepare_snapshot(
             .clone();
         let draft = parse(&value)?.ok_or_else(|| bad("Choose a saved video timeline."))?;
         check_media(lock, &draft)?;
-        let goes = h3_goes();
-        let assembly = draft.compile_assembly(&goes).map_err(bad)?;
         let resolved = resolve_target_shot(&draft, shot_id)
             .ok_or_else(|| bad(format!("Timeline has no shot `{shot_id}`.")))?;
+        let assembly = draft.compile_shots(&h3_goes(), &BTreeSet::from([resolved.id.clone()])).map_err(bad)?;
         if assembly.edit_plates.contains_key(&resolved.id)
             && !(1..=strassen_media::timeline::MAX_SHOT_FRAMES_H3).contains(&resolved.frames)
         {
@@ -310,6 +420,12 @@ pub(super) fn prepare_snapshot(
         let Some(value) = held.get(VIDEO_TIMELINE).filter(|v| !v.is_null()).cloned() else {
             continue;
         };
+        if !uses_timeline_executor(Some(&value), None) {
+            continue;
+        }
+        if asked.n != 1 || asked.seeds.len() > 1 {
+            return Err(bad("A video with a timeline is rendered once at a time. Render one of its shots again for another film of it."));
+        }
         let draft = parse(&value)?.ok_or_else(|| bad("Invalid video timeline."))?;
         if draft.shots.is_empty() && draft.edit_sources.is_empty() {
             continue;
@@ -352,16 +468,57 @@ fn ensure_h3_tool_on_snapshot(held: &mut super::written::Boxed, assembly: &Assem
 #[derive(Default)]
 pub(super) struct Shots {
     pub says: BTreeMap<String, MadeFor>,
+    /// Those with a film that was made for it. A shot that starts from one without isn't among them: a render makes it too.
     pub plays: BTreeMap<String, ShotTake>,
+    /// The film each shows: that one, else its last, if it's long enough.
+    pub shows: BTreeMap<String, ShotTake>,
 }
 
 impl Shots {
-    /// `timeline`'s shots with the films they play: what reads another shot's frames finds them there.
+    /// `timeline`'s shots with the films they show: what reads another shot's frames finds them there.
     pub(super) fn put_in(&self, timeline: &mut Timeline) {
         for shot in &mut timeline.shots {
-            shot.take = self.plays.get(&shot.id).cloned();
+            shot.take = self.shows.get(&shot.id).cloned();
         }
     }
+
+    /// What a render of `shot` alone makes: it, and what it can't be made without.
+    pub(super) fn to_make_one(&self, timeline: &Timeline, shot: &str) -> BTreeSet<String> {
+        let mut make = BTreeSet::from([shot.to_owned()]);
+        let mut left = vec![shot.to_owned()];
+        while let Some(shot) = left.pop() {
+            for edge in timeline.upstream_edges(&shot) {
+                if !self.shows.contains_key(&edge.from_shot) && make.insert(edge.from_shot.clone()) { left.push(edge.from_shot); }
+            }
+        }
+        make
+    }
+}
+
+/// The box's own first and last picture, where the video begins and ends with `shot` and it has none pinned there.
+fn box_ends<'a>(timeline: &Timeline, node_fields: &'a Map<String, Value>, shot: &Shot) -> Vec<(&'static str, &'a str)> {
+    let picture = |field: &str| node_fields.get(field).and_then(Value::as_str).filter(|picture| !picture.trim().is_empty());
+    let mine = |clip: &&strassen_media::timeline::Clip| clip.track == VideoTrack::V1 && name_key(&clip.shot_id) == name_key(&shot.id);
+    let pinned = |frame: u32| shot.keyframes.iter().any(|pin| (pin.at_s * timeline.fps.as_f64()).round() as u32 == frame);
+    let opens = shot.continue_from.is_none() && !pinned(0) && timeline.clips.iter().filter(mine).any(|clip| clip.at == 0 && clip.start == 0);
+    let closes = !pinned(shot.frames - 1) && timeline.clips.iter().filter(mine).any(|clip| clip.end_at() == timeline.frames && clip.end == shot.frames);
+    [("first_frame", opens), ("last_frame", closes)].into_iter().filter(|(_, there)| *there).filter_map(|(field, _)| Some((field, picture(field)?))).collect()
+}
+
+/// The box's own settings, as each run of a shot gets them, and so what a film was made with.
+fn settings(node_fields: &Map<String, Value>, shot: &Shot, hears: bool, is_edit: bool) -> Map<String, Value> {
+    let node = |field: &str| node_fields.get(field).filter(|value| !value.is_null()).cloned();
+    let turbo = shot.turbo.map(Value::Bool).or_else(|| node("turbo"));
+    [
+        ("quality", shot.quality.clone().map(Value::String).or_else(|| node("quality"))),
+        ("steps", node("steps").filter(|_| turbo != Some(Value::Bool(true)))),
+        ("turbo", turbo),
+        ("aspect_ratio", node("aspect_ratio").filter(|_| !is_edit)),
+        ("edit", is_edit.then(|| shot.edit_mode.map(|kind| json!(kind)).or_else(|| node("edit")).unwrap_or_else(|| json!(ShotEditMode::VfxEdit)))),
+        ("seed", shot.seed.map(|seed| json!(seed)).or_else(|| node("seed"))),
+        ("hear_source_audio", shot.hear_source_audio.map(Value::Bool).or_else(|| hears.then_some(Value::Bool(true))).or_else(|| node("hear_source_audio"))),
+        ("generate_audio", shot.generate_audio.map(Value::Bool).or_else(|| node("generate_audio"))),
+    ].into_iter().filter_map(|(field, value)| Some((field.to_owned(), value?))).collect()
 }
 
 fn take_of(film: &Version) -> Option<ShotTake> {
@@ -380,21 +537,21 @@ fn take_of(film: &Version) -> Option<ShotTake> {
 
 /// Where in its edit source `shot` starts, if it's an edit of one.
 fn edit_plate(timeline: &Timeline, shot: &Shot) -> Option<Value> {
-    let clip = timeline.clips.iter().find(|clip| clip.track == VideoTrack::V1 && clip.shot_id == shot.id)?;
+    let clip = timeline.clips.iter().find(|clip| clip.track == VideoTrack::V1 && name_key(&clip.shot_id) == name_key(&shot.id))?;
     let source = timeline.edit_sources.iter().find(|source| source.at <= clip.at && clip.at < source.end_at())?;
     Some(json!([source.sha256, source.start + clip.at - source.at]))
 }
 
 /// What each shot of asset `i`'s `timeline` says now, in the order they're made, blind to names, and the film of its box's that was made for it.
-/// `again`: those to make anew though they have one. Two shots with the same words have a film each.
-pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: &Lock, stand: &[format::Standing], i: usize, again: &BTreeSet<String>) -> Shots {
+/// `again`: those to make anew though they have one. `seed`: only a film made with it counts. Two shots with the same words have a film each.
+pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: &Lock, stand: &[format::Standing], i: usize, again: &BTreeSet<String>, seed: Option<u64>) -> Shots {
     let mut now = Shots::default();
     let node_fields = doc.inputs_of(i);
     let held = lock.asset(&doc.assets[i].name);
-    let node = |field: &str| node_fields.get(field).cloned().unwrap_or(Value::Null);
+    let edges = timeline.dependency_edges();
 
     // What another shot's film shows there, or what it will be made for.
-    let film_of = |up: &Shot, frame: u32, now: &Shots| match (now.plays.get(&up.id), now.says.get(&up.id)) {
+    let film_of = |up: &Shot, frame: u32, now: &Shots| match (now.shows.get(&up.id), now.says.get(&up.id)) {
         (Some(film), _) => json!([film.video_sha256, film.content_offset_frames + frame]),
         (None, says) => json!([says.map(MadeFor::key), frame]),
     };
@@ -435,12 +592,13 @@ pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: 
             let up = timeline.shot(&from.shot_id);
             json!([from.carried_frames, up.map(|up| film_of(up, from.out_frame.unwrap_or(up.frames), &now))])
         });
-        let turbo = shot.turbo.map_or_else(|| node("turbo"), Value::Bool);
-        let steps = if turbo == true { Value::Null } else { node("steps") };
+        let plate = edit_plate(timeline, shot);
+        let ends: Vec<Value> = box_ends(timeline, &node_fields, shot).into_iter().filter(|_| plate.is_none())
+            .map(|(field, picture)| json!([field, unwrap_single_mention(picture).map_or_else(|| json!(picture), |inner| named(inner, &now))])).collect();
+        let along_sound = sound_along(timeline, shot);
+        let settings = settings(&node_fields, shot, along_sound.iter().any(|sound| sound.frame < shot.frames), plate.is_some());
         let inputs = format::digest(&json!({
-            "words": blind, "reads": reads, "refs": refs, "goes_on": goes_on, "plate": edit_plate(timeline, shot), "edit": shot.edit_mode,
-            "quality": shot.quality.clone().map_or_else(|| node("quality"), Value::String), "turbo": turbo, "steps": steps, "aspect_ratio": node("aspect_ratio"), "seed": shot.seed,
-            "hears": shot.hear_source_audio.map_or_else(|| node("hear_source_audio"), Value::Bool), "sounds": shot.generate_audio.map_or_else(|| node("generate_audio"), Value::Bool),
+            "made": doc.assets[i].made, "settings": settings, "words": blind, "reads": reads, "refs": refs, "goes_on": goes_on, "ends": ends, "plate": plate, 
         }));
         let mut along: Vec<Along> = shot.keyframes.iter().map(|pin| {
             let shown = match unwrap_single_mention(&pin.image) {
@@ -449,13 +607,17 @@ pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: 
             };
             Along { frame: (pin.at_s * timeline.fps.as_f64()).round() as u32, inputs: format::digest(&shown), until: None }
         }).collect();
-        along.extend(sound_along(timeline, shot));
+        along.extend(along_sound);
         along.sort_by(|a, b| (a.frame, &a.inputs).cmp(&(b.frame, &b.inputs)));
         let says = MadeFor { inputs, along };
-        if !again.contains(&shot.id) {
-            let film = held.into_iter().flat_map(|held| held.films_of(&shot.id)).find(|film| film.of_shot.as_ref().is_some_and(|of| of.suits(&says, shot.frames)));
-            now.plays.extend(film.and_then(take_of).map(|film| (shot.id.clone(), film)));
+        let films: Vec<(&folder::OfShot, ShotTake)> = held.into_iter().flat_map(|held| held.films_of(&shot.id)).filter(|film| seed.is_none() || film.seed == seed).filter_map(|film| Some((film.of_shot.as_ref()?, take_of(film)?))).collect();
+        let suits = films.iter().find(|(of, _)| of.suits(&says, shot.frames)).map(|(_, film)| film.clone());
+        if let Some(film) = suits.clone().or_else(|| films.iter().find(|(of, _)| of.frames >= shot.frames).map(|(_, film)| film.clone())) {
+            now.shows.insert(shot.id.clone(), film);
         }
+        // What it starts from is made anew by the same render, and then it is too.
+        let stands = !again.contains(&shot.id) && edges.iter().filter(|edge| edge.to_shot == shot.id).all(|edge| now.plays.contains_key(&edge.from_shot));
+        now.plays.extend(suits.filter(|_| stands).map(|film| (shot.id.clone(), film)));
         now.says.insert(shot.id.clone(), says);
     }
     now
@@ -479,22 +641,49 @@ fn sound_along(timeline: &Timeline, shot: &Shot) -> Vec<Along> {
     heard.collect()
 }
 
+/// `shots` of asset `i`'s plan as a person calls them.
+pub(super) fn called(doc: &Doc, i: usize, shots: &[String]) -> Vec<String> {
+    let plan = doc.assets[i].video_timeline.as_ref().and_then(|value| Timeline::from_value(value).ok());
+    shots.iter().map(|id| plan.as_ref().and_then(|plan| plan.shot(id)).map_or_else(|| id.clone(), Shot::called)).collect()
+}
+
+/// What a render of asset `i`'s timeline makes as it stands, and of each of its shots alone. None: it isn't made shot by shot.
+pub(super) fn will_make(doc: &Doc, lock: &Lock, stand: &[format::Standing], i: usize) -> Option<api::calcifer::project::WillMake> {
+    use api::calcifer::project::{ToMake, WillMake};
+    let value = doc.assets[i].video_timeline.as_ref().filter(|value| uses_timeline_executor(Some(value), None))?;
+    let refused = |why: String| ToMake { shots: vec![], refused: Some(why) };
+    let plan = match Timeline::from_value(value) { Ok(plan) => plan, Err(why) => return Some(WillMake { video: refused(why.to_string()), ..WillMake::default() }) };
+    let whole = |why: String| Some(WillMake { shots: plan.shots.iter().map(|shot| (shot.id.clone(), refused(why.clone()))).collect(), video: refused(why) });
+    if let Some(issue) = plan.validate_detailed().into_iter().find(|issue| issue.code != "timeline_dependency_cycle") { return whole(issue.message) }
+    let order = match plan.schedule() { Ok(schedule) => schedule.order, Err(_) => return whole("Some shots wait for each other. Remove one of their links.".into()) };
+    let now = shots_now(&plan, &order, doc, lock, stand, i, &BTreeSet::new(), None);
+    let goes = h3_goes();
+    let said = |plan: Result<AssemblyPlan, strassen_media::MediaError>, makes: &dyn Fn(&String) -> bool| match plan {
+        Ok(plan) => ToMake { shots: order.iter().filter(|shot| plan.required_shots.contains(shot) && makes(shot)).cloned().collect(), refused: None },
+        Err(strassen_media::MediaError::Config(why)) => refused(why),
+        Err(why) => refused(why.to_string()),
+    };
+    let shots = plan.shots.iter().map(|shot| (shot.id.clone(), said(plan.compile_shots(&goes, &now.to_make_one(&plan, &shot.id)), &|_| true))).collect();
+    Some(WillMake { video: said(plan.compile_assembly(&goes), &|shot| !now.plays.contains_key(shot)), shots })
+}
+
 /// The films of asset `i`'s shots, as its page shows them: of each shot the one that plays first, whether it was made for what the shot says now or not.
 pub(super) fn films_shown(doc: &Doc, lock: &Lock, stand: &[format::Standing], i: usize) -> Vec<(Version, bool, bool)> {
     let Some(held) = lock.asset(&doc.assets[i].name).filter(|held| !held.films.is_empty()) else { return vec![] };
     let plan = doc.assets[i].video_timeline.as_ref().and_then(|plan| Timeline::from_value(plan).ok());
-    let now = plan.as_ref().and_then(|plan| Some(shots_now(plan, &plan.schedule().ok()?.order, doc, lock, stand, i, &BTreeSet::new()))).unwrap_or_default();
+    let now = plan.as_ref().and_then(|plan| Some(shots_now(plan, &plan.schedule().ok()?.order, doc, lock, stand, i, &BTreeSet::new(), None))).unwrap_or_default();
     let mut shots: Vec<&str> = plan.iter().flat_map(|plan| &plan.shots).map(|shot| shot.id.as_str()).collect();
     for of in held.films.iter().filter_map(|film| film.of_shot.as_ref()) {
         if !shots.iter().any(|shot| super::graph::name_key(shot) == super::graph::name_key(&of.shot)) { shots.push(&of.shot); }
     }
     let shown = shots.into_iter().flat_map(|shot| {
         let mut films = held.films_of(shot);
-        let plays = now.plays.get(shot);
+        let plays = now.shows.get(shot);
+        let suits = now.plays.contains_key(shot);
         // One made for other words goes on playing until there's a new one.
         films.sort_by_key(|film| plays.is_some_and(|plays| plays.take_id != film.id));
         let in_plan = plan.as_ref().is_some_and(|plan| plan.shot(shot).is_some());
-        films.into_iter().enumerate().map(move |(n, film)| (film.clone(), n == 0 && in_plan, n == 0 && plays.is_some())).collect::<Vec<_>>()
+        films.into_iter().enumerate().map(move |(n, film)| (film.clone(), n == 0 && in_plan, n == 0 && suits)).collect::<Vec<_>>()
     });
     shown.collect()
 }
@@ -531,7 +720,7 @@ pub(super) fn scratch(folder: &Folder) -> Result<tempfile::TempDir, Error> {
         .map_err(bad)
 }
 
-/// Extract exact frame `frame_idx` from `video_path` into `private_io::cache(..., "timeline-frames")`
+/// Extract exact frame `frame_idx` from `video_path` into `private_io::cache(..., "clips")`
 /// (J8 encrypted-vault safe, zero stray canvas PNG boxes; `cl-1845` §2.4).
 pub(super) fn extract_frame_ref(
     folder: &Folder,
@@ -544,11 +733,11 @@ pub(super) fn extract_frame_ref(
     let cache_dir = crate::private_io::cache(
         scope.as_ref(),
         home.cache_dir().join("clips"),
-        "timeline-frames",
+        "clips",
     )?;
     let sha_hex = video_sha256.strip_prefix("sha256:").unwrap_or(video_sha256);
-    let prefix: String = sha_hex.chars().take(16).collect();
-    let cached = cache_dir.join(format!("{prefix}-f{frame_idx}.png"));
+    // Named as every piece cut from a file is: once that goes for good, `purge` finds it.
+    let cached = cache_dir.join(format!("{sha_hex}-f{frame_idx}.png"));
     if cached.is_file() {
         let digest = folder::hash(&cached)?;
         return Ok((digest, cached));
@@ -566,7 +755,7 @@ pub(super) fn extract_frame_ref(
     Ok((digest, cached))
 }
 
-/// Slice `[start_s, end_s)` from an `AudioTrackClip` into `private_io::cache(..., "timeline-audio")`
+/// Slice `[start_s, end_s)` from an `AudioTrackClip` into `private_io::cache(..., "clips")`
 /// for H3 `hear_source_audio` conditioning (`cl-1845` §4.2), padding leading silence when the clip
 /// begins after `shot_start_s` so the WAV always starts at this shot's `t = 0`.
 pub(super) struct SlicedAudio {
@@ -626,15 +815,14 @@ pub(super) fn materialize_shot_audio_slice(
     let cache_dir = crate::private_io::cache(
         scope.as_ref(),
         home.cache_dir().join("clips"),
-        "timeline-audio",
+        "clips",
     )?;
     std::fs::create_dir_all(&cache_dir).map_err(bad)?;
     let sha_hex = clip.sha256.strip_prefix("sha256:").unwrap_or(&clip.sha256);
-    let prefix: String = sha_hex.chars().take(16).collect();
     let start_ms = (src_start_s * 1000.0).round() as u64;
     let end_ms = (src_end_s * 1000.0).round() as u64;
     let lead_ms = (lead_silence_s * 1000.0).round() as u64;
-    let cached = cache_dir.join(format!("{prefix}-{start_ms}-{end_ms}-lead{lead_ms}.wav"));
+    let cached = cache_dir.join(format!("{sha_hex}-{start_ms}-{end_ms}-lead{lead_ms}.wav"));
     if !cached.is_file() {
         materialize_audio_slice(&file, src_start_s, src_end_s, lead_silence_s, &cached)
             .map_err(bad)?;
@@ -649,12 +837,11 @@ pub(super) fn materialize_shot_audio_slice(
     ))
 }
 
-/// Temporary lossless edit plate kept alive through upload, owned inside `private_io::cache`.
+/// The lossless piece of its source that an edit shot is made on.
 pub(super) struct Plate {
     pub file: PathBuf,
     pub digest: String,
     pub warnings: Vec<String>,
-    _dir: tempfile::TempDir,
 }
 
 /// Resolve all local `edit_sources` and `audio_tracks` paths from `folder` and build `Prepared`.
@@ -700,21 +887,29 @@ pub(super) fn prepare_assembly(
         .map_err(bad)
 }
 
-/// Materialize the exact lossless `[source_start, source_end)` plate MP4 for Edit shot `shot_id`.
+/// Materialize the exact lossless `[source_start, source_end)` plate MP4 for Edit shot `shot_id`, among the pieces cut from its source, by whose hash
+/// it's named.
 pub(super) fn materialize_edit_plate(
     folder: &Folder,
+    home: &platform::paths::Home,
+    assembly: &AssemblyPlan,
     prepared: &Prepared,
     shot_id: &str,
 ) -> Result<Plate, Error> {
-    let dir = scratch(folder)?;
-    let file = dir.path().join("plate.mp4");
-    prepared.materialize_edit_plate(shot_id, &file).map_err(bad)?;
-    Ok(Plate {
-        digest: folder::hash(&file)?,
-        file,
-        warnings: prepared.warnings.clone(),
-        _dir: dir,
-    })
+    let of = assembly.edit_plates.get(shot_id).ok_or_else(|| bad(format!("Shot `{shot_id}` edits no source.")))?;
+    let scope = crate::private_io::of_path(&folder.dir)?;
+    let dir = crate::private_io::cache(scope.as_ref(), home.cache_dir().join("clips"), "clips")?;
+    std::fs::create_dir_all(&dir).map_err(bad)?;
+    let source = of.sha256.strip_prefix("sha256:").unwrap_or(&of.sha256);
+    let file = dir.join(format!("{source}-{}-{}-plate-{}.mp4", of.source_start, of.source_end, assembly.fps.as_f64()));
+    if !file.is_file() {
+        // Whole under its name, or not there.
+        let making = tempfile::Builder::new().prefix(source).tempdir_in(&dir).map_err(bad)?;
+        let made = making.path().join("plate.mp4");
+        prepared.materialize_edit_plate(shot_id, &made).map_err(bad)?;
+        std::fs::rename(&made, &file).map_err(bad)?;
+    }
+    Ok(Plate { digest: folder::hash(&file)?, file, warnings: prepared.warnings.clone() })
 }
 
 /// Assemble all rendered shots + edit sources + audio tracks into the final composite take MP4
@@ -818,7 +1013,6 @@ pub(super) struct PreparedShotInputs {
     pub last_frame: Option<String>,
     pub pickup_handoff: Option<PickupHandoff>,
     pub warnings: Vec<String>,
-    pub _plate: Option<Plate>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -898,9 +1092,10 @@ pub(super) fn prepare_shot_inputs(
         Ok(png_sha)
     };
 
-    // 1. Rewrite inline `<segJ:t>` mentions inside `shot.prompt` to unique `binder::Inline` image keys.
-    let mut rewritten_prompt = String::with_capacity(shot.prompt.len());
-    let mut rest = shot.prompt.as_str();
+    // 1. Expand text-box mentions and rewrite inline `<segJ:t>` mentions inside `shot.prompt` to unique `binder::Inline` image keys.
+    let expanded_prompt = doc.expand_text_mentions(&shot.prompt, &[]);
+    let mut rewritten_prompt = String::with_capacity(expanded_prompt.len());
+    let mut rest = expanded_prompt.as_str();
     let mut inline_seen: BTreeMap<(String, String), String> = BTreeMap::new();
     while let Some(open) = rest.find('<') {
         let after = &rest[open + 1..];
@@ -1037,7 +1232,12 @@ pub(super) fn prepare_shot_inputs(
     let fps_f = timeline.fps.as_f64();
     let mut resolved_kfs: Vec<(u32, f64, String)> = Vec::with_capacity(shot.keyframes.len());
     if !is_edit {
-        for kf in &shot.keyframes {
+        // The box's own ends are pinned like any: H3 makes more frames than the shot holds, and its last picture belongs on the last one shown.
+        let ends = box_ends(timeline, node_fields, shot).into_iter().map(|(field, picture)| ShotKeyframe {
+            image: picture.to_owned(),
+            at_s: if field == "first_frame" { 0.0 } else { f64::from(shot.frames - 1) / fps_f },
+        });
+        for kf in &ends.chain(shot.keyframes.iter().cloned()).collect::<Vec<_>>() {
             let frame = (kf.at_s * fps_f).round() as u32;
             let sha = if is_valid_sha256(&kf.image) {
                 kf.image.clone()
@@ -1101,22 +1301,12 @@ pub(super) fn prepare_shot_inputs(
     }
 
     // 5. Materialize edit plate or resolve pickup handoff.
-    let mut plate = None;
     let mut pickup_handoff = None;
     let tool = if is_edit {
-        let p = materialize_edit_plate(folder, prepared_assembly, &shot.id)?;
+        let p = materialize_edit_plate(folder, home, assembly, prepared_assembly, &shot.id)?;
         fields.insert("plate".into(), json!(p.digest));
-        let mode = match shot.edit_mode.unwrap_or(ShotEditMode::VfxEdit) {
-            ShotEditMode::CharacterSwap => "character_swap",
-            ShotEditMode::HeadSwap => "head_swap",
-            ShotEditMode::MotionTransfer => "motion_transfer",
-            ShotEditMode::StyleTransfer => "style_transfer",
-            ShotEditMode::VfxEdit => "vfx_edit",
-        };
-        fields.insert("edit".into(), json!(mode));
         warnings.extend(p.warnings.iter().cloned());
         extra_clips.push((p.digest.clone(), p.file.clone()));
-        plate = Some(p);
         "_/minimax-h3/edit"
     } else {
         if let Some(dur_s) = frame_plan.wire_duration_s(h3_goes().fps) {
@@ -1149,32 +1339,10 @@ pub(super) fn prepare_shot_inputs(
 
     fields.insert("prompt".into(), json!(rewritten_prompt));
 
-    // Carry through H3 options (shot overrides node).
-    if let Some(q) = shot.quality.as_deref().or_else(|| node_fields.get("quality").and_then(Value::as_str)) {
-        fields.insert("quality".into(), json!(q));
+    fields.extend(settings(node_fields, shot, has_audio_slice, is_edit));
+    if !is_edit {
     }
-    if let Some(t) = shot.turbo.or_else(|| node_fields.get("turbo").and_then(Value::as_bool)) {
-        fields.insert("turbo".into(), json!(t));
-    }
-    if let Some(ar) = node_fields.get("aspect_ratio").and_then(Value::as_str)
-        && !is_edit
-    {
-        fields.insert("aspect_ratio".into(), json!(ar));
-    }
-    if let Some(hear) = shot
-        .hear_source_audio
-        .or_else(|| has_audio_slice.then_some(true))
-        .or_else(|| node_fields.get("hear_source_audio").and_then(Value::as_bool))
-    {
-        fields.insert("hear_source_audio".into(), json!(hear));
-    }
-    if let Some(gen_a) = shot
-        .generate_audio
-        .or_else(|| node_fields.get("generate_audio").and_then(Value::as_bool))
-    {
-        fields.insert("generate_audio".into(), json!(gen_a));
-    }
-    if let Some(seed) = explicit_seed.or(shot.seed) {
+    if let Some(seed) = explicit_seed {
         fields.insert("seed".into(), json!(seed));
     }
 
@@ -1190,7 +1358,6 @@ pub(super) fn prepare_shot_inputs(
         last_frame,
         pickup_handoff,
         warnings,
-        _plate: plate,
     })
 }
 

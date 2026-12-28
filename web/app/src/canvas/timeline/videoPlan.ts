@@ -231,7 +231,6 @@ export function validPlanV2(input: unknown): input is VideoPlanV2 {
       !validShotId(shot.id) ||
       !frame(shot.frames) ||
       shot.frames < 1 ||
-      shot.frames > 362 ||
       typeof shot.prompt !== "string"
     ) {
       return false
@@ -314,6 +313,40 @@ export function validPlanV2(input: unknown): input is VideoPlanV2 {
       cursor = es.at + (es.out - es.in)
     }
   }
+  for (const shot of p.shots) {
+    if (shot.frames <= 362) continue
+    const key = nameKey(shot.id)
+    const v1Clips = v1.filter((c) => nameKey(c.shot_id) === key)
+    const hasV2 = v2.some((c) => nameKey(c.shot_id) === key)
+    const overlapsSource =
+      p.edit_sources != null &&
+      v1Clips.some((c) =>
+        p.edit_sources!.some((es) => {
+          const esEnd = es.at + (es.out - es.in)
+          const cEnd = c.at + (c.out - c.in)
+          return c.at < esEnd && cEnd > es.at
+        }),
+      )
+    const isPlainUndivided =
+      !overlapsSource &&
+      !hasV2 &&
+      shot.frames <= p.frames &&
+      shot.continue_from == null &&
+      !shot.refs?.length &&
+      !shot.keyframes?.length &&
+      shot.edit_mode == null &&
+      shot.hear_source_audio == null &&
+      shot.generate_audio == null &&
+      shot.seed == null &&
+      shot.quality == null &&
+      shot.turbo == null &&
+      v1Clips.length === 1 &&
+      v1Clips[0].in === 0 &&
+      v1Clips[0].out === shot.frames &&
+      v1Clips[0].audio_mode == null &&
+      v1Clips[0].audio_gain_db == null
+    if (!isPlainUndivided) return false
+  }
   if (p.audio_tracks != null) {
     if (!Array.isArray(p.audio_tracks)) return false
     const aIds = new Set<string>()
@@ -366,162 +399,6 @@ export function classifySavedPlan(saved: unknown): SavedPlanMode {
   if (validPlanV2(saved)) return { kind: "readonly_v2", plan: saved }
   if (validPlanV1(saved)) return { kind: "editable_v1", plan: saved }
   return { kind: "invalid" }
-}
-
-/** Match Rust `H3_DEFAULT_GOES.ends(frames, continues)` (24 fps, `17n + 5`, max 362, carries 22). */
-function h3Ends(frames: number, continues: boolean): number[] {
-  const step = 17
-  const offset = 5
-  const maxFrames = 362
-  const carries = 22
-  const added = Math.floor((maxFrames - carries) / step) * step // 340
-  const firstOffset = continues ? 0 : offset
-  const firstMost = continues ? added : maxFrames
-  const count = 1 + Math.ceil(Math.max(0, frames - firstMost) / added)
-  const ends: number[] = []
-  let end = 0
-  for (let left = count; left >= 2; left -= 1) {
-    const segOffset = end === 0 ? firstOffset : 0
-    const segMost = end === 0 ? firstMost : added
-    const rest = frames - end
-    const least = Math.ceil(Math.max(0, rest - (left - 1) * added - segOffset) / step)
-    const even = Math.floor((Math.max(0, Math.floor(rest / left) - segOffset) + Math.floor(step / 2)) / step)
-    const maxSteps = Math.floor((segMost - segOffset) / step)
-    end += Math.min(Math.max(even, least), maxSteps) * step + segOffset
-    ends.push(end)
-  }
-  ends.push(frames)
-  return ends
-}
-
-/** Upgrade a v1 plan to canonical v2 in memory (v2 plans pass through unchanged). */
-export function upgradePlan(plan: AnyVideoPlan): VideoPlanV2 {
-  if (plan.version === 2) return plan
-  const edit_sources: EditSourceClip[] = plan.source
-    ? [
-        {
-          id: "source-0",
-          at: plan.source.at,
-          in: plan.source.in,
-          out: plan.source.out,
-          take_id: plan.source.take_id,
-          sha256: plan.source.sha256,
-          retain_audio: true,
-        },
-      ]
-    : []
-  const srcStart = plan.source?.at ?? -1
-  const srcEnd = plan.source ? plan.source.at + (plan.source.out - plan.source.in) : -1
-  const sorted = [...plan.generate].sort((a, b) => a.start - b.start)
-
-  const usedShotKeys = new Set<string>()
-  const allocShotId = (raw: string): string => {
-    const base = isValidShotIdString(raw) ? raw : `shot_${raw.replace(/[^A-Za-z0-9_-]/g, "_")}`
-    let candidate = base
-    let n = 2
-    while (usedShotKeys.has(nameKey(candidate))) {
-      candidate = `${base}_${n}`
-      n += 1
-    }
-    usedShotKeys.add(nameKey(candidate))
-    return candidate
-  }
-
-  const shots: Shot[] = []
-  const clips: TimelineClip[] = []
-  let prevGen: { id: string; end: number; frames: number } | undefined
-  for (const span of sorted) {
-    const len = span.end - span.start
-    const insideSource = plan.source != null && span.start >= srcStart && span.end <= srcEnd
-    const overlapsSource = plan.source != null && span.start < srcEnd && span.end > srcStart
-
-    if (len <= 362) {
-      const id = allocShotId(span.id)
-      const continue_from: ContinueFrom | undefined =
-        !span.cut && !overlapsSource && prevGen && prevGen.end === span.start && prevGen.frames >= 22 && len <= 340
-          ? { shot_id: prevGen.id, carried_frames: 22 }
-          : undefined
-      shots.push({
-        id,
-        frames: len,
-        prompt: span.prompt,
-        ...(continue_from ? { continue_from } : {}),
-        ...(insideSource ? { edit_mode: "vfx_edit" as const } : {}),
-      })
-      clips.push({
-        id: `clip-${id}`,
-        shot_id: id,
-        track: "V1",
-        at: span.start,
-        in: 0,
-        out: len,
-      })
-      prevGen = overlapsSource ? undefined : { id, end: span.end, frames: len }
-    } else if (overlapsSource) {
-      let offset = 0
-      let part = 1
-      while (offset < len) {
-        const chunkLen = Math.min(len - offset, 362)
-        const chunkStart = span.start + offset
-        const chunkEnd = chunkStart + chunkLen
-        const chunkInside = plan.source != null && chunkStart >= srcStart && chunkEnd <= srcEnd
-        const id = allocShotId(`${span.id}__p${part}`)
-        shots.push({
-          id,
-          frames: chunkLen,
-          prompt: span.prompt,
-          ...(chunkInside ? { edit_mode: "vfx_edit" as const } : {}),
-        })
-        clips.push({
-          id: `clip-${id}`,
-          shot_id: id,
-          track: "V1",
-          at: chunkStart,
-          in: 0,
-          out: chunkLen,
-        })
-        offset += chunkLen
-        part += 1
-      }
-      prevGen = undefined
-    } else {
-      const continuesFirst = Boolean(!span.cut && prevGen && prevGen.end === span.start && prevGen.frames >= 22)
-      const ends = h3Ends(len, continuesFirst)
-      let from = 0
-      let chainPrev = continuesFirst ? prevGen?.id : undefined
-      for (let idx = 0; idx < ends.length; idx += 1) {
-        const to = ends[idx]
-        const chunkLen = to - from
-        const id = allocShotId(`${span.id}__p${idx + 1}`)
-        const continue_from: ContinueFrom | undefined = chainPrev ? { shot_id: chainPrev, carried_frames: 22 } : undefined
-        shots.push({
-          id,
-          frames: chunkLen,
-          prompt: span.prompt,
-          ...(continue_from ? { continue_from } : {}),
-        })
-        clips.push({
-          id: `clip-${id}`,
-          shot_id: id,
-          track: "V1",
-          at: span.start + from,
-          in: 0,
-          out: chunkLen,
-        })
-        chainPrev = id
-        prevGen = { id, end: span.start + to, frames: chunkLen }
-        from = to
-      }
-    }
-  }
-  return {
-    version: 2,
-    fps: { ...plan.fps },
-    frames: plan.frames,
-    shots,
-    clips,
-    ...(edit_sources.length ? { edit_sources } : {}),
-  }
 }
 
 /** Project a v2 plan onto the legacy v1 view shape (read-only projection; never write back to v2). */
