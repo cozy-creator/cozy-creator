@@ -8235,6 +8235,26 @@ fn merged_on_gpu(
     Err(format!("GPU merge of {}: built without cuda", weight.key))
 }
 
+/// The card's merge draws the numbers of the processor's, so the bytes are the same. Only the order of the sums is another, which moves one
+/// in some hundred thousand.
+fn merged_alike(
+    engine: &Arc<Engine>,
+    store: &Arc<CheckpointWeightStore>,
+    set: &LoraSet,
+    base: &[u8],
+    spec: DenseWeightSpec,
+) -> Result<(), String> {
+    let weight = WeightRef::new("model", "proj.weight", base.len() as u64, spec.encoding);
+    let card = merged_on_gpu(engine, store, &weight)?;
+    let here = bake_weight_bytes(set, "proj", base, spec).map_err(|e| e.to_string())?;
+    let codes = spec.out_features * spec.in_features / if spec.encoding == WeightEncoding::NvFp4 { 2 } else { 1 };
+    let other = card[..codes].iter().zip(&here[..codes]).filter(|(a, b)| a != b).count();
+    if card.len() != here.len() || other > 2 + codes / 10_000 {
+        return Err(format!("{}: {other} of {codes} bytes differ between the card's merge and the processor's", spec.encoding));
+    }
+    Ok(())
+}
+
 fn case_14_int8_convrot_lora_and_dora_refusal(
     engine: &Arc<Engine>,
     is_cuda: bool,
@@ -8412,6 +8432,8 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
     let valid_digest = store
         .set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&lora_set)))
         .map_err(|e| format!("int8.convrot set_adapters failed: {e}"))?;
+
+    merged_alike(engine, &store, &lora_set, &packed_base, DenseWeightSpec::new(WeightEncoding::Int8, n, k))?;
 
     // Run through `AuthorSession` with CUDA graphs ON on two distinct BF16 inputs.
     let mut sess = build_author_session(
@@ -8839,6 +8861,7 @@ fn case_16_fp8_nvfp4_lora(
             WeightEncoding::Fp8,
         ),
     )?;
+    merged_alike(engine, &fp8_store, &lora_set, &fp8_base, DenseWeightSpec::new(WeightEncoding::Fp8, n, k))?;
     let fp8_baked_deq =
         decode_fp8_rowwise_packed(&fp8_baked_bytes, n, k).map_err(|e| e.to_string())?;
     let fp8_weight_diff = checked_diff_f32(&fp8_baked_deq, &fp8_oracle_w)?;
@@ -8983,6 +9006,7 @@ fn case_16_fp8_nvfp4_lora(
             WeightEncoding::NvFp4,
         ),
     )?;
+    merged_alike(engine, &nvfp4_store, &lora_set, &nvfp4_base, DenseWeightSpec::new(WeightEncoding::NvFp4, n, k))?;
     let nvfp4_baked_deq =
         decode_nvfp4_packed(&nvfp4_baked_bytes, n, k).map_err(|e| e.to_string())?;
     let nvfp4_weight_diff = checked_diff_f32(&nvfp4_baked_deq, &nvfp4_oracle_w)?;

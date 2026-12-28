@@ -7,18 +7,17 @@
 
 use std::sync::Arc;
 
-use crate::adapter::{LoraDelta, QuantBakeRounding};
+use crate::adapter::{LoraDelta, QuantBakeGrid};
 use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, LoraBakeDeltaArgs, StreamHandle};
 use crate::engine::CudaEngineInner;
-use crate::exec::adapter_cache::{WeightAdapters, fwht256_regular_in_place, reject_refit_dora};
+use crate::exec::adapter_cache::{MergeRounding, WeightAdapters, fwht256_regular_in_place, reject_refit_dora};
 use crate::exec::dma_stage::{PinnedDmaRing, UploadSource};
 use crate::ShortAt;
 use crate::exec::executor::{ExecError, map_strassen_err};
 use crate::exec::graph::WeightEncoding;
 
 const PART_ALIGN: usize = 256;
-/// How much of `up @ down` is on the GPU at a time when a quantized weight is merged, and the workspace of its GEMM.
-const PRODUCT_BYTES: usize = 8 * 1024 * 1024;
+/// The workspace of the GEMM that makes `up @ down` for a quantized weight, some rows at a time (`MergeRounding::rows_at_once`).
 const PRODUCT_GEMM_BYTES: usize = 2 * 1024 * 1024;
 
 /// GPU memory a merge needs besides the weight itself. One serves every merge on the copy stream, as they run one after the other.
@@ -118,7 +117,8 @@ impl WeightAdapters {
 
     /// Rows of `up @ down` that are on the GPU at a time.
     fn product_rows(&self) -> usize {
-        (PRODUCT_BYTES / (self.shape().1.max(1) * 4)).max(16)
+        let (rows, cols) = self.shape();
+        MergeRounding::rows_at_once(self.encoding(), rows, cols)
     }
 
     /// The [`MergeWork`] this merge needs.
@@ -194,23 +194,25 @@ impl WeightAdapters {
                 adapters: Arc::clone(self),
             },
         };
-        for (pass, deltas) in self.passes().into_iter().enumerate() {
+        let passes = self.passes();
+        for (pass, deltas) in passes.iter().enumerate() {
             // Only a requantization can wait in the ring. The others put work on the stream at once.
             let dora = deltas.iter().any(|d| d.dora_magnitude.is_some());
             if dora || !self.quantized() {
                 merge.ring.start_queued()?;
             }
             match self.encoding() {
-                WeightEncoding::F32 => merge.dense(pass, &deltas, None)?,
-                WeightEncoding::Bf16 => merge.dense(pass, &deltas, Some(1))?,
-                WeightEncoding::F16 => merge.dense(pass, &deltas, Some(2))?,
+                WeightEncoding::F32 => merge.dense(pass, deltas, None)?,
+                WeightEncoding::Bf16 => merge.dense(pass, deltas, Some(1))?,
+                WeightEncoding::F16 => merge.dense(pass, deltas, Some(2))?,
                 WeightEncoding::Int8 if dora => {
-                    for d in &deltas {
-                        merge.int8_one_by_one(d)?;
+                    let before = passes[..pass].iter().map(Vec::len).sum::<usize>();
+                    for (nth, d) in deltas.iter().enumerate() {
+                        merge.int8_one_by_one(d, self.rounding(before + nth))?;
                     }
                 }
                 WeightEncoding::Fp8 | WeightEncoding::NvFp4 => {
-                    reject_refit_dora(&deltas, self.name())?;
+                    reject_refit_dora(deltas, self.name())?;
                     merge.quantized(pass)?;
                 }
                 _ => merge.quantized(pass)?,
@@ -272,47 +274,28 @@ impl OnCard {
     }
 
     /// Adds `up @ down` and requantizes, some rows at a time: a matrix product takes a small part of the time the kernels need, which
-    /// go through all of `down` for each row. Only the order of its sums is another. NVFP4 has one scale for all rows, so its kernel does it.
-    fn launch(&self, args: &LoraBakeDeltaArgs) -> Result<(), ExecError> {
+    /// go through all of `down` for each row. Only the order of its sums is another. NVFP4 goes in one, so its kernel does it.
+    fn launch(&self, args: &LoraBakeDeltaArgs, rounding: MergeRounding) -> Result<(), ExecError> {
         let (rows, cols) = self.adapters.shape();
-        let room = self.work.holds(self.adapters.work_size(&self.cuda));
-        let rank = args.rank as usize;
-        // The kernel draws by a row's place in its launch, so each part has a seed of its own, and the parts are the same with room and without.
-        let seed = |first: usize| args.seed.wrapping_add((first as u32).wrapping_mul(0x9E37_79B9));
-        let parts = (0..rows).step_by(self.adapters.product_rows()).map(|first| (first, self.adapters.product_rows().min(rows - first)));
-        let (Some(up), Some(down), Some(workspace), true) =
-            (args.up, args.down, &self.work.gemm, room && self.adapters.encoding() != WeightEncoding::NvFp4)
-        else {
-            if self.adapters.encoding() == WeightEncoding::NvFp4 {
-                return self.requantize(0, rows, args);
-            }
-            for (first, count) in parts {
-                let part = LoraBakeDeltaArgs {
-                    up: args.up.map(|up| up + (first * rank * 4) as u64),
-                    row_gain: args.row_gain.map(|gain| gain + (first * 4) as u64),
-                    seed: seed(first),
-                    ..*args
-                };
-                self.requantize(first, count, &part)?;
-            }
-            return Ok(());
-        };
-        let delta = self.work_ptr(self.at.delta_f32)?;
-        for (first, count) in parts {
-            self.cuda
-                .cublas()
-                .matmul_nn_f32(up + (first * rank * 4) as u64, down, delta, count, cols, rank, workspace, self.stream)
-                .map_err(|e| self.err(e))?;
-            let product = LoraBakeDeltaArgs {
-                up: None,
-                down: None,
-                rank: 0,
-                dense_delta: Some(delta),
+        let room = self.work.holds(self.adapters.work_size(&self.cuda)) && self.adapters.encoding() != WeightEncoding::NvFp4;
+        let (rank, at_once) = (args.rank as usize, self.adapters.product_rows());
+        for first in (0..rows).step_by(at_once) {
+            let count = at_once.min(rows - first);
+            let mut part = LoraBakeDeltaArgs {
+                up: args.up.map(|up| up + (first * rank * 4) as u64),
                 row_gain: args.row_gain.map(|gain| gain + (first * 4) as u64),
-                seed: seed(first),
+                seed: rounding.seed(first),
                 ..*args
             };
-            self.requantize(first, count, &product)?;
+            if let (Some(up), Some(down), Some(workspace), true) = (part.up, part.down, &self.work.gemm, room) {
+                let delta = self.work_ptr(self.at.delta_f32)?;
+                self.cuda
+                    .cublas()
+                    .matmul_nn_f32(up, down, delta, count, cols, rank, workspace, self.stream)
+                    .map_err(|e| self.err(e))?;
+                part = LoraBakeDeltaArgs { up: None, down: None, rank: 0, dense_delta: Some(delta), ..part };
+            }
+            self.requantize(first, count, &part)?;
         }
         Ok(())
     }
@@ -334,8 +317,7 @@ impl OnCard {
             }
             _ => {
                 let s2 = self.weight_ptr(self.part("scale_2")?)?;
-                let max = Some(self.work_ptr(self.at.rows)?);
-                ops.lora_bake_nvfp4(w, s, s2, w, s, s2, max, rows, cols, args, self.stream)
+                ops.lora_bake_nvfp4(w, s, s2, w, s, s2, None, rows, cols, args, self.stream)
             }
         }
         .map_err(|e| self.err(e))
@@ -374,13 +356,12 @@ impl GpuMerge<'_> {
         } else {
             (None, None)
         };
-        let int8 = self.adapters.encoding() == WeightEncoding::Int8;
         Ok(LoraBakeDeltaArgs {
             up: sent.0,
             down: sent.1,
             rank,
-            rounding: if int8 { QuantBakeRounding::Stochastic } else { QuantBakeRounding::Feedback },
-            seed: self.adapters.seed(),
+            // A new scale moves NVFP4's few steps under the whole weight, which costs as much as quantizing it once more.
+            grid: if self.adapters.encoding() == WeightEncoding::NvFp4 { QuantBakeGrid::Keep } else { QuantBakeGrid::Refit },
             ..Default::default()
         })
     }
@@ -391,16 +372,16 @@ impl GpuMerge<'_> {
         if rank == 0 {
             return Ok(());
         }
-        let args = self.factors(up, down, rank)?;
+        let (args, rounding) = (self.factors(up, down, rank)?, self.adapters.rounding(pass));
         let card = self.card.clone();
         self.ring.then(Box::new(move || {
-            card.launch(&args).map_err(|e| card.adapters.explain(e))
+            card.launch(&args, rounding).map_err(|e| card.adapters.explain(e))
         }))
     }
 
     /// One delta of an `int8.convrot` stack that has a DoRA in it. The row gains of a DoRA are
     /// computed on the CPU from the weight as it is before this delta.
-    fn int8_one_by_one(&mut self, d: &LoraDelta<'_>) -> Result<(), ExecError> {
+    fn int8_one_by_one(&mut self, d: &LoraDelta<'_>, rounding: MergeRounding) -> Result<(), ExecError> {
         let (rows, cols) = self.adapters.shape();
         let Some(mag) = d.dora_magnitude else {
             let (up, down, rank) =
@@ -410,7 +391,7 @@ impl GpuMerge<'_> {
             }
             let args = self.factors(up, down, rank)?;
             self.ring.start_queued()?;
-            return self.launch(&args);
+            return self.launch(&args, rounding);
         };
         let mut packed = vec![0u8; self.adapters.bytes()];
         self.weight
@@ -427,7 +408,7 @@ impl GpuMerge<'_> {
         )?;
         let mut args = self.factors(upload(up), upload(down), rank)?;
         args.row_gain = Some(self.send(self.at.rows, upload(gains))?);
-        self.launch(&args)
+        self.launch(&args, rounding)
     }
 
     /// Adds `deltas` in FP32. `cast` is the weight's dtype code, or `None` for FP32 weights.

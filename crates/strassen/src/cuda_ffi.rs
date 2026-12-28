@@ -89,8 +89,8 @@ pub struct LoraBakeDeltaArgs {
     pub dense_delta_is_bf16: bool,
     pub dense_scale: f32,
     pub row_gain: Option<CuDevicePtr>,
-    pub rounding: crate::adapter::QuantBakeRounding,
     pub grid: crate::adapter::QuantBakeGrid,
+    /// What the rounding draws from (`MergeRounding`).
     pub seed: u32,
 }
 
@@ -113,7 +113,6 @@ impl Default for LoraBakeDeltaArgs {
             dense_delta_is_bf16: false,
             dense_scale: 1.0,
             row_gain: None,
-            rounding: crate::adapter::QuantBakeRounding::Feedback,
             grid: crate::adapter::QuantBakeGrid::Refit,
             seed: 0,
         }
@@ -143,7 +142,7 @@ impl LoraBakeDeltaArgs {
             dense_delta_is_bf16: i32::from(self.dense_delta_is_bf16),
             dense_scale: self.dense_scale,
             row_gain: self.row_gain.map_or(std::ptr::null(), |p| p as *const f32),
-            rounding_mode: self.rounding.to_abi(),
+            rounding_mode: StrassenLoraBakeDelta::ROUND_STOCHASTIC,
             grid_mode: self.grid.to_abi(),
             seed: self.seed,
         }
