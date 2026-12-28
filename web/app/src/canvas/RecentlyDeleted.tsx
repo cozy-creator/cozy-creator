@@ -64,6 +64,11 @@ export function RecentlyDeleted() {
     return () => window.removeEventListener("pointerdown", away)
   }, [open])
 
+  // What was pressed goes from the list with its row or its question: the keys stay here, so Escape still closes it.
+  useEffect(() => {
+    if (open && document.activeElement === document.body) button.current?.focus()
+  })
+
   const act = async (what: string, go: () => Promise<unknown>) => {
     setBusy(true)
     try {

@@ -600,21 +600,23 @@ pub(super) fn documented(folder: &Folder, back: Boxed) -> Result<Boxed, Error> {
     })
 }
 
-/// The history without what can bring back `ended`, so that neither Undo nor Redo nor the list does: each time it was deleted, and each time it was made
-/// or brought back and that was undone. An entry that did nothing else goes. In the act that ends it; `committed` once that has.
+/// The history without `ended`, so that neither Undo nor Redo nor the list brings it back: a box with each time it was made, deleted or brought back and
+/// all that was done in it, a take with each time it came and went. An entry of nothing else goes. In the act that ends it; `committed` once that has.
 pub(super) fn without(folder: &Folder, ended: &Gone) -> Result<Vec<Entry>, Error> {
-    let (of_box, of_take) = match ended {
-        Gone::Box { back, .. } => (Some(box_key(&back.name, &back.id)), None),
-        Gone::Take { name, id, number, .. } => (None, Some(take_key(name, id, *number))),
+    let (of_box, of_take, inside) = match ended {
+        Gone::Box { back, .. } => (Some(box_key(&back.name, &back.id)), None, Some(node_scope(&back.id, &back.name))),
+        Gone::Take { name, id, number, .. } => (None, Some(take_key(name, id, *number)), None),
     };
     let mut entries = Vec::clone(&book(folder).entries());
     let (mut rows, mut gone) = (vec![], vec![]);
     entries.retain_mut(|entry| {
-        let undone = entry.undone.is_some();
+        if inside.as_ref() == Some(&entry.scope) {
+            gone.push((entry.uid.clone(), entry.number));
+            return false;
+        }
         let is = |held: &Boxed| of_box.as_ref() == Some(&box_key(&held.name, &held.id));
         let goes = |change: &Change| match change {
-            Change::Asset { before: Some(held), after: None, .. } => is(held),
-            Change::Asset { before: None, after: Some(held), .. } => undone && is(held),
+            Change::Asset { before, after, .. } => before.iter().chain(after).any(is),
             Change::Take { name, id, number, .. } => of_take.as_ref() == Some(&take_key(name, id, *number)),
             _ => false,
         };

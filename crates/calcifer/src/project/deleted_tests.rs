@@ -206,13 +206,14 @@ async fn delete_now_takes_only_what_was_shown() {
     assert!(page.purged(&file));
 }
 
-/// What was deleted for good never comes back: not by Redo of a restore that was undone, nor by an older deletion of it, by Undo or in the list.
+/// What was deleted for good leaves the history and never comes back: not by Redo of a restore that was undone, nor by an older deletion of it, by Undo or in the list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleted_for_good_never_comes_back() {
     for undone in [true, false] {
         let root = tempfile::tempdir().unwrap();
         let (page, face) = Page::open(root.path()).await;
         let file = page.file(&face);
+        page.ask("PATCH", "assets/Performer", json!({"fields": {"description": "a tall singer"}})).await;
         page.ask("DELETE", "assets/Performer", Value::Null).await;
         page.restore(&page.deleted().await.items[0].id).await;
         match undone {
@@ -221,6 +222,7 @@ async fn deleted_for_good_never_comes_back() {
         };
         page.ask("DELETE", &format!("deleted/{}", page.deleted().await.items[0].id), Value::Null).await;
         assert!(page.purged(&file));
+        assert!(!page.ask("GET", "history?limit=200", Value::Null).await.contains("Performer"), "nor does the history name it");
         for (step, scope) in ["redo", "undo", "undo", "undo", "redo", "redo", "redo"].into_iter().flat_map(|step| [(step, json!({"scope": "canvas"})), (step, json!({}))]) {
             page.tried("POST", &format!("history/{step}"), scope).await;
             assert_eq!(page.sees("Performer"), None, "{step}, undone: {undone}");

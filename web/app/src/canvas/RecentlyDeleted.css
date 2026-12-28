@@ -58,12 +58,14 @@
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 4px;
-  padding: 4px;
+  margin: 0 4px 4px;
+  padding: 6px;
   border: 1px solid var(--bad);
   border-radius: var(--round);
 }
-.gone-ask p {
+.gone-list .gone-ask p {
   flex: 1 0 100%;
+  margin: 0;
   color: var(--ink);
 }
 .gone-picture {
