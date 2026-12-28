@@ -572,6 +572,10 @@ impl HistoryState {
     }
 }
 
+fn reads_boxes(function: &str) -> bool {
+    matches!(function, "list_boxes" | "read_box" | "look_at")
+}
+
 /// Replay persisted `director_turns` into a `HistoryState` in `qwen4/ask` format (oldest first),
 /// honoring the most recent persisted `Turn::summed` summary when present.
 fn build_history_state(
@@ -614,7 +618,7 @@ fn build_history_state(
 
     let mut last_room: Option<Room> = None;
     let mut last_user_prompt: Option<Value> = None;
-    let mut used_external_read = false;
+    let used_external_read = rows.iter().flat_map(|(_, rec)| &rec.turn.calls).any(|call| reads_boxes(&call.name));
 
     for (idx, (row, rec)) in rows.iter().enumerate().skip(start_idx) {
         if let Some(room) = rec.turn.room {
@@ -648,9 +652,6 @@ fn build_history_state(
             messages.push(assistant);
             of.push(row.turn_id.clone());
             for call in &rec.turn.calls {
-                if matches!(call.name.as_str(), "read_box" | "look_at") {
-                    used_external_read = true;
-                }
                 let tool_msg = match rec.turn.did.get(&call.id) {
                     Some(did) => tool_message_for_ask(&call.id, did),
                     None => json!({ "role": "tool", "call": call.id, "text": "Not done." }),
@@ -1308,9 +1309,7 @@ async fn execute_director_loop(
                     "list_boxes" | "read_box" | "look_at" => async {
                         let _access = vault::admit_root(&project.root).await?;
                         project.require_view()?;
-                        if matches!(call.name.as_str(), "read_box" | "look_at") {
-                            history_state.used_external_read = true;
-                        }
+                        history_state.used_external_read = true;
                         Ok(execute_read_only_tool(&api, &project, &call.name, &call.arguments).await)
                     }
                     .await,
