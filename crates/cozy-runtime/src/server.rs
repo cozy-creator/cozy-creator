@@ -739,12 +739,14 @@ impl LoadedConstruction {
                 (weight_bytes, weight_bytes, Vec::new())
             };
         let hidden_dim = self.inferred_hidden_dim();
+        let lane = self.primary_checkpoint.header().component(self.model.component_name()).map_or(QuantLane::Bf16, strassen_model::detect_component_quant_lane);
         let (peak_activation_bytes, min_activation_bytes) = estimate_invoke_activation_working_set(
             geometry,
             hidden_dim,
             total_weight_bytes.max(weight_bytes),
             ranks,
             copies,
+            lane,
         );
         LiveAdmissionSpec {
             total_weight_bytes,
@@ -6003,6 +6005,7 @@ impl ExecutorSession {
                         0,
                         target_devs.len(),
                         copies,
+                        QuantLane::Bf16,
                     );
                     LiveAdmissionSpec {
                         total_weight_bytes: 0,

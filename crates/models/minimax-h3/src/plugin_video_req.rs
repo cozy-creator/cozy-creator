@@ -2170,9 +2170,9 @@ impl MinimaxH3PreparedRequest {
             Self::Upscale(_) => true,
             Self::Orbit(_) => true,
         };
-        match rows.map(|rows| (u32::try_from(rows.fewest), u32::try_from(rows.most), rows.stretches)) {
-            Some((Ok(fewest), Ok(most), stretches)) => {
-                geometry.with_sequence_tokens(fewest, most).with_sol_steps(sol_steps).with_tables_bytes(crate::runner::modulation_bytes(&crate::MinimaxH3Config::fl2va(), stretches))
+        match rows.map(|rows| (u32::try_from(rows.fewest), u32::try_from(rows.most), u32::try_from(rows.fewest - rows.made), rows.stretches)) {
+            Some((Ok(fewest), Ok(most), Ok(read), stretches)) => {
+                geometry.with_sequence_tokens(fewest, most).with_reference_tokens(read).with_sol_steps(sol_steps).with_tables_bytes(crate::runner::modulation_bytes(&crate::MinimaxH3Config::fl2va(), stretches))
             }
             _ => geometry,
         }

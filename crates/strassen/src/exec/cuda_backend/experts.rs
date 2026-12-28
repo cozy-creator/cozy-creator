@@ -324,12 +324,12 @@ pub(super) fn room_in_ram(bytes: usize) -> Result<(), ExecError> {
 
 fn no_ram(bytes: usize) -> ExecError {
     let left = varena::ledger::host::admission(&varena::ledger::host::budget());
-    ExecError::OutOfPinnedRam { context: "a mixture's experts".into(), short: refused_by(bytes, left, varena::global_pinned_host_budget()) }
+    ExecError::OutOfPinnedRam { context: "a mixture's experts".into(), short: refused_by(ShortAt::Experts, bytes, left, varena::global_pinned_host_budget()) }
 }
 
 /// What refused: the RAM that the machine has `left` now, which is asked first, or else `budget`'s limit.
-fn refused_by(bytes: usize, left: i64, budget: &varena::PinnedHostBudget) -> Shortage {
-    let short = short_of_ram(ShortAt::Experts, bytes, budget);
+pub(super) fn refused_by(at: ShortAt, bytes: usize, left: i64, budget: &varena::PinnedHostBudget) -> Shortage {
+    let short = short_of_ram(at, bytes, budget);
     match u64::try_from(left).unwrap_or(0) {
         left if left < bytes as u64 => Shortage { free: short.free.map(|free| free.min(left)), limit: None, ..short },
         _ => short,
