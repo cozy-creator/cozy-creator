@@ -23,7 +23,9 @@ pub(crate) fn within(callable: &Callable, seconds: f64) -> f64 {
 pub(crate) fn longest<'a>(callable: &'a Callable, payload: &Map<String, Value>) -> Option<(&'a str, f64)> {
     let on = callable.goes_on.as_ref()?;
     // One that goes on from a take of its own already says how its first go begins, and is one go.
-    if picks_up(callable, payload) {
+    // So is one with a field that means a go's own time.
+    let filled = |field: &String| payload.get(field).is_some_and(|value| !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty()));
+    if picks_up(callable, payload) || on.alone.iter().any(filled) {
         return None;
     }
     grid(on)?;
@@ -133,6 +135,8 @@ mod tests {
         let generate = api::builtins::find("minimax-h3").unwrap().interface().callables.into_iter().find(|callable| callable.name == "generate").unwrap();
         let most = |payload: Value| longest(&generate, payload.as_object().unwrap()).map(|(field, most)| (field.to_owned(), most));
         assert_eq!((most(json!({})), most(json!({"pickup": {"out_frame": 24}}))), (Some(("duration_s".to_owned(), 907.0)), None));
+        // Pictures at times of their own are one shot's.
+        assert_eq!((most(json!({"keyframes": []})).is_some(), most(json!({"keyframes": [{"image": "sha256:aa", "at_s": 4.0}]}))), (true, None));
         let prompt = json!({"text": "<Amy> walks.", "references": [{"key": "Amy", "type": "image", "file": "sha256:aa"}]});
         let mut goes = asked(json!({"duration_s": 60.0, "prompt": prompt, "first_frame": "sha256:aa", "last_frame": "sha256:aa", "seed": 7}), true).unwrap();
         assert_eq!((goes.count(), goes.said().as_str(), goes.divide), (5, "segment 1 of 5", true));

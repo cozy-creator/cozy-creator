@@ -1044,8 +1044,7 @@ impl Ref2VaPackedPlan {
         Ok(count_video)
     }
 
-    /// Pack one keyframe anchor (`guide_rows.py::anchor_rows`) immediately after text at exact
-    /// FL2VA first or last rotary coordinates.
+    /// Pack one pinned picture (`guide_rows.py::anchor_rows`) immediately after text, at its frame's rotary time.
     pub fn apply_anchor_rows(
         &mut self,
         anchor_video_rows: &[f32],
@@ -1076,15 +1075,19 @@ impl Ref2VaPackedPlan {
             .iter()
             .map(|&row| self.token_tags[row])
             .collect();
-        if anchor == KeyframeAnchor::Last {
-            let num_frames_lat = target.len() / count;
-            let spans: Vec<f64> = (0..num_frames_lat)
-                .map(|i| H3_ROPE_FRAME_RESCALE * H3_ROPE_FRAMES_PER_LATENT[i % 5])
-                .collect();
-            let delta = pairwise_sum_f64(&spans) - H3_ROPE_FRAME_RESCALE;
-            for p in &mut grid {
-                p[0] += delta;
+        let after_the_first = match anchor {
+            KeyframeAnchor::First => 0.0,
+            KeyframeAnchor::At(frame) => H3_ROPE_FRAME_RESCALE * f64::from(frame),
+            KeyframeAnchor::Last => {
+                let num_frames_lat = target.len() / count;
+                let spans: Vec<f64> = (0..num_frames_lat)
+                    .map(|i| H3_ROPE_FRAME_RESCALE * H3_ROPE_FRAMES_PER_LATENT[i % 5])
+                    .collect();
+                pairwise_sum_f64(&spans) - H3_ROPE_FRAME_RESCALE
             }
+        };
+        for p in &mut grid {
+            p[0] += after_the_first;
         }
         self.prepend_condition_rows(grid, tags, anchor_video_rows, count, None, 0);
         Ok(count)
@@ -1458,6 +1461,16 @@ mod tests {
             a_dim,
         )
         .unwrap();
+
+        // A picture pinned to the last frame by its number is where the last one is, and one between them at its own time.
+        let time = |at: KeyframeAnchor| {
+            let mut held = plan.clone();
+            held.apply_anchor_rows(&vec![0.5_f32; 4 * v_dim], at).unwrap();
+            held.position_ids[held.video_indices[0]][0] - held.position_ids[held.video_indices[held.num_condition_video_rows]][0]
+        };
+        assert_eq!(time(KeyframeAnchor::First), 0.0);
+        assert!((time(KeyframeAnchor::At(21)) - time(KeyframeAnchor::Last)).abs() < 1e-9);
+        assert!((time(KeyframeAnchor::At(12)) - 20.0).abs() < 1e-9);
 
         // Prepend a guide video (4 rows) and a first-frame anchor (4 rows) to test full stacking.
         let guide_rows = plan.apply_guide_rows(&vec![0.25_f32; 4 * v_dim], None, None).unwrap();

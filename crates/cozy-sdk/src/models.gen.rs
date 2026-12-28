@@ -580,6 +580,13 @@ impl ModelRequest for MinimaxH3Fl2vaSegmentRequest {
     const TARGET: &'static str = "minimax-h3/fl2va_segment";
 }
 
+/// Structured field payload for `MinimaxH3GenerateKeyframesItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MinimaxH3GenerateKeyframesItem {
+    pub image: MediaInput,
+    pub at_s: f64,
+}
+
 /// Structured field payload for `MinimaxH3GeneratePickupTake`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3GeneratePickupTake {
@@ -596,7 +603,7 @@ pub struct MinimaxH3GeneratePickup {
     pub out_frame: i64,
 }
 
-/// Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.
+/// Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3GenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -609,6 +616,8 @@ pub struct MinimaxH3GenerateRequest {
     pub first_frame: Option<MediaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_frame: Option<MediaInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyframes: Option<Vec<MinimaxH3GenerateKeyframesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turbo: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
