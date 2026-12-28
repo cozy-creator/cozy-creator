@@ -19,9 +19,8 @@ import { RunDone, RunFace, useArriving } from "./RunFace"
 import { WhyItFailed } from "./FailedTakePanel"
 import { StateDot, viewState } from "./StateDot"
 import { noHash } from "./text"
-import { FIELD, hasTimeline, isNewVideo, isVideoTimelineNode, makesShots, onTimeline, timelineFromWords } from "./timeline/opens"
-import { parseVideoPlan, tooLong } from "./timeline/videoPlan"
-import { say } from "../ui/notes"
+import { hasTimeline, isNewVideo, isVideoTimelineNode, makesShots, onTimeline, timelineFromWords } from "./timeline/opens"
+import { parseVideoPlan } from "./timeline/videoPlan"
 import { useSignal } from "../ui/signal"
 import "./FocusedViewport.css"
 
@@ -266,10 +265,8 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
             className="tb"
             title="Makes the first shot of a timeline out of this prompt, its length and its pictures"
             onClick={() => {
-              const fields = timelineFromWords(view)
-              if (tooLong(fields[FIELD])) return say("A shot with pinned pictures can be 15 seconds long at most. Shorten it first.")
               void store.save(name)
-              void store.setFields(name, fields)
+              void store.setFields(name, timelineFromWords(view))
             }}
           >
             Timeline

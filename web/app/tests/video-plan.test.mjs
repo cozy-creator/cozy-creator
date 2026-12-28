@@ -238,17 +238,18 @@ describe("videoPlan: canonical v2 parsing, sourceFrames & server-owned v1->v2 au
     }
     assert.equal(validPlanV2(undividedLong), true)
 
-    // Rejects >362 frames and overlapping V2 clips
+    // And one beside others: how long a shot may be is Calcifer's to say, and what it serves has to open.
     assert.equal(
       validPlanV2({
-        version: 2,
-        fps: { num: 24, den: 1 },
-        frames: 480,
-        shots: [{ id: "s1", frames: 363, prompt: "too long" }],
-        clips: [],
+        ...undividedLong,
+        frames: 840,
+        shots: [...undividedLong.shots, { id: "seg2", frames: 120, prompt: "She rests." }],
+        clips: [...undividedLong.clips, { id: "c2", shot_id: "seg2", track: "V1", at: 720, in: 0, out: 120 }],
       }),
-      false,
+      true,
     )
+
+    // Rejects overlapping V2 clips
     assert.equal(
       validPlanV2({
         version: 2,

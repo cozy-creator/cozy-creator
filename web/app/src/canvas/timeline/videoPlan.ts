@@ -151,13 +151,11 @@ const isValidShotIdString = (id: string): boolean =>
   SHOT_ID_RE.test(id) && !/^[0-9]+$/.test(id) && id.toLowerCase() !== "self"
 const validShotId = (id: unknown): id is string => typeof id === "string" && isValidShotIdString(id)
 
-/** Whether it's one shot and nothing else: that may be of any length, and is divided as it's rendered. */
-export const undivided = (plan: VideoPlanV2): boolean =>
-  plan.shots.length === 1 && plan.clips.length === 1 && !plan.edit_sources?.length && !plan.audio_tracks?.length && !plan.shots[0]?.keyframes?.length
+/** Whether `shot` has nothing of its own that one of more than 15 seconds can't have. */
+export const plainShot = (shot: Shot): boolean =>
+  !shot.continue_from && !shot.refs?.length && !shot.keyframes?.length && [shot.edit_mode, shot.hear_source_audio, shot.generate_audio, shot.seed, shot.quality, shot.turbo].every((own) => own == null)
 
-/** The shot that's too long to stand in `plan` as it is. */
-export const tooLong = (plan: VideoPlanV2): Shot | undefined => (undivided(plan) ? undefined : plan.shots.find((shot) => shot.frames > MAX_SHOT_FRAMES))
-
+/** Whether it's a plan the page can show. How long a shot may be is Calcifer's to say: an old plan's long shots come as they are. */
 export function validPlanV2(input: unknown): input is VideoPlanV2 {
   if (!input || typeof input !== "object") return false
   const p = input as VideoPlanV2
@@ -175,14 +173,12 @@ export function validPlanV2(input: unknown): input is VideoPlanV2 {
     return false
   }
   const shotsByKey = new Map<string, Shot>()
-  const longest = undivided(p) ? Infinity : MAX_SHOT_FRAMES
   for (const shot of p.shots) {
     if (
       !shot ||
       !validShotId(shot.id) ||
       !frame(shot.frames) ||
       shot.frames < 1 ||
-      shot.frames > longest ||
       typeof shot.prompt !== "string"
     ) {
       return false
@@ -1111,7 +1107,9 @@ export function trimClip(
   const siblings = clipsForShot(plan, shot.id)
   const isSingleFullClip = siblings.length === 1 && orig.in === 0 && orig.out === shot.frames
   const carried = shot.continue_from?.carried_frames ?? 0
-  const maxShotLen = undivided(plan) ? Infinity : shot.continue_from ? MAX_SHOT_FRAMES - carried : MAX_DRAWN_SHOT_FRAMES
+  // One shot alone may be of any length: it's divided as it's rendered. An old long one beside others may only get shorter.
+  const alone = plan.shots.length === 1 && plan.clips.length === 1 && !plan.edit_sources?.length && plainShot(shot)
+  const maxShotLen = alone ? Infinity : shot.frames > MAX_SHOT_FRAMES ? shot.frames : shot.continue_from ? MAX_SHOT_FRAMES - carried : MAX_DRAWN_SHOT_FRAMES
   const origEnd = orig.at + (orig.out - orig.in)
 
   const sameTrackOthers = plan.clips

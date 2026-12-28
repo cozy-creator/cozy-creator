@@ -45,7 +45,8 @@ registerHooks({
 })
 
 const { shotButton, videoButton } = await import("../src/canvas/timeline/renderButtons.ts")
-const { tooLong, trimClip, validPlanV2 } = await import("../src/canvas/timeline/videoPlan.ts")
+const { addShotRef, pinKeyframe, removeShot, trimClip, validPlanV2 } = await import("../src/canvas/timeline/videoPlan.ts")
+const { toggleSeamContinuity, tooLong } = await import("../src/canvas/timeline/timelineGraph.ts")
 
 const shot = (id, label, more = {}) => ({ id, label, frames: 120, prompt: `${label} in fog`, ...more })
 const plan = {
@@ -84,12 +85,32 @@ describe("What a render makes, said before it's paid (cl-1847)", () => {
     assert.ok(videoButton({ ...one, shots: [{ ...one.shots[0], prompt: " " }] }, undefined).refused)
   })
 
-  it("takes one long shot alone, and shortens it by what was pulled", () => {
+  it("takes one long shot alone, of any length", () => {
     const long = { ...plan, frames: 960, shots: [shot("seg1", "Harbour", { frames: 960 })], clips: [{ ...plan.clips[0], out: 960 }] }
     assert.ok(validPlanV2(long) && !tooLong(long))
-    assert.equal(trimClip(long, "c0", "end", -48).plan.shots[0].frames, 912)
-    const beside = { ...long, frames: 1080, shots: [...long.shots, plan.shots[1]], clips: [...long.clips, { ...plan.clips[1], at: 960 }] }
-    assert.ok(!validPlanV2(beside))
-    assert.equal(tooLong(beside).id, "seg1")
+    assert.deepEqual([-48, 240].map((by) => trimClip(long, "c0", "end", by).plan.shots[0].frames), [912, 1200])
+    assert.equal(trimClip({ ...long, frames: 120, shots: [shot("seg1", "Harbour", { seed: 4 })], clips: [plan.clips[0]] }, "c0", "end", 900).plan.shots[0].frames, 360, "with a seed of its own it stays within 15 seconds")
+  })
+
+  it("leaves an old plan's long shots as they are beside others, to be shortened or taken out", () => {
+    const [harbour, street, window] = [shot("seg1", "Harbour", { frames: 480 }), shot("seg2", "Street", { frames: 480 }), shot("seg3", "Window")]
+    const old = { ...plan, frames: 1080, shots: [harbour, street, window], clips: [{ ...plan.clips[0], out: 480 }, { ...plan.clips[1], at: 480, out: 480 }, { ...plan.clips[2], at: 960 }] }
+    assert.ok(validPlanV2(old) && !tooLong(old))
+    const shorter = trimClip(old, "c0", "end", -200).plan
+    assert.deepEqual([shorter.shots[0].frames, tooLong(shorter)], [280, undefined], "the other one doesn't stand in its way")
+    assert.equal(trimClip(old, "c1", "end", 200).plan.shots[1].frames, 480, "no longer than it is")
+    assert.equal(tooLong(removeShot(old, "seg2")), undefined)
+    // What Calcifer doesn't let one have, by its rule.
+    const wrong = [
+      addShotRef(old, "seg1", { kind: "mention", mention: "<Mara>" }),
+      { ...old, shots: [harbour, street, { ...window, prompt: "On from <seg2:last>" }] },
+      { ...old, shots: [{ ...harbour, seed: 4 }, street, window] },
+      { ...old, clips: [{ ...old.clips[0], out: 200 }, { ...old.clips[0], id: "c9", at: 200, in: 200 }, ...old.clips.slice(1)] },
+      { ...old, edit_sources: [{ id: "es1", at: 0, in: 0, out: 480, sha256: `sha256:${"a".repeat(64)}` }] },
+      toggleSeamContinuity(old, "c1", "c2").plan,
+    ]
+    assert.deepEqual(wrong.map((one) => tooLong(one)?.id), ["seg1", "seg2", "seg1", "seg1", "seg1", "seg2"])
+    const pinned = pinKeyframe(old, "seg1", { image: "<Pier>", at_s: 1 })
+    assert.equal(tooLong(pinned.plan)?.id, "seg1")
   })
 })

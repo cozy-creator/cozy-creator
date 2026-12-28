@@ -4,7 +4,7 @@ import { canonicalToolId } from "../autoRoute"
 import { onlyHere } from "../pageFiles"
 import { orbitOf, shownOf, valueIn, valuesOf, viewedFailedVersion } from "../shown"
 import type { NodeRecord } from "../state"
-import { addShotAndClip, initialPlanV2, maxKeyframeSeconds, rateOf, type ShotKeyframe, type VideoPlanV2 } from "./videoPlan"
+import { addShotAndClip, initialPlanV2, MAX_SHOT_FRAMES, maxKeyframeSeconds, rateOf, type ShotKeyframe, type VideoPlanV2 } from "./videoPlan"
 
 export const FIELD = "video_timeline"
 const TOOL = "minimax-h3/generate"
@@ -41,9 +41,11 @@ export function isVideoTimelineNode(view: NodeRecord | undefined): boolean {
 const MOVED = ["first_frame", "last_frame", "keyframes", "seed"]
 
 /** An H3 box's fields once its own words are its timeline's first shot, of its length and seed, and with its pictures. What else the box says
- * (Quality, Turbo, sound) goes for all its shots. */
+ * (Quality, Turbo, sound) goes for all its shots. One of more than 15 seconds has only its words: it's rendered as its box, which keeps the rest. */
 export function timelineFromWords(view: NodeRecord): { [FIELD]: VideoPlanV2; [moved: string]: unknown } {
-  return { [FIELD]: planFromWords(view), ...Object.fromEntries(MOVED.filter((field) => valueIn(view, field) != null).map((field) => [field, null])) }
+  const plan = planFromWords(view)
+  if (plan.frames > MAX_SHOT_FRAMES) return { [FIELD]: { ...plan, shots: plan.shots.map(({ seed: _seed, keyframes: _keyframes, ...shot }) => shot) } }
+  return { [FIELD]: plan, ...Object.fromEntries(MOVED.filter((field) => valueIn(view, field) != null).map((field) => [field, null])) }
 }
 
 function planFromWords(view: NodeRecord): VideoPlanV2 {

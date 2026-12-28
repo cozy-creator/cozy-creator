@@ -8,6 +8,7 @@ import {
   editSourcesUnder,
   MAX_SHOT_FRAMES,
   parseShotFrameRef,
+  plainShot,
   rateOf,
   resolveSelectorFrame,
   shotById,
@@ -140,6 +141,19 @@ function shotSortKeys(plan: VideoPlanV2): Map<string, readonly [number, string]>
 
 function compareSortKeys(a: readonly [number, string], b: readonly [number, string]): number {
   return a[0] - b[0] || a[1].localeCompare(b[1])
+}
+
+/** A shot of more than 15 seconds with something it can't have, by Calcifer's rule (`is_plain_undivided`): it stands whole on V1 once, over no source,
+ * nothing reads it, and it has nothing of its own. */
+export function tooLong(plan: VideoPlanV2): Shot | undefined {
+  const long = plan.shots.filter((shot) => shot.frames > MAX_SHOT_FRAMES)
+  if (!long.length) return undefined
+  const read = new Set(buildDependencyGraph(plan).edges.map((edge) => shotNameKey(edge.fromShot)))
+  return long.find((shot) => {
+    const [clip, ...more] = clipsForShot(plan, shot.id)
+    const whole = clip && !more.length && (clip.track ?? "V1") === "V1" && clip.in === 0 && clip.out === shot.frames && clip.audio_mode == null && clip.audio_gain_db == null
+    return !(whole && plainShot(shot) && !editSourcesUnder(plan, clip).length && !read.has(shotNameKey(shot.id)))
+  })
 }
 
 /** Extract all intra-timeline shot dependency edges (`continue_from`, `refs`, `keyframes`, `prompt`) plus linked clip groups. */

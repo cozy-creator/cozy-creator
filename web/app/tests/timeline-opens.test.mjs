@@ -45,7 +45,8 @@ registerHooks({
 })
 
 const { isNewVideo, makesShots, onTimeline, timelineFromWords } = await import("../src/canvas/timeline/opens.ts")
-const { tooLong, validPlanV2 } = await import("../src/canvas/timeline/videoPlan.ts")
+const { validPlanV2 } = await import("../src/canvas/timeline/videoPlan.ts")
+const { tooLong } = await import("../src/canvas/timeline/timelineGraph.ts")
 
 const H3 = "_/minimax-h3/generate"
 const box = (fields = {}, asset = {}, ui = {}) => ({ id: "b", localName: "Walk", overlay: { kind: "idle" }, ui, asset: { name: "Walk", kind: "video", tool: H3, fields, ...asset } })
@@ -96,6 +97,8 @@ describe("which video boxes open with the timeline (cl-1847)", () => {
 
     const long = planFromWords(box({ prompt: "Fog", duration_s: 40 }))
     assert.ok(validPlanV2(long) && !tooLong(long) && long.frames === 960, "one long shot stays whole")
-    assert.ok(tooLong(planFromWords(box({ prompt: "Fog", duration_s: 40, first_frame: "<Pier>" }))))
+    // Calcifer lets it have nothing of its own, and renders it as its box, which keeps the rest.
+    const whole = timelineFromWords(box({ prompt: "Fog", duration_s: 40, first_frame: "<Pier>", seed: 41 }))
+    assert.deepEqual([Object.keys(whole), tooLong(whole.video_timeline), Object.keys(whole.video_timeline.shots[0]).sort()], [["video_timeline"], undefined, ["color", "frames", "id", "label", "prompt"]])
   })
 })

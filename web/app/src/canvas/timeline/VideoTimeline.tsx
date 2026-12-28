@@ -46,6 +46,7 @@ import { Playhead, Ruler, Transport, type Playback, type VideoPlayback } from ".
 import { Preview } from "./Preview"
 import { ShotInspector } from "./ShotInspector"
 import {
+  tooLong,
   buildDependencyGraph,
   deriveArcGeometries,
   downstreamShots,
@@ -100,7 +101,6 @@ import {
   shotById,
   shotColorIndex,
   shotDisplayLabel,
-  tooLong,
   shotNameKey,
   trimClip,
   type EditSourceClip,
@@ -645,7 +645,7 @@ function TimelineWorkspace({
       )
       const long = next && tooLong(next)
       if (long) {
-        say(`${shotDisplayLabel(long)} is longer than 15 seconds, so it can only stand alone. Shorten it first.`)
+        say(`${shotDisplayLabel(long)} is longer than 15 seconds. Until it's shorter it can't be split or continued, and it takes no references or pinned pictures.`)
         return false
       }
       const persisted = isEmptyPayload ? null : next

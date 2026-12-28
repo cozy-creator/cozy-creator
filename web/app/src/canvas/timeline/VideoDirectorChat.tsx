@@ -349,7 +349,7 @@ export function VideoDirectorChat({
       .sendMessage(projectId, served, {
         message: text,
         pasted: wirePasted,
-        on: store.ports.machines(),
+        on: [],
         hub: "",
       })
       .then((reply) => {
