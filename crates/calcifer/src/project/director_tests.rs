@@ -2604,6 +2604,51 @@ fn director_one_user_message_coalesces_multiple_edits_into_one_undo_step_preserv
 
 #[test]
 fn director_summarizes_long_conversation_via_chat_fit_under_tight_context_budget() {
+    /// Answers every chunked `compaction::compact` call in real `qwen4/ask` `texts` + `<think>`
+    /// shape while recording every `complete` and `raw_ask` request.
+    struct CompactingDirector {
+        replies: Mutex<VecDeque<DirectorModelReply>>,
+        seen_requests: Mutex<Vec<DirectorModelRequest>>,
+        seen_raw_requests: Mutex<Vec<Map<String, Value>>>,
+    }
+
+    impl DirectorModel for CompactingDirector {
+        fn complete<'a>(
+            &'a self,
+            req: DirectorModelRequest,
+        ) -> BoxFuture<'a, Result<DirectorModelReply, Error>> {
+            Box::pin(async move {
+                self.seen_requests.lock().unwrap().push(req);
+                Ok(self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| DirectorModelReply {
+                        answer_text: "Done.".to_owned(),
+                        ..Default::default()
+                    }))
+            })
+        }
+
+        fn raw_ask<'a>(
+            &'a self,
+            input: Map<String, Value>,
+        ) -> BoxFuture<'a, Result<Value, Error>> {
+            Box::pin(async move {
+                let mut raw = self.seen_raw_requests.lock().unwrap();
+                let chunk_no = raw.len() + 1;
+                raw.push(input);
+                Ok(json!({
+                    "texts": [format!(
+                        "<think>Compacting chunk {chunk_no}.</think>Summary of turns 1-4: keep neon rain atmosphere for LongScene."
+                    )],
+                    "finish_reason": "stop"
+                }))
+            })
+        }
+    }
+
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = plain_tests::stage(root.path()).await;
@@ -2612,7 +2657,7 @@ fn director_summarizes_long_conversation_via_chat_fit_under_tight_context_budget
             .await
             .unwrap();
 
-        // Populate 4 earlier turns where the latest turn reports a tight context window approaching target.
+        // Populate 4 earlier turns where the latest turn reports a tight 4096-token context window.
         let filler = "alley rain neon footsteps camera pan ".repeat(120);
         for turn_i in 1..=4 {
             let room = if turn_i == 4 {
@@ -2643,18 +2688,17 @@ fn director_summarizes_long_conversation_via_chat_fit_under_tight_context_budget
         }
 
         // Turn 5 exceeds the tight 4096-token budget -> `chat_fit` / `compaction::compact` summarizes
-        // older turns via `raw_ask`, persists `Turn::summed`, and continues cleanly!
-        let m5 = ScriptedDirector::with_raw_replies(
-            [DirectorModelReply {
+        // older turns (in chunks when older turns exceed single-call room), persists `Turn::summed`,
+        // and continues cleanly!
+        let m5 = CompactingDirector {
+            replies: Mutex::new(VecDeque::from([DirectorModelReply {
                 answer_text: "Continuing smoothly from summary.".to_owned(),
                 room: Some(Room { tokens: 1_200, fits: 4_096, target: 4_096, short_of_ram: false }),
                 ..Default::default()
-            }],
-            [Ok(json!({
-                "text": "Summary of turns 1-4: keep neon rain atmosphere for LongScene.",
-                "finish_reason": "stop"
-            }))],
-        );
+            }])),
+            seen_requests: Mutex::new(Vec::new()),
+            seen_raw_requests: Mutex::new(Vec::new()),
+        };
         director_chat::run_director_turn(
             &api,
             &project,
@@ -2666,19 +2710,66 @@ fn director_summarizes_long_conversation_via_chat_fit_under_tight_context_budget
         .await
         .unwrap();
 
+        // Verify chunked compaction ran and every `raw_ask` payload binds cleanly for `qwen4/ask`.
+        let raw_reqs = m5.seen_raw_requests.lock().unwrap().clone();
         assert!(
-            !m5.raw_requests().is_empty(),
-            "expected compaction raw_ask summarization call under tight context budget"
+            raw_reqs.len() >= 2,
+            "expected multi-chunk compaction under tight 4096-token budget, got {} call(s)",
+            raw_reqs.len()
         );
-        let reqs5 = m5.requests();
+        let qwen4 = ::api::builtins::find("qwen4").expect("qwen4 builtin");
+        let iface = qwen4.interface();
+        let ask_callable = iface
+            .callables
+            .iter()
+            .find(|c| c.name == "ask")
+            .expect("qwen4/ask callable");
+        for (ci, raw_input) in raw_reqs.iter().enumerate() {
+            for (mi, msg) in raw_input["messages"].as_array().unwrap().iter().enumerate() {
+                assert!(
+                    msg["text"].is_string(),
+                    "compaction chunk {ci} messages[{mi}].text must be plain string for qwen4/ask, got: {msg}"
+                );
+            }
+            let terms = bind::Terms {
+                input: Some(raw_input.clone()),
+                inputs: Vec::new(),
+                input_text: None,
+                assets: Vec::new(),
+                fidelities: Vec::new(),
+                loras: Vec::new(),
+                key: format!("director-compact-chunk-{ci}"),
+                paths: Default::default(),
+                digests: None,
+                clips: Clips {
+                    dir: root.path().join("clips"),
+                    home: api.machines.hubs.home().clone(),
+                },
+                project: Some(Holding::new(api.calcifer.clone(), project.root.clone()).plain(true)),
+                artifacts: bind::ArtifactResolver::None,
+            };
+            bind::bind("qwen4/ask", None, qwen4.summary, iface, ask_callable, &terms)
+                .await
+                .unwrap_or_else(|e| panic!("compaction chunk {ci} must bind cleanly for qwen4/ask: {e:?}"));
+        }
+
+        let reqs5 = m5.seen_requests.lock().unwrap().clone();
         let req5 = &reqs5[0];
+        let opening5 = req5.messages[0]["text"].as_str().unwrap();
         assert!(
-            req5.messages[0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Summary of turns 1-4: keep neon rain atmosphere"),
+            opening5.contains("Summary of turns 1-4: keep neon rain atmosphere"),
             "Turn 5 must open with compacted summary, got: {}",
             req5.messages[0]
+        );
+        assert!(
+            !opening5.contains("<think>"),
+            "think blocks must be stripped from persisted compaction summary, got: {opening5}"
+        );
+        assert!(
+            !req5.messages.iter().any(|m| {
+                m["text"].as_str().is_some_and(|t| t.contains("Turn 1 direction:"))
+            }),
+            "Turn 1 raw text must be compacted out of Turn 5"
         );
         assert!(
             req5.messages.len() < 8,
@@ -2701,6 +2792,7 @@ fn director_summarizes_long_conversation_via_chat_fit_under_tight_context_budget
         )
         .await
         .unwrap();
+        assert!(m6.raw_requests().is_empty(), "Turn 6 should reuse persisted Turn::summed without recompacting");
         let reqs6 = m6.requests();
         let req6 = &reqs6[0];
         assert!(

@@ -1054,19 +1054,28 @@ async fn execute_director_loop(
                     }
                     .boxed()
                 };
-                match chat_fit::compact_view(
-                    &base_input,
-                    None,
-                    &current_view,
-                    history_state.earlier.clone(),
-                    history_state.last_user_prompt.clone(),
-                    scale,
-                    scale.part(&pending_msgs),
-                    (room.target, room.fits),
-                    &run_compact,
-                )
-                .await
-                {
+                let compact_res = tokio::select! {
+                    biased;
+                    () = wait_user_cancel(&mut prep.user_cancel) => {
+                        stopped_by_user = true;
+                        Ok(None)
+                    }
+                    res = chat_fit::compact_view(
+                        &base_input,
+                        None,
+                        &current_view,
+                        history_state.earlier.clone(),
+                        history_state.last_user_prompt.clone(),
+                        scale,
+                        scale.part(&pending_msgs),
+                        (room.target, room.fits),
+                        &run_compact,
+                    ) => res,
+                };
+                if stopped_by_user {
+                    break;
+                }
+                match compact_res {
                     Ok(Some((compacted, summed))) => {
                         apply_compaction_to_history(&mut history_state, compacted, &summed);
                         turn.summed = Some(summed);
@@ -1122,19 +1131,28 @@ async fn execute_director_loop(
                                 }
                                 .boxed()
                             };
-                            if let Ok(Some((compacted, summed))) = chat_fit::compact_view(
-                                &base_input,
-                                None,
-                                &current_view,
-                                history_state.earlier.clone(),
-                                history_state.last_user_prompt.clone(),
-                                scale,
-                                scale.part(&pending_msgs),
-                                (room.target, room.fits),
-                                &run_compact,
-                            )
-                            .await
-                            {
+                            let compact_res = tokio::select! {
+                                biased;
+                                () = wait_user_cancel(&mut prep.user_cancel) => {
+                                    stopped_by_user = true;
+                                    Ok(None)
+                                }
+                                res = chat_fit::compact_view(
+                                    &base_input,
+                                    None,
+                                    &current_view,
+                                    history_state.earlier.clone(),
+                                    history_state.last_user_prompt.clone(),
+                                    scale,
+                                    scale.part(&pending_msgs),
+                                    (room.target, room.fits),
+                                    &run_compact,
+                                ) => res,
+                            };
+                            if stopped_by_user {
+                                break DirectorModelReply::default();
+                            }
+                            if let Ok(Some((compacted, summed))) = compact_res {
                                 apply_compaction_to_history(&mut history_state, compacted, &summed);
                                 turn.summed = Some(summed);
                                 messages_for_call = history_state.messages.clone();
