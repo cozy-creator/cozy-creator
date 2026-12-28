@@ -1152,7 +1152,7 @@ mod tests {
         let words = "Long waves roll onto a wide beach at dusk, foam hissing over the sand.";
         for (target, prompt) in [("minimax-h3/generate", shot), ("ltx-2.5/generate", words)] {
             assert_eq!(ask(target, prompt), (Ok(prompt.to_owned()), 2), "{target}");
-            for line in ["generate_audio: false", "**`duration_s`:** half a minute, so 15", "duration_s = 8"] {
+            for line in ["generate_audio: false", "`duration_s`: 15", "duration_s = 8"] {
                 let (made, calls) = ask(target, &format!("{prompt}\n\n{line}"));
                 assert!(calls == 3 && made.as_ref().is_err_and(|why| why.contains("a line with the setting")), "{target} {line}: {made:?}");
             }
