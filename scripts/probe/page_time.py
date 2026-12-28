@@ -51,18 +51,14 @@ with sync_playwright() as pw:
     slow = lambda f: f.locator(".slow-here").count()
     try:
         f = focus(); page.screenshot(path=str(SHOTS / "1-never-run.png")); say("  the server says:", said(), "the page:", note(f))
-        check("a function nobody has timed says so", [t for t, _ in note(f)] == [WORDS], note(f)); check("its title names the machine", bool(note(f)) and "this computer" in note(f)[0][1], note(f)); check("and no Slow here", slow(f) == 0)
+        check("a function nobody has timed says so", [t for t, _ in note(f)] == [WORDS], note(f)); check("its title names the machine", bool(note(f)) and note(f)[0][1] == "Nothing has timed it on this computer yet", note(f)); check("and no Slow here", slow(f) == 0)
         f.get_by_role("button", name="Render", exact=True).first.click(); done = time.time(); r = []
         while time.time() - done < 120:
             r = p.runs()
             if r and r[0].get("status") in ("completed", "failed", "canceled"): break
             time.sleep(1)
         say("  its run:", {k: r[0].get(k) for k in ("status", "execution_ms", "reason", "target")} if r else None); check("it ran", bool(r) and r[0].get("status") == "completed", r)
-        f = focus(again=True); page.screenshot(path=str(SHOTS / "2-after-a-run.png")); check("Render stands there again", f.get_by_role("button", name="Render", exact=True).count() == 1); say("  the server says:", said(), "the page:", note(f)); check("once it has run the words are gone", WORDS not in [t for t, _ in note(f)], note(f))
-        o = p.cozy("run", "show", str(r[0].get("number")), "--full", "--json"); j = o.json() or {}; say("  its record:", {k: j.get(k) for k in ("name", "target", "machine", "gpu", "started_at_ms", "execution_ms", "gpu_width")}, "measurements:", json.dumps(j.get("measurements"))[:1200])
-        for turn in range(3):
-            o = p.cozy("run", "journeys/ends/tell", f"words=again {turn}"); f = focus(again=True); say("  after one more run from the terminal:", o.code, said(), note(f))
-        o = h.cozy("machine", "status", "local", "--json", "--full"); say("  the machine's times:", re.findall(r'"times":.{0,900}', o.out)[:1] or o.out[:300])
+        f = focus(again=True); page.screenshot(path=str(SHOTS / "2-after-a-run.png")); check("Render stands there again", f.get_by_role("button", name="Render", exact=True).count() == 1); say("  the server says:", said(), "the page:", note(f)); timed = ((said() or {}).get("estimates") or [{}])[0].get("run_ms") is not None; check("the words stand there exactly while the server knows no time (a run on no device isn't timed)", (WORDS in [t for t, _ in note(f)]) != timed, note(f))
     except Exception as e: page.screenshot(path=str(SHOTS / "broke.png")); check("got to the end", False, f"{type(e).__name__}: {e}\n{page.inner_text('body')[:2500]}")
     played = {}; page.route(re.compile(r"/fit$"), lambda route: route.fulfill(json={"tools": [], "estimates": [played]}))
     faster = dict(run_ms=230000, line="On kunitoshi's RTX 4090 this takes about 12 min; on a rented RTX 5090, about 230 s and about $0.10 a render.")
