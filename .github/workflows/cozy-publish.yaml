@@ -56,6 +56,11 @@ on:
         default: ''
         type: string
 
+# HAND-EDITED (cr-404): one run at a time for a tag; a second one starts when the first has ended, and is refused if that published.
+concurrency:
+  group: cozy-publish-${{ inputs.tag == 'dry-run' && github.run_id || inputs.tag }}
+  cancel-in-progress: false
+
 jobs:
   # Run 'dist plan' (or host) to determine what tasks we need to do
   plan:
@@ -93,8 +98,9 @@ jobs:
               exit 1
               ;;
           esac
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::release '$TAG' already exists; versioned releases are immutable and cannot be overwritten"
+          # A draft is what an ended run left: this one goes on with it (cr-404).
+          if [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>/dev/null)" = false ]; then
+            echo "::error::release '$TAG' is published already, and a published version isn't changed"
             exit 1
           fi
       # HAND-EDITED (dist-workspace.toml allow-dirty): a release, dry or not, refuses unless every
@@ -170,8 +176,8 @@ jobs:
           path: web/app/dist
           if-no-files-found: error
 
-  # HAND-EDITED (dist-workspace.toml, cr-404): build or reuse content-addressed CUDA/Metal kernel
-  # blobs for all shipped targets and emit verified `kernel-pins.toml` baked into every release binary.
+  # HAND-EDITED (dist-workspace.toml, cr-404): the kernels for all systems, in this version's release, which stays a draft until `host`
+  # publishes it. The program is built with that release's addresses. A dry run makes no release and names one that holds them.
   kernels:
     needs:
       - plan
@@ -183,6 +189,7 @@ jobs:
     uses: ./.github/workflows/_build-kernels.yaml
     with:
       platform_set: all
+      release: ${{ needs.plan.outputs.tag }}
       sha: ${{ github.sha }}
 
   # Build and packages all the platform-specific things
@@ -193,7 +200,7 @@ jobs:
       - plan
       # HAND-EDITED (dist-workspace.toml): the page each target embeds.
       - page
-      # HAND-EDITED (dist-workspace.toml, cr-404): compiled-in content-addressed kernel sidecar pins.
+      # HAND-EDITED (dist-workspace.toml, cr-404): the kernels the program names.
       - kernels
     if: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include != null && (needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload') || inputs.tag == 'dry-run' }}
     strategy:
@@ -235,7 +242,7 @@ jobs:
       - name: The page is there
         shell: bash
         run: test -f web/app/dist/index.html
-      # HAND-EDITED (dist-workspace.toml, cr-404): bake verified content-addressed kernel pins into every release binary.
+      # HAND-EDITED (dist-workspace.toml, cr-404): build the kernels' addresses and checksums into every release binary.
       - name: Fetch kernel pins manifest
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -466,7 +473,13 @@ jobs:
         run: |
           # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
-      - name: Create GitHub Release
+      # HAND-EDITED (cr-404): the draft that holds the kernels already.
+      - name: Fetch the kernels' list
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.kernels.outputs.pins_artifact_name }}
+          path: pins
+      - name: Publish the GitHub Release
         env:
           PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"
           ANNOUNCEMENT_TITLE: "${{ fromJson(steps.host.outputs.manifest).announcement_title }}"
@@ -477,7 +490,7 @@ jobs:
           echo "$ANNOUNCEMENT_BODY" > $RUNNER_TEMP/notes.txt
 
           # HAND-EDITED: always a candidate (prerelease, never latest) until cozy-promote.yaml promotes it.
-          gh release create "${{ needs.plan.outputs.tag }}" --target "$RELEASE_COMMIT" --prerelease --latest=false --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
+          scripts/ci/kernel-release.sh publish "${{ needs.plan.outputs.tag }}" artifacts pins/kernel-pins.toml "$ANNOUNCEMENT_TITLE" "$RUNNER_TEMP/notes.txt"
 
   announce:
     needs:
