@@ -116,6 +116,16 @@ pub(crate) struct FreeMemory {
     pub(crate) others: Option<u64>,
 }
 
+impl FreeMemory {
+    /// `read` as a card of `limit` bytes would tell it, of which the worker holds `ours`. What the worker holds counts toward the
+    /// limit, and what others hold beyond it brings nothing back.
+    pub(crate) fn of(asked: std::time::Instant, read: &platform::gpu::Reading, ours: Option<u64>, limit: Option<u64>) -> Self {
+        let left = limit.filter(|&limit| limit > 0).unwrap_or(read.total).min(read.total).saturating_sub(ours.unwrap_or(0));
+        let free = read.free.min(left);
+        Self { asked, free, used: read.used.min(left - free), others: ours.map(|ours| read.used.saturating_sub(ours).min(left - free)) }
+    }
+}
+
 /// Canonical sorted GPU UUID tuple identifying a lazy per-gang NCCL communicator (`cl-1444`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

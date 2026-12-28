@@ -948,7 +948,22 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                 Ok(cmd) => Ok(cmd),
                 Err(mpsc::TryRecvError::Empty) => {
                     state.reclaim_gate.enter_idle();
-                    cmd_rx.recv()
+                    // Nothing waits, so chats are copied into RAM for when the model leaves the card, and after each tensor of one it
+                    // looks whether anything came.
+                    let mut copied = false;
+                    loop {
+                        match cmd_rx.try_recv() {
+                            Ok(cmd) => break Ok(cmd),
+                            Err(mpsc::TryRecvError::Empty) if state.core.copy_chats_ahead() => copied = true,
+                            Err(mpsc::TryRecvError::Empty) => {
+                                if copied {
+                                    strassen::author::chats_are_copied();
+                                }
+                                break cmd_rx.recv();
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => break Err(mpsc::RecvError),
+                        }
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvError),
             };

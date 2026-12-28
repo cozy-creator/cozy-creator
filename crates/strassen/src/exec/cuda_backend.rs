@@ -82,7 +82,7 @@ use crate::exec::schedule_opt::{
 use crate::exec::signs::Signs;
 use crate::exec::signs::WORK_PER_SIGN;
 use crate::exec::tensor_store::{
-    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, RamForTensor, StateSlot,
+    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, InRam, RamForTensor, StateSlot,
     StateSlotId,
 };
 #[cfg(feature = "cuda")]
@@ -1855,6 +1855,25 @@ impl LiveExecBackend {
         &self.tensor_store
     }
 
+    pub(crate) fn tensor_store_mut(&mut self) -> &mut DeviceTensorStore {
+        &mut self.tensor_store
+    }
+
+    /// Takes a tensor out of the store and into RAM. `None` if the computer has too little: there it is still.
+    pub(crate) fn take_to_ram(&mut self, tensor: &DeviceTensorId) -> Option<InRam> {
+        let moves = self.tensor_store.idle_bytes_on_device(tensor)?;
+        let taken = self.tensor_store.take_to_ram(&self.engine, tensor)?;
+        self.stats.host_ram_evictions_total += u64::from(moves > 0);
+        self.stats.host_ram_evicted_bytes_total = self.stats.host_ram_evicted_bytes_total.saturating_add(moves);
+        self.sync_tensor_store_stats();
+        Some(taken)
+    }
+
+    /// See [`crate::exec::copies_ahead`].
+    pub(crate) fn copy_ahead(&mut self, tensor: &DeviceTensorId) -> bool {
+        self.tensor_store.copy_ahead(&self.engine, tensor, false)
+    }
+
     #[inline]
     pub(crate) fn tensor_store_and_engine_mut(
         &mut self,
@@ -2060,18 +2079,22 @@ impl LiveExecBackend {
         return 0;
     }
 
+    /// The most the model of this session could hold, were every other program gone: its limit, without what is in use beside it.
+    pub(crate) fn limit_for_model(&self) -> Option<u64> {
+        self.memory_limit().map(|limit| limit.saturating_sub(self.uncounted_bytes()))
+    }
+
     /// What the model of this session may hold of the card just now: its limit, or less while other programs hold more
     /// than that leaves, without what is in use beside it.
     pub(crate) fn room_for_model(&self) -> Option<u64> {
-        let limit = self.memory_limit()?;
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda()
             && let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal())
         {
             let ours = pool.tracked_resident_bytes().saturating_add(pool.free_bytes()) as u64;
-            return Some(limit.min(ours).saturating_sub(self.uncounted_bytes()));
+            return Some(self.memory_limit()?.min(ours).saturating_sub(self.uncounted_bytes()));
         }
-        Some(limit.saturating_sub(self.uncounted_bytes()))
+        self.limit_for_model()
     }
 
     /// The most this session could have of the card, unless another program or an idle model of another session is in that.
@@ -2111,7 +2134,7 @@ impl LiveExecBackend {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
             let missing = self.ram_missing_for(layers) as usize;
-            return experts::room_in_ram(missing).is_ok() && varena::global_pinned_host_budget().may_return(missing);
+            return varena::global_pinned_host_budget().may_return_over_spare(missing) && experts::room_in_ram(missing).is_ok();
         }
         let _ = layers;
         false
@@ -2192,10 +2215,10 @@ impl LiveExecBackend {
         }
     }
 
-    /// The page-locked RAM that experts have, and what they could still get.
+    /// The page-locked RAM that experts have, and what they could still get. Chats of models that aren't on the card make way for them.
     pub(crate) fn ram_for_experts(&self) -> u64 {
         let budget = varena::global_pinned_host_budget();
-        let free = varena::ledger::host::admission(&varena::ledger::host::budget()).max(0) as u64;
+        let free = varena::ledger::host::admission(&varena::ledger::host::budget()).saturating_add(budget.spare_bytes() as i64).max(0) as u64;
         let free = free.min(budget.remaining_bytes() as u64);
         free + self.expert_bytes_in_ram()
     }
@@ -2511,6 +2534,13 @@ impl LiveExecBackend {
         let remaining = self.tensor_store.release_saved(handle)?;
         self.sync_tensor_store_stats();
         Ok(remaining)
+    }
+
+    /// See [`DeviceTensorStore::release_replaced`].
+    pub(crate) fn release_replaced(&mut self, handle: &DeviceTensorId) -> Result<(), ExecError> {
+        self.tensor_store.release_replaced(handle)?;
+        self.sync_tensor_store_stats();
+        Ok(())
     }
 
     /// The most RAM that experts can have now: what they have, what is free, and what saved chats would leave them. Never more

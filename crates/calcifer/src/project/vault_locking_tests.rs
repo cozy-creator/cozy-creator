@@ -492,9 +492,13 @@ pub(crate) fn kept_open_by(api: &Arc<Api>, vault: &TestVault) -> Option<&'static
 
 /// `vault` locked as a person does it, whatever goes on there, and opened again.
 pub(crate) fn locked_and_opened(api: &Arc<Api>, vault: &TestVault) {
+    locks(api, vault);
+    opened_again(api, vault);
+}
+
+pub(crate) fn locks(api: &Arc<Api>, vault: &TestVault) {
     let locked = tokio::task::block_in_place(|| operated(api, vault, "lock", None).and_then(|changed| once_locked(&vault.root, changed)));
     assert_eq!(locked.unwrap().vault.state, "locked");
-    opened_again(api, vault);
 }
 
 /// `vault` locked as the longest it may be open is over, whatever goes on there, and opened again.
@@ -508,7 +512,7 @@ pub(crate) async fn lapsed_and_opened(api: &Arc<Api>, vault: &TestVault) {
     opened_again(api, vault);
 }
 
-fn opened_again(api: &Arc<Api>, vault: &TestVault) {
+pub(crate) fn opened_again(api: &Arc<Api>, vault: &TestVault) {
     let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
     let secret = keybag.unlock(Credential::Passphrase(SecretString::from(vault.passphrase.clone()))).unwrap();
     hold(api, &vault.root, &vault.mount.view, keybag, secret);
@@ -831,6 +835,38 @@ async fn a_lock_takes_no_file_from_another_program() {
     assert_eq!(operated(&api, &vault, "lock", None).unwrap().vault.state, "locked");
     assert!(vault.mount.forced_end.load(Ordering::Acquire));
     super::super::copied_tests::off(&api).await;
+}
+
+/// What Cozy itself still has open in a project is never the program to close: the lock waits for it, and says what it is if it stays. A program
+/// that only works in the view's folder is named.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_never_names_cozy_as_the_program_to_close() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "its-own-file", "one");
+    clocks_off(&vault.root);
+    let files = platform::durable::canonical(&vault.mount.view).unwrap().join("files");
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("open.png"), "open").unwrap();
+    let open = fs::File::open(files.join("open.png")).unwrap();
+    vault.mount.busy_unmount.store(true, Ordering::Release);
+
+    let now = operated(&api, &vault, "lock", None).unwrap().vault;
+    assert_eq!((now.state.as_str(), now.holding.as_str(), now.held_by.as_str()), ("locking", "view", ""));
+    assert_eq!(now.next, ["wait: Cozy ends what it still does in the project, then it locks"]);
+    assert_eq!(used_by(&vault.root).unwrap(), "Cozy itself still works on the project: a take's file. It ends that, and then the project locks by itself.");
+    drop(open);
+    // No child of this process.
+    let other = std::process::Command::new("sh").args(["-c", "cd \"$0\"; sleep 60 > /dev/null 2>&1 & echo $!"]).arg(&vault.mount.view).output().unwrap();
+    let other = String::from_utf8(other.stdout).unwrap().trim().to_owned();
+    let busy = operated(&api, &vault, "lock", None).err().unwrap();
+    assert!(busy.code == "project_busy" && busy.message.contains(&format!("sleep ({other})")), "{busy:?}");
+    assert!(std::process::Command::new("kill").arg(&other).status().unwrap().success());
+    while fs::read_link(format!("/proc/{other}/cwd")).is_ok() { std::thread::sleep(Duration::from_millis(5)); }
+    vault.mount.busy_unmount.store(false, Ordering::Release);
+    assert_eq!(operated(&api, &vault, "lock", None).unwrap().vault.state, "locked");
 }
 
 /// A project whose database can't be read opens nowhere. It locks all the same (cl-1535).

@@ -522,12 +522,14 @@ pub fn resolve_canvas_size(aspect_width: f64, aspect_height: f64) -> Result<Canv
     Ok(CanvasSize { width, height })
 }
 
-/// Keyframe anchor end for FL2VA conditioning (`"first"` or `"last"`).
+/// The frame of a video that a picture is pinned to. H3 takes it as the picture of that moment and moves towards and away from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyframeAnchor {
     First,
     Last,
+    /// Any frame, counted from 0. H3 was trained with pictures at the ends only; it holds to one between them too, on its Ref2VA trunk (cr-757).
+    At(u32),
 }
 
 /// Complete packed sequence layout geometry:
@@ -749,6 +751,7 @@ pub fn build_h3_position_ids(geom: &H3SequenceGeometry) -> Vec<[f64; 3]> {
     for (anchor_idx, anchor) in geom.keyframe_anchors.iter().enumerate() {
         let anchor_time = match anchor {
             KeyframeAnchor::First => media_origin,
+            KeyframeAnchor::At(frame) => media_origin + H3_ROPE_FRAME_RESCALE * f64::from(*frame),
             KeyframeAnchor::Last => {
                 let mut total_span = 0.0_f64;
                 for i in 0..(geom.num_latent_frames as usize) {

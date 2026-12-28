@@ -974,8 +974,7 @@ struct RetakeDeliveryInfo {
 
 struct H3FreshDecodedInputs {
     decoded_refs: Vec<DecodedRefMedia>,
-    decoded_first: Option<TextEncodeRgbImage>,
-    decoded_last: Option<TextEncodeRgbImage>,
+    decoded_keyframes: Vec<(KeyframeAnchor, TextEncodeRgbImage)>,
     staged_retake: Option<H3StagedRetake>,
 }
 
@@ -1091,14 +1090,9 @@ fn prepare_or_resume_h3_inputs<'r>(
         default_reference_image_short_edge(profile),
         locked_audio_window,
     )?;
-    let decoded_first = match eff_req.first_frame.as_ref() {
-        Some(src) => Some(decode_and_resize_image(src, eff_req.width, eff_req.height)?),
-        None => None,
-    };
-    let decoded_last = match eff_req.last_frame.as_ref() {
-        Some(src) => Some(decode_and_resize_image(src, eff_req.width, eff_req.height)?),
-        None => None,
-    };
+    let decoded_keyframes = eff_req.keyframes.iter()
+        .map(|pinned| Ok((pinned.at, decode_and_resize_image(&pinned.picture, eff_req.width, eff_req.height)?)))
+        .collect::<AuthorResult<Vec<_>>>()?;
 
     // Validate retake window / RetakePlan metadata with 0 decoded frames; defer bounded range
     // decode to Stage 3 so take frames are never held across Stage 2 Qwen3-VL text encoding.
@@ -1123,8 +1117,7 @@ fn prepare_or_resume_h3_inputs<'r>(
 
     Ok(H3InputPreparation::Fresh(H3FreshDecodedInputs {
         decoded_refs,
-        decoded_first,
-        decoded_last,
+        decoded_keyframes,
         staged_retake,
     }))
 }
@@ -1139,12 +1132,7 @@ async fn encode_h3_prompt_conditioning<'r>(
 ) -> AuthorResult<H3EncodedPrompt<'r>> {
     let mut fl2va_anchors: Vec<&TextEncodeRgbImage> = Vec::new();
     if eff_req.qwen3vl_mode_str() == "fl2va" {
-        if let Some(ref img) = fresh.decoded_first {
-            fl2va_anchors.push(img);
-        }
-        if let Some(ref img) = fresh.decoded_last {
-            fl2va_anchors.push(img);
-        }
+        fl2va_anchors.extend(fresh.decoded_keyframes.iter().map(|(_, picture)| picture));
     }
 
     let (hidden, token_tags) = encode_h3_qwen3vl_on_request(
@@ -1226,8 +1214,7 @@ async fn prepare_and_encode_h3_conditions(
 
     let H3FreshDecodedInputs {
         decoded_refs,
-        decoded_first,
-        mut decoded_last,
+        mut decoded_keyframes,
         staged_retake,
     } = fresh;
 
@@ -1285,9 +1272,10 @@ async fn prepare_and_encode_h3_conditions(
                 sample_frames,
             } = staged.window;
             let usable_continuation = continuation_ctx.filter(|ctx| ctx.video.is_some());
+            let own_end = decoded_keyframes.iter().any(|(at, _)| *at == KeyframeAnchor::Last);
             let need_source_video = usable_continuation.is_none()
                 || plan.suffix
-                || (decoded_last.is_none() && plan.last_frame_anchor.is_some());
+                || (!own_end && plan.last_frame_anchor.is_some());
             let (carried, suffix) = if need_source_video {
                 let source_from = (plan.start as usize).saturating_sub(CONTEXT_FRAMES[2] as usize);
                 let source_to = (plan.end + suffix_frames) as usize;
@@ -1301,19 +1289,19 @@ async fn prepare_and_encode_h3_conditions(
                     source_to - source_from,
                 )?;
                 let fb = (source.width as usize) * (source.height as usize) * 3;
-                if decoded_last.is_none()
+                if !own_end
                     && let Some(anchor_f) = plan.last_frame_anchor
                     && source.num_frames > 0
                 {
                     let idx = (anchor_f as usize)
                         .saturating_sub(1 + source_from)
                         .min(source.num_frames - 1);
-                    decoded_last = Some(TextEncodeRgbImage::new(
+                    decoded_keyframes.push((KeyframeAnchor::Last, TextEncodeRgbImage::new(
                         source.width,
                         source.height,
                         source.rgb_frames[idx * fb..(idx + 1) * fb].to_vec(),
                         None,
-                    ));
+                    )));
                 }
                 let carried = if let Some(ctx) = usable_continuation {
                     Some(ctx)
@@ -1712,19 +1700,12 @@ async fn prepare_and_encode_h3_conditions(
         None
     };
 
-    // 5. First / last keyframe anchors (consumed by value and dropped immediately).
+    // 5. Pinned pictures (consumed by value and dropped immediately).
     let mut owned_anchors: Vec<([usize; 5], Vec<f32>, KeyframeAnchor)> = Vec::new();
-    if let Some(img) = decoded_first {
+    for (at, img) in decoded_keyframes {
         let (shape, lat) =
             encode_visual_condition_memoized(req, meta, &img.rgb, 1, img.height, img.width).await?;
-        drop(img);
-        owned_anchors.push((shape, lat, KeyframeAnchor::First));
-    }
-    if let Some(img) = decoded_last {
-        let (shape, lat) =
-            encode_visual_condition_memoized(req, meta, &img.rgb, 1, img.height, img.width).await?;
-        drop(img);
-        owned_anchors.push((shape, lat, KeyframeAnchor::Last));
+        owned_anchors.push((shape, lat, at));
     }
 
     let memo_stats_after = meta
