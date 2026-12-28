@@ -194,8 +194,7 @@ impl WeightAdapters {
                 adapters: Arc::clone(self),
             },
         };
-        let passes = self.passes();
-        for (pass, deltas) in passes.iter().enumerate() {
+        for (pass, deltas) in self.passes().iter().enumerate() {
             // Only a requantization can wait in the ring. The others put work on the stream at once.
             let dora = deltas.iter().any(|d| d.dora_magnitude.is_some());
             if dora || !self.quantized() {
@@ -206,9 +205,8 @@ impl WeightAdapters {
                 WeightEncoding::Bf16 => merge.dense(pass, deltas, Some(1))?,
                 WeightEncoding::F16 => merge.dense(pass, deltas, Some(2))?,
                 WeightEncoding::Int8 if dora => {
-                    let before = passes[..pass].iter().map(Vec::len).sum::<usize>();
                     for (nth, d) in deltas.iter().enumerate() {
-                        merge.int8_one_by_one(d, self.rounding(before + nth))?;
+                        merge.int8_one_by_one(d, self.rounding(pass, nth))?;
                     }
                 }
                 WeightEncoding::Fp8 | WeightEncoding::NvFp4 => {
@@ -372,7 +370,7 @@ impl GpuMerge<'_> {
         if rank == 0 {
             return Ok(());
         }
-        let (args, rounding) = (self.factors(up, down, rank)?, self.adapters.rounding(pass));
+        let (args, rounding) = (self.factors(up, down, rank)?, self.adapters.rounding(pass, 0));
         let card = self.card.clone();
         self.ring.then(Box::new(move || {
             card.launch(&args, rounding).map_err(|e| card.adapters.explain(e))

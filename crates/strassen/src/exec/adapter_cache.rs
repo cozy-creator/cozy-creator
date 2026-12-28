@@ -532,14 +532,14 @@ impl WeightAdapters {
                 let mut bytes = base()?;
                 if self.one_refit() {
                     let deltas = &self.passes()[0];
-                    return bake_quantized_stack(self.encoding, deltas, &self.module, &bytes, self.rounding(0))
+                    return bake_quantized_stack(self.encoding, deltas, &self.module, &bytes, self.rounding(0, 0))
                         .map_err(|e| self.explain(e));
                 }
                 let spec = DenseWeightSpec::new(self.encoding, self.shape.0, self.shape.1);
-                for (nth, set) in self.sets.iter().enumerate() {
+                for (pass, set) in self.sets.iter().enumerate() {
                     bytes = if self.encoding == WeightEncoding::Int8 {
                         let (rows, cols) = self.shape;
-                        bake_int8_convrot_cpu(set, &self.module, &bytes, rows, cols, self.rounding(nth))
+                        bake_int8_convrot_cpu(set, &self.module, &bytes, rows, cols, self.rounding(pass, 0))
                     } else {
                         bake_weight_bytes(set, &self.module, &bytes, spec)
                     }
@@ -589,9 +589,9 @@ impl WeightAdapters {
         }
     }
 
-    /// How the `nth` rewrite of the weight rounds.
-    pub(crate) fn rounding(&self, nth: usize) -> MergeRounding {
-        MergeRounding::new(&self.module, nth)
+    /// How `pass` rounds, and in it the rewrite by `delta` alone if there is one for each.
+    pub(crate) fn rounding(&self, pass: usize, delta: usize) -> MergeRounding {
+        MergeRounding::new(&self.module, pass, delta)
     }
 
     /// All of FP8's and NVFP4's adapters are added before one requantization.
@@ -1220,7 +1220,7 @@ pub fn bake_int8_convrot_weight_bytes(
     out_features: usize,
     in_features: usize,
 ) -> Result<Vec<u8>, ExecError> {
-    bake_int8_convrot_cpu(loras, module_key, base_packed_bytes, out_features, in_features, MergeRounding::new(module_key, 0))
+    bake_int8_convrot_cpu(loras, module_key, base_packed_bytes, out_features, in_features, MergeRounding::new(module_key, 0, 0))
 }
 
 fn bake_int8_convrot_cpu(
@@ -1361,11 +1361,11 @@ pub(crate) struct MergeRounding {
 }
 
 impl MergeRounding {
-    /// For the `nth` rewrite of the weight `module`. Rewrites with the same numbers would add up their errors.
-    pub(crate) fn new(module: &str, nth: usize) -> Self {
+    /// For a rewrite of the weight `module`. Two with the same numbers would add up their errors.
+    pub(crate) fn new(module: &str, pass: usize, delta: usize) -> Self {
         let digest = cozytensors::sha256::digest(module.as_bytes());
         let seed = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
-        Self { seed: seed ^ (nth as u32).wrapping_mul(0xBB67_AE85) }
+        Self { seed: seed ^ (pass as u32).wrapping_mul(0xBB67_AE85) ^ (delta as u32).wrapping_mul(0x85EB_CA77) }
     }
 
     /// The rows one launch of the kernel takes: it counts a place from the first of them. NVFP4 has one scale for all rows, so it goes in one.
@@ -1579,7 +1579,7 @@ pub fn bake_fp8_rowwise_weight_bytes(
         base_packed_bytes,
         out_features,
         in_features,
-        MergeRounding::new(module_key, 0),
+        MergeRounding::new(module_key, 0, 0),
     )
 }
 
@@ -1701,7 +1701,7 @@ pub fn bake_nvfp4_weight_bytes(
         base_packed_bytes,
         out_features,
         in_features,
-        MergeRounding::new(module_key, 0),
+        MergeRounding::new(module_key, 0, 0),
     )
 }
 
@@ -2020,8 +2020,8 @@ mod tests {
         assert_eq!(philox([0; 4], [0; 2]), 0x6627_e8d5);
         // A launch counts from its own first row, and no two launches of a weight draw the same.
         let shape = (2048, 4096);
-        let rounding = MergeRounding::new("proj", 0);
-        assert_ne!(rounding.seed(0), MergeRounding::new("proj", 1).seed(0));
+        let rounding = MergeRounding::new("proj", 0, 0);
+        assert_ne!(MergeRounding::new("proj", 1, 0).seed(0), MergeRounding::new("proj", 0, 1).seed(0));
         let at = |row, col| rounding.bits(WeightEncoding::Int8, shape, row, col);
         assert_eq!(MergeRounding::rows_at_once(WeightEncoding::Int8, shape.0, shape.1), 512);
         assert_eq!(at(512, 3), philox([3, 0, 0, 0], [rounding.seed(512), rounding.seed(512) ^ 0x9E37_79B9]));
