@@ -1097,6 +1097,11 @@ impl Take {
 }
 
 impl Lock {
+    /// The width and height of the file `sha256`, 0 where nothing measured it yet.
+    pub(super) fn measured(&self, sha256: &str) -> Option<(u64, u64)> {
+        self.files.get(sha256).map(|file| (file.width, file.height))
+    }
+
     /// The files whose hash starts with `prefix`.
     pub(crate) fn matching(&self, prefix: &str) -> Vec<&File> {
         let from = format!("sha256:{prefix}");

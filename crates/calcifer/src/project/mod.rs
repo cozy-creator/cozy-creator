@@ -43,6 +43,8 @@ mod files_room_tests;
 #[cfg(test)]
 mod called_models_tests;
 #[cfg(test)]
+mod picture_size_tests;
+#[cfg(test)]
 mod video_timeline_tests;
 #[cfg(test)]
 mod web_seed_tests;
@@ -1282,6 +1284,7 @@ pub(crate) struct Landed<'a> {
 
 /// What's measured of a file: a picture's or video's size, a video's rate and frames, a picture's alpha, a sound's length.
 pub(crate) use folder::{File as Facts, Folder, sent_here};
+pub(crate) use tools::shape_of;
 
 /// What's measured of the picture, video or sound at `path`, as a project measures its files, with ffprobe (and ffmpeg, for a picture's
 /// alpha) from `tools`, else PATH's. None of anything else, or with no ffprobe here.
@@ -5223,7 +5226,8 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
             let admitted = package.admitted().clone();
             let function = renderer.function.clone();
             let req = req.clone();
-            tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &req))).await.ok()
+            let pictures = asked.map(|(asking, _)| ::needs::pictures(&req, &|digest| asking.lock.measured(digest))).unwrap_or_default();
+            tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &req, &pictures))).await.ok()
         }
         None => None,
     };
@@ -9586,7 +9590,11 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
             let admitted = read.admitted().clone();
             let function = function.to_owned();
             let payload = payload.clone();
-            tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &payload))).await.ok()
+            let staged = api.calcifer.run_input_root(row).ok();
+            tokio::task::spawn_blocking(move || {
+                let shape = |digest: &str| shape_of(&staged.as_ref()?.join(digest.trim_start_matches("sha256:")));
+                Arc::new(admitted.cost(&function, &payload, &::needs::pictures(&payload, &shape)))
+            }).await.ok()
         }
         None => None,
     };
@@ -9641,20 +9649,12 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
 /// offers, a line for each machine that didn't answer, and whether a model was counted: one the Hub gives no size of in time is left
 /// out of a quote, as if it were there.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, goes: u32, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>, bool) {
+pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], cost: Option<Arc<::needs::Cost>>, goes: u32, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>, bool) {
     // Its models, for placement, and what its needs rules say `request` needs (cl-1103), as the release the run resolved says them.
     let made = chosen_models(chosen);
     let models = fit::checkpoints(api, hub, read, function, &made, request).await;
     let named = read.estimated(function);
-    let cost = match request {
-        Some(req) => {
-            let admitted = read.admitted().clone();
-            let function = function.to_owned();
-            let req = req.clone();
-            tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &req))).await.ok()
-        }
-        None => None,
-    };
+    let size = cost.as_ref().map(|cost| cost.size.clone()).unwrap_or_default();
     let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
         .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec(), rewrite: None, divider: None })

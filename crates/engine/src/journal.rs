@@ -327,6 +327,9 @@ pub(crate) struct Execution {
     /// under (`timed`) and its measurements say. None: it declares none, and its input is guessed (`JobSize::of`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<api::machine::JobSize>,
+    /// `JobSize::declared` of that size, which isn't written with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sized: bool,
     #[serde(default)]
     pub executor: Option<ExecutorFacts>,
     pub result: Option<ResultRecord>,
@@ -3524,6 +3527,7 @@ fn insert(
         needs: None,
         needs_vram: None,
         size: None,
+        sized: false,
         executor: None,
         result: None,
         pending_completion: None,
@@ -4391,7 +4395,7 @@ impl Journal {
             if record.state.terminal() || record.size.is_some() {
                 return Ok(false);
             }
-            record.size = Some(size);
+            (record.sized, record.size) = (size.declared, Some(size));
             Ok(true)
         })
         .map(drop)
@@ -5292,6 +5296,7 @@ mod tests {
             needs: None,
             needs_vram: None,
             size: None,
+            sized: false,
             executor: Some(ExecutorFacts::observed(1, "1".into(), "1".into()).with_memory_limit(cap)),
             result: None,
             pending_completion: None,
@@ -5372,6 +5377,7 @@ mod tests {
             needs: None,
             needs_vram: None,
             size: None,
+            sized: false,
             executor: None,
             result: None,
             pending_completion: None,
