@@ -727,10 +727,10 @@ impl Engine {
         R: Fn() -> usize + Send + Sync + 'static,
         F: Fn(usize) -> usize + Send + Sync + 'static,
     {
-        self.register_idle_model(name, reclaimable_fn, reclaim_fn, || false)
+        self.register_idle_model(name, reclaimable_fn, reclaim_fn, |_| false)
     }
 
-    /// The same for a model that keeps some of itself in page-locked RAM: `ram_fn` lets go of that and says whether there was any.
+    /// The same for a model that keeps some of itself in RAM: `ram_fn` lets go of that as `varena::ReclaimHook::reclaim_ram` says.
     pub fn register_idle_model<R, F, M>(
         &self,
         name: impl Into<String>,
@@ -741,7 +741,7 @@ impl Engine {
     where
         R: Fn() -> usize + Send + Sync + 'static,
         F: Fn(usize) -> usize + Send + Sync + 'static,
-        M: Fn() -> bool + Send + Sync + 'static,
+        M: Fn(&dyn Fn() -> u64) -> bool + Send + Sync + 'static,
     {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(c) = &self.backend {
