@@ -148,6 +148,8 @@ pub struct SegmentCallOptions {
     pub forced: BTreeSet<String>,
     pub keyframes: bool,
     pub continues: bool,
+    /// The take that's gone on from shows who's heard, so a sound needs no picture beside it.
+    pub picked_up: bool,
     /// When `false`, drop `<Audio N>` refs, suppress `<Audio N>` slot synthesis / `audio reuse` /
     /// `audio reference` task tags, and suppress unmatched `<Audio N>` warnings.
     pub allow_audio_conditioning: bool,
@@ -162,6 +164,7 @@ impl Default for SegmentCallOptions {
             forced: BTreeSet::new(),
             keyframes: false,
             continues: false,
+            picked_up: false,
             allow_audio_conditioning: true,
             generate_audio: true,
         }
@@ -523,7 +526,7 @@ pub fn segment_call(
             dropped.join(", ")
         ));
     }
-    if used.iter().all(|r| r.kind == K::Audio) {
+    if used.is_empty() || !options.picked_up && used.iter().all(|r| r.kind == K::Audio) {
         warnings.push(if used.is_empty() {
             "Prompt names none of the shot's references, so it renders without them.".to_owned()
         } else {
