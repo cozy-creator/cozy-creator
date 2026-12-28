@@ -296,6 +296,10 @@ impl ExpertFit {
         if self.chosen && (!self.resident || self.has_too_few()) {
             self.prompt = PromptSteps::default();
         }
+        // As while layers are streamed: what a step lacked once isn't lacking for ever.
+        if self.has_too_few() {
+            self.uncounted /= 2;
+        }
     }
 
     /// Whether the slots are fewer than a model gets where there's room.
@@ -879,38 +883,67 @@ pub(crate) mod tests {
         assert_eq!(chosen(card_of(15 * GIB), GIB / 4, 0), None, "no page-locked RAM");
     }
 
-    /// A 6 GB card by the sizes of a run on 28 December (`qwen4-35b-a3b`): a short question, one about a text of 27,675 tokens, and a
-    /// short one again. Before cr-748 every token after the text was read copied all layers, 1 a second instead of 70.
-    #[test]
-    fn one_long_prompt_slows_down_no_later_token() {
-        const MIB: u64 = 1 << 20;
-        let graph = |tokens| graph(&mixture(), tokens);
-        let (short, piece, word) = (graph(3), graph(4), graph(1));
-        let steps = |fit: &mut ExpertFit, graph: &OpGraph, step: u64, prompt: bool, state: u64| {
-            fit.steps += 1;
-            if !prompt {
-                fit.prompt_is_read();
-            }
-            if !fit.has_counted(&graph.fingerprint) {
-                let stays = std::mem::take(&mut fit.stays);
-                fit.count(graph, [step, 0, 0, 0], false, prompt);
-                (fit.stays, fit.plan, fit.prompt.plan) = (stays, 0, 0);
-            }
-            fit.choose(ExpertLimits { held: 5_000 * MIB, planned: 5_208 * MIB }, state, ram_for(40));
-            (fit.slots.map(|slots| slots.slots), fit.resident)
-        };
+    const MIB: u64 = 1 << 20;
+
+    /// The model on a 6 GB card, by the sizes of a run on 28 December (`qwen4-35b-a3b`), before its first step.
+    fn on_six_gb() -> ExpertFit {
         let mut fit = qwen4();
         (fit.step, fit.plan, fit.steps, fit.within_answer) = ([0; 4], 0, 0, false);
         fit.stays.insert(("model".into(), "all but the experts".into()), 2_350 * MIB);
-        let (chat, long) = (250 * MIB, 800 * MIB);
-        assert_eq!(steps(&mut fit, &short, 60 * MIB, true, chat), (Some(26), true));
-        assert_eq!(steps(&mut fit, &word, 20 * MIB, false, chat), (Some(26), true));
-        assert_eq!(steps(&mut fit, &piece, 900 * MIB, true, long), (None, false), "the text is read with the layers streamed");
-        assert_eq!(steps(&mut fit, &word, 20 * MIB, false, long), (Some(17), true), "and answered with little more than two tokens pick");
-        assert_eq!(steps(&mut fit, &short, 60 * MIB, true, chat), (Some(17), true), "nothing holds up a first word");
-        fit.within_answer = true;
-        (fit.copied, fit.steps) = (vec![u64::MAX; 40], fit.steps + FIRST_ASKED);
-        assert_eq!(steps(&mut fit, &word, 20 * MIB, false, chat), (Some(26), true), "a short chat gets its tenth back");
+        fit
+    }
+
+    const SIX_GB: ExpertLimits = ExpertLimits { held: 5_000 * MIB, planned: 5_208 * MIB };
+
+    /// A step there with an arena of `step` MiB, beside a chat of `state` MiB: the slots of each layer after it, and whether the
+    /// experts are on the card.
+    fn step_there(fit: &mut ExpertFit, graph: &OpGraph, step: u64, prompt: bool, state: u64) -> (Option<usize>, bool) {
+        fit.steps += 1;
+        if !prompt {
+            fit.prompt_is_read();
+        }
+        if !fit.has_counted(&graph.fingerprint) {
+            let stays = std::mem::take(&mut fit.stays);
+            fit.count(graph, [step * MIB, 0, 0, 0], false, prompt);
+            (fit.stays, fit.plan, fit.prompt.plan) = (stays, 0, 0);
+        }
+        fit.choose(SIX_GB, state * MIB, ram_for(40));
+        (fit.slots.map(|slots| slots.slots), fit.resident)
+    }
+
+    /// So many words later, when it's asked whether experts come back. The slots have copied enough by then.
+    fn words_later(fit: &mut ExpertFit) {
+        (fit.within_answer, fit.copied, fit.steps) = (true, vec![u64::MAX; 40], fit.steps + FIRST_ASKED);
+    }
+
+    /// A short question, one about a text of 27,675 tokens, and a short one again. Before cr-748 every token after the text was
+    /// read copied all layers, 1 a second instead of 70.
+    #[test]
+    fn one_long_prompt_slows_down_no_later_token() {
+        let [short, piece, word] = [3, 4, 1].map(|tokens| graph(&mixture(), tokens));
+        let mut fit = on_six_gb();
+        assert_eq!(step_there(&mut fit, &short, 60, true, 250), (Some(26), true));
+        assert_eq!(step_there(&mut fit, &word, 20, false, 250), (Some(26), true));
+        assert_eq!(step_there(&mut fit, &piece, 900, true, 800), (None, false), "the text is read with the layers streamed");
+        assert_eq!(step_there(&mut fit, &word, 20, false, 800), (Some(17), true), "and answered with little more than two tokens pick");
+        assert_eq!(step_there(&mut fit, &short, 60, true, 250), (Some(17), true), "nothing holds up a first word");
+        words_later(&mut fit);
+        assert_eq!(step_there(&mut fit, &word, 20, false, 250), (Some(26), true), "a short chat gets its tenth back");
+    }
+
+    /// Fails if a step that lacked memory once costs experts until the model is unloaded.
+    #[test]
+    fn a_tenth_comes_back_after_a_prompts_step_lacked_memory_once() {
+        let [short, word] = [3, 1].map(|tokens| graph(&mixture(), tokens));
+        let mut fit = on_six_gb();
+        assert_eq!(step_there(&mut fit, &short, 60, true, 250), (Some(26), true));
+        assert!(fit.choose_fewer(SIX_GB, None, ram_for(40)));
+        assert_eq!((fit.slots.map(|slots| slots.slots), fit.resident), (Some(16), true));
+        let asked = (0..10).take_while(|_| {
+            words_later(&mut fit);
+            step_there(&mut fit, &word, 20, false, 250) != (Some(26), true)
+        });
+        assert!(asked.count() < 4);
     }
 
     /// The planner keeps back up to 1.5 GiB of the card. Without its limit all experts would seem to fit, and every plan
