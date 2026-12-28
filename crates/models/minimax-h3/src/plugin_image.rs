@@ -255,7 +255,7 @@ fn resize_identity_if_needed(rgb: &[u8], w: u32, h: u32, vw: u32, vh: u32) -> Au
 /// Whether Workflow (1) pure outpaint on `minimax-h3-image` should capture the prepared source
 /// canvas for post-decode `paste_original_rgba8` (`cr-709`): always true whenever either pixel
 /// paste-back is allowed (`<= 1.25x` scale) or early latent clamping is active (colour-only match
-/// when enlarged `> 1.25x`), regardless of `<= 4 MP` vs `> 4 MP` (`can_latent_blend`).
+/// when enlarged `> 1.25x`).
 #[inline]
 pub(crate) fn should_capture_h3_outpaint_source(
     interior_preserve: bool,
@@ -403,10 +403,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         };
         let can_latent_blend = interior_preserve
             && H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
-            && outpaint_overlap_tok_rect.is_some()
-            && ref_vae_resized
-                .first()
-                .is_some_and(|&(vw, vh, _)| vw == target_width && vh == target_height);
+            && outpaint_overlap_tok_rect.is_some();
         let raw_edit_source = build_edit_preserve_source(
             should_capture_h3_outpaint_source(interior_preserve, paste_allowed, can_latent_blend),
             &ref_decoded,
@@ -467,6 +464,19 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
                 ref_latents_owned.push((lh, lw, vals));
             }
         }
+        // The lock needs the original at the picture's own size, also where the reference is a smaller one (cr-637).
+        let locked = match (can_latent_blend, ref_latents_owned.first(), ref_decoded.first(), meta.vae_encoder_dtype) {
+            (true, Some((lh, lw, _)), Some((w, h, rgb)), Some(enc_dt)) if (*lh, *lw) != (target_lat_h, target_lat_w) => {
+                let mean = vec![0.0; cfg.vae_encoder.latent_channels * (target_lat_h * target_lat_w) as usize];
+                let encoded = encode_h3_image_reference_rgb8(
+                    req, VAE_ENCODER_SLOT, &cfg.vae_encoder, rgb, *w as usize, *h as usize, &mean, enc_dt, true,
+                )
+                .await
+                .map_err(|e| e.into_author_error("h3_image_lock_encode"))?;
+                Some(encoded.0)
+            }
+            _ => None,
+        };
 
         let need_rgb_guides = prune_cfg.is_some() || white_margin_cfg.is_some();
         let ref_rgb_guides = build_rgb8_spatial_guides(
@@ -506,15 +516,14 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         let latent_outpaint = if can_latent_blend
             && let Some((ox, oy, ow, oh)) = outpaint_overlap_tok_rect
-            && let Some((lh, lw, vals)) = ref_latents_owned.first()
-            && (*lh, *lw) == (target_lat_h, target_lat_w)
+            && let Some(vals) = locked.as_ref().or(ref_latents_owned.first().map(|(_, _, vals)| vals))
         {
             let z0_rows = patchify_video_latents(
                 vals,
                 H3_IMAGE_LATENT_CHANNELS,
                 1,
-                *lh as usize,
-                *lw as usize,
+                target_lat_h as usize,
+                target_lat_w as usize,
             )
             .map_err(|e| invalid_op("patchify_h3_z0", e))?;
             let keep_w = build_latent_keep_weights_f32(target_lat_h / 2, target_lat_w / 2, (ox, oy, ow, oh), 1);
@@ -1300,12 +1309,10 @@ mod tests {
     }
 
     #[test]
-    fn pure_outpaint_captures_source_for_paste_on_both_4mp_and_above_4mp() {
-        // <= 4 MP pure outpaint (`can_latent_blend == true`, `paste_allowed == true`) MUST capture
-        // `raw_edit_source` for `paste_original_rgba8` identically to > 4 MP (`can_latent_blend == false`)!
+    fn pure_outpaint_captures_source_for_paste() {
         assert!(should_capture_h3_outpaint_source(true, true, true));
         assert!(should_capture_h3_outpaint_source(true, true, false));
-        // <= 4 MP enlarged > 1.25x (`paste_allowed == false`, `can_latent_blend == true`) still
+        // Enlarged > 1.25x (`paste_allowed == false`, `can_latent_blend == true`) still
         // captures `raw_edit_source` for colour-only matching (`outpaint_paste = false`).
         assert!(should_capture_h3_outpaint_source(true, false, true));
         assert!(!should_capture_h3_outpaint_source(true, false, false));
