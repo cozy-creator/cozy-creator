@@ -30,7 +30,7 @@ fn a_renamed_package_that_asks_for_a_newer_cozy_still_has_its_application() {
 #[test]
 fn separate_recipe_package_selects_the_same_native_converter() {
     let card = json!({
-        "format": "cozy.package/1", "family":"p-h3-image", "cozy":">=0.29.0",
+        "format": "cozy.package/1", "family":"p-h3-image", "cozy":">=0.1.0",
         "package":"acme/ph3-conversions", "release":"1.0.0",
         "functions":[{
             "name":"quantize","accelerator":false,

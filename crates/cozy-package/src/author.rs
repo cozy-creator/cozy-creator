@@ -51,7 +51,7 @@ pub struct CozyTomlPackage {
     pub name: String,
     /// Immutable SemVer version (e.g. `"0.1.0"`).
     pub version: String,
-    /// Minimum Cozy runtime version requirement (defaults to `">=0.29.0"`).
+    /// Minimum Cozy runtime version requirement (defaults to `">=0.1.0"`).
     #[serde(default = "default_cozy_req")]
     pub cozy: String,
     /// Optional first-party built-in runtime family (mutually exclusive with `module.wasm`).
@@ -66,7 +66,7 @@ pub struct CozyTomlPackage {
 }
 
 fn default_cozy_req() -> String {
-    ">=0.29.0".into()
+    ">=0.1.0".into()
 }
 
 /// One cross-package call declared in `cozy.toml` (`[[calls]]`).
@@ -498,7 +498,7 @@ mod tests {
 [package]
 name = "acme/stylize"
 version = "0.2.0"
-cozy = ">=0.29.0"
+cozy = ">=0.1.0"
 summary = "Stylize an image using FLUX.2"
 
 [[functions]]
@@ -663,7 +663,7 @@ digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 [package]
 name = "acme/canonical-fields"
 version = "0.1.0"
-cozy = ">=0.29.0"
+cozy = ">=0.1.0"
 summary = "Canonical wire field regression test"
 "#;
         let built = compile_cozy_toml(BuildInput {

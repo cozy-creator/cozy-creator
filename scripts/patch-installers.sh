@@ -13,6 +13,9 @@ intel="Intel Macs aren't supported; cozy needs Apple Silicon"
 sed -i "/^select_archive_for_arch() {\$/,/^}\$/s|^        \*)\$|        \"x86_64-apple-darwin\")\n            err \"$intel\"\n            ;;\n&|" "$sh"
 sed -i "s|^  if OS.mac?\$|&\n    odie \"$intel\" if Hardware::CPU.intel?|" "$rb"
 test "$(grep -c "$intel" "$sh" "$rb" | paste -sd' ')" = "$sh:1 $rb:1"
+# 0.1.0 follows 0.29.0: Homebrew takes a version for newer only under a higher scheme. This line stays for good.
+sed -i 's|^  version ".*"$|&\n  version_scheme 1|' "$rb"
+test "$(grep -c '^  version_scheme 1$' "$rb")" = 1
 sed -i 's|^    if (Add-Path $dest_dir) {$|&\n        $env:Path = "$dest_dir;$env:Path"|; s|To add $dest_dir to your PATH, either restart your shell or run:|cozy works in this PowerShell now; in terminals already open, restart them or run:|' "$ps"
 test "$(grep -c -e 'cozy works in this PowerShell now' -e '^        $env:Path = "$dest_dir;$env:Path"$' "$ps")" = 2
 # A running cozy.exe (Calcifer, the machine) can be renamed but not overwritten: a reinstall sets it aside.
