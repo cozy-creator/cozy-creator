@@ -2667,14 +2667,29 @@ mod tests {
         assert!(steps.windows(2).all(|s| (s[0] - s[1]).abs() < 2.5), "an edge in the shadow: {steps:.1?}");
     }
 
-    /// A wall turns redder from left to right, so softly that there's no edge. The ground doesn't go on into the red, and it ends gradually.
+    /// A wall turns redder from left to right, so softly that there's no edge. The ground doesn't go on into the red, however red the place is that it
+    /// goes on from, and it ends gradually.
     #[test]
     fn the_ground_ends_where_its_colour_does() {
         let (w, h) = (300usize, 8usize);
-        let ground = goes_on(|i| [60.0, (i % w) as f32 * 0.3, 0.0], |i| [60.0, (i % w) as f32 * 0.3, 0.0], |i| i % w < 20, |_| true, h, w);
-        let (last, red) = (ground[..w].iter().rposition(|g| g.0 > 0.0).unwrap(), 20 + (KEEP_CHANGED_DELTA_E / 0.3) as usize);
+        let ground = goes_on(|i| [60.0, (i % w) as f32 * 0.15, 0.0], |_| [60.0, 0.0, 0.0], |i| i % w < 40, |_| true, h, w);
+        let (last, red) = (ground[..w].iter().rposition(|g| g.0 > 0.0).unwrap(), (KEEP_CHANGED_DELTA_E / 0.15) as usize);
         assert!((red - 3..=red + 1).contains(&last), "the ground reaches {last}, its colour ends at {red}");
-        assert!(ground[..w].windows(2).all(|g| (0.0..0.1).contains(&(g[0].0 - g[1].0))), "{:?}", &ground[..60]);
+        assert!(ground[..w].windows(2).all(|g| (0.0..0.1).contains(&(g[0].0 - g[1].0))), "{:?}", &ground[..90]);
+    }
+
+    /// A cloth gets broad blue stripes, and between them it becomes only a little bluer. That's one edit with an edge around it: beside a stripe the
+    /// change doesn't fade as a new light would.
+    #[test]
+    fn an_edit_with_paler_parts_is_no_new_light() {
+        let (w, h) = (512usize, 384usize);
+        let scene = seen(w, h, 100.0, 100.0, 1.0);
+        let cloth = |i: usize| (150..360).contains(&(i % w)) && (100..290).contains(&(i / w));
+        let striped = |stripe: [u8; 3], between: [u8; 3]| (0..w * h).flat_map(|i| if !cloth(i) { [scene[i * 3], scene[i * 3 + 1], scene[i * 3 + 2]] } else if (i % w - 150) % 42 < 14 { stripe } else { between }).collect::<Vec<u8>>();
+        let (original, result) = (SourceImage::rgb8(w, h, striped([150; 3], [150; 3])).unwrap(), striped([40, 60, 190], [140, 146, 172]));
+        let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
+        assert!(kept.skipped.is_none(), "{kept:?}");
+        assert_eq!(out[..3], original.pixels[..3]);
     }
 
     /// Black and white, and a low sun in a corner: wishes for the whole picture, though something in particular looks changed after them. No part of the
