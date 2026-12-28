@@ -1,4 +1,4 @@
-import { onTimeline } from "./timeline/opens"
+import { FIELD, onTimeline } from "./timeline/opens"
 import type { Board, CanvasNode } from "./board/Board"
 import type { CropRect } from "./cropMath"
 import { clampCardBox, type Viewport } from "./board/Camera"
@@ -138,6 +138,7 @@ import { clipOf, wire } from "./timeline/model"
 import { PageHistory, SCOPE_CANVAS, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
 import {
+  leavesTimeline,
   addOnsOn,
   comingOff,
   goingOn,
@@ -1599,6 +1600,11 @@ export class CanvasStore {
         for (const [field, value] of Object.entries(targetFields)) {
           nextAssetFields[field] = value as JsonValue
         }
+        const leaves = leavesTimeline(committed, nextTool)
+        if (leaves) {
+          sendFields[FIELD] = null
+          delete nextAssetFields[FIELD]
+        }
         const pruneTyped = this.pruneTouchedFields(id, new Set(Object.keys(sendFields)))
         const edit = this.stepNode(key, `Switched ${key} draft`)
         this.patch(
@@ -1615,6 +1621,7 @@ export class CanvasStore {
             refused,
           },
         )
+        if (leaves) this.offer(edit, `${key} now uses another model, which doesn't take its timeline`)
         this.reshape(key)
         return
       }

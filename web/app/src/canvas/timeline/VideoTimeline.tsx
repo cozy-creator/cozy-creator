@@ -998,7 +998,8 @@ function TimelineWorkspace({
   const handleRenderShot = (shotId: string, makes?: string[]) => {
     // Regenerated, it's to be another film: with the seed it was made from it would be the same one.
     if (shotById(plan, shotId)?.seed != null && playingFilmForShot(films, shotId)) {
-      commitPlan({ ...plan, shots: plan.shots.map(({ seed, ...shot }) => (shot.id === shotId || seed == null ? shot : { ...shot, seed })) })
+      const dropped = commitPlan({ ...plan, shots: plan.shots.map(({ seed, ...shot }) => (shot.id === shotId || seed == null ? shot : { ...shot, seed })) })
+      if (!dropped) return
     }
     store.run(name, { videoShot: shotId, videoMakes: makes })
   }
