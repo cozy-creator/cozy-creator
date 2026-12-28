@@ -23,6 +23,7 @@ Cozy `v0.1.0` candidate (pure-Rust Strassen runtime, `cc8d84918f` / `strassen-v0
 - **Precision parity:** 8-bit on both engines (`--lane int8` on Cozy; official `Comfy-Org` `int8_convrot` checkpoints where published—including `ideogram-ai/Ideogram-4.6-dev-Comfy`—otherwise `fp8` with `--fast fp8_matrix_mult`, retrying with `--lowvram` on OOM).
 - **Warm median:** Median of Warm 1 and Warm 2. Every Cold, Warm 1, and Warm 2 request uses a **distinct prompt and distinct seed** (`memoized: false`, `prompt_upsampling: false`, `magic_prompt: false`) so neither engine ever reuses a text encoding.
 - **Cold:** First request on a fresh GPU session excluding one-time network model downloads (`exec_s` on Cozy to match ComfyUI's pre-downloaded weights).
+- **Not the same clock:** Cozy's warm times run from the command on another computer until the result is back there, ComfyUI's only on the machine itself. Where the time on the GPU machine stands beside it (`exec`), Cozy's is 0.2 to 1.0 s shorter, so rows of a few seconds look worse for Cozy than they are. The next measurement times both sides on the machine.
 - **Speed-up:** `ComfyUI / Cozy` on warm median (with W2 / exec noted where W1 had an identified transient spike). Values above `1.00×` mean Cozy is faster.
 
 | Model | Setting |
