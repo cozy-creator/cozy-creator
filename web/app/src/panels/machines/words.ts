@@ -53,7 +53,7 @@ export function stateWords(machine: Machine, now: number): string {
     case "ended":
       return "Ended"
     case "stopped":
-      return "Stopped, starts when needed"
+      return machine.disk_full ? "Stopped, the disk is full" : "Stopped, starts when needed"
     default:
       return "State unknown"
   }
