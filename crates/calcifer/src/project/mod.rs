@@ -3237,6 +3237,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                     main: main_file(folder, lock, version),
                     character_look: character_look_of(asset, version),
                     face: character_face(folder, lock, asset, version),
+                    said: version.warnings.iter().map(|line| line.strip_prefix(&format!("{}: ", asset.name)).unwrap_or(line).to_owned()).collect(),
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
                     from: cut_from(lock, version),
                     without: version.without.iter().map(folder::Without::said).collect(),
@@ -9505,11 +9506,12 @@ fn new_seed() -> u64 {
     u64::from(u32::from_le_bytes(seed) >> 1)
 }
 
-/// What a run's function said of its result (its `warnings`), and its machine's.
+/// What a run's function said of its result (its `warnings`, and what it warned of on the way), and its machine's.
 fn said_by(run: &Run) -> Vec<String> {
+    let warned = run.adjustments.iter().filter(|said| said.kind == "warn" && said.source == "handler").map(|said| said.reason.clone());
     let result = run.result.as_ref().and_then(|result| result["warnings"].as_array()).into_iter().flatten();
     let result = result.filter_map(|said| said.as_str().map(str::to_owned));
-    run.warnings.iter().map(|warning| warning.message.clone()).chain(result).collect()
+    run.warnings.iter().map(|warning| warning.message.clone()).chain(result).chain(warned).collect()
 }
 
 fn find(doc: &Doc, name: &str) -> Result<usize, Error> {

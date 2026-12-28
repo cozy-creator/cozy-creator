@@ -7330,6 +7330,10 @@ fn map_strassen_invoke_err(err: Error) -> InvokeError {
                 message: msg.clone(),
             }
         }
+        Error::Config(ref msg) if msg.starts_with(strassen::AuthorError::REFUSED) => InvokeError::Categorized {
+            code: strassen::AuthorError::REFUSED,
+            message: msg.trim_start_matches(strassen::AuthorError::REFUSED).trim_start_matches(": ").to_owned(),
+        },
         Error::Config(ref msg) if msg.starts_with(CONTEXT_LENGTH_EXCEEDED) => {
             InvokeError::Categorized {
                 code: CONTEXT_LENGTH_EXCEEDED,
@@ -7437,7 +7441,7 @@ fn invoke_error_to_frame(
                 return Ok(typed_invoke_refusal(request_id, code, message, t0));
             }
             // The request's own doing, said in its words alone.
-            if matches!(code, executor_api::INPUT_NOT_STAGED_CODE | CONTEXT_LENGTH_EXCEEDED) {
+            if matches!(code, executor_api::INPUT_NOT_STAGED_CODE | CONTEXT_LENGTH_EXCEEDED | strassen::AuthorError::REFUSED) {
                 return Ok(Frame {
                     reply: "invoke".into(),
                     ok: true,
@@ -14070,6 +14074,12 @@ mod tests {
             long.message,
             "the conversation is 50000 tokens and this model reads at most 40960 on this GPU. Start a new one."
         );
+
+        // A function's own no comes out as a refusal of the request, in the function's words alone.
+        let no = strassen_model::ModelError::InvalidInput(format!("{}: Describe the new Look.", strassen::AuthorError::REFUSED));
+        let no = map_strassen_invoke_err(crate::plugin_host::model_error_to_strassen(no));
+        let no = invoke_error_to_frame(no, "req-no".into(), "_/character", 0, 0, t0).unwrap().outcome.unwrap();
+        assert_eq!([&no.terminal, &no.origin, &no.code, &no.message], ["refused", "request", "request_refused", "Describe the new Look."]);
 
         // A plugin's typed `LlmUnavailable` is refused as `llm_unavailable`, never a generic failure.
         let llm_frame = invoke_error_to_frame(

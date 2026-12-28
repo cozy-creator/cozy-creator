@@ -4647,6 +4647,10 @@ character_look?: string | null,
  */
 face?: MainFile | null,
 /**
+ * What its run said of it, a line each.
+ */
+said?: Array<string>,
+/**
  * The shape its render asked for, `16:9`, whatever size its model made: what its box says of it. None: Auto, or no render's.
  */
 aspect_ratio?: string | null,
