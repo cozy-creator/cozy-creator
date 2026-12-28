@@ -1967,7 +1967,7 @@ impl PluginHost {
                 let primary_sha = spec_key
                     .primary_sha
                     .as_deref()
-                    .unwrap_or(&active_dit.id().sha256);
+                    .unwrap_or(active_dit.base_sha256());
                 let vae_tag = spec_key.vae_tag.as_deref().unwrap_or("");
                 let mut key = WarmRunnerKey::new(
                     bind.family,
@@ -1989,13 +1989,13 @@ impl PluginHost {
                         SharedComponentKey::from_checkpoint_component(load_ctx.device, src, "vae")
                             .warm_key_tag()
                     }
-                    Some(src) => src.id().sha256.clone(),
+                    Some(src) => src.base_sha256().to_owned(),
                     None => String::new(),
                 };
                 let mut key = WarmRunnerKey::new(
                     bind.family,
                     load_ctx.device,
-                    &active_dit.id().sha256,
+                    active_dit.base_sha256(),
                     &vae_warm_tag,
                     load_ctx.quant_policy.clone(),
                 )
@@ -2009,11 +2009,11 @@ impl PluginHost {
                     ) || ck.header().component("text_encoder").is_some()
                         || ck.header().component("text_encoder_2").is_some();
                     if Arc::ptr_eq(ck, &active_dit)
-                        || ck.id().sha256 == active_dit.id().sha256
+                        || ck.base_sha256() == active_dit.base_sha256()
                         || vae_source
                             .as_ref()
-                            .is_some_and(|v| ck.id().sha256 == v.id().sha256)
-                        || plugin_companions.iter().any(|(_, _, companion)| ck.id().sha256 == companion.id().sha256)
+                            .is_some_and(|v| ck.base_sha256() == v.base_sha256())
+                        || plugin_companions.iter().any(|(_, _, companion)| ck.base_sha256() == companion.base_sha256())
                         || matches!(leaf, "full" | "model")
                         || (!force_base_companion
                             && crate::server::is_optional_companion_slot(slot_name))
@@ -2021,7 +2021,7 @@ impl PluginHost {
                     {
                         continue;
                     }
-                    companion_keys.push((slot_name.to_owned(), ck.id().sha256.clone()));
+                    companion_keys.push((slot_name.to_owned(), ck.base_sha256().to_owned()));
                 }
                 companion_keys.sort();
                 companion_keys.dedup();
@@ -2036,7 +2036,7 @@ impl PluginHost {
             // One with a slot of its own is mounted onto the loaded model when a request brings it. Another needs a model of its own.
             for (slot_name, _, ck) in &plugin_companions {
                 if !mount_plan.slots.iter().any(|slot| slot.slot_name == *slot_name) {
-                    warm_key = warm_key.with_companion(*slot_name, &ck.id().sha256);
+                    warm_key = warm_key.with_companion(*slot_name, ck.base_sha256());
                 }
             }
 
