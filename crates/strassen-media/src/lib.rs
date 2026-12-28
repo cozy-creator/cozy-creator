@@ -30,6 +30,7 @@ pub mod color;
 pub mod edit_frame;
 pub mod edit_preserve;
 pub mod fit;
+pub mod grain_match;
 pub mod image;
 pub mod image_ops;
 pub mod mask;
@@ -100,6 +101,12 @@ pub use edit_preserve::{
     is_transparent, keep_unchanged, keep_unchanged_with_config, paste_original_rgba8,
     preserve_unchanged_rgb8, preserve_unchanged_rgb8_masked, preserve_unchanged_rgba8_masked,
     snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
+};
+pub use grain_match::{
+    GRAIN_IMAGE_SEED, GRAIN_MAX_ADDED_SIGMA, GRAIN_MAX_BLUR_MIX, GRAIN_MAX_CHROMA_RATIO,
+    GRAIN_MAX_SOFTNESS_BLEND, GRAIN_MIN_CHROMA_SIGMA, GRAIN_MIN_SOURCE_SIGMA, GRAIN_NOOP_RATIO,
+    GRAIN_SOFTNESS_MIN_RATIO, GRAIN_SOFTNESS_WIDE_RATIO, GRAIN_VIDEO_EMA_ALPHA, GrainProfile,
+    TemporalGrainSmoother, apply_grain_profile_rgb8, estimate_grain_profile_rgb8,
 };
 pub use fit::{
     DeliveredFrameSlicer, FrameFit, FrameGrid, SizeRule, VideoCanvasRule, cap_reference_video_size,

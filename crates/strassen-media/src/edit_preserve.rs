@@ -135,11 +135,18 @@ pub struct Kept {
     pub shift: (f64, f64),
     /// Non-empty bypass reason when `keep_unchanged` left `decoded` untouched.
     pub skipped: Option<String>,
+    /// Added luma grain sigma (8-bit sRGB levels, `0.0` when auto-no-oped or disabled).
+    #[serde(default)]
+    pub grain_added_sigma: f32,
+    /// Optical softness blend weight (`0.0..=0.55`, `0.0` when auto-no-oped or disabled).
+    #[serde(default)]
+    pub softness_blend: f32,
 }
 
 /// Tunable configuration for [`keep_unchanged_with_config`] (`Default` preserves `keep.py`
 /// single-band exact-foreground semantics; [`KeepUnchangedConfig::snapback`] enables Ideogram 4.6
-/// CIE-Lab boundary-ring shade-matching + 2-band frequency blending for localized in-place edits).
+/// CIE-Lab boundary-ring shade-matching + 2-band frequency blending + Match-Grain & Optical
+/// Softness for localized in-place edits).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KeepUnchangedConfig {
     pub ratio_tolerance: f64,
@@ -160,6 +167,9 @@ pub struct KeepUnchangedConfig {
     /// Enable lightweight 2-band frequency blending (wide low-frequency smoothstep + tight
     /// high-frequency cutover so outer feather bands never soften fine skin/fabric texture).
     pub two_band_blend: bool,
+    /// Enable Boundary-Ring Match-Grain & Optical Softness inside edited regions (`cr-765`).
+    /// Auto-no-ops bit-for-bit on clean studio plates and already-grainy edits.
+    pub match_grain: bool,
 }
 
 impl Default for KeepUnchangedConfig {
@@ -180,19 +190,21 @@ impl Default for KeepUnchangedConfig {
             blur_sigma: KEEP_BLUR_SIGMA,
             shade_match: false,
             two_band_blend: false,
+            match_grain: false,
         }
     }
 }
 
 impl KeepUnchangedConfig {
-    /// Canonical drift-less localized edit snapback configuration (`cr-667`):
+    /// Canonical drift-less localized edit snapback configuration (`cr-667`, `cr-765`):
     /// 512 px FFT edge alignment + global/relight/framing/upscale/alpha auto-bypass + exact 2D L2
     /// EDT smoothstep feather (`~3%` of longest side) + CIE-Lab (D65) boundary-ring shade-matching
-    /// + 2-band high-frequency-preserving feather blend.
+    /// + 2-band high-frequency-preserving feather blend + Boundary-Ring Match-Grain & Optical Softness.
     pub fn snapback() -> Self {
         Self {
             shade_match: true,
             two_band_blend: true,
+            match_grain: true,
             ..Self::default()
         }
     }
@@ -855,6 +867,8 @@ pub fn keep_unchanged_with_config(
                     scale: 1.0,
                     shift: (0.0, 0.0),
                     skipped: Some("the edit made the picture transparent".into()),
+                    grain_added_sigma: 0.0,
+                    softness_blend: 0.0,
                 },
             ));
         }
@@ -877,6 +891,8 @@ pub fn keep_unchanged_with_config(
                 scale,
                 shift,
                 skipped: Some(reason),
+                grain_added_sigma: 0.0,
+                softness_blend: 0.0,
             },
         )),
         KeepPlan::KeepAllSource {
@@ -901,6 +917,8 @@ pub fn keep_unchanged_with_config(
                     scale,
                     shift,
                     skipped: None,
+                    grain_added_sigma: 0.0,
+                    softness_blend: 0.0,
                 },
             ))
         }
@@ -917,6 +935,20 @@ pub fn keep_unchanged_with_config(
             fraction,
         } => {
             let warped = warped_full.as_deref().unwrap_or(&output);
+            let alpha_hf = mask_high_full.as_deref().unwrap_or(&mask_full);
+            let (matched_patch, grain_profile) = if cfg.match_grain {
+                prepare_grain_matched_patch(
+                    &source,
+                    warped,
+                    width,
+                    height,
+                    &mask_full,
+                    alpha_hf,
+                    lab_shift,
+                )
+            } else {
+                (None, crate::grain_match::GrainProfile::default())
+            };
             let mut out_decoded = vec![0.0_f32; channels * hw];
             for y in 0..height {
                 let row = y * width;
@@ -942,6 +974,7 @@ pub fn keep_unchanged_with_config(
                             m_high,
                             lab_shift,
                             low_diff_small.as_ref(),
+                            matched_patch.as_ref(),
                         )
                     };
                     out_decoded[i] = blended[0] * 2.0 - 1.0;
@@ -959,6 +992,8 @@ pub fn keep_unchanged_with_config(
                     scale,
                     shift,
                     skipped: None,
+                    grain_added_sigma: grain_profile.sigma_add,
+                    softness_blend: grain_profile.softness_blend,
                 },
             ))
         }
@@ -1028,6 +1063,8 @@ fn preserve_unchanged_rgb8_inner(
                 scale,
                 shift,
                 skipped: Some(reason),
+                grain_added_sigma: 0.0,
+                softness_blend: 0.0,
             },
         )),
         KeepPlan::KeepAllSource {
@@ -1064,6 +1101,8 @@ fn preserve_unchanged_rgb8_inner(
                     scale,
                     shift,
                     skipped: None,
+                    grain_added_sigma: 0.0,
+                    softness_blend: 0.0,
                 },
             ))
         }
@@ -1081,6 +1120,20 @@ fn preserve_unchanged_rgb8_inner(
         } => {
             let same_dims = picture.width == width && picture.height == height;
             let warped = warped_full.as_deref().unwrap_or(&output_chw);
+            let alpha_hf = mask_high_full.as_deref().unwrap_or(&mask_full);
+            let (matched_patch, grain_profile) = if cfg.match_grain {
+                prepare_grain_matched_patch(
+                    &source,
+                    warped,
+                    width,
+                    height,
+                    &mask_full,
+                    alpha_hf,
+                    lab_shift,
+                )
+            } else {
+                (None, crate::grain_match::GrainProfile::default())
+            };
             let mut out = vec![0u8; expected];
             out.par_chunks_exact_mut(width * 3)
                 .enumerate()
@@ -1104,7 +1157,11 @@ fn preserve_unchanged_rgb8_inner(
                             Some(mh) => mh[i].clamp(0.0, m_low),
                             None => m_low,
                         };
-                        if m_high >= 1.0 && aligned_identity && lab_shift.is_none() {
+                        if m_high >= 1.0
+                            && aligned_identity
+                            && lab_shift.is_none()
+                            && matched_patch.is_none()
+                        {
                             dst.copy_from_slice(&output_rgb[i * 3..i * 3 + 3]);
                             continue;
                         }
@@ -1121,6 +1178,7 @@ fn preserve_unchanged_rgb8_inner(
                             m_high,
                             lab_shift,
                             low_diff_small.as_ref(),
+                            matched_patch.as_ref(),
                         );
                         dst[0] = (blended[0] * 255.0).round() as u8;
                         dst[1] = (blended[1] * 255.0).round() as u8;
@@ -1134,6 +1192,8 @@ fn preserve_unchanged_rgb8_inner(
                     scale,
                     shift,
                     skipped: None,
+                    grain_added_sigma: grain_profile.sigma_add,
+                    softness_blend: grain_profile.softness_blend,
                 },
             ))
         }
@@ -1246,6 +1306,8 @@ pub fn preserve_unchanged_rgba8_masked(
                 scale: 1.0,
                 shift: (0.0, 0.0),
                 skipped: Some("the edit made the picture transparent".into()),
+                grain_added_sigma: 0.0,
+                softness_blend: 0.0,
             },
         ));
     }
@@ -1417,6 +1479,70 @@ pub fn snapback_localized_edit_rgba8(
     )
 }
 
+/// Estimate boundary-ring Match-Grain + Optical Softness and precompute the matched RGB `[0, 255]`
+/// patch strictly for the edited bounding box (`alpha_hf > 0`). Returns `(None, profile)` with
+/// zero pixel work whenever Match-Grain & Softness auto-no-op.
+fn prepare_grain_matched_patch(
+    source: &[f32],
+    warped: &[f32],
+    width: usize,
+    height: usize,
+    alpha_low: &[f32],
+    alpha_hf: &[f32],
+    lab_shift: Option<[f32; 3]>,
+) -> (Option<(crate::grain_match::PixelBbox, Vec<f32>)>, crate::grain_match::GrainProfile) {
+    let Some(tight) =
+        crate::grain_match::find_alpha_bbox(width, height, 0.0, |x, y| alpha_hf[y * width + x])
+    else {
+        return (None, crate::grain_match::GrainProfile::default());
+    };
+    let profile = crate::grain_match::estimate_profile_chw_f32(
+        source, warped, width, height, tight, alpha_low, alpha_hf,
+    );
+    if profile.is_noop() {
+        return (None, profile);
+    }
+    let padded = tight.pad_clamped(2, width, height);
+    let bw = padded.width();
+    let bh = padded.height();
+    let hw = width * height;
+    let mut patch = vec![0.0_f32; bw * bh * 3];
+    patch
+        .par_chunks_exact_mut(bw * 3)
+        .enumerate()
+        .for_each(|(ly, dst_row)| {
+            let gy = padded.y0 + ly;
+            let row = gy * width;
+            for lx in 0..bw {
+                let i = row + padded.x0 + lx;
+                let mut wv = [
+                    warped[i].clamp(0.0, 1.0),
+                    warped[hw + i].clamp(0.0, 1.0),
+                    warped[2 * hw + i].clamp(0.0, 1.0),
+                ];
+                if let Some([dl, da, db]) = lab_shift {
+                    let lab = rgb_pixel_to_lab(wv);
+                    wv = lab_pixel_to_rgb([lab[0] + dl, lab[1] + da, lab[2] + db]);
+                }
+                let p = lx * 3;
+                dst_row[p] = wv[0] * 255.0;
+                dst_row[p + 1] = wv[1] * 255.0;
+                dst_row[p + 2] = wv[2] * 255.0;
+            }
+        });
+    crate::grain_match::apply_profile_to_bbox_rgb255(
+        &mut patch,
+        padded.x0,
+        padded.y0,
+        bw,
+        bh,
+        &profile,
+        crate::grain_match::GRAIN_IMAGE_SEED,
+        true,
+    );
+    (Some((padded, patch)), profile)
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn blend_pixel_rgb01(
@@ -1432,16 +1558,33 @@ fn blend_pixel_rgb01(
     m_high: f32,
     lab_shift: Option<[f32; 3]>,
     low_diff_small: Option<&(Vec<f32>, usize, usize)>,
+    matched_patch: Option<&(crate::grain_match::PixelBbox, Vec<f32>)>,
 ) -> [f32; 3] {
-    let mut wv = [
-        warped[i].clamp(0.0, 1.0),
-        warped[hw + i].clamp(0.0, 1.0),
-        warped[2 * hw + i].clamp(0.0, 1.0),
-    ];
-    if let Some([dl, da, db]) = lab_shift {
-        let lab = rgb_pixel_to_lab(wv);
-        wv = lab_pixel_to_rgb([lab[0] + dl, lab[1] + da, lab[2] + db]);
-    }
+    let wv = if let Some((pb, patch)) = matched_patch
+        && m_high > 0.0
+        && x >= pb.x0
+        && x < pb.x1
+        && y >= pb.y0
+        && y < pb.y1
+    {
+        let p = ((y - pb.y0) * pb.width() + (x - pb.x0)) * 3;
+        [
+            patch[p] * (1.0 / 255.0),
+            patch[p + 1] * (1.0 / 255.0),
+            patch[p + 2] * (1.0 / 255.0),
+        ]
+    } else {
+        let mut raw = [
+            warped[i].clamp(0.0, 1.0),
+            warped[hw + i].clamp(0.0, 1.0),
+            warped[2 * hw + i].clamp(0.0, 1.0),
+        ];
+        if let Some([dl, da, db]) = lab_shift {
+            let lab = rgb_pixel_to_lab(raw);
+            raw = lab_pixel_to_rgb([lab[0] + dl, lab[1] + da, lab[2] + db]);
+        }
+        raw
+    };
     if m_high >= 1.0 {
         return wv;
     }

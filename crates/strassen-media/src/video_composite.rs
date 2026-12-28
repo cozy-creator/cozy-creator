@@ -41,6 +41,10 @@ use crate::edit_preserve::{
     edge_map, euclidean_distance_transform_sq, gaussian_blur_chw, linear_to_srgb, match_edges,
     mean_rgb_gray, srgb_to_linear,
 };
+use crate::grain_match::{
+    GRAIN_IMAGE_SEED, GrainProfile, PixelBbox, TemporalGrainSmoother, apply_profile_to_bbox_rgb255,
+    estimate_profile_rgb8_region, find_alpha_bbox,
+};
 #[cfg(feature = "ffmpeg")]
 use crate::mux::{
     Mp4FrameStreamReader, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, TempDirGuard,
@@ -180,6 +184,9 @@ pub struct VideoCompositeConfig {
     pub blur_sigma: f32,
     /// Bounded per-stream working chunk size in bytes for Pass 2 (default `64 MiB`).
     pub max_chunk_bytes: usize,
+    /// Enable Boundary-Ring Match-Grain & Optical Softness inside edited regions (`cr-765`).
+    /// Auto-no-ops bit-for-bit on clean digital plates and already-grainy edits.
+    pub match_grain: bool,
 }
 
 impl Default for VideoCompositeConfig {
@@ -211,6 +218,7 @@ impl VideoCompositeConfig {
             grow_fraction: VIDEO_COMPOSITE_GROW_FRACTION,
             blur_sigma: VIDEO_COMPOSITE_BLUR_SIGMA,
             max_chunk_bytes: VIDEO_COMPOSITE_MAX_CHUNK_BYTES,
+            match_grain: true,
         }
     }
 
@@ -259,6 +267,12 @@ pub struct VideoCompositeReport {
     pub median_edge_corr: f64,
     /// Mean smoothed annular CIE-Lab boundary-ring color correction `[ΔL*, Δa*, Δb*]`.
     pub mean_ring_lab_shift: [f32; 3],
+    /// Mean added luma grain sigma across frames (8-bit sRGB levels, `0.0` when no-op/bypassed).
+    #[serde(default)]
+    pub grain_added_sigma: f32,
+    /// Mean optical softness blend weight across frames (`0.0..=0.55`, `0.0` when no-op/bypassed).
+    #[serde(default)]
+    pub softness_blend: f32,
     /// Maximum single-stream frame chunk size in bytes used during Pass 2 (`0` when bypassed).
     pub peak_frame_chunk_bytes: usize,
     /// Total wall-clock compositing runtime in milliseconds.
@@ -489,6 +503,15 @@ impl FrameGrade {
                 let s = ((v as f32 / 255.0) * g + b).clamp(0.0, 1.0);
                 srgb_to_linear(s)
             })
+        })
+    }
+
+    #[inline]
+    fn build_srgb255_luts(&self) -> [[f32; 256]; 3] {
+        std::array::from_fn(|c| {
+            let g = self.gain[c];
+            let b = self.bias[c] * 255.0;
+            std::array::from_fn(|v| ((v as f32) * g + b).clamp(0.0, 255.0))
         })
     }
 }
@@ -1451,6 +1474,156 @@ impl CompositeLuts {
     }
 }
 
+/// Sample the bilinearly interpolated edit alpha `[0, 1]` at active-region coordinate `(rx, ry)`.
+#[inline]
+fn sample_region_alpha(
+    alpha_small: &[u8],
+    mw: usize,
+    luts: &CompositeLuts,
+    rx: usize,
+    ry: usize,
+) -> f32 {
+    let my0 = luts.y_lut.i0[ry];
+    let my1 = luts.y_lut.i1[ry];
+    let wy = luts.y_lut.w[ry];
+    let mx0 = luts.x_lut.i0[rx];
+    let mx1 = luts.x_lut.i1[rx];
+    let a00 = alpha_small[my0 * mw + mx0];
+    let a01 = alpha_small[my0 * mw + mx1];
+    let a10 = alpha_small[my1 * mw + mx0];
+    let a11 = alpha_small[my1 * mw + mx1];
+    if (a00 | a01 | a10 | a11) == 0 {
+        return 0.0;
+    }
+    let wx = luts.x_lut.w[rx];
+    let top = f32::from(a00) + (f32::from(a01) - f32::from(a00)) * wx;
+    let bot = f32::from(a10) + (f32::from(a11) - f32::from(a10)) * wx;
+    ((top + (bot - top) * wy) * (1.0 / 255.0)).clamp(0.0, 1.0)
+}
+
+/// Fast native-resolution [`GrainProfile`] estimation for one video frame (`cr-765`).
+fn estimate_video_frame_grain(
+    orig_rgb: &[u8],
+    gen_region_rgb: &[u8],
+    alpha_small: &[u8],
+    grade: FrameGrade,
+    geom: &CompositeGeometry,
+    luts: &CompositeLuts,
+) -> (GrainProfile, Option<PixelBbox>) {
+    let mw = geom.mw;
+    let mh = geom.mh;
+    let Some(mb) = find_alpha_bbox(mw, mh, 0.0, |x, y| f32::from(alpha_small[y * mw + x])) else {
+        return (GrainProfile::default(), None);
+    };
+    let r = geom.region;
+    let sx = r.width as f64 / mw as f64;
+    let sy = r.height as f64 / mh as f64;
+    let edit_bbox = PixelBbox {
+        x0: ((mb.x0.saturating_sub(1) as f64 * sx).floor() as usize).min(r.width),
+        y0: ((mb.y0.saturating_sub(1) as f64 * sy).floor() as usize).min(r.height),
+        x1: ((((mb.x1 + 1).min(mw)) as f64 * sx).ceil() as usize).min(r.width),
+        y1: ((((mb.y1 + 1).min(mh)) as f64 * sy).ceil() as usize).min(r.height),
+    };
+    if edit_bbox.width() < 4 || edit_bbox.height() < 4 {
+        return (GrainProfile::default(), None);
+    }
+    let srgb_luts = (!grade.is_near_identity()).then(|| grade.build_srgb255_luts());
+    let profile = estimate_profile_rgb8_region(
+        orig_rgb,
+        geom.src_w,
+        r.x,
+        r.y,
+        gen_region_rgb,
+        srgb_luts.as_ref(),
+        r.width,
+        r.height,
+        edit_bbox,
+        |rx, ry| sample_region_alpha(alpha_small, mw, luts, rx, ry),
+    );
+    (profile, Some(edit_bbox))
+}
+
+/// Build the color-matched + softness-matched + grain-matched sRGB `[0, 255]` patch strictly over
+/// the edited bounding box for one video frame (`None` when `profile.is_noop()`).
+#[allow(clippy::too_many_arguments)]
+fn build_video_grain_patch(
+    gen_region_rgb: &[u8],
+    grade: FrameGrade,
+    lab_shift: Option<[f32; 3]>,
+    profile: &GrainProfile,
+    edit_bbox: Option<PixelBbox>,
+    frame_idx: usize,
+    geom: &CompositeGeometry,
+) -> Option<(PixelBbox, Vec<f32>)> {
+    if profile.is_noop() {
+        return None;
+    }
+    let tight = edit_bbox?;
+    let r = geom.region;
+    let padded = tight.pad_clamped(2, r.width, r.height);
+    let bw = padded.width();
+    let bh = padded.height();
+    let mut patch = vec![0.0_f32; bw * bh * 3];
+
+    if let Some([dl, da, db]) = lab_shift {
+        let gen_lin_luts = grade.build_linear_luts();
+        for ly in 0..bh {
+            let gy = padded.y0 + ly;
+            let src_row = &gen_region_rgb[(gy * r.width + padded.x0) * 3..][..bw * 3];
+            let dst_row = &mut patch[ly * bw * 3..(ly + 1) * bw * 3];
+            for lx in 0..bw {
+                let p = lx * 3;
+                let lin = [
+                    gen_lin_luts[0][usize::from(src_row[p])],
+                    gen_lin_luts[1][usize::from(src_row[p + 1])],
+                    gen_lin_luts[2][usize::from(src_row[p + 2])],
+                ];
+                let lab = linear_rgb_to_lab(lin);
+                let shifted_lin = lab_to_linear_rgb([lab[0] + dl, lab[1] + da, lab[2] + db]);
+                dst_row[p] = fast_linear_to_srgb(shifted_lin[0]) * 255.0;
+                dst_row[p + 1] = fast_linear_to_srgb(shifted_lin[1]) * 255.0;
+                dst_row[p + 2] = fast_linear_to_srgb(shifted_lin[2]) * 255.0;
+            }
+        }
+    } else if !grade.is_near_identity() {
+        let srgb_luts = grade.build_srgb255_luts();
+        for ly in 0..bh {
+            let gy = padded.y0 + ly;
+            let src_row = &gen_region_rgb[(gy * r.width + padded.x0) * 3..][..bw * 3];
+            let dst_row = &mut patch[ly * bw * 3..(ly + 1) * bw * 3];
+            for lx in 0..bw {
+                let p = lx * 3;
+                dst_row[p] = srgb_luts[0][usize::from(src_row[p])];
+                dst_row[p + 1] = srgb_luts[1][usize::from(src_row[p + 1])];
+                dst_row[p + 2] = srgb_luts[2][usize::from(src_row[p + 2])];
+            }
+        }
+    } else {
+        for ly in 0..bh {
+            let gy = padded.y0 + ly;
+            let src_row = &gen_region_rgb[(gy * r.width + padded.x0) * 3..][..bw * 3];
+            let dst_row = &mut patch[ly * bw * 3..(ly + 1) * bw * 3];
+            for (dst, &src) in dst_row.iter_mut().zip(src_row.iter()) {
+                *dst = f32::from(src);
+            }
+        }
+    }
+
+    // Mix `frame_idx` into the seed so every video frame gets fresh, natural moving film grain.
+    let frame_seed = GRAIN_IMAGE_SEED ^ (frame_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    apply_profile_to_bbox_rgb255(
+        &mut patch,
+        r.x + padded.x0,
+        r.y + padded.y0,
+        bw,
+        bh,
+        profile,
+        frame_seed,
+        false,
+    );
+    Some((padded, patch))
+}
+
 /// Composite one native-resolution RGB8 frame (`out_w <= src_w, out_h <= src_h`).
 ///
 /// `orig_rgb` has dims `(geom.src_w, geom.src_h)`. `gen_region_rgb` has dims
@@ -1469,6 +1642,7 @@ fn composite_single_frame_native(
     alpha_small: &[u8],
     grade: FrameGrade,
     lab_shift: Option<[f32; 3]>,
+    matched_gen: Option<(PixelBbox, &[f32])>,
     geom: &CompositeGeometry,
     luts: &CompositeLuts,
     out_w: usize,
@@ -1545,6 +1719,72 @@ fn composite_single_frame_native(
                 out_row[op] = orig_row[op];
                 out_row[op + 1] = orig_row[op + 1];
                 out_row[op + 2] = orig_row[op + 2];
+                continue;
+            }
+
+            if let Some((pb, patch)) = matched_gen {
+                let pb_w = pb.width();
+                if in_x && in_y && rx >= pb.x0 && rx < pb.x1 && ry >= pb.y0 && ry < pb.y1 {
+                    let pp = ((ry - pb.y0) * pb_w + (rx - pb.x0)) * 3;
+                    let mr = patch[pp];
+                    let mg = patch[pp + 1];
+                    let mb = patch[pp + 2];
+                    if alpha >= 1.0 {
+                        out_row[op] = (mr.clamp(0.0, 255.0) + 0.5) as u8;
+                        out_row[op + 1] = (mg.clamp(0.0, 255.0) + 0.5) as u8;
+                        out_row[op + 2] = (mb.clamp(0.0, 255.0) + 0.5) as u8;
+                        continue;
+                    }
+                    let inv = 1.0 - alpha;
+                    let out_lin = [
+                        srgb_lin[((mr.clamp(0.0, 255.0) + 0.5) as usize).min(255)] * alpha
+                            + srgb_lin[usize::from(orig_row[op])] * inv,
+                        srgb_lin[((mg.clamp(0.0, 255.0) + 0.5) as usize).min(255)] * alpha
+                            + srgb_lin[usize::from(orig_row[op + 1])] * inv,
+                        srgb_lin[((mb.clamp(0.0, 255.0) + 0.5) as usize).min(255)] * alpha
+                            + srgb_lin[usize::from(orig_row[op + 2])] * inv,
+                    ];
+                    out_row[op] = linear_to_srgb_u8(out_lin[0]);
+                    out_row[op + 1] = linear_to_srgb_u8(out_lin[1]);
+                    out_row[op + 2] = linear_to_srgb_u8(out_lin[2]);
+                    continue;
+                }
+                // Outer CoverCrop strip with active grain-matched patch: inward edge-normal average.
+                let (sx_start, sx_end) = if x < r.x {
+                    (0usize, 3usize.min(r.width))
+                } else if x >= rx_end {
+                    (r.width.saturating_sub(3), r.width)
+                } else {
+                    (rx, rx + 1)
+                };
+                let (mut sr, mut sg, mut sb) = (0.0_f32, 0.0_f32, 0.0_f32);
+                let mut cnt = 0usize;
+                for sy in sy_start..sy_end {
+                    let cy = sy.clamp(pb.y0, pb.y1 - 1) - pb.y0;
+                    for sx in sx_start..sx_end {
+                        let cx = sx.clamp(pb.x0, pb.x1 - 1) - pb.x0;
+                        let pp = (cy * pb_w + cx) * 3;
+                        sr += srgb_lin[((patch[pp].clamp(0.0, 255.0) + 0.5) as usize).min(255)];
+                        sg += srgb_lin[((patch[pp + 1].clamp(0.0, 255.0) + 0.5) as usize).min(255)];
+                        sb += srgb_lin[((patch[pp + 2].clamp(0.0, 255.0) + 0.5) as usize).min(255)];
+                        cnt += 1;
+                    }
+                }
+                let inv_cnt = 1.0 / (cnt.max(1) as f32);
+                let gen_lin = [sr * inv_cnt, sg * inv_cnt, sb * inv_cnt];
+                let out_lin = if alpha >= 1.0 {
+                    gen_lin
+                } else {
+                    let inv = 1.0 - alpha;
+                    [
+                        gen_lin[0] * alpha + srgb_lin[usize::from(orig_row[op])] * inv,
+                        gen_lin[1] * alpha + srgb_lin[usize::from(orig_row[op + 1])] * inv,
+                        gen_lin[2] * alpha + srgb_lin[usize::from(orig_row[op + 2])] * inv,
+                    ]
+                };
+                out_row[op] = linear_to_srgb_u8(out_lin[0]);
+                out_row[op + 1] = linear_to_srgb_u8(out_lin[1]);
+                out_row[op + 2] = linear_to_srgb_u8(out_lin[2]);
                 continue;
             }
 
@@ -1709,6 +1949,8 @@ pub fn composite_video_rgb8_frames(
                 median_still_half_residual_de: 0.0,
                 median_edge_corr: 0.0,
                 mean_ring_lab_shift: [0.0; 3],
+                grain_added_sigma: 0.0,
+                softness_blend: 0.0,
                 peak_frame_chunk_bytes: 0,
                 elapsed_ms: started.elapsed().as_millis() as u64,
             },
@@ -1735,6 +1977,8 @@ pub fn composite_video_rgb8_frames(
                 median_still_half_residual_de: 0.0,
                 median_edge_corr: 0.0,
                 mean_ring_lab_shift: [0.0; 3],
+                grain_added_sigma: 0.0,
+                softness_blend: 0.0,
                 peak_frame_chunk_bytes: 0,
                 elapsed_ms: started.elapsed().as_millis() as u64,
             },
@@ -1791,37 +2035,88 @@ pub fn composite_video_rgb8_frames(
                 median_still_half_residual_de: bypass.median_still_half_residual_de,
                 median_edge_corr: bypass.median_edge_corr,
                 mean_ring_lab_shift: [0.0; 3],
+                grain_added_sigma: 0.0,
+                softness_blend: 0.0,
                 peak_frame_chunk_bytes: 0,
                 elapsed_ms: started.elapsed().as_millis() as u64,
             },
         ));
     }
 
-    // Pass 2: bounded-chunk native-resolution composite.
+    // Pass 2: bounded-chunk native-resolution composite + temporally smoothed Match-Grain.
     let luts = CompositeLuts::new(&geom);
     let chunk_frames = choose_composite_chunk_frames(orig_frame_bytes, cfg.max_chunk_bytes);
     let peak_frame_chunk_bytes = chunk_frames.min(num_frames) * orig_frame_bytes;
     let needs_upscale = geom.gen_w != geom.region.width || geom.gen_h != geom.region.height;
 
+    let mut grain_smoother = TemporalGrainSmoother::default();
+    let mut grain_sigma_sum = 0.0_f64;
+    let mut softness_sum = 0.0_f64;
     let mut out_frames = Vec::with_capacity(num_frames);
     for chunk_start in (0..num_frames).step_by(chunk_frames) {
         let chunk_end = (chunk_start + chunk_frames).min(num_frames);
-        let chunk_out: Result<Vec<Vec<u8>>> = (chunk_start..chunk_end)
-            .into_par_iter()
-            .map(|t| {
-                let upscaled = if needs_upscale {
-                    Some(resize_lanczos3_rgb8(
+        let upscaled_chunk: Result<Vec<Option<Vec<u8>>>> = if needs_upscale {
+            (chunk_start..chunk_end)
+                .into_par_iter()
+                .map(|t| {
+                    Ok(Some(resize_lanczos3_rgb8(
                         gen_frames[t],
                         geom.gen_w,
                         geom.gen_h,
                         geom.region.width,
                         geom.region.height,
                         RoundingMode::HalfAwayFromZero,
-                    )?)
-                } else {
-                    None
-                };
-                let gen_slice = upscaled.as_deref().unwrap_or(gen_frames[t]);
+                    )?))
+                })
+                .collect()
+        } else {
+            Ok((chunk_start..chunk_end).map(|_| None).collect())
+        };
+        let upscaled_chunk = upscaled_chunk?;
+
+        let grain_chunk: Vec<(GrainProfile, Option<PixelBbox>)> = if cfg.match_grain {
+            let raw: Vec<(GrainProfile, Option<PixelBbox>)> = (chunk_start..chunk_end)
+                .into_par_iter()
+                .enumerate()
+                .map(|(slot, t)| {
+                    let gen_slice = upscaled_chunk[slot].as_deref().unwrap_or(gen_frames[t]);
+                    estimate_video_frame_grain(
+                        orig_frames[t],
+                        gen_slice,
+                        &p1.alpha_maps[t],
+                        p1.grades[t],
+                        &geom,
+                        &luts,
+                    )
+                })
+                .collect();
+            raw.into_iter()
+                .map(|(prof, bbox)| {
+                    let smoothed = grain_smoother.update(prof);
+                    grain_sigma_sum += f64::from(smoothed.sigma_add);
+                    softness_sum += f64::from(smoothed.softness_blend);
+                    (smoothed, bbox)
+                })
+                .collect()
+        } else {
+            vec![(GrainProfile::default(), None); chunk_end - chunk_start]
+        };
+
+        let chunk_out: Vec<Vec<u8>> = (chunk_start..chunk_end)
+            .into_par_iter()
+            .enumerate()
+            .map(|(slot, t)| {
+                let gen_slice = upscaled_chunk[slot].as_deref().unwrap_or(gen_frames[t]);
+                let (profile, edit_bbox) = grain_chunk[slot];
+                let patch = build_video_grain_patch(
+                    gen_slice,
+                    p1.grades[t],
+                    p1.ring_labs[t],
+                    &profile,
+                    edit_bbox,
+                    t,
+                    &geom,
+                );
                 let mut dst = vec![0u8; orig_frame_bytes];
                 composite_single_frame_native(
                     orig_frames[t],
@@ -1829,16 +2124,17 @@ pub fn composite_video_rgb8_frames(
                     &p1.alpha_maps[t],
                     p1.grades[t],
                     p1.ring_labs[t],
+                    patch.as_ref().map(|(pb, buf)| (*pb, buf.as_slice())),
                     &geom,
                     &luts,
                     geom.src_w,
                     geom.src_h,
                     &mut dst,
                 );
-                Ok(dst)
+                dst
             })
             .collect();
-        out_frames.extend(chunk_out?);
+        out_frames.extend(chunk_out);
     }
 
     let report = VideoCompositeReport {
@@ -1858,6 +2154,8 @@ pub fn composite_video_rgb8_frames(
         median_still_half_residual_de: bypass.median_still_half_residual_de,
         median_edge_corr: bypass.median_edge_corr,
         mean_ring_lab_shift: mean_ring_lab_shift(&p1.ring_labs),
+        grain_added_sigma: (grain_sigma_sum / num_frames as f64) as f32,
+        softness_blend: (softness_sum / num_frames as f64) as f32,
         peak_frame_chunk_bytes,
         elapsed_ms: started.elapsed().as_millis() as u64,
     };
@@ -1978,6 +2276,8 @@ pub fn composite_video_files(
             median_still_half_residual_de: 0.0,
             median_edge_corr: 0.0,
             mean_ring_lab_shift: [0.0; 3],
+            grain_added_sigma: 0.0,
+            softness_blend: 0.0,
             peak_frame_chunk_bytes: 0,
             elapsed_ms: started.elapsed().as_millis() as u64,
         });
@@ -2011,6 +2311,8 @@ pub fn composite_video_files(
             median_still_half_residual_de: 0.0,
             median_edge_corr: 0.0,
             mean_ring_lab_shift: [0.0; 3],
+            grain_added_sigma: 0.0,
+            softness_blend: 0.0,
             peak_frame_chunk_bytes: 0,
             elapsed_ms: started.elapsed().as_millis() as u64,
         });
@@ -2100,6 +2402,8 @@ pub fn composite_video_files(
             median_still_half_residual_de: 0.0,
             median_edge_corr: 0.0,
             mean_ring_lab_shift: [0.0; 3],
+            grain_added_sigma: 0.0,
+            softness_blend: 0.0,
             peak_frame_chunk_bytes: 0,
             elapsed_ms: started.elapsed().as_millis() as u64,
         });
@@ -2124,6 +2428,8 @@ pub fn composite_video_files(
             median_still_half_residual_de: bypass.median_still_half_residual_de,
             median_edge_corr: bypass.median_edge_corr,
             mean_ring_lab_shift: [0.0; 3],
+            grain_added_sigma: 0.0,
+            softness_blend: 0.0,
             peak_frame_chunk_bytes: 0,
             elapsed_ms: started.elapsed().as_millis() as u64,
         });
@@ -2221,14 +2527,17 @@ pub fn composite_video_files(
     let mut orig_chunk_slab = vec![0u8; chunk_frames * orig_frame_bytes];
     let mut gen_chunk_slab = vec![0u8; chunk_frames * gen_region_bytes];
     let mut chunk_ticks: Vec<usize> = Vec::with_capacity(chunk_frames);
+    let mut grain_smoother = TemporalGrainSmoother::default();
+    let mut grain_sigma_sum = 0.0_f64;
+    let mut softness_sum = 0.0_f64;
     let mut gen_buf = Vec::new();
     let mut tick = 0usize;
 
-    let flush_chunk = |ticks: &mut Vec<usize>,
-                       orig_slab: &[u8],
-                       gen_slab: &[u8],
-                       writer: &mut Mp4StreamWriter,
-                       peak_bytes: &mut usize|
+    let mut flush_chunk = |ticks: &mut Vec<usize>,
+                           orig_slab: &[u8],
+                           gen_slab: &[u8],
+                           writer: &mut Mp4StreamWriter,
+                           peak_bytes: &mut usize|
      -> Result<()> {
         if ticks.is_empty() {
             return Ok(());
@@ -2236,6 +2545,38 @@ pub fn composite_video_files(
         let n = ticks.len();
         let packed_bytes = n * out_frame_bytes;
         *peak_bytes = (*peak_bytes).max(packed_bytes);
+
+        let grain_chunk: Vec<(GrainProfile, Option<PixelBbox>)> = if cfg.match_grain {
+            let raw: Vec<(GrainProfile, Option<PixelBbox>)> = (0..n)
+                .into_par_iter()
+                .map(|slot| {
+                    let t = ticks[slot];
+                    let orig_frame =
+                        &orig_slab[slot * orig_frame_bytes..(slot + 1) * orig_frame_bytes];
+                    let gen_frame =
+                        &gen_slab[slot * gen_region_bytes..(slot + 1) * gen_region_bytes];
+                    estimate_video_frame_grain(
+                        orig_frame,
+                        gen_frame,
+                        &p1.alpha_maps[t],
+                        p1.grades[t],
+                        &geom,
+                        &luts,
+                    )
+                })
+                .collect();
+            raw.into_iter()
+                .map(|(prof, bbox)| {
+                    let smoothed = grain_smoother.update(prof);
+                    grain_sigma_sum += f64::from(smoothed.sigma_add);
+                    softness_sum += f64::from(smoothed.softness_blend);
+                    (smoothed, bbox)
+                })
+                .collect()
+        } else {
+            vec![(GrainProfile::default(), None); n]
+        };
+
         let mut out_chunk = vec![0u8; packed_bytes];
         out_chunk
             .par_chunks_exact_mut(out_frame_bytes)
@@ -2244,12 +2585,23 @@ pub fn composite_video_files(
                 let t = ticks[slot];
                 let orig_frame = &orig_slab[slot * orig_frame_bytes..(slot + 1) * orig_frame_bytes];
                 let gen_frame = &gen_slab[slot * gen_region_bytes..(slot + 1) * gen_region_bytes];
+                let (profile, edit_bbox) = grain_chunk[slot];
+                let patch = build_video_grain_patch(
+                    gen_frame,
+                    p1.grades[t],
+                    p1.ring_labs[t],
+                    &profile,
+                    edit_bbox,
+                    t,
+                    &geom,
+                );
                 composite_single_frame_native(
                     orig_frame,
                     gen_frame,
                     &p1.alpha_maps[t],
                     p1.grades[t],
                     p1.ring_labs[t],
+                    patch.as_ref().map(|(pb, buf)| (*pb, buf.as_slice())),
                     &geom,
                     &luts,
                     out_w as usize,
@@ -2356,6 +2708,8 @@ pub fn composite_video_files(
         median_still_half_residual_de: bypass.median_still_half_residual_de,
         median_edge_corr: bypass.median_edge_corr,
         mean_ring_lab_shift: mean_ring_lab_shift(&p1.ring_labs),
+        grain_added_sigma: (grain_sigma_sum / tick.max(1) as f64) as f32,
+        softness_blend: (softness_sum / tick.max(1) as f64) as f32,
         peak_frame_chunk_bytes,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
