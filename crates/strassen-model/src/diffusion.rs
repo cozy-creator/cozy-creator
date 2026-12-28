@@ -128,6 +128,11 @@ impl SupportedPolicies {
                 allowed_layer_override_lanes: &[QuantLane::Fp8Rowwise, QuantLane::Bf16],
                 ..base
             },
+            QuantLane::W4A8ConvRot => Self {
+                allowed_quant_preferences: &[QuantPreference::ForceW4A8],
+                allowed_layer_override_lanes: &[QuantLane::W4A8ConvRot, QuantLane::Int8ConvRot, QuantLane::Bf16],
+                ..base
+            },
             QuantLane::Nvfp4 => Self {
                 allowed_quant_preferences: &[QuantPreference::ForceNvfp4],
                 allowed_layer_override_lanes: &[QuantLane::Nvfp4, QuantLane::Int8ConvRot, QuantLane::Bf16],
