@@ -908,7 +908,7 @@ export type DirectorCleared = { box_id: string, cleared: number, };
 
 export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on?: Array<On>, hub?: string, agreed?: Agreed | null, };
 
-export type DirectorSendReply = { box_id: string, box_name: string, turn: DirectorTurnView, turns_added: Array<DirectorTurnView>, timeline_committed: boolean, retry_exhausted: boolean, timeline_etag: string, sync_cursor: TimelineSyncCursor, };
+export type DirectorSendReply = { box_id: string, box_name: string, turn: DirectorTurnView, turns_added: Array<DirectorTurnView>, timeline_committed: boolean, retry_exhausted: boolean, running: boolean, timeline_etag: string, sync_cursor: TimelineSyncCursor, };
 
 export type DirectorStopped = { box_id: string, stopped: boolean, turn_id?: string | null, };
 

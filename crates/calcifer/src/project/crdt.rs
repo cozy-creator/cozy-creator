@@ -1971,83 +1971,12 @@ pub(super) fn saved_over(prose: &Prose, field: &str, found: &Value, wanted: &Val
     stepped(prose, field, &whole(found), &whole(wanted), &whole(now), true)
 }
 
-/// `step`, with a Character's photos and their pins, two lists in step, as pairs,
-/// and preserving rendered shot takes (`take` / `take_history`) on `video_timeline` Undo/Redo.
+/// `step`, with a Character's photos and their pins, two lists in step, as pairs.
 fn stepped(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value, wins: bool) -> Value {
-    if field == "character" {
-        return listed(unpaired(step(prose, field, &paired(found), &paired(wanted), &paired(now), wins)));
+    if field != "character" {
+        return step(prose, field, found, wanted, now, wins);
     }
-    if field == super::format::VIDEO_TIMELINE && !wins {
-        let authored = step(
-            prose,
-            field,
-            &strip_timeline_takes(found),
-            &strip_timeline_takes(wanted),
-            &strip_timeline_takes(now),
-            false,
-        );
-        return restore_timeline_takes(authored, now, wanted);
-    }
-    step(prose, field, found, wanted, now, wins)
-}
-
-fn strip_timeline_takes(val: &Value) -> Value {
-    let Some(obj) = val.as_object() else { return val.clone() };
-    let Some(shots) = obj.get("shots").and_then(Value::as_array) else { return val.clone() };
-    let mut out = obj.clone();
-    let stripped: Vec<Value> = shots
-        .iter()
-        .map(|shot| {
-            let Some(s) = shot.as_object() else { return shot.clone() };
-            let mut s = s.clone();
-            s.remove("take");
-            s.remove("take_history");
-            Value::Object(s)
-        })
-        .collect();
-    out.insert("shots".to_owned(), Value::Array(stripped));
-    Value::Object(out)
-}
-
-fn restore_timeline_takes(result: Value, now: &Value, fallback: &Value) -> Value {
-    let Value::Object(mut obj) = result else { return result };
-    let Some(Value::Array(shots)) = obj.get_mut("shots") else { return Value::Object(obj) };
-    let collect_takes = |v: &Value| -> HashMap<String, (Option<Value>, Option<Value>)> {
-        let mut map = HashMap::new();
-        if let Some(arr) = v.get("shots").and_then(Value::as_array) {
-            for s in arr {
-                if let Some(id) = s.get("id").and_then(Value::as_str) {
-                    let take = s.get("take").filter(|v| !v.is_null()).cloned();
-                    let hist = s
-                        .get("take_history")
-                        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-                        .cloned();
-                    if take.is_some() || hist.is_some() {
-                        map.insert(super::graph::name_key(id), (take, hist));
-                    }
-                }
-            }
-        }
-        map
-    };
-    let live_takes = collect_takes(now);
-    let prev_takes = collect_takes(fallback);
-    for shot in shots.iter_mut() {
-        if let Some(s) = shot.as_object_mut()
-            && let Some(id) = s.get("id").and_then(Value::as_str).map(super::graph::name_key)
-        {
-            let chosen = live_takes.get(&id).or_else(|| prev_takes.get(&id));
-            if let Some((take, hist)) = chosen {
-                if let Some(t) = take {
-                    s.insert("take".to_owned(), t.clone());
-                }
-                if let Some(h) = hist {
-                    s.insert("take_history".to_owned(), h.clone());
-                }
-            }
-        }
-    }
-    Value::Object(obj)
+    listed(unpaired(step(prose, field, &paired(found), &paired(wanted), &paired(now), wins)))
 }
 
 /// `value` with each `1.0` in it as `1`: the page has one kind of number, and what differs only in that wasn't changed.

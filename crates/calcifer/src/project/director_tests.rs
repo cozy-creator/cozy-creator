@@ -14,13 +14,13 @@ use std::{
 };
 
 use api::{
-    calcifer::project::{Called, Rename},
+    calcifer::project::{Called, DirectorSendReply, DirectorThread, Rename},
     error::{Error, Kind},
 };
 use axum::{
     body::Bytes,
     extract::{Path, State},
-    http::HeaderMap,
+    http::{HeaderMap, Method},
 };
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
@@ -28,8 +28,7 @@ use sha2::{Digest as _, Sha256};
 use strassen_media::timeline::{
     BlockingState, CONTINUITY_LEDGER_VERSION, Clip, ContinueFrom, ContinuityLedger, EntityKind,
     EntityOrigin, EntityState, EntrySource, FrameSelector, PropState, Rate, RefMediaKind,
-    SettingState, Shot, ShotRef, ShotRefRole, ShotTake, StateLogEntry, TIMELINE_V2, Timeline,
-    VideoTrack,
+    SettingState, Shot, ShotRef, ShotRefRole, StateLogEntry, TIMELINE_V2, Timeline, VideoTrack,
 };
 use tokio::sync::Notify;
 
@@ -40,7 +39,7 @@ use super::{
     },
     folder,
     format::{Doc, VIDEO_TIMELINE},
-    history, migrate_tests,
+    history, keyed, migrate_tests,
     plain_tests::{self, deep},
     rename_now, timeline_edit, vault, video_timeline,
 };
@@ -137,6 +136,26 @@ fn call(id: &str, name: &str, args: Value) -> Called {
         own: true,
         did: String::new(),
         failed: false,
+    }
+}
+
+fn make_shot(id: &str, frames: u32, prompt: String) -> Shot {
+    Shot {
+        id: id.into(),
+        label: None,
+        color: None,
+        frames,
+        prompt,
+        continue_from: None,
+        refs: Vec::new(),
+        keyframes: Vec::new(),
+        edit_mode: None,
+        hear_source_audio: None,
+        generate_audio: None,
+        seed: None,
+        quality: None,
+        turbo: None,
+        take: None,
     }
 }
 
@@ -1260,7 +1279,6 @@ fn timeline_edit_preserves_untouched_shot_ref_digest_media_and_metadata() {
                     quality: None,
                     turbo: None,
                     take: None,
-                    take_history: Vec::new(),
                 },
                 Shot {
                     id: "shot-2".into(),
@@ -1278,7 +1296,6 @@ fn timeline_edit_preserves_untouched_shot_ref_digest_media_and_metadata() {
                     quality: None,
                     turbo: None,
                     take: None,
-                    take_history: Vec::new(),
                 },
             ],
             clips: vec![
@@ -1362,7 +1379,6 @@ fn replace_plan_and_delete_shot_prune_stale_continuity_shot_ids_and_precheck_pat
                     quality: None,
                     turbo: None,
                     take: None,
-                    take_history: Vec::new(),
                 },
                 Shot {
                     id: "old-2".into(),
@@ -1380,7 +1396,6 @@ fn replace_plan_and_delete_shot_prune_stale_continuity_shot_ids_and_precheck_pat
                     quality: None,
                     turbo: None,
                     take: None,
-                    take_history: Vec::new(),
                 },
             ],
             clips: vec![
@@ -1896,6 +1911,7 @@ fn director_reloaded_project_mid_turn_preserves_question_edit_and_undo() {
         assert_eq!(saved.turn_id, first_turn_id);
         assert_eq!(saved.user_text, "Create a 7s alley opener");
         assert!(saved.timeline_committed);
+        assert_eq!(saved.ended, director_chat::CLOSED_BEFORE_DONE);
         assert_eq!(saved.undo_tag.as_deref(), Some(format!("director_chat:{first_turn_id}").as_str()));
 
         let tl = Timeline::from_value(
@@ -2047,45 +2063,21 @@ fn replace_plan_preserves_shot_metadata_takes_staleness_and_warns_on_dropped_ren
         let p1 = valid_base_prompt("Shot one establishing shot.");
         let p2 = valid_base_prompt("Shot two medium close-up.");
         let p3 = valid_base_prompt("Shot three wide exit.");
-        let mut base = Timeline {
+        let mut s1 = make_shot("shot-1", 144, p1.clone());
+        (s1.label, s1.color, s1.seed, s1.quality, s1.turbo) =
+            (Some("Opening Wide".into()), Some(1), Some(101), Some("high".into()), Some(false));
+        let mut s2 = make_shot("shot-2", 144, p2.clone());
+        (s2.label, s2.color, s2.seed, s2.quality, s2.turbo) =
+            (Some("Mid Close-Up".into()), Some(2), Some(202), Some("balanced".into()), Some(true));
+        let mut s3 = make_shot("shot-3", 144, p3.clone());
+        (s3.label, s3.color, s3.seed, s3.quality, s3.turbo) =
+            (Some("Final Exit".into()), Some(3), Some(303), Some("high".into()), Some(false));
+
+        let base = Timeline {
             version: TIMELINE_V2,
             fps: Rate { num: 24, den: 1 },
             frames: 432,
-            shots: vec![
-                Shot {
-                    id: "shot-1".into(),
-                    label: Some("Opening Wide".into()),
-                    color: Some(1),
-                    frames: 144,
-                    prompt: p1.clone(),
-                    seed: Some(101),
-                    quality: Some("high".into()),
-                    turbo: Some(false),
-                    ..Default::default()
-                },
-                Shot {
-                    id: "shot-2".into(),
-                    label: Some("Mid Close-Up".into()),
-                    color: Some(2),
-                    frames: 144,
-                    prompt: p2.clone(),
-                    seed: Some(202),
-                    quality: Some("balanced".into()),
-                    turbo: Some(true),
-                    ..Default::default()
-                },
-                Shot {
-                    id: "shot-3".into(),
-                    label: Some("Final Exit".into()),
-                    color: Some(3),
-                    frames: 144,
-                    prompt: p3.clone(),
-                    seed: Some(303),
-                    quality: Some("high".into()),
-                    turbo: Some(false),
-                    ..Default::default()
-                },
-            ],
+            shots: vec![s1, s2, s3],
             clips: vec![
                 Clip { id: "clip-1".into(), shot_id: "shot-1".into(), track: VideoTrack::V1, at: 0, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
                 Clip { id: "clip-2".into(), shot_id: "shot-2".into(), track: VideoTrack::V1, at: 144, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
@@ -2095,41 +2087,62 @@ fn replace_plan_preserves_shot_metadata_takes_staleness_and_warns_on_dropped_ren
             audio_tracks: Vec::new(),
             continuity: None,
         };
+        project.folder.edit(|written| {
+            written
+                .get_mut("MetaScene")?
+                .set(VIDEO_TIMELINE, serde_json::to_value(&base).unwrap());
+            Ok(())
+        }).unwrap();
 
-        // Compute exact initial effective digests so all 3 shots start fresh with rendered takes.
+        // Compute exact initial `MadeFor` keys and store rendered shot films in `Asset.films`.
         let doc = Doc::load(&project.folder).unwrap();
-        let lock = project.folder.lock().unwrap();
-        let stand = doc.stand(&lock);
+        let node_idx = doc.find("MetaScene").unwrap();
         let schedule = base.schedule().unwrap();
-        let assembly = base.assemble_plan().unwrap();
-        let initial_digests = video_timeline::compute_effective_digests(
-            &base,
-            &schedule,
-            &assembly,
-            &doc,
-            &lock,
-            &stand,
-            &Map::new(),
-            &BTreeSet::new(),
-        );
-        for (i, shot) in base.shots.iter_mut().enumerate() {
-            let digest = initial_digests.digests[&shot.id].clone();
-            let take = ShotTake {
-                video_sha256: format!("sha256:{:064x}", i + 1),
-                latents_sha256: None,
-                run_number: Some((i + 1) as u64),
-                seed: shot.seed,
-                effective_digest: digest,
-                generated_frames: shot.frames,
-                content_offset_frames: 0,
-                at_ms: 1_000 + i as i64,
-            };
-            shot.take = Some(take.clone());
-            shot.take_history = vec![take];
-        }
+        let initial_says = {
+            let lock = project.folder.lock().unwrap();
+            let stand = doc.stand(&lock);
+            video_timeline::shots_now(&base, &schedule.order, &doc, &lock, &stand, node_idx, &BTreeSet::new()).says
+        };
+        project.folder.update_lock(|lock| {
+            for (i, shot) in base.shots.iter().enumerate() {
+                let sha = format!("sha256:{:064x}", i + 1);
+                let says = initial_says[&shot.id].clone();
+                lock.files.insert(
+                    sha.clone(),
+                    folder::File {
+                        sha256: sha.clone(),
+                        path: format!("{}/meta_{}.mp4", folder::FILES, i + 1),
+                        here: true,
+                        ..Default::default()
+                    },
+                );
+                lock.asset_mut("MetaScene", "video").films.push(folder::Version {
+                    id: format!("film-{}", i + 1),
+                    number: folder::FILMS + (i as u32) + 1,
+                    files: folder::Files::from([("video".into(), sha)]),
+                    seed: shot.seed,
+                    of_shot: Some(folder::OfShot {
+                        shot: shot.id.clone(),
+                        made_for: BTreeMap::from([(says.key(), says)]),
+                        seq: (i + 1) as u32,
+                        frames: shot.frames,
+                        holds: shot.frames,
+                        offset: 0,
+                        carry: 0,
+                        asked: String::new(),
+                    }),
+                    ..Default::default()
+                });
+            }
+        }).unwrap();
 
         let snap = project.folder.node_snapshot().unwrap();
-        let ctx = timeline_edit::ProjectContext::from_snapshot(&project.folder, &snap.written, &snap.lock);
+        let ctx = timeline_edit::ProjectContext::from_snapshot_for_box(
+            &project.folder,
+            &snap.written,
+            &snap.lock,
+            Some("MetaScene"),
+        );
 
         // Replace plan changing ONLY shot-2's prompt.
         let replace_only_s2 = json!({
@@ -2148,32 +2161,33 @@ fn replace_plan_preserves_shot_metadata_takes_staleness_and_warns_on_dropped_ren
         let applied = timeline_edit::parse_apply_and_validate(&replace_only_s2, Some(&base), &ctx).unwrap();
         assert!(applied.dropped_rendered_shots.is_empty());
 
+        let lock = project.folder.lock().unwrap();
+        let asset = lock.asset("MetaScene").unwrap();
         for (idx, (expected_seed, expected_color)) in [(101u64, 1u8), (202, 2), (303, 3)].into_iter().enumerate() {
             let shot = &applied.timeline.shots[idx];
             assert_eq!(shot.seed, Some(expected_seed), "shot {} seed must be preserved", shot.id);
             assert_eq!(shot.color, Some(expected_color), "shot {} color must be preserved", shot.id);
             assert!(shot.quality.is_some(), "shot {} quality must be preserved", shot.id);
             assert!(shot.turbo.is_some(), "shot {} turbo must be preserved", shot.id);
-            assert!(shot.take.is_some(), "shot {} rendered take must stay intact", shot.id);
-            assert_eq!(shot.take_history.len(), 1, "shot {} take_history must stay intact", shot.id);
+            assert_eq!(asset.films_of(&shot.id).len(), 1, "shot {} rendered film must stay intact", shot.id);
         }
 
-        // Verify staleness by digest: shot-1 and shot-3 remain fresh, ONLY shot-2 is stale!
+        // Verify staleness: shot-1 and shot-3 remain fresh, ONLY shot-2 is stale!
         let next_sched = applied.timeline.schedule().unwrap();
-        let next_asm = applied.timeline.assemble_plan().unwrap();
-        let after_digests = video_timeline::compute_effective_digests(
+        let stand = doc.stand(&lock);
+        let after_shots = video_timeline::shots_now(
             &applied.timeline,
-            &next_sched,
-            &next_asm,
+            &next_sched.order,
             &doc,
             &lock,
             &stand,
-            &Map::new(),
+            node_idx,
             &BTreeSet::new(),
         );
-        assert!(after_digests.fresh.contains("shot-1"), "shot-1 must remain fresh");
-        assert!(!after_digests.fresh.contains("shot-2"), "shot-2 must be stale after prompt change");
-        assert!(after_digests.fresh.contains("shot-3"), "shot-3 must remain fresh");
+        assert!(after_shots.plays.contains_key("shot-1"), "shot-1 must remain fresh");
+        assert!(!after_shots.plays.contains_key("shot-2"), "shot-2 must be stale after prompt change");
+        assert!(after_shots.plays.contains_key("shot-3"), "shot-3 must remain fresh");
+        drop(lock);
 
         // Now replace_plan dropping rendered shot-3 -> tool confirmation must explicitly name shot-3!
         let drop_s3 = json!({
@@ -2285,18 +2299,8 @@ fn director_guards_destructive_timeline_edit_via_chat_asked() {
             fps: Rate { num: 24, den: 1 },
             frames: 288,
             shots: vec![
-                Shot {
-                    id: "shot-1".into(),
-                    frames: 144,
-                    prompt: valid_base_prompt("User-authored opener prompt."),
-                    ..Default::default()
-                },
-                Shot {
-                    id: "shot-2".into(),
-                    frames: 144,
-                    prompt: valid_base_prompt("User-authored finale prompt."),
-                    ..Default::default()
-                },
+                make_shot("shot-1", 144, valid_base_prompt("User-authored opener prompt.")),
+                make_shot("shot-2", 144, valid_base_prompt("User-authored finale prompt.")),
             ],
             clips: vec![
                 Clip { id: "clip-1".into(), shot_id: "shot-1".into(), track: VideoTrack::V1, at: 0, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
@@ -2420,12 +2424,7 @@ fn director_one_user_message_coalesces_multiple_edits_into_one_undo_step_preserv
             version: TIMELINE_V2,
             fps: Rate { num: 24, den: 1 },
             frames: 144,
-            shots: vec![Shot {
-                id: "shot-1".into(),
-                frames: 144,
-                prompt: valid_base_prompt("Original shot one."),
-                ..Default::default()
-            }],
+            shots: vec![make_shot("shot-1", 144, valid_base_prompt("Original shot one."))],
             clips: vec![Clip {
                 id: "clip-1".into(),
                 shot_id: "shot-1".into(),
@@ -2500,38 +2499,40 @@ fn director_one_user_message_coalesces_multiple_edits_into_one_undo_step_preserv
             assert_eq!(t.undo_tag.as_deref(), Some(expected_tag.as_str()));
         }
 
-        // Now render shot-1 AFTER the message (both per-shot `ShotTake` via `persist_shot_takes`
-        // and a node version in `lock.assets`).
+        // Now render shot-1 AFTER the message (both a per-shot film in `Asset.films`
+        // and a node version in `Asset.versions`).
         let rendered_sha = format!("sha256:{}", "e".repeat(64));
-        let rendered_take = ShotTake {
-            video_sha256: rendered_sha.clone(),
-            latents_sha256: None,
-            run_number: Some(42),
-            seed: Some(999),
-            effective_digest: format!("sha256:{}", "f".repeat(64)),
-            generated_frames: 144,
-            content_offset_frames: 0,
-            at_ms: 9_999,
-        };
         project.folder.update_lock(|lock| {
             lock.files.insert(
                 rendered_sha.clone(),
                 folder::File { sha256: rendered_sha.clone(), path: format!("{}/take42.mp4", folder::FILES), here: true, ..Default::default() },
             );
-            lock.asset_mut("CoalesceScene", "video").versions.push(folder::Version {
+            let asset = lock.asset_mut("CoalesceScene", "video");
+            asset.versions.push(folder::Version {
                 number: 1,
                 files: folder::Files::from([("video".into(), rendered_sha.clone())]),
                 ..Default::default()
             });
+            asset.films.push(folder::Version {
+                id: "film-shot-1".into(),
+                number: folder::FILMS + 1,
+                files: folder::Files::from([("video".into(), rendered_sha.clone())]),
+                seed: Some(999),
+                of_shot: Some(folder::OfShot {
+                    shot: "shot-1".into(),
+                    made_for: BTreeMap::new(),
+                    seq: 1,
+                    frames: 144,
+                    holds: 144,
+                    offset: 0,
+                    carry: 0,
+                    asked: String::new(),
+                }),
+                ..Default::default()
+            });
         }).unwrap();
-        video_timeline::persist_shot_takes(
-            &project.folder,
-            "CoalesceScene",
-            &BTreeMap::from([("shot-1".to_owned(), rendered_take.clone())]),
-        )
-        .unwrap();
 
-        // Single Undo MUST revert ALL 3 edits while keeping the rendered take intact!
+        // Single Undo MUST revert ALL 3 edits while keeping the rendered film intact!
         let undone = history::undo(
             State(api.clone()),
             Path(project.id.clone()),
@@ -2551,18 +2552,23 @@ fn director_one_user_message_coalesces_multiple_edits_into_one_undo_step_preserv
             after_undo.shot("shot-1").unwrap().prompt.contains("Original shot one."),
             "single Undo must revert shot-1 prompt"
         );
-        assert_eq!(
-            after_undo.shot("shot-1").unwrap().take.as_ref().map(|t| t.video_sha256.as_str()),
-            Some(rendered_sha.as_str()),
-            "rendered take on shot-1 must stay intact after Undo"
-        );
-        assert_eq!(
-            project.folder.lock().unwrap().asset("CoalesceScene").unwrap().versions.len(),
-            1,
-            "rendered node version in lock must stay intact after Undo"
-        );
+        {
+            let lock = project.folder.lock().unwrap();
+            let asset = lock.asset("CoalesceScene").unwrap();
+            let films = asset.films_of("shot-1");
+            assert_eq!(
+                films.first().and_then(|f| f.files.get("video")).map(String::as_str),
+                Some(rendered_sha.as_str()),
+                "rendered film of shot-1 must stay intact after Undo"
+            );
+            assert_eq!(
+                asset.versions.len(),
+                1,
+                "rendered node version in lock must stay intact after Undo"
+            );
+        }
 
-        // Single Redo MUST restore ALL 3 edits while STILL keeping the rendered take intact!
+        // Single Redo MUST restore ALL 3 edits while STILL keeping the rendered film intact!
         let redone = history::redo(
             State(api.clone()),
             Path(project.id.clone()),
@@ -2582,11 +2588,15 @@ fn director_one_user_message_coalesces_multiple_edits_into_one_undo_step_preserv
             after_redo.shot("shot-1").unwrap().prompt.contains("Updated shot one."),
             "single Redo must restore shot-1 prompt"
         );
-        assert_eq!(
-            after_redo.shot("shot-1").unwrap().take.as_ref().map(|t| t.video_sha256.as_str()),
-            Some(rendered_sha.as_str()),
-            "rendered take on shot-1 must stay intact after Redo"
-        );
+        {
+            let lock = project.folder.lock().unwrap();
+            let asset = lock.asset("CoalesceScene").unwrap();
+            assert_eq!(
+                asset.films_of("shot-1").first().and_then(|f| f.files.get("video")).map(String::as_str),
+                Some(rendered_sha.as_str()),
+                "rendered film of shot-1 must stay intact after Redo"
+            );
+        }
 
         api.down().await.unwrap();
     });
@@ -2660,7 +2670,8 @@ fn director_summarizes_long_conversation_via_chat_fit_under_tight_context_budget
             !m5.raw_requests().is_empty(),
             "expected compaction raw_ask summarization call under tight context budget"
         );
-        let req5 = &m5.requests()[0];
+        let reqs5 = m5.requests();
+        let req5 = &reqs5[0];
         assert!(
             req5.messages[0]["text"]
                 .as_str()
@@ -2690,7 +2701,8 @@ fn director_summarizes_long_conversation_via_chat_fit_under_tight_context_budget
         )
         .await
         .unwrap();
-        let req6 = &m6.requests()[0];
+        let reqs6 = m6.requests();
+        let req6 = &reqs6[0];
         assert!(
             req6.messages[0]["text"]
                 .as_str()
@@ -2793,8 +2805,8 @@ fn director_single_transaction_edit_preserves_concurrent_user_edit_to_other_shot
             fps: Rate { num: 24, den: 1 },
             frames: 288,
             shots: vec![
-                Shot { id: "shot-a".into(), frames: 144, prompt: valid_base_prompt("Original Shot A."), ..Default::default() },
-                Shot { id: "shot-b".into(), frames: 144, prompt: valid_base_prompt("Original Shot B."), ..Default::default() },
+                make_shot("shot-a", 144, valid_base_prompt("Original Shot A.")),
+                make_shot("shot-b", 144, valid_base_prompt("Original Shot B.")),
             ],
             clips: vec![
                 Clip { id: "clip-a".into(), shot_id: "shot-a".into(), track: VideoTrack::V1, at: 0, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
@@ -2947,7 +2959,8 @@ fn director_persists_raw_user_message_separately_from_marked_model_input() {
         )
         .await
         .unwrap();
-        let replayed_first = model2.requests()[0].messages[0]["text"].as_str().unwrap();
+        let reqs2 = model2.requests();
+        let replayed_first = reqs2[0].messages[0]["text"].as_str().unwrap();
         assert!(
             replayed_first.contains("<pasted_text "),
             "replayed model history must re-render delimited pasted span from raw text + pasted ranges"
@@ -3032,32 +3045,80 @@ fn a_new_plan_keeps_what_was_rendered() {
         let plan = |second: &str| json!([{ "op": "replace_plan", "shots": [shot("a", "A quay."), shot("b", second), shot("c", "A ship leaves.")] }]);
         let model = ScriptedDirector::new([edits("c1", "Drafted", plan("A crane."))]);
         director_chat::run_director_turn(&api, &project, "Film", "Draft it", &[], &model).await.unwrap();
-        let take = |id: &str, n: u8| strassen_media::timeline::ShotTake {
-            take_id: format!("take-{id}-{n}"), run_id: None, video_sha256: format!("sha256:{}", format!("{n:x}").repeat(64)), latents_sha256: None, model_frames: 158,
-            content_offset_frames: 0, latents_carry_frames: 0, input_digest: format!("sha256:{}", "e".repeat(64)), seed: Some(7),
-        };
         project.folder.edit(|written| {
             let held = written.get_mut("Film")?;
             let mut plan = Timeline::from_value(held.get(VIDEO_TIMELINE).unwrap()).unwrap();
-            for (n, shot) in plan.shots.iter_mut().enumerate() {
-                let id = shot.id.clone();
-                shot.record_take(take(&id, 2 * n as u8 + 1));
-                shot.record_take(take(&id, 2 * n as u8 + 2));
+            for shot in &mut plan.shots {
                 (shot.seed, shot.quality, shot.turbo, shot.color) = (Some(7), Some("high".into()), Some(false), Some(3));
             }
             held.set(VIDEO_TIMELINE, serde_json::to_value(&plan).unwrap());
             Ok(())
         }).unwrap();
         let before = plan_of(&project).unwrap();
-        let model = ScriptedDirector::new([edits("c2", "Another crane", plan("A crane falls."))]);
+        let doc = Doc::load(&project.folder).unwrap();
+        let node_idx = doc.find("Film").unwrap();
+        let sched = before.schedule().unwrap();
+        let initial_says = {
+            let lock = project.folder.lock().unwrap();
+            let stand = doc.stand(&lock);
+            video_timeline::shots_now(&before, &sched.order, &doc, &lock, &stand, node_idx, &BTreeSet::new()).says
+        };
+        project.folder.update_lock(|lock| {
+            let mut seq = 0u32;
+            for (n, shot) in before.shots.iter().enumerate() {
+                let says = initial_says[&shot.id].clone();
+                for k in 1..=2u8 {
+                    seq += 1;
+                    let hex_digit = (2 * n as u8 + k) & 0xf;
+                    let sha = format!("sha256:{}", format!("{hex_digit:x}").repeat(64));
+                    lock.files.insert(
+                        sha.clone(),
+                        folder::File { sha256: sha.clone(), path: format!("{}/film_{seq}.mp4", folder::FILES), here: true, ..Default::default() },
+                    );
+                    lock.asset_mut("Film", "video").films.push(folder::Version {
+                        id: format!("take-{}-{k}", shot.id),
+                        number: folder::FILMS + seq,
+                        files: folder::Files::from([("video".into(), sha)]),
+                        seed: Some(7),
+                        of_shot: Some(folder::OfShot {
+                            shot: shot.id.clone(),
+                            made_for: BTreeMap::from([(says.key(), says.clone())]),
+                            seq,
+                            frames: shot.frames,
+                            holds: 158,
+                            offset: 0,
+                            carry: 0,
+                            asked: String::new(),
+                        }),
+                        ..Default::default()
+                    });
+                }
+            }
+        }).unwrap();
+        let before_films = |shot_id: &str| -> Vec<String> {
+            project.folder.lock().unwrap().asset("Film").unwrap().films_of(shot_id).iter().map(|f| f.id.clone()).collect()
+        };
+        let films_before: BTreeMap<String, Vec<String>> =
+            before.shots.iter().map(|s| (s.id.clone(), before_films(&s.id))).collect();
+
+        let model = ScriptedDirector::with_raw_replies(
+            [edits("c2", "Another crane", plan("A crane falls."))],
+            [Ok(json!({ "text": "{\"why\": \"They asked to change the crane.\", \"asked\": [1]}" }))],
+        );
         director_chat::run_director_turn(&api, &project, "Film", "The crane falls", &[], &model).await.unwrap();
         let after = plan_of(&project).unwrap();
         assert!(after.shot("b").unwrap().prompt.contains("falls"));
         for was in &before.shots {
             let is = after.shot(&was.id).unwrap();
-            assert_eq!((&is.take, &is.take_history), (&was.take, &was.take_history), "what was rendered of {} is gone", was.id);
+            assert_eq!(before_films(&was.id), films_before[&was.id], "what was rendered of {} is gone", was.id);
             assert_eq!((is.seed, &is.quality, is.turbo, is.color), (was.seed, &was.quality, was.turbo, was.color), "{}", was.id);
         }
+        let after_sched = after.schedule().unwrap();
+        let lock = project.folder.lock().unwrap();
+        let stand = doc.stand(&lock);
+        let plays = video_timeline::shots_now(&after, &after_sched.order, &doc, &lock, &stand, node_idx, &BTreeSet::new()).plays;
+        assert!(plays.contains_key("a") && !plays.contains_key("b") && plays.contains_key("c"), "only shot b should be stale: {:?}", plays.keys().collect::<Vec<_>>());
+        drop(lock);
         api.down().await.unwrap();
     });
 }
@@ -3086,5 +3147,217 @@ fn one_message_is_one_undo() {
         step(false).await;
         assert_eq!(shots(), 3);
         api.down().await.unwrap();
+    });
+}
+
+async fn serve_project_routes(api: &Arc<crate::api::Api>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let routes = super::routes(api).with_state(api.clone());
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[test]
+fn director_idempotency_key_replay_returns_live_state_and_restart_surfaces_closed_before_done() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let project_dir = project.folder.dir.clone();
+        let created = json!({ "name": "KeyedScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(created.to_string())))
+            .await
+            .unwrap();
+
+        let base_url = serve_project_routes(&api).await;
+        let path = format!("/v1/projects/{}/assets/KeyedScene/director", project.id);
+        let url = format!("{base_url}{path}");
+        let client = reqwest::Client::new();
+
+        let body1 = json!({ "message": "Build a 2-shot sequence" });
+        let body1_bytes = serde_json::to_vec(&body1).unwrap();
+        let digest1 = keyed::digest_for_test(&Method::POST, &path, &body1_bytes);
+
+        let round1_entered = Arc::new(Notify::new());
+        let round1_release = Arc::new(Notify::new());
+        let edit1 = json!({
+            "summary": "Added shot-1 opener",
+            "ops": [{
+                "op": "replace_plan",
+                "shots": [{ "id": "shot-1", "duration_s": 6.0, "prompt": valid_base_prompt("Opening city street.") }]
+            }]
+        });
+        let edit2 = json!({
+            "summary": "Added shot-2 follow-up",
+            "ops": [{
+                "op": "upsert_shot",
+                "id": "shot-2",
+                "duration_s": 6.0,
+                "prompt": valid_base_prompt("Close-up under streetlamp.")
+            }]
+        });
+        let model1 = Arc::new(GatedDirector {
+            replies: Mutex::new(VecDeque::from([
+                DirectorModelReply {
+                    calls: vec![call("c1", "edit_video_timeline", edit1)],
+                    ..Default::default()
+                },
+                DirectorModelReply {
+                    calls: vec![call("c2", "edit_video_timeline", edit2)],
+                    ..Default::default()
+                },
+                DirectorModelReply {
+                    answer_text: "Built both shots.".to_owned(),
+                    ..Default::default()
+                },
+            ])),
+            round1_entered: round1_entered.clone(),
+            round1_release: round1_release.clone(),
+            round_count: Mutex::new(0),
+            wait_forever_on_round1: false,
+        });
+
+        let (_turn1_id, rx1) = keyed::scoped_for_test(
+            "dir-key-1".to_owned(),
+            digest1,
+            director_chat::start_director_turn(
+                &api,
+                &project,
+                "KeyedScene",
+                "Build a 2-shot sequence",
+                &[],
+                |_| model1.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        // Wait until Edit 1 committed and Round 1 is in flight.
+        round1_entered.notified().await;
+
+        // 1. Replaying the same Idempotency-Key while the detached turn is still running MUST
+        //    return live running=true + committed Edit 1 (never stale timeline_committed=false).
+        let mid_resp = client
+            .post(&url)
+            .header("idempotency-key", "dir-key-1")
+            .header("content-type", "application/json")
+            .body(body1_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mid_resp.status(), 200);
+        assert_eq!(
+            mid_resp.headers().get("idempotent-replayed").and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        let mid_reply: DirectorSendReply = mid_resp.json().await.unwrap();
+        assert!(mid_reply.running, "in-flight replay must report running=true");
+        assert!(mid_reply.timeline_committed, "in-flight replay must reflect already-committed Edit 1");
+
+        // Drop the original caller and let the detached turn complete.
+        drop(rx1);
+        round1_release.notify_one();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let thread: DirectorThread = client.get(&url).send().await.unwrap().json().await.unwrap();
+            if !thread.running {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "detached turn did not finish");
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        // 2. Replaying the same Idempotency-Key AFTER completion MUST return the full completed
+        //    reply (running=false, all 3 turns, final answer) — NEVER the stale initial question-only snapshot!
+        let done_resp = client
+            .post(&url)
+            .header("idempotency-key", "dir-key-1")
+            .header("content-type", "application/json")
+            .body(body1_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(done_resp.status(), 200);
+        assert_eq!(
+            done_resp.headers().get("idempotent-replayed").and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        let done_reply: DirectorSendReply = done_resp.json().await.unwrap();
+        assert!(!done_reply.running);
+        assert!(done_reply.timeline_committed);
+        assert_eq!(done_reply.turns_added.len(), 3);
+        assert_eq!(done_reply.turn.answer_text, "Built both shots.");
+
+        // 3. Reusing the same Idempotency-Key with a DIFFERENT body returns 409 idempotency_conflict.
+        let conflict_resp = client
+            .post(&url)
+            .header("idempotency-key", "dir-key-1")
+            .json(&json!({ "message": "Different request body" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), 409);
+
+        // 4. Start a second keyed turn whose model stalls BEFORE Round 0 replies, then shut down
+        //    Calcifer and boot a fresh instance on the same project!
+        let body2 = json!({ "message": "Draft a midnight rooftop shot" });
+        let body2_bytes = serde_json::to_vec(&body2).unwrap();
+        let digest2 = keyed::digest_for_test(&Method::POST, &path, &body2_bytes);
+        let silent = Arc::new(Silent(Mutex::new(VecDeque::new()), Notify::new()));
+        let silent_notify = silent.clone();
+        let (_turn2_id, _rx2) = keyed::scoped_for_test(
+            "dir-key-2".to_owned(),
+            digest2,
+            director_chat::start_director_turn(
+                &api,
+                &project,
+                "KeyedScene",
+                "Draft a midnight rooftop shot",
+                &[],
+                |_| silent.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+        silent_notify.1.notified().await;
+
+        drop(project);
+        api.down().await.unwrap();
+
+        let api2 = migrate_tests::build_test_api(root.path());
+        let project2 = api2.projects.open(&api2, &project_dir).unwrap();
+        let base_url2 = serve_project_routes(&api2).await;
+        let path2 = format!("/v1/projects/{}/assets/KeyedScene/director", project2.id);
+        let url2 = format!("{base_url2}{path2}");
+
+        // GET .../director after restart must clearly mark the unanswered tail turn as closed before done.
+        let reloaded_thread: DirectorThread = client.get(&url2).send().await.unwrap().json().await.unwrap();
+        assert!(!reloaded_thread.running);
+        assert_eq!(reloaded_thread.active_turn_id, None);
+        let tail = reloaded_thread.turns.last().unwrap();
+        assert_eq!(tail.user_text, "Draft a midnight rooftop shot");
+        assert!(tail.answer_text.is_empty());
+        assert_eq!(tail.ended, "Cozy was closed before this was done.");
+
+        // Replaying dir-key-2 after restart also refreshes running=false + "Cozy was closed before this was done."
+        let replay2_resp = client
+            .post(&url2)
+            .header("idempotency-key", "dir-key-2")
+            .header("content-type", "application/json")
+            .body(body2_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay2_resp.status(), 200);
+        assert_eq!(
+            replay2_resp.headers().get("idempotent-replayed").and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        let replay2: DirectorSendReply = replay2_resp.json().await.unwrap();
+        assert!(!replay2.running);
+        assert_eq!(replay2.turns_added.len(), 1);
+        assert_eq!(replay2.turn.ended, "Cozy was closed before this was done.");
+
+        api2.down().await.unwrap();
     });
 }

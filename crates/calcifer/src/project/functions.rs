@@ -490,7 +490,7 @@ pub(super) fn takes(project: &Project, edit: &str, name: &str, arguments: &Value
 }
 
 /// What a call of `edit_video_timeline` on `box_name` would take from a person: deleting existing
-/// shots (unless created for this same message with no rendered takes) or overwriting non-empty
+/// shots (unless created for this same message with no rendered films) or overwriting non-empty
 /// shot prompts not authored during this same message.
 pub(super) fn timeline_takes(
     box_name: &str,
@@ -498,6 +498,7 @@ pub(super) fn timeline_takes(
     ops: &[super::timeline_edit::TimelineOp],
     own_created_shots: &BTreeSet<String>,
     own_authored_prompts: &BTreeMap<String, String>,
+    rendered_shots: &BTreeSet<String>,
 ) -> Option<Takes> {
     use super::timeline_edit::TimelineOp;
 
@@ -512,8 +513,8 @@ pub(super) fn timeline_takes(
     let mut overwritten: Vec<String> = Vec::new();
     let mut record_delete = |shot: &strassen_media::timeline::Shot| {
         let key = name_key(&shot.id);
-        let has_take = shot.take.is_some() || !shot.take_history.is_empty();
-        if (!own_created_shots.contains(&key) || has_take) && !deleted.contains(&shot.id) {
+        let has_film = rendered_shots.contains(&key);
+        if (!own_created_shots.contains(&key) || has_film) && !deleted.contains(&shot.id) {
             deleted.push(shot.id.clone());
         }
     };

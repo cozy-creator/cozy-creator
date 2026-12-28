@@ -465,10 +465,11 @@ pub(super) fn tool_schema() -> Value {
 }
 
 /// Snapshot of project boxes and media files used to validate `<BoxName>` references, media kinds,
-/// and video/audio trim bounds.
+/// video/audio trim bounds, and finished shot films on the focused video node.
 pub(super) struct ProjectContext {
     boxes: BTreeMap<String, BoxInfo>,
     all_names: Vec<String>,
+    rendered_shots: BTreeSet<String>,
 }
 
 struct BoxInfo {
@@ -482,6 +483,15 @@ struct BoxInfo {
 
 impl ProjectContext {
     pub(super) fn from_snapshot(folder: &Folder, written: &Written, lock: &Lock) -> Self {
+        Self::from_snapshot_for_box(folder, written, lock, None)
+    }
+
+    pub(super) fn from_snapshot_for_box(
+        folder: &Folder,
+        written: &Written,
+        lock: &Lock,
+        target_box: Option<&str>,
+    ) -> Self {
         let mut boxes = BTreeMap::new();
         let mut all_names = Vec::new();
         for boxed in &written.boxes {
@@ -514,7 +524,22 @@ impl ProjectContext {
                 },
             );
         }
-        Self { boxes, all_names }
+        let rendered_shots = target_box
+            .and_then(|name| lock.asset(name))
+            .map(|asset| {
+                asset
+                    .films
+                    .iter()
+                    .filter(|film| !film.is_failed())
+                    .filter_map(|film| film.of_shot.as_ref().map(|of| name_key(&of.shot)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { boxes, all_names, rendered_shots }
+    }
+
+    fn has_rendered_film(&self, shot_id: &str) -> bool {
+        self.rendered_shots.contains(&name_key(shot_id))
     }
 
     fn get(&self, name: &str) -> Option<&BoxInfo> {
@@ -1734,8 +1759,7 @@ pub(super) fn apply_and_validate(
                             seed: prev.and_then(|s| s.seed),
                             quality: prev.and_then(|s| s.quality.clone()),
                             turbo: prev.and_then(|s| s.turbo),
-                            take: prev.and_then(|s| s.take.clone()),
-                            take_history: prev.map(|s| s.take_history.clone()).unwrap_or_default(),
+                            take: None,
                         },
                         duration_s: spec.duration_s,
                         edit_source_id: spec.edit_source_id.clone(),
@@ -1750,7 +1774,7 @@ pub(super) fn apply_and_validate(
                 let mut dropped_now: Vec<String> = Vec::new();
                 for old_shot in &prior_shots_ordered {
                     if !kept_keys.contains(&name_key(&old_shot.id))
-                        && (old_shot.take.is_some() || !old_shot.take_history.is_empty())
+                        && ctx.has_rendered_film(&old_shot.id)
                     {
                         let display = match old_shot.label.as_deref().map(str::trim) {
                             Some(lbl) if !lbl.is_empty() && !lbl.eq_ignore_ascii_case(&old_shot.id) => {
@@ -1985,7 +2009,6 @@ pub(super) fn apply_and_validate(
                             quality: None,
                             turbo: None,
                             take: None,
-                            take_history: Vec::new(),
                         },
                         duration_s: *d,
                         edit_source_id: edit_source_id.clone().flatten(),

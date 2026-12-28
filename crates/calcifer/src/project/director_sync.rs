@@ -5,11 +5,11 @@
 //! Therefore [`TimelineSyncCursor`] tracks BOTH `last_seen_op_id` AND
 //! `last_seen_undone_uids: BTreeMap<String, i64>` (`uid -> undone.at_ms`), plus the canonical
 //! `last_seen_timeline` JSON snapshot and `last_seen_etag` fallback.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use api::{calcifer::project::TimelineSyncCursor, error::Error};
 use serde_json::{Value, json};
-use strassen_media::timeline::Timeline;
+use strassen_media::timeline::{Timeline, name_key};
 
 use super::{
     folder::Folder,
@@ -123,7 +123,11 @@ fn project_asset_inventory(folder: &Folder, focused_box_id: &str) -> Result<Stri
 
 /// Format current `video_timeline` into a compact LLM-friendly JSON object with readable seconds
 /// metadata alongside the canonical v2 schema.
-fn timeline_context_json(tl: Option<&Timeline>, raw: Option<&Value>) -> String {
+fn timeline_context_json(
+    tl: Option<&Timeline>,
+    raw: Option<&Value>,
+    rendered_shots: &BTreeSet<String>,
+) -> String {
     match tl {
         Some(tl) => {
             let fps = tl.fps.as_f64();
@@ -144,7 +148,7 @@ fn timeline_context_json(tl: Option<&Timeline>, raw: Option<&Value>) -> String {
                     "edit_mode": s.edit_mode,
                     "hear_source_audio": s.hear_source_audio,
                     "generate_audio": s.generate_audio,
-                    "has_take": s.take.is_some(),
+                    "has_take": rendered_shots.contains(&name_key(&s.id)),
                 })).collect::<Vec<_>>(),
                 "clips": tl.clips.iter().map(|c| json!({
                     "id": c.id,
@@ -201,13 +205,26 @@ pub(super) fn build_sync_block(
             .unwrap_or_default()
     })?;
     let (curr_tl, _) = canonical_timeline(raw_timeline.as_ref());
+    let rendered_shots: BTreeSet<String> = folder
+        .reading_lock(|lock| {
+            lock.asset(current_name)
+                .map(|asset| {
+                    asset
+                        .films
+                        .iter()
+                        .filter(|film| !film.is_failed())
+                        .filter_map(|film| film.of_shot.as_ref().map(|of| name_key(&of.shot)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })?;
     let assets_line = project_asset_inventory(folder, box_id)?;
     let scope = history::node_scope(box_id, current_name);
 
     let Some(cursor) = prev_cursor else {
         let body = format!(
             "[Node Timeline Sync — Initial State | node: <{current_name}> | scope: {scope}]\n{assets_line}\nCurrent video_timeline:\n{}",
-            timeline_context_json(curr_tl.as_ref(), raw_timeline.as_ref()),
+            timeline_context_json(curr_tl.as_ref(), raw_timeline.as_ref(), &rendered_shots),
         );
         return Ok(SyncReport {
             told: body,
@@ -362,6 +379,7 @@ pub(super) fn build_sync_block(
     out.push_str(&timeline_context_json(
         curr_tl.as_ref(),
         raw_timeline.as_ref(),
+        &rendered_shots,
     ));
 
     Ok(SyncReport {

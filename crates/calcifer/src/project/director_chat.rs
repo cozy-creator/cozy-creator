@@ -64,6 +64,8 @@ pub(super) const MAX_SELF_CORRECTION_RETRIES: u8 = 3;
 const MAX_TOOL_ROUNDS_PER_MESSAGE: usize = 24;
 /// Maximum output tokens per Qwen-4 Director step.
 const DIRECTOR_MAX_TOKENS: i64 = 8192;
+/// Shown on an unfinished last turn when Calcifer was closed mid-turn (`!running`).
+pub(super) const CLOSED_BEFORE_DONE: &str = "Cozy was closed before this was done.";
 
 const DIRECTOR_PREAMBLE: &str = "You are the node-scoped MiniMax-H3 Video Director inside Cozy Creator's Focus Chat tab. You operate strictly on the single focused video node; you cannot create, modify, or delete other canvas boxes and you never start GPU renders unless explicitly asked. Use `list_boxes`, `read_box`, and `look_at` to inspect project assets and `edit_video_timeline` to atomically plan or edit this video node's timeline.";
 
@@ -736,6 +738,19 @@ impl Drop for ActiveGuard {
     }
 }
 
+fn rendered_shots_of(lock: &super::folder::Lock, box_name: &str) -> BTreeSet<String> {
+    lock.asset(box_name)
+        .map(|asset| {
+            asset
+                .films
+                .iter()
+                .filter(|film| !film.is_failed())
+                .filter_map(|film| film.of_shot.as_ref().map(|of| name_key(&of.shot)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Initial state prepared synchronously before spawning or executing the Director loop.
 struct PreparedTurn {
     box_id: String,
@@ -747,6 +762,7 @@ struct PreparedTurn {
     initial_record: DirectorTurnRecord,
     message: String,
     pasted: Vec<(u32, u32)>,
+    keyed: Option<(String, String)>,
     active_guard: ActiveGuard,
     user_cancel: watch::Receiver<bool>,
 }
@@ -767,6 +783,7 @@ async fn prepare_director_turn(
         ));
     }
 
+    let keyed = keyed::current_key();
     let _access = vault::admit_root(&project.root).await?;
     project.require_view()?;
     let (box_id, current_name, initial_etag) = resolve_video_box(project, box_name)?;
@@ -818,6 +835,7 @@ async fn prepare_director_turn(
         turns_added: vec![initial_record.view(&initial_row)],
         timeline_committed: false,
         retry_exhausted: false,
+        running: true,
         timeline_etag: initial_etag,
         sync_cursor: initial_cursor,
     };
@@ -840,6 +858,7 @@ async fn prepare_director_turn(
         initial_record,
         message: message.to_owned(),
         pasted: pasted.to_vec(),
+        keyed,
         active_guard,
         user_cancel,
     })
@@ -1281,12 +1300,16 @@ async fn execute_director_loop(
                                             project.require_view()?;
                                             let (live_name, _, current_tl) =
                                                 current_box_by_id(&project, &box_id, &current_name)?;
+                                            let rendered = project.folder.reading_lock(|lock| {
+                                                rendered_shots_of(lock, &live_name)
+                                            })?;
                                             let mut takes = functions::timeline_takes(
                                                 &live_name,
                                                 current_tl.as_ref(),
                                                 &parsed_args.ops,
                                                 &own_created_shots,
                                                 &own_authored_prompts,
+                                                &rendered,
                                             );
                                             if takes.is_none() && history_state.used_external_read {
                                                 takes = Some(Takes {
@@ -1319,6 +1342,7 @@ async fn execute_director_loop(
                                                         }
                                                         .boxed()
                                                     };
+                                                    let takes_slice = [&takes];
                                                     let res = tokio::select! {
                                                         biased;
                                                         () = wait_user_cancel(&mut prep.user_cancel) => {
@@ -1329,7 +1353,7 @@ async fn execute_director_loop(
                                                             &base_input,
                                                             &asked_turns,
                                                             &current_own,
-                                                            &[&takes],
+                                                            &takes_slice,
                                                             &run_check,
                                                         ) => {
                                                             checked
@@ -1399,12 +1423,15 @@ async fn execute_director_loop(
                                                             return Ok(TxEditOutcome::NeedsCheck);
                                                         }
 
+                                                        let rendered_now =
+                                                            rendered_shots_of(&lock, &name_now);
                                                         let mut live_takes = functions::timeline_takes(
                                                             &name_now,
                                                             current_tl_now.as_ref(),
                                                             &parsed_args.ops,
                                                             &own_created_shots,
                                                             &own_authored_prompts,
+                                                            &rendered_now,
                                                         );
                                                         if live_takes.is_none()
                                                             && history_state.used_external_read
@@ -1412,7 +1439,7 @@ async fn execute_director_loop(
                                                             live_takes = Some(Takes {
                                                                 does: "edit the video timeline of"
                                                                     .to_owned(),
-                                                                name: name_now,
+                                                                name: name_now.clone(),
                                                                 kind: "video".to_owned(),
                                                             });
                                                         }
@@ -1424,10 +1451,11 @@ async fn execute_director_loop(
                                                         }
 
                                                         let ctx =
-                                                            timeline_edit::ProjectContext::from_snapshot(
+                                                            timeline_edit::ProjectContext::from_snapshot_for_box(
                                                                 &project.folder,
                                                                 written,
                                                                 &lock,
+                                                                Some(&name_now),
                                                             );
                                                         match timeline_edit::apply_and_validate(
                                                             &parsed_args,
@@ -1768,16 +1796,31 @@ async fn execute_director_loop(
         new_rows.iter().map(|(row, rec)| rec.view(row)).collect();
     let final_turn = turns_added.last().cloned().unwrap_or_default();
 
-    Ok(DirectorSendReply {
+    let final_reply = DirectorSendReply {
         box_id,
         box_name: final_name,
         turn: final_turn,
         turns_added,
         timeline_committed: any_timeline_committed,
         retry_exhausted,
+        running: false,
         timeline_etag: final_etag,
         sync_cursor: final_cursor,
-    })
+    };
+    if let Some((key, digest)) = prep.keyed.as_ref()
+        && let Ok(_access) = vault::admit_root(&project.root).await
+        && project.require_view().is_ok()
+        && let Ok(bytes) = serde_json::to_vec(&final_reply)
+    {
+        let _ = project.folder.keep_answer(
+            key,
+            digest,
+            StatusCode::OK.as_u16(),
+            "application/json",
+            &bytes,
+        );
+    }
+    Ok(final_reply)
 }
 
 fn apply_compaction_to_history(
@@ -1873,7 +1916,7 @@ where
     project.spawn(async move {
         let _activity = api_bg
             .projects
-            .track_submit(&api_bg, project_bg.root.clone());
+            .track_submit(&api_bg, &project_bg.root);
         let res = execute_director_loop(api_bg, project_bg, prep, model.as_ref()).await;
         let _ = tx.send(res);
     });
@@ -1925,6 +1968,80 @@ async fn execute_read_only_tool(
     }
 }
 
+/// Refresh a stored `Idempotency-Key` replay for `POST .../director` against live persisted turns
+/// and active execution state so retries never see a stale question-only snapshot (`running: false`).
+pub(super) fn refresh_keyed_replay(
+    project: &Project,
+    kept: Option<&(u16, String, Vec<u8>)>,
+) -> Option<(u16, String, Vec<u8>)> {
+    project.require_view().ok()?;
+    let (status, content_type, body) = kept?;
+    if *status != StatusCode::OK.as_u16() {
+        return None;
+    }
+    let stored: DirectorSendReply = serde_json::from_slice(body).ok()?;
+    let first_turn_id = stored
+        .turns_added
+        .first()
+        .map(|t| t.turn_id.as_str())
+        .unwrap_or(stored.turn.turn_id.as_str());
+    if first_turn_id.is_empty() || stored.box_id.is_empty() {
+        return None;
+    }
+    let loaded = load_turns(project, &stored.box_id).ok()?;
+    let start_idx = loaded.iter().position(|(row, _)| row.turn_id == first_turn_id)?;
+    let end_idx = loaded[start_idx + 1..]
+        .iter()
+        .position(|(_, rec)| rec.turn.asks())
+        .map_or(loaded.len(), |offset| start_idx + 1 + offset);
+    let slice = &loaded[start_idx..end_idx];
+
+    let active_turn_id = project
+        .director_active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&stored.box_id)
+        .map(|a| a.turn_id.clone());
+    let running = active_turn_id.as_deref() == Some(first_turn_id);
+
+    let mut turns_added: Vec<DirectorTurnView> =
+        slice.iter().map(|(row, rec)| rec.view(row)).collect();
+    if !running
+        && let Some(last) = turns_added.last_mut()
+        && last.ended.trim().is_empty()
+        && (last.answer_text.trim().is_empty() || !last.calls.is_empty())
+    {
+        last.ended = CLOSED_BEFORE_DONE.to_owned();
+    }
+    let timeline_committed = turns_added.iter().any(|t| t.timeline_committed);
+    let retry_exhausted = stored.retry_exhausted
+        || turns_added
+            .iter()
+            .any(|t| t.ended.contains("self-correction retries"));
+    let final_turn = turns_added.last().cloned().unwrap_or_default();
+    let sync_cursor = slice
+        .last()
+        .map(|(_, rec)| rec.sync_cursor.clone())
+        .unwrap_or(stored.sync_cursor);
+    let (box_name, timeline_etag) = current_box_by_id(project, &stored.box_id, &stored.box_name)
+        .map(|(n, e, _)| (n, e))
+        .unwrap_or((stored.box_name, stored.timeline_etag));
+
+    let refreshed = DirectorSendReply {
+        box_id: stored.box_id,
+        box_name,
+        turn: final_turn,
+        turns_added,
+        timeline_committed,
+        retry_exhausted,
+        running,
+        timeline_etag,
+        sync_cursor,
+    };
+    let encoded = serde_json::to_vec(&refreshed).ok()?;
+    Some((*status, content_type.clone(), encoded))
+}
+
 /// `GET /v1/projects/{id}/assets/{name}/director`: read the focused video node's Director thread.
 pub(super) async fn read(
     State(api): State<Arc<Api>>,
@@ -1936,7 +2053,7 @@ pub(super) async fn read(
     let (box_id, box_name, timeline_etag) = resolve_video_box(&project, &name).map_err(Refusal)?;
     let loaded = load_turns(&project, &box_id).map_err(Refusal)?;
     let sync_cursor = loaded.last().map(|(_, rec)| rec.sync_cursor.clone());
-    let turns = loaded.iter().map(|(row, rec)| rec.view(row)).collect();
+    let mut turns: Vec<DirectorTurnView> = loaded.iter().map(|(row, rec)| rec.view(row)).collect();
     let active_turn_id = project
         .director_active
         .lock()
@@ -1944,6 +2061,13 @@ pub(super) async fn read(
         .get(&box_id)
         .map(|a| a.turn_id.clone());
     let running = active_turn_id.is_some();
+    if !running
+        && let Some(last) = turns.last_mut()
+        && last.ended.trim().is_empty()
+        && (last.answer_text.trim().is_empty() || !last.calls.is_empty())
+    {
+        last.ended = CLOSED_BEFORE_DONE.to_owned();
+    }
     Ok(Json(DirectorThread {
         box_id,
         box_name,

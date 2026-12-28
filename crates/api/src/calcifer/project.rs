@@ -2686,6 +2686,8 @@ pub struct DirectorSendReply {
     #[serde(default)]
     pub retry_exhausted: bool,
     #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
     pub timeline_etag: String,
     pub sync_cursor: TimelineSyncCursor,
 }
