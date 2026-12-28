@@ -571,13 +571,6 @@ impl Asset {
         self.on_record().map(|version| version.number).chain(self.unread.iter().map(|unread| unread.number)).fold(self.numbered, u32::max)
     }
 
-    /// The answer a function gives the same `inputs` and `seed` every time, made already. `own` is the seed `inputs` themselves name, which a
-    /// version made with no other says nothing of. A chat's later turn has more than its inputs, and one someone stopped isn't the whole answer.
-    pub(crate) fn made_of(&self, inputs: &str, seed: Option<u64>, own: Option<u64>) -> Option<&Version> {
-        let same = |version: &&Version| version.inputs == inputs && version.seed.or(own) == seed;
-        self.succeeded_versions().rev().filter(same).find(|version| !version.goes_on() && !version.stopped())
-    }
-
     /// Whether it has versions, of those this Cozy can't read too.
     pub(crate) fn has_versions(&self) -> bool {
         self.on_record().next().is_some() || !self.unread.is_empty()
@@ -1280,14 +1273,16 @@ impl Lock {
     /// The row under `key` set aside, deleted now: what it holds stays, for Undo, until its window ends (`purge`), and that name starts with none.
     /// Whether it held a file, set aside so: its project's purge is due once the window ends.
     pub(crate) fn bury(&mut self, key: &str) -> bool {
-        let Some(mut held) = self.assets.remove(key).filter(Asset::holds) else { return false };
+        // One that holds nothing still knows the numbers it gave, for a box that comes back.
+        let Some(mut held) = self.assets.remove(key).filter(|held| held.holds() || held.numbered > 0) else { return false };
+        let holds = held.holds();
         if held.name.is_empty() {
             held.name = key.to_owned();
         }
         held.deleted_ms = Some(super::now_ms());
         let free = self.free_row(key);
         self.assets.insert(free, held);
-        true
+        holds
     }
 
     /// `version`, which landed only after box `id`, `name` until then, was deleted, on that box's row set aside, so that it comes back and goes
@@ -1330,7 +1325,7 @@ impl Lock {
     }
 
     /// Box `id`'s row a delete set aside, whatever it was called (any of `name`'s with no id), back under `name` as it was before, if its window hasn't ended and
-    /// nothing holds that name. Whether one came back.
+    /// nothing holds that name. Whether one came back. Of one whose window has ended only the numbers it gave do, so that none is given again.
     pub(crate) fn restore(&mut self, name: &str, id: &str) -> bool {
         let key = name_key(name);
         if self.assets.contains_key(&key) {
@@ -1338,11 +1333,16 @@ impl Lock {
         }
         let now = super::now_ms();
         let at = self.buried(name, id, |held| !held.lapsed(now) && held.holds()).cloned();
-        let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else { return false };
+        let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else {
+            let was = self.buried(name, id, |held| !id.is_empty() && held.id == id).map(|at| &self.assets[at]);
+            let numbered = was.map(|was| Asset { id: id.to_owned(), name: name.to_owned(), kind: was.kind.clone(), numbered: was.last_number(), ..Asset::default() });
+            if let Some(held) = numbered.filter(|held| held.numbered > 0) { self.assets.insert(key, held); }
+            return false;
+        };
         (held.deleted_ms, held.held) = (None, None);
         held.held_media.clear();
         held.name = name.to_owned();
-        if held.has_versions() {
+        if held.has_versions() || held.numbered > 0 {
             self.assets.insert(key, held);
         }
         true
@@ -1359,7 +1359,12 @@ impl Lock {
             row.held_media = media;
             row.held = pin.filter(|pin| !row.on_record().any(|version| version.files.values().any(|file| file == pin)));
         }
-        self.bury(&key);
+        // Deleted before, and back without its files since: what a render of it still brings has its three hours from now, not from then.
+        if !self.bury(&key)
+            && let Some(row) = self.buried(name, id, |held| !id.is_empty() && held.id == id).cloned().and_then(|at| self.assets.get_mut(&at))
+        {
+            row.deleted_ms = Some(super::now_ms());
+        }
     }
 
     /// Deleted box `id`, `name` until then, is past bringing back, as if deleted at `ended`: the purge takes its files next.
@@ -1410,6 +1415,17 @@ impl Lock {
             .filter(|(at, held)| at.starts_with(&prefix) && held.id == id)
             .max_by_key(|(at, _)| at[prefix.len()..].parse::<u32>().unwrap_or(0))
             .map(|(_, held)| held)
+    }
+
+    /// The answer a function gives the same `inputs` and `seed` every time, made already for box `name`. `own` is the seed `inputs` themselves
+    /// name, which a version made with no other says nothing of. A chat's later turn has more than its inputs, one someone stopped isn't the
+    /// whole answer, and one whose files are neither here nor on a machine is made anew when it's asked for (cl-1862).
+    pub(crate) fn made_of(&self, name: &str, inputs: &str, seed: Option<u64>, own: Option<u64>) -> Option<&Version> {
+        let same = |version: &&Version| version.inputs == inputs && version.seed.or(own) == seed;
+        let there = |sha256: &String| self.files.get(sha256).is_some_and(|file| file.here || file.stays());
+        self.asset(name)?.succeeded_versions().rev().filter(same).find(|version| {
+            !version.goes_on() && !version.stopped() && version.files.iter().all(|(role, sha256)| role.as_str() == super::format::CLEANED || there(sha256))
+        })
     }
 
     /// Whether `name` is a box deleted from the project that Undo can still bring back.

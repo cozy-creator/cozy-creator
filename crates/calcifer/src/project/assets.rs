@@ -888,7 +888,7 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
         // Gone from the project, it's made no further. What it has made by then is the deleted box's (`list_deleted`).
         cancelled(api, project, std::slice::from_ref(&name), &[], &deleted_why).map_err(|Refusal(why)| why)?;
         // What it holds, set aside for Undo: a box that never made anything holds nothing.
-        if pin.is_some() || !media.is_empty() || folder.reading_lock(|lock| lock.asset(&name).is_some())? {
+        if pin.is_some() || !media.is_empty() || folder.reading_lock(|lock| lock.asset(&name).is_some() || lock.deleted_box(&name, &box_id).is_some())? {
             folder.update_lock(|lock| lock.set_aside(&name, &box_id, pin, media))?;
         }
         canvas::removed(folder, id, &name)?;

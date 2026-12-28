@@ -234,10 +234,10 @@ async fn a_stopped_answer_is_no_finished_one() {
     let lock = project.folder.lock().unwrap();
     let held = lock.asset("chat").unwrap();
     assert!(held.version(1).unwrap().stopped());
-    assert!(held.made_of("inputs-Hi", None, None).is_none());
+    assert!(lock.made_of("chat", "inputs-Hi", None, None).is_none());
     drop(lock);
     land(&walk, &project, turn(4, 4, None, "Hi"), "Hello again.");
-    assert_eq!(project.folder.lock().unwrap().asset("chat").unwrap().made_of("inputs-Hi", None, None).map(|version| version.number), Some(4));
+    assert_eq!(project.folder.lock().unwrap().made_of("chat", "inputs-Hi", None, None).map(|version| version.number), Some(4));
 }
 
 /// An answer whose machine died partway keeps the words it got to beside why it ended, and its chat goes on from them. It never stands

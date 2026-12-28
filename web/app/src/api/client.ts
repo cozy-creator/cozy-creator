@@ -755,11 +755,6 @@ export class Client {
     return this.json(`${project(id)}/leftovers`, { signal })
   }
 
-  /** Those of them named by their sha256, gone for good. Answers which went. */
-  deleteLeftovers(id: string, files: string[]): Promise<Leftovers> {
-    return this.write("POST", `${project(id)}/leftovers/delete`, { files })
-  }
-
   /** Its folder moved to the trash (cl-1097). */
   deleteProject(id: string): Promise<ProjectMoved> {
     return this.write("DELETE", project(id), undefined)

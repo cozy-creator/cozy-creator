@@ -1601,6 +1601,9 @@ async fn saved_once(encrypted: bool) {
     until(|| store().outputs_to_export(id.as_str()).unwrap().is_empty() && !api.calcifer.exporting(&id)).await;
     drop(api.projects.store(&api, &open.id).await.unwrap());
     assert_eq!((kept(&now), landed.load(std::sync::atomic::Ordering::Relaxed)), (vec![said.to_owned()], 1));
+    // Its record names the file in the project's folder; of an encrypted project, none (cl-1849).
+    let named = store().record(&store().run(id.as_str()).unwrap().unwrap()).unwrap().output[0].file.clone();
+    assert_eq!(named.map(|file| std::fs::read_to_string(now.join(file)).unwrap()), (!encrypted).then(|| said.to_owned()));
     crate::lock(&crate::outputs::LISTED).retain(|(run, _)| *run != id);
     drop(open);
     if let Some(vault) = &vault {

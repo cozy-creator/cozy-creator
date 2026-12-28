@@ -1834,9 +1834,7 @@ fn a_saved_walk_that_cant_be_read_loses_no_picture() {
             let made = format!("the picture {broken}");
             assert_eq!(chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await.0, 409, "{broken}");
             let ran = settles(&store, run, &made);
-            let (status, refused) = chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await;
             let label = api::calcifer::project::run_label(&chat.project.key(), run);
-            assert!(status == 409 && refused["error"]["message"].as_str().unwrap().contains(&label), "{broken}: {status} {refused}");
             let (status, refused) = chat.asks(reqwest::Method::DELETE, "warnings/unread", json!({})).await;
             assert!(status == 409 && refused["error"]["message"].as_str().unwrap().contains(&label), "{broken}: {status} {refused}");
             // Where the whole walk could be read, nothing keeps a file that no take of it is of.
@@ -1861,11 +1859,12 @@ fn a_saved_walk_that_cant_be_read_loses_no_picture() {
             assert_eq!(chat.asks(reqwest::Method::DELETE, "warnings/unread", json!({})).await.0, 200, "{broken}");
             assert_eq!((kept(&dir), told(&chat.at).await, picture.exists(), asked_on(&dir).len()), (None, 0, true, 0), "{broken}");
 
-            // Freeing up space is the person's to ask for: it counts the picture, then deletes it.
+            // What no box has can be counted, and none of it is deleted: the picture may be all that's left of a take (cl-1873).
             let (_, would) = chat.asks(reqwest::Method::POST, "reclaim", json!({})).await;
             assert!(would["files"] == 1 && picture.exists(), "{broken}: {would}");
-            let (status, freed) = chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await;
-            assert!(status == 200 && freed["files"] == 1 && !picture.exists(), "{broken}: {status} {freed}");
+            let (status, refused) = chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await;
+            assert!(status == 409 && refused["error"]["code"] == "leftovers_kept", "{broken}: {status} {refused}");
+            assert_eq!(std::fs::read_to_string(&picture).unwrap(), made, "{broken}");
             chat.api.down().await.unwrap();
         }
     });

@@ -380,7 +380,8 @@ fn validate_tensor_encoding(tensor: &Tensor) -> Result<Enc, String> {
         "int8.rowwise" | "int8.tensorwise" => Ok(Enc::Int8),
         _ => match ExecLayout::validate_canonical(tensor).map_err(|e| e.to_string())? {
             ExecLayout::Fp8Rowwise | ExecLayout::Fp8Tensorwise => Ok(Enc::Fp8),
-            ExecLayout::Int8ConvRot | ExecLayout::W4a8ConvRot => Ok(Enc::Int8),
+            ExecLayout::Int8ConvRot => Ok(Enc::Int8),
+            ExecLayout::W4a8ConvRot => Ok(Enc::W4a8),
             ExecLayout::Nvfp4 | ExecLayout::SvdqNvfp4 => Ok(Enc::NvFp4),
             ExecLayout::Ggml(quant) => Ok(quant.into()),
             ExecLayout::Plain(_) => Err("unexpected plain layout".into()),
