@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::graph::{FfnAct, GraphFingerprint, MoeExpertWeights, OpGraph, WeightEncoding, WeightRef};
+use super::graph::{FfnAct, GGML_WEIGHT_TAIL_BYTES, GraphFingerprint, MoeExpertWeights, OpGraph, WeightEncoding, WeightRef};
 use super::planner::VMM_PAGE_GRANULARITY_BYTES;
 
 /// Words before a table's lists: the step, the slots, the copies the last step planned, and all copies and picks so far.
@@ -167,13 +167,22 @@ impl ExpertLayer {
         (2 * self.top_k).min(self.experts)
     }
 
-    /// What it takes on the card with `slots`, or with all its experts, in whole pages.
+    /// What it holds on the card with `slots`, or with all its experts.
     fn bytes(&self, slots: Option<usize>) -> u64 {
-        let bytes = match slots {
-            Some(count) => self.slots.first() + self.slots.stride * count as u64,
-            None => self.weights.parts().map(|w| w.bytes).sum(),
-        };
+        match slots {
+            Some(count) => varena::held_bytes(self.room(count) + GGML_WEIGHT_TAIL_BYTES),
+            None => self.weights.parts().map(|w| varena::held_bytes(w.allocated_bytes())).sum(),
+        }
+    }
+
+    /// What the planner counts for that: all in one piece.
+    fn planned(&self, slots: Option<usize>) -> u64 {
+        let bytes = slots.map_or_else(|| self.weights.parts().map(|w| w.bytes).sum(), |count| self.room(count));
         bytes.next_multiple_of(VMM_PAGE_GRANULARITY_BYTES)
+    }
+
+    fn room(&self, count: usize) -> u64 {
+        self.slots.first() + self.slots.stride * count as u64
     }
 
     /// What all its experts take in RAM.
@@ -332,7 +341,7 @@ impl ExpertFit {
             *most = (*most).max(stay.values().sum::<u64>() + step[..3].iter().sum::<u64>() + pages);
         }
         seen.insert(graph.fingerprint);
-        self.stays.extend(stay);
+        self.stays.extend(stay.into_iter().map(|(key, bytes)| (key, varena::held_bytes(bytes))));
         self.draft_head |= draft_head;
     }
 
@@ -382,13 +391,21 @@ impl ExpertFit {
     }
 
     fn bytes(&self, slots: Option<SlotLayers>) -> u64 {
+        self.sum(slots, ExpertLayer::bytes)
+    }
+
+    fn planned_bytes(&self, slots: Option<SlotLayers>) -> u64 {
+        self.sum(slots, ExpertLayer::planned)
+    }
+
+    fn sum(&self, slots: Option<SlotLayers>, bytes: impl Fn(&ExpertLayer, Option<usize>) -> u64) -> u64 {
         let layers = self.layers.iter().enumerate();
-        layers.map(|(i, layer)| layer.bytes(slots.and_then(|s| s.of(i, layer.experts)))).sum()
+        layers.map(|(i, layer)| bytes(layer, slots.and_then(|s| s.of(i, layer.experts)))).sum()
     }
 
     /// Whether the experts in `slots`, or all, fit with `spare` bytes left. The plans need less of it: no state grows there.
     fn fits(&self, limits: ExpertLimits, slots: Option<SlotLayers>, spare: u64) -> bool {
-        let more = self.bytes(slots) + spare.min(SPARE_BYTES_WITH_ALL);
+        let more = self.planned_bytes(slots) + spare.min(SPARE_BYTES_WITH_ALL);
         self.taken() + self.bytes(slots) + spare <= limits.held && self.planned() + more <= limits.planned
     }
 
@@ -546,7 +563,7 @@ impl ExpertFit {
         } else if self.fits(limits, self.slots, 0) {
             // Otherwise the limits have fallen since, by what another program took, and may rise again.
             let held = limits.held.saturating_sub(self.taken() + self.bytes(self.slots));
-            let planned = limits.planned.saturating_sub(self.planned() + self.bytes(self.slots));
+            let planned = limits.planned.saturating_sub(self.planned() + self.planned_bytes(self.slots));
             self.uncounted += held.min(planned) + SPARE_BYTES / 2;
         }
         if !self.choose(limits, self.state, ram) {
@@ -620,7 +637,7 @@ impl ExpertFit {
     /// What `whole`, which has all the experts, takes once a chat has grown until only the fewest are left on the card, with what a choice of
     /// slots leaves free and what isn't known yet. `ram` is what can be page-locked for the others.
     pub(crate) fn with_fewest(&self, whole: u64, ram: u64) -> u64 {
-        whole.saturating_sub(self.bytes(None)) + self.fewest_bytes(ram) + SPARE_BYTES + BESIDE_BYTES
+        whole.saturating_sub(self.planned_bytes(None)) + self.fewest_bytes(ram) + SPARE_BYTES + BESIDE_BYTES
     }
 
     /// The experts with the fewest slots, in as many layers as `ram` bytes are enough for.
@@ -911,7 +928,7 @@ pub(crate) mod tests {
         let ladder = compile_plan_ladder_prepared(&whole, ExecTarget::Sm120, &budget(), |_, _| Ok(1 << 20)).unwrap();
         fit.count(&whole, resident_step_bytes(&whole, &ladder).unwrap(), false);
         for (graph, slots) in [(&whole, None), (&slots, Some(SlotLayers::every(8)))] {
-            let counted = fit.plan + fit.bytes(slots);
+            let counted = fit.plan + fit.planned_bytes(slots);
             assert!((peak(graph)..peak(graph) + (8 << 20)).contains(&counted), "{counted} for {}", peak(graph));
         }
 
@@ -947,6 +964,19 @@ pub(crate) mod tests {
     /// Page-locked RAM for the experts of so many layers.
     fn ram_for(layers: usize) -> impl FnMut(&[ExpertLayer]) -> bool {
         move |of| of.len() <= layers
+    }
+
+    /// Fails if a chat can grow into room that isn't there: experts that fill their pages take one more each, as kernels read
+    /// a little past the end.
+    #[test]
+    fn experts_are_counted_by_the_pages_they_hold() {
+        const PAGE: u64 = 2 << 20;
+        let mut layer = qwen4().layers.remove(0);
+        for part in [layer.weights.gate_proj.as_mut().unwrap(), &mut layer.weights.up_proj, &mut layer.weights.down_proj] {
+            part.bytes = 72 * PAGE;
+        }
+        assert_eq!((layer.bytes(None), layer.planned(None)), (3 * 73 * PAGE, 3 * 72 * PAGE));
+        assert_eq!(layer.bytes(Some(26)), 24 * PAGE, "47.2 MiB with its table");
     }
 
     /// Where RAM can't be page-locked for the fewest layers that do. Not where the card is what's too small.
@@ -1364,7 +1394,7 @@ pub(crate) mod tests {
             fit.stays.insert(("model".into(), "head".into()), GIB);
             fit
         };
-        let most = card.held - with_head().with_fewest(with_head().taken() + with_head().bytes(None), 32 * GIB);
+        let most = card.held - with_head().with_fewest(with_head().taken() + with_head().planned_bytes(None), 32 * GIB);
         assert!((17 * GIB..19 * GIB).contains(&most), "{most}");
         let limits = ExpertLimits { held: card.held - BESIDE_BYTES, ..card };
         for (state, stay) in [(most, true), (most + SPARE_BYTES, true), (most + SPARE_BYTES + 1, false)] {

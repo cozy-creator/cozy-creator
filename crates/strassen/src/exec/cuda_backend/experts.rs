@@ -435,7 +435,7 @@ pub(super) fn make_room(
     };
     held.experts = Some(SlotRoom { all, slots: slots.count, from_file, without_slot, reported: AtomicU32::new(0) });
     empty(&held, stream)?;
-    Ok((held, (end + tail) as u64))
+    Ok((held, varena::held_bytes((end + tail) as u64)))
 }
 
 /// The layers whose experts are in page-locked RAM, by the key of their up projection.

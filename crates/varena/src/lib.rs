@@ -46,7 +46,7 @@ pub mod metal;
 pub mod backend;
 #[cfg(feature = "cuda")]
 pub use backend::{
-    SLAB_GRANULARITY, VmmBackend, format_cuda_uuid, query_nvml_free_bytes, query_nvml_total_bytes,
+    VmmBackend, format_cuda_uuid, query_nvml_free_bytes, query_nvml_total_bytes,
 };
 
 /// What stands last on each CUDA stream, for kernels that may start early.
@@ -61,11 +61,14 @@ pub use scratch::{
     DEFAULT_SCRATCH_WINDOW_BYTES, ScratchArena, ScratchFreezeGuard, ScratchUseGuard,
 };
 
+pub mod held;
+pub use held::{Held, SIZE_CLASSES, SLAB_GRANULARITY, held_bytes};
+
 /// 2 MiB VMM size-classed & dedicated persistent pool with stream-fenced `drop_on_stream`.
 #[cfg(feature = "cuda")]
 pub mod persistent;
 #[cfg(feature = "cuda")]
-pub use persistent::{PersistentPoolStats, SIZE_CLASSES};
+pub use persistent::PersistentPoolStats;
 
 /// 2 MiB VMM weight regions, 3-state machine (`Unmapped | Mapped | Pinned`), `Source`, `Pin`,
 /// `Fill`, async `FillSession`, and Belady `LoopPlan`.

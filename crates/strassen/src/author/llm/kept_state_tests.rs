@@ -324,6 +324,20 @@ static STACKED: Lm = Lm {
     chat_dialect: None,
 };
 
+/// [`STACKED`] whose state is written anew by each step, so every point of a chat keeps tensors of its own.
+static STACKED_ANEW: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let mut x = t.embed(o, "token_embd", 1.0)?;
+        for i in 0..LAYERS {
+            x = o.block(i, "layers", |b| weighed(b, x, "heavy", LAYER))?;
+        }
+        out(o, block(o, x, p, kv, copied, false)?, p, "lm_head")
+    },
+    media: None,
+    draft: None,
+    chat_dialect: None,
+};
+
 /// The output matrix of [`TOPPED`], in parts as large as a block, so that no step has larger activations than another.
 const OUT_PARTS: [&str; 3] = ["heavy_out.0", "heavy_out.1", "heavy_out.2"];
 
@@ -1102,12 +1116,6 @@ fn a_draft_head_keeps_its_room_where_that_pays() {
             assert_eq!(ask(&mut session, Some(all_blocks), policy), (said.clone(), false, warnings), "{policy:?}");
             assert_eq!(session.stats().streamed_bytes_h2d_total, before, "every block stays");
         }
-        // Nor for blocks that only seem to lack room, which only the CPU can pretend.
-        if !engine.is_cuda() {
-            session.backend_mut().uncounted = LAYER_BYTES / 2;
-            assert_eq!(ask(&mut session, Some(all_blocks), DraftPolicy::Auto), (said.clone(), false, 0));
-            session.backend_mut().uncounted = 0;
-        }
         // Most blocks are copied in anyway.
         for _ in 0..2 {
             let few_blocks = all_blocks - 4 * LAYER_BYTES;
@@ -1119,7 +1127,7 @@ fn a_draft_head_keeps_its_room_where_that_pays() {
         if engine.is_cuda() {
             continue;
         }
-        // What the head's weights round up to is counted until they are on the card.
+        // It gets its room at the same limit whether its weights are on the card or not.
         let least = |loaded: bool| {
             let mut limits = (0..40).map(|n| all_blocks + n * LAYER_BYTES / 8);
             limits.find(|&limit| {
@@ -1129,7 +1137,7 @@ fn a_draft_head_keeps_its_room_where_that_pays() {
             })
         };
         let [loaded, not] = [true, false].map(|loaded| least(loaded).unwrap());
-        assert!(all_blocks < loaded && loaded < not, "{all_blocks} {loaded} {not}");
+        assert!(all_blocks < loaded && loaded == not, "{all_blocks} {loaded} {not}");
 
         // Where not even the largest plan keeps them all, blocks are copied without the head too.
         let few_blocks = all_blocks - 4 * LAYER_BYTES;
@@ -1979,10 +1987,19 @@ fn text(host: &SessionRequestHost<'_>, seed: u32, tokens: u32) -> Vec<u32> {
     (0..if host.is_cuda_host() { 1_000 * tokens } else { tokens }).map(|i| (i * 5 + seed) % 29 + 2).collect()
 }
 
+/// What a limit has to hold beside a model: the workspace that all matrix products share, on a card.
+fn bytes_beside(session: &mut AuthorSession) -> u64 {
+    const LIMIT: u64 = 1 << 30;
+    let before = session.backend_mut().config_mut().oom_limit_bytes.replace(LIMIT);
+    let beside = LIMIT - session.backend().room_for_model().unwrap();
+    session.backend_mut().config_mut().oom_limit_bytes = before;
+    beside
+}
+
 /// What `run` says of the first limit under which an eighth of `states` leaves the card, so rows of a state too, from room for all of them
 /// down to half. It returns how many bytes left last.
 fn first_to_leave<T>(host: &mut SessionRequestHost<'_>, states: u64, mut run: impl FnMut(&mut SessionRequestHost<'_>, Option<u64>) -> (T, u64)) -> (T, u64) {
-    let steps = if host.is_cuda_host() { 0 } else { host.session().peak_plan_vram_bytes() };
+    let steps = if host.is_cuda_host() { bytes_beside(host.session_mut()) } else { host.session().peak_plan_vram_bytes() };
     let mut lower = (4..=8).rev().map(|n| run(host, Some(steps + states * n / 8)));
     lower.find(|(_, left)| *left >= states / 8).expect("nothing had to leave")
 }
@@ -1995,6 +2012,8 @@ fn a_saved_chat_leaves_the_card_before_one_being_written() {
     everywhere(|host, model| {
         let [written, asked, idle] = [1, 2, 3].map(|seed| text(host, seed, 8));
         let states = Cell::new(0);
+        // Tensors leave before a step that prepares. One that replays a captured graph doesn't.
+        host.session_mut().backend_mut().config_mut().enable_cuda_graphs = false;
         let mut run = |host: &mut SessionRequestHost<'_>, limit: Option<u64>| {
             host.session_mut().backend_mut().config_mut().oom_limit_bytes = None;
             host.session_mut().clear_llm_prefix_cache();
@@ -2247,6 +2266,8 @@ fn rows_written_behind_stay_on_the_card() {
     everywhere(|host, model| {
         let (start, other) = (text(host, 1, 8), text(host, 2, 12));
         let states = Cell::new(0);
+        // Tensors leave before a step that prepares. One that replays a captured graph doesn't.
+        host.session_mut().backend_mut().config_mut().enable_cuda_graphs = false;
         let mut run = |host: &mut SessionRequestHost<'_>, limit: Option<u64>| {
             host.session_mut().backend_mut().config_mut().oom_limit_bytes = None;
             host.session_mut().clear_llm_prefix_cache();
@@ -2860,6 +2881,55 @@ fn the_ram_of_a_replaced_point_goes_to_the_next_copy() {
         assert_eq!(saved_chats_bytes(), 0);
         drop(session);
         forget_saved_chats("replaced");
+    }
+}
+
+/// Where blocks are copied in, what a chat's earlier points keep had to leave the card before the next answer began, nearly 2 ms for each
+/// tensor. Fails if any of it is still there once the model had time, if the last point leaves too, or if an answer changes. While
+/// everything has room nothing leaves.
+#[test]
+fn earlier_points_leave_the_card_while_nothing_waits() {
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let (store, names) = weights();
+    for i in 0..LAYERS {
+        store.insert_f32("m", &format!("layers.{i}.heavy"), [LAYER], &vec![0.0; LAYER]).unwrap();
+    }
+    let talk = |session: &mut AuthorSession, limit: Option<u64>| {
+        session.backend_mut().config_mut().oom_limit_bytes = limit;
+        let mut ids = vec![2, 9, 4, 11, 6, 13, 8, 15, 10];
+        for turn in 0..3 {
+            let mut prompt = Tokens::from_ids(&ids);
+            prompt.turn_boundaries = vec![ids.len() - 2];
+            let said = {
+                let mut host = host_of(session, &store, &names).with_authority_scope(Some("project:ahead:chat".into()));
+                with_request(&mut host, |req| {
+                    let mut chat = req.session("m").reusable();
+                    say(&STACKED_ANEW, req, &mut chat, Prompt(prompt), 4, DraftPolicy::Off).unwrap()
+                })
+            };
+            assert_eq!(said.usage.cached > 0, turn > 0);
+            ids.extend(said.tokens);
+            ids.extend([7, 3]);
+            session.settle_request_keep_warm(true);
+            while session.copy_chats_ahead() {}
+            let store = session.tensor_store();
+            assert_eq!(store.earlier_point_on_device().is_some(), limit.is_none(), "{turn}");
+            let last = session.llm_prefix_cache.latest_first()[0];
+            assert!(last.state.values().all(|tensor| !store.is_in_host_ram_tier(tensor).unwrap()), "{turn}");
+        }
+        ids
+    };
+    for engine in engines() {
+        let mut whole = session_with(Arc::clone(&engine), &store);
+        let said = talk(&mut whole, None);
+        let limit = whole.peak_plan_vram_bytes() - 2 * LAYER_BYTES + bytes_beside(&mut whole);
+        drop(whole);
+        forget_saved_chats("ahead");
+        let mut session = session_with(engine, &store);
+        assert_eq!(talk(&mut session, Some(limit)), said);
+        assert!(session.stats().streamed_bytes_h2d_total > 0, "all blocks have room");
+        drop(session);
+        forget_saved_chats("ahead");
     }
 }
 

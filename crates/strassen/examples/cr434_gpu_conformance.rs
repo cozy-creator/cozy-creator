@@ -3776,7 +3776,7 @@ fn case_6_plan_scoped_residency_and_memory(
         .primary()
         .map_err(|e| e.to_string())?
         .clone();
-    let surviving_bytes = CompiledPlan::surviving_output_bytes(&g_surv, [g_surv.outputs[0]]);
+    let surviving_bytes = CompiledPlan::surviving_output_bytes(plan_surv.target, &g_surv, [g_surv.outputs[0]]);
     let peak_with_surv = plan_surv.peak_vram_with_surviving_outputs(&g_surv, [g_surv.outputs[0]]);
     let host_surv_in =
         encode_f32_slice(&vec![1.5_f32; 4096 * 1024], DType::Bf16).map_err(|e| e.to_string())?;
@@ -5597,7 +5597,7 @@ fn case_10_pinned_dma_and_fence(
 
     // 1. Cold prepare + warmup pass (allocates RingSlots + cuMemHostAlloc of the pinned pieces!).
     let t_cold = Instant::now();
-    backend.prepare(&graph, &plan).map_err(|e| e.to_string())?;
+    backend.prepare(&graph, &plan, 0).map_err(|e| e.to_string())?;
     for (slot, weights, bytes) in &h2d_ops {
         backend
             .weight_h2d(*slot, weights, &[], *bytes)

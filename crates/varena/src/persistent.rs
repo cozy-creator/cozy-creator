@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::backend::{SLAB_GRANULARITY, VmmBackend, align_up};
 use crate::error::{Error, Result};
+use crate::held::{SIZE_CLASSES, size_class_index};
 
 /// Reference-counted owner of a recorded CUDA event handle (`CUevent`).
 ///
@@ -149,26 +150,8 @@ impl Drop for TrackedEvent {
     }
 }
 
-/// Size classes for small allocations (`4 KiB .. 1 MiB`), all carved from 2 MiB VMM slabs.
-pub const SIZE_CLASSES: [usize; 9] = [
-    4 * 1024,
-    8 * 1024,
-    16 * 1024,
-    32 * 1024,
-    64 * 1024,
-    128 * 1024,
-    256 * 1024,
-    512 * 1024,
-    1024 * 1024,
-];
-
 /// Minimum allocation alignment (`256 B`, matching CUDA TMA/vectorized load alignment).
 pub const ALLOC_ALIGN: usize = 256;
-
-#[inline]
-fn size_class_index(bytes: usize) -> Option<usize> {
-    SIZE_CLASSES.iter().position(|&c| bytes <= c)
-}
 
 struct SmallSlab {
     class_idx: usize,
@@ -274,6 +257,10 @@ pub struct PersistentPoolStats {
     pub live_bytes: usize,
     /// Fully idle mapped slabs and dedicated ranges, still included in `mapped_bytes`.
     pub idle_mapped_bytes: usize,
+    /// Slots of the slabs that stay in use, free or about to be, included in `mapped_bytes`.
+    pub free_slot_bytes: usize,
+    /// What comes free once the pending fences are done: dedicated ranges, and slabs of which nothing else is in use.
+    pub freeing_bytes: usize,
     /// Reuses of an empty slab or dedicated range without a new driver mapping.
     pub mapping_reuses: u64,
     /// Physical handles installed since creation: one for each slab and each dedicated range, and one
@@ -351,6 +338,23 @@ impl PersistentPool {
                 PendingKind::Large(range) => range.physical_bytes(),
             })
             .fold(0usize, usize::saturating_add);
+        let mut freeing_bytes = 0;
+        let mut pending_slots: HashMap<u64, usize> = HashMap::new();
+        for p in &self.pending {
+            match &p.kind {
+                PendingKind::Small { slab_id, .. } => *pending_slots.entry(*slab_id).or_default() += 1,
+                PendingKind::Large(range) => freeing_bytes += range.physical_bytes(),
+            }
+        }
+        let mut free_slot_bytes = 0;
+        for (id, slab) in self.slabs.iter().filter(|(_, slab)| !slab.is_completely_free()) {
+            let pending = pending_slots.get(id).copied().unwrap_or(0);
+            if pending == slab.outstanding_slots {
+                freeing_bytes += slab.physical_bytes;
+            } else {
+                free_slot_bytes += (slab.free_slots.len() + pending) * slab.slot_size;
+            }
+        }
         let quarantined_bytes = self
             .quarantined
             .iter()
@@ -370,6 +374,8 @@ impl PersistentPool {
                     .iter()
                     .map(LargeRange::physical_bytes)
                     .sum::<usize>(),
+            free_slot_bytes,
+            freeing_bytes,
             mapping_reuses: self.mapping_reuses,
             maps: self.maps,
             unmaps: self.unmaps,

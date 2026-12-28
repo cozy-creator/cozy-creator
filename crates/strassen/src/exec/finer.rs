@@ -62,8 +62,8 @@ pub(crate) fn plans_that_fit(
         let Some(cut) = cut else { continue };
         tracing::info!(count, needs_mib = needs >> 20, room_mib = room >> 20, "a step doesn't fit, and goes by {by}");
         let cut = compile(&cut, Some(pieces));
-        // Less than the whole needs, and no refusal in place of plans that run.
-        if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {
+        // Plans that run in place of a refusal, or less than the whole needs, but no refusal in place of plans that run.
+        if cut.is_ok() && plans.is_err() || least(&cut).is_some_and(|cut| cut < needs) && cut.is_ok() == plans.is_ok() {
             (plans, chosen_for.end) = (cut, needs + block);
         }
     }

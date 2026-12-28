@@ -212,7 +212,36 @@ fn blocks_take_their_own_along_where_all_of_it_fits_only_by_the_count() {
         assert!(made == want && away > 0, "{away}");
     }
     assert!(!card.tensor_store().is_in_host_ram_tier(&idles).unwrap());
-    assert!(card.backend_mut().refused_beside.is_some(), "the next picture would try it again");
+    assert!(card.backend_mut().refused_with.is_some(), "the next picture would try it again");
+
+    // The next request tries it again once there is more room, however much it has itself.
+    card.drain_ephemeral_keep_pinned();
+    card.backend_mut().config_mut().oom_limit_bytes = Some(2 * idle);
+    let inputs = fill(card.backend_mut());
+    let in_ram = card.stats().host_ram_tier_bytes / ROW;
+    assert_eq!(step(&mut card, &graph, &inputs).unwrap(), (want, in_ram));
+}
+
+/// Fails if what had no room while another program held the card is copied in for good.
+#[test]
+fn all_of_it_stays_on_the_card_again_once_another_program_has_gone() {
+    let [_, graph] = graphs("model");
+    let other = 24 << 20;
+    let (mut card, inputs) = session(64, other + (4 << 20) + 4 * ROW, 8 * BLOCKS);
+    let (want, away) = step(&mut card, &graph, &inputs).unwrap();
+    assert_eq!(away, 0);
+    // It takes the room between two steps of a request: a tensor that can't leave stands for it, and a byte for the count.
+    let held = card.import_tensor(TensorDesc::contiguous([other as usize / 4], DType::F32), &vec![0; other as usize]).unwrap();
+    card.backend_mut().uncounted = 1;
+    let (made, away) = step(&mut card, &graph, &inputs).unwrap();
+    assert!(made == want && away > 0, "{away}");
+
+    card.backend_mut().release_tensor(&held).unwrap();
+    card.backend_mut().uncounted = 0;
+    card.drain_ephemeral_keep_pinned();
+    let inputs = fill(card.backend_mut());
+    let in_ram = card.stats().host_ram_tier_bytes / ROW;
+    assert_eq!(step(&mut card, &graph, &inputs).unwrap(), (want, in_ram));
 }
 
 /// What no block has for itself. Fails if a run ends because the smallest plan has no room beside it, though it has with a copy
@@ -226,23 +255,6 @@ fn what_has_no_room_beside_the_smallest_plan_is_copied_in() {
     assert_eq!((held.travels.len(), held.beside), (0, (BLOCKS as u64) << 21));
     let (mut small, inputs) = session(8, 8 << 20, BLOCKS);
     assert_eq!(step(&mut small, &held, &inputs).unwrap().0, want);
-}
-
-/// The count is on the safe side. Fails if one byte too few by it sends a step's inputs to RAM.
-#[test]
-fn all_of_it_is_tried_on_the_card_where_the_count_lacks_little() {
-    let [plain, graph] = graphs("model");
-    let graph = plain.with_in_place(graph.in_place).with_room_beside();
-    let limit = 5 << 20;
-    let (mut card, inputs) = session(64, limit, BLOCKS);
-    let want = step(&mut card, &graph, &inputs).unwrap().0;
-    let (mut card, inputs) = session(64, limit, BLOCKS);
-    let whole = ladder(&graph.clone().with_all_beside());
-    let ids = inputs.iter().map(DeviceTensorId::id).collect();
-    let kept = card.backend_mut().kept_bytes(&ids, &BTreeSet::new());
-    let kept = kept + crate::exec::executor::surviving_bytes(&graph, &bindings(&graph, &inputs).1);
-    card.backend_mut().uncounted = limit + 1 - whole.taken(whole.last()) - kept;
-    assert_eq!(step(&mut card, &graph, &inputs).unwrap(), (want, 0));
 }
 
 /// Fails if a step brings its inputs back from RAM though its blocks can take them along, or sends them there though they

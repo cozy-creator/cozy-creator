@@ -590,7 +590,7 @@ pub(crate) mod tests {
             // What each step makes, read back before the next is launched.
             let steps = |over_operands: bool| -> Vec<(String, u64)> {
                 let (mut backend, plan) = planned(&graph, over_operands);
-                backend.prepare(&graph, &plan).unwrap();
+                backend.prepare(&graph, &plan, 0).unwrap();
                 inputs.iter().for_each(|(input, bytes)| backend.write_input(&plan.arena.value_slices[input], bytes).unwrap());
                 let mut made = Vec::new();
                 for op in &plan.schedule {

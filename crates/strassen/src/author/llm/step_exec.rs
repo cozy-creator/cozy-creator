@@ -487,10 +487,10 @@ pub(super) fn missing_state<'r>(
         }
         let replaces = |now: &&Tensor<'_>| own || now.interest_count() == 1 && host.is_only_handle(now.handle_id());
         let replaced = match now.filter(replaces) {
-            Some(now) => now.desc().byte_len()? as i64,
+            Some(now) => varena::held_bytes(now.desc().byte_len()?) as i64,
             None => 0,
         };
-        taken += desc.byte_len()? as i64;
+        taken += varena::held_bytes(desc.byte_len()?) as i64;
         most = most.max(if grows && own { taken - replaced } else { taken });
         taken -= replaced;
     }
@@ -518,7 +518,7 @@ pub(super) fn fit_experts<'r>(
     let mut more = missing_state(host, state, &session.copies, &recorded.kept, cap)?;
     if more > 0 {
         let state = session.state.values().chain(session.copies.values());
-        host.leave_last(&state.map(Tensor::handle_id).collect::<Vec<_>>());
+        host.leave_last(&state.map(Tensor::handle_id).collect::<Vec<_>>(), more);
     }
     let counted = host.expert_fit(recorded.graph.fingerprint, step.reads);
     if more == 0 && counted.step && !(counted.due && step.reads == Reads::Words) {

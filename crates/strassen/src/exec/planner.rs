@@ -27,11 +27,12 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
+use varena::Held;
 
 use crate::exec::check::{CheckError, CheckReceipt, verify_schedule};
 use crate::exec::graph::{
-    BlockId, BlockSummary, ElementwiseOp, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId,
-    TensorDesc, ValId, WeightRef, staged_bytes,
+    BlockId, BlockSummary, ElementwiseOp, GGML_WEIGHT_TAIL_BYTES, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode,
+    SlotId, TensorDesc, ValId, WeightEncoding, WeightRef, staged_bytes,
 };
 use crate::exec::graphlets::{ScheduleSegment, partition_schedule_slice_into_segments};
 use crate::exec::kernels::{
@@ -872,6 +873,9 @@ pub struct CompiledPlan {
     pub warm_request_bytes_moved: u64,
     pub estimated_transfer_stall_ms: f64,
     pub peak_total_vram_bytes: u64,
+    /// What the card holds while it runs: the peak has each block's weights as one buffer, and here each weight has the slot or
+    /// the pages that it gets. On the CPU the peak.
+    pub held_bytes: u64,
     /// The graph's blocks that are copied in every step, in the order they run.
     pub streamed_blocks: Vec<usize>,
     pub ring_slots: usize,
@@ -956,9 +960,9 @@ impl CompiledPlan {
     }
 
     /// Total device bytes needed to retain the requested unique `device_outputs` outside the
-    /// activation arena (each non-empty CUDA `DeviceBuf` rounds up to at least 256 B). A plan's own peak has those that
-    /// travel with a block.
+    /// activation arena, each in a buffer of its own on `target`. A plan's own peak has those that travel with a block.
     pub fn surviving_output_bytes(
+        target: ExecTarget,
         graph: &OpGraph,
         device_outputs: impl IntoIterator<Item = ValId>,
     ) -> u64 {
@@ -972,20 +976,20 @@ impl CompiledPlan {
                 && let Ok(len) = desc.byte_len()
                 && len > 0
             {
-                total = total.saturating_add(len.max(DEFAULT_TENSOR_ALIGN_BYTES));
+                total = total.saturating_add(target.held_bytes(len.max(DEFAULT_TENSOR_ALIGN_BYTES)));
             }
         }
         total
     }
 
-    /// Peak total VRAM required by this plan plus surviving device outputs retained after the run.
+    /// What this plan holds, with the device outputs that stay after the run.
     pub fn peak_vram_with_surviving_outputs(
         &self,
         graph: &OpGraph,
         device_outputs: impl IntoIterator<Item = ValId>,
     ) -> u64 {
-        self.peak_total_vram_bytes
-            .saturating_add(Self::surviving_output_bytes(graph, device_outputs))
+        self.held_bytes
+            .saturating_add(Self::surviving_output_bytes(self.target, graph, device_outputs))
     }
 }
 
@@ -1000,6 +1004,8 @@ pub struct PlanLadder {
     arena: ArenaLayout,
     tiled_arenas: Vec<(ArenaLayout, Vec<RowTile>)>,
     pinned_non_block_vmm: u64,
+    /// What the weights in that hold.
+    pinned_held: u64,
     explicit_slot_vmm: BTreeMap<SlotId, u64>,
     blocks: Vec<BlockRoom>,
     ulysses_plan: UlyssesGraphPlan,
@@ -1007,13 +1013,14 @@ pub struct PlanLadder {
 }
 
 impl PlanLadder {
-    /// What its smallest plan takes with the room for quantized activations, without which it would round another way.
+    /// What its smallest plan holds with the room for quantized activations, without which it would round another way.
     pub fn least_bytes(&self) -> Result<u64, PlanError> {
+        let floor = self.min_floor_bytes - self.pinned_non_block_vmm + self.pinned_held;
         if only_in_quant_act_scratch(&self.graph, &self.arena.kernel_choices) {
-            return Ok(self.min_floor_bytes);
+            return Ok(floor);
         }
         let quantized = round_vmm_window(required_quant_act_scratch_bytes(&self.graph, &self.arena))?;
-        Ok(self.min_floor_bytes.saturating_add(quantized))
+        Ok(floor.saturating_add(quantized))
     }
 
     /// The plan that moves the least.
@@ -1030,14 +1037,14 @@ impl PlanLadder {
         self.rungs[at].0.peak_total
     }
 
-    /// Its peak without what weights and merged steps round up to whole pages. How much that really is,
-    /// [`ExecBackend::room`](super::executor::ExecBackend::room) leaves out already.
-    pub(crate) fn taken(&self, at: usize) -> u64 {
-        self.rungs[at].0.taken
+    /// [`CompiledPlan::held_bytes`].
+    pub(crate) fn held(&self, at: usize) -> u64 {
+        self.rungs[at].0.held
     }
 
-    pub(crate) fn largest_block(&self) -> u64 {
-        self.blocks.iter().map(BlockRoom::stays).max().unwrap_or(0)
+    /// What it holds without rounding on the CPU, and [`Self::held`] on a card, but less than the plan before.
+    pub(crate) fn taken(&self, at: usize) -> u64 {
+        self.rungs[at].0.taken
     }
 
     pub(crate) fn last(&self) -> usize {
@@ -1093,6 +1100,7 @@ impl PlanLadder {
             &self.blocks,
             rung.largest_streamed_vmm,
             rung.peak_total,
+            rung.held,
             rung.quant_scratch_bytes,
             rung.quant_scratch_vmm,
             rung.decode_scratch_vmm,
@@ -1850,8 +1858,7 @@ pub fn plan_residency_ladder_with_policy(
     let num_blocks = graph.blocks.len();
     let order = staying_order(&blocks);
     let staying: Vec<BlockRoom> = order.iter().map(|&at| blocks[at]).collect();
-    let own_bytes = |at: usize| graph.blocks[at].weight_bytes + graph.travelling(at).map(|(_, bytes)| bytes).sum::<u64>();
-    let rounding: Vec<u64> = order.iter().map(|&at| blocks[at].stays().saturating_sub(own_bytes(at))).collect();
+    let held = held_with_blocks(graph, arena.target, &order);
     let base_fixed_unstriped = checked_add_u64(
         checked_add_u64(arena.vmm_window_bytes, pinned_non_block_vmm, "arena + pinned")?,
         fixed_extra_vmm,
@@ -1915,17 +1922,12 @@ pub fn plan_residency_ladder_with_policy(
         if scratch_is_needed && tier_quant_scratch_bytes == 0 {
             return Ok(false);
         }
-        let mut rounding = rounding[..resident].iter().sum::<u64>() + pinned_non_block_vmm - graph.pinned_weight_bytes;
+        let reserved = pinned_non_block_vmm + staying[..resident].iter().map(BlockRoom::stays).sum::<u64>();
         // Paid for by the plan: from leftovers, a merged step could find its room gone and round otherwise.
         // Without that room the plan merges none of them, and as the second one it leaves it out.
         let decode_scratch_vmm = if mode == ResidencyMode::FullResident && tiers.is_empty() {
-            let bytes = full_resident_decode_scratch(graph, tier_arena).total_bytes();
-            let need = round_vmm_window(bytes)?;
-            let fits = checked_add_u64(peak_total, need, "peak + decode scratch")? <= cap;
-            if fits {
-                rounding += need - bytes;
-            }
-            fits.then_some(need)
+            let need = round_vmm_window(full_resident_decode_scratch(graph, tier_arena).total_bytes())?;
+            (checked_add_u64(peak_total, need, "peak + decode scratch")? <= cap).then_some(need)
         } else {
             None
         };
@@ -1941,6 +1943,7 @@ pub fn plan_residency_ladder_with_policy(
         // It falls from plan to plan too, though tiny blocks take less than the slots they'd be copied in: after a plan that
         // found no room, the one that then ran has to be the largest that seems to fit.
         let less = tiers.last().map_or(u64::MAX, |prev| prev.taken.saturating_sub(1));
+        let holds = peak_total - reserved + held[resident];
         tiers.push(Rung {
             striped,
             mode,
@@ -1948,7 +1951,8 @@ pub fn plan_residency_ladder_with_policy(
             ring_slots: effective_ring_slots,
             largest_streamed_vmm,
             peak_total,
-            taken: less.min(peak_total - rounding),
+            held: if arena.target == ExecTarget::CpuRef { peak_total } else { holds },
+            taken: less.min(holds),
             quant_scratch_bytes: tier_quant_scratch_bytes,
             quant_scratch_vmm: tier_quant_scratch_vmm,
             decode_scratch_vmm,
@@ -2110,11 +2114,112 @@ pub fn plan_residency_ladder_with_policy(
         arena: arena.clone(),
         tiled_arenas,
         pinned_non_block_vmm,
+        pinned_held: if arena.target == ExecTarget::CpuRef { pinned_non_block_vmm } else { held[0] },
         explicit_slot_vmm,
         blocks,
         ulysses_plan,
         rungs: tiers.into_iter().map(|rung| (rung, OnceLock::new())).collect(),
     })
+}
+
+/// What weights, and the values that travel with them, hold on `target` while none of the blocks stays, the first of `order`,
+/// the first two, and so on.
+fn held_with_blocks(graph: &OpGraph, target: ExecTarget, order: &[usize]) -> Vec<u64> {
+    let blocks = order.iter().map(|&at| (&graph.blocks[at], graph.travelling(at).map(|(_, bytes)| bytes)));
+    if target == ExecTarget::CpuRef {
+        let own = blocks.map(|(block, values)| block.weight_bytes + values.sum::<u64>());
+        let sums = own.scan(graph.pinned_weight_bytes, |sum, own| { *sum += own; Some(*sum) });
+        return std::iter::once(graph.pinned_weight_bytes).chain(sums).collect();
+    }
+    let together = LoadedTogether::of(graph);
+    let mut counted = BTreeSet::new();
+    let mut and = |held: Held, weights: &[WeightRef]| {
+        together.and(held, weights.iter().filter(|w| counted.insert(w.scoped_cache_key())))
+    };
+    let mut held = and(Held::default(), &graph.pinned_weights);
+    let mut values = Held::default();
+    let mut all = vec![held.bytes()];
+    for (block, own) in blocks {
+        (held, values) = (and(held, &block.weights), own.fold(values, Held::and));
+        all.push(held.bytes() + values.bytes());
+    }
+    all
+}
+
+/// What `weights` of `graph` hold on `target` once they are loaded.
+pub(crate) fn bytes_to_load<'a>(target: ExecTarget, graph: &OpGraph, weights: impl Iterator<Item = &'a WeightRef>) -> u64 {
+    let weights: BTreeMap<_, _> = weights.map(|w| (w.scoped_cache_key(), w)).collect();
+    if target == ExecTarget::CpuRef || weights.is_empty() {
+        return weights.values().map(|w| w.allocated_bytes()).sum();
+    }
+    LoadedTogether::of(graph).and(Held::default(), weights.into_values()).bytes()
+}
+
+/// The buffers that hold several weights of a graph, by [`weights_read_together`].
+struct LoadedTogether<'a> {
+    groups: Vec<Vec<&'a WeightRef>>,
+    group_of: BTreeMap<(String, String), usize>,
+}
+
+impl<'a> LoadedTogether<'a> {
+    fn of(graph: &'a OpGraph) -> Self {
+        let groups = weights_read_together(graph.nodes.iter());
+        let keys = groups.iter().enumerate().flat_map(|(at, group)| group.iter().map(move |w| (w.scoped_cache_key(), at)));
+        Self { group_of: keys.collect(), groups }
+    }
+
+    /// `held` with `weights`, each named once: those of a group in one buffer if all of it is among them.
+    fn and<'w>(&self, held: Held, weights: impl Iterator<Item = &'w WeightRef>) -> Held {
+        let mut alone: BTreeMap<_, _> = weights.map(|w| (w.scoped_cache_key(), w.allocated_bytes())).collect();
+        let groups: BTreeSet<usize> = alone.keys().filter_map(|key| self.group_of.get(key)).copied().collect();
+        let mut held = held;
+        for group in groups.into_iter().map(|at| &self.groups[at]) {
+            let keys: Vec<_> = group.iter().map(|w| w.scoped_cache_key()).collect();
+            if keys.iter().all(|key| alone.contains_key(key)) {
+                keys.iter().for_each(|key| _ = alone.remove(key));
+                held = held.and(buffer_bytes(group));
+            }
+        }
+        alone.into_values().fold(held, Held::and)
+    }
+}
+
+/// The weights of linears with one input, which are loaded into one buffer, side by side, unless they're copied for each step.
+pub(crate) fn weights_read_together<'a>(nodes: impl Iterator<Item = &'a OpNode> + Clone) -> Vec<Vec<&'a WeightRef>> {
+    let feeds_silu_mul: BTreeSet<ValId> =
+        nodes.clone().filter(|node| matches!(node.op, OpKind::SiluMul)).flat_map(|node| node.inputs.iter().copied()).collect();
+    let mut places = BTreeMap::new();
+    let mut groups: Vec<Vec<(&WeightRef, ValId)>> = Vec::new();
+    for node in nodes {
+        if let OpKind::Linear { in_features, weight, bias: None, .. } = &node.op
+            && (matches!(weight.encoding, WeightEncoding::Bf16 | WeightEncoding::F16) || weight.encoding.is_ggml())
+            && let (Some(&read), Some(&made)) = (node.inputs.first(), node.outputs.first())
+        {
+            let at = *places.entry((read, *in_features, weight.encoding)).or_insert(groups.len());
+            if at == groups.len() {
+                groups.push(Vec::new());
+            }
+            groups[at].push((weight, made));
+        }
+    }
+    let mut claimed = BTreeSet::new();
+    groups.retain(|group| {
+        let gated = group.len() == 2 && group.iter().all(|(_, made)| feeds_silu_mul.contains(made));
+        let merges = (2..=4).contains(&group.len()) && !(gated && group[0].0.encoding.is_ggml());
+        let keys: BTreeSet<_> = group.iter().map(|(w, _)| w.scoped_cache_key()).collect();
+        let whole = group.iter().all(|(w, _)| w.bytes > 0 && w.bytes.is_multiple_of(256));
+        let free = merges && whole && keys.len() == group.len() && claimed.is_disjoint(&keys);
+        if free {
+            claimed.extend(keys);
+        }
+        free
+    });
+    groups.into_iter().map(|group| group.into_iter().map(|(w, _)| w).collect()).collect()
+}
+
+/// The size of the buffer for such weights.
+pub(crate) fn buffer_bytes(weights: &[&WeightRef]) -> u64 {
+    weights.iter().map(|w| w.bytes).sum::<u64>() + if weights[0].encoding.is_ggml() { GGML_WEIGHT_TAIL_BYTES } else { 0 }
 }
 
 /// Find the most blocks `K` (`0 <= K <= B - tail_slots`), of blocks in the order they stay, such that
@@ -2172,6 +2277,7 @@ struct Rung {
     striped: Option<usize>,
     largest_streamed_vmm: u64,
     peak_total: u64,
+    held: u64,
     taken: u64,
     quant_scratch_bytes: u64,
     quant_scratch_vmm: u64,
@@ -2192,6 +2298,7 @@ fn build_compiled_plan(
     blocks: &[BlockRoom],
     largest_streamed_vmm: u64,
     peak_total_vram_bytes: u64,
+    held_bytes: u64,
     quant_act_scratch_bytes: u64,
     quant_act_scratch_vmm: u64,
     decode_scratch_vmm: Option<u64>,
@@ -2426,6 +2533,7 @@ fn build_compiled_plan(
         warm_request_bytes_moved,
         estimated_transfer_stall_ms,
         peak_total_vram_bytes,
+        held_bytes,
         streamed_blocks,
         ring_slots,
         ulysses_plan: (!ulysses_plan.is_empty()).then_some(ulysses_plan.clone()),
@@ -3254,6 +3362,61 @@ mod host_ram_tier_tests {
         let [arena, .., outputs] = resident_step_bytes(&g, &ladder).unwrap();
         assert_eq!(arena, ladder.primary().unwrap().arena.vmm_window_bytes);
         assert_eq!(outputs, (4 << 20) + (256 << 10), "3 MiB in whole pages, and 192 KiB in a shared one");
+    }
+
+    /// The first try of a plan failed where its weights fit by their bytes. On the card each has whole pages, and those that read
+    /// the same share theirs.
+    #[test]
+    fn a_plan_begins_only_where_the_pages_of_its_weights_have_room() {
+        use crate::exec::graph::{DType, GraphBuilder, PrecisionReq, TensorDesc, WeightEncoding, WeightRef};
+        const MIB: u64 = 1 << 20;
+        const BLOCKS: u64 = 12;
+        let (dim, wide) = (1024usize, 1280usize);
+        let mut gb = GraphBuilder::new();
+        let mut x = gb.input("x", TensorDesc::contiguous([1, dim], DType::Bf16));
+        for at in 0..BLOCKS {
+            let block = gb.block_enter(format!("blocks.{at}"));
+            // 2.5 MiB, for which it holds 4.
+            let mut linear = |name: &str, x, from: usize, to: usize| {
+                let name = format!("blocks.{at}.{name}");
+                let w = WeightRef::new("model", name.clone(), (from * to * 2) as u64, WeightEncoding::Bf16);
+                gb.linear(name, x, from, to, w, None, PrecisionReq::exact_dense())
+            };
+            let (gate, up) = (linear("gate", x, dim, wide), linear("up", x, dim, wide));
+            let both = gb.silu_mul("both", gate, up, PrecisionReq::exact_dense());
+            let w = WeightRef::new("model", format!("blocks.{at}.down"), (wide * dim * 2) as u64, WeightEncoding::Bf16);
+            x = gb.linear("down", both, wide, dim, w, None, PrecisionReq::exact_dense());
+            gb.block_exit(block);
+        }
+        gb.mark_output(x);
+        let g = gb.finish().unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 256 * MIB,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder_prepared(&g, ExecTarget::Sm89, &budget, |_, _| Ok(0)).unwrap();
+        let holds = |plan: &CompiledPlan| {
+            let beside = plan.vmm_reservations.iter().filter(|r| !matches!(r.role, VmmHandleRole::PinnedBlock(_)));
+            let blocks = plan.resident_blocks(&g).count() as u64;
+            // The gate and what goes through it share a buffer of 5 MiB.
+            beside.map(|r| r.aligned_bytes).sum::<u64>() + blocks * (6 + 4) * MIB
+        };
+        for room in (ladder.min_floor_bytes..=256 * MIB).step_by(MIB as usize) {
+            let at = ladder.start(room, None);
+            let holds = |at| holds(ladder.plan(at).unwrap());
+            assert!(holds(at) <= room || at == ladder.last(), "plan {at} holds {} B of {room}", holds(at));
+            assert!((0..at).all(|at| holds(at) > room), "a plan before {at} has room in {room} B");
+        }
+        // What a step still has to load is counted the same way. One that is loaded without the other gets pages of its own.
+        let to_load = |names: &[&str]| {
+            let named = |w: &&WeightRef| names.iter().any(|name| w.scoped_cache_key().1 == format!("blocks.0.{name}"));
+            bytes_to_load(ExecTarget::Sm89, &g, g.weights().filter(named)) / MIB
+        };
+        let sets: [&[&str]; 5] = [&[], &["gate"], &["gate", "down"], &["gate", "up"], &["gate", "up", "down"]];
+        assert_eq!(sets.map(to_load), [0, 4, 8, 6, 10]);
     }
 
     #[test]

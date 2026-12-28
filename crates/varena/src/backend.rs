@@ -13,8 +13,7 @@ use libloading::Library;
 use crate::error::{Error, Result};
 use crate::stream_tail::other_work;
 
-/// Standard 2 MiB VMM physical slab granularity used everywhere in `varena`.
-pub const SLAB_GRANULARITY: usize = 2 * 1024 * 1024;
+pub use crate::held::SLAB_GRANULARITY;
 
 /// Round `bytes` up to a multiple of `granularity` (minimum 1 slab if `bytes > 0`).
 #[inline]

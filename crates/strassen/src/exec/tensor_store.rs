@@ -796,6 +796,14 @@ impl DeviceTensorStore {
         self.entries.get(&tensor.id).is_some_and(|entry| entry.copied)
     }
 
+    /// One that only earlier points of saved chats have, the longest unused first.
+    pub(crate) fn earlier_point_on_device(&self) -> Option<DeviceTensorId> {
+        let there = |entry: &TensorEntry| entry.is_idle() && !entry.stays && entry.byte_len > 0 && !matches!(entry.backing, TensorBacking::HostRamTier { .. });
+        let (id, entry) = self.entries.iter().filter(|&(&id, entry)| self.is_earlier_point(id) && there(entry)).min_by_key(|(_, entry)| entry.touch_seq)?;
+        let (generation, desc, byte_len) = (entry.generation, entry.desc.clone(), entry.byte_len);
+        Some(DeviceTensorId { store_id: self.store_id, device_ordinal: self.device_ordinal, id: *id, generation, desc, byte_len })
+    }
+
     /// Whether there is one that counts, and that hasn't made way since.
     pub(crate) fn has_copy(&self, tensor: &DeviceTensorId) -> bool {
         self.is_copied(tensor) && copies_ahead::has((self.store_id, tensor.id))
@@ -840,7 +848,7 @@ impl DeviceTensorStore {
             made.then(|| self.take_copy(tensor))?
         })?;
         let entry = self.entries.remove(&tensor.id)?;
-        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(entry.byte_len);
+        self.resident_tensor_bytes -= self.held(entry.byte_len);
         Some(InRam { touch_seq: entry.touch_seq, ..copy })
     }
 
@@ -890,17 +898,21 @@ impl DeviceTensorStore {
     pub fn live_tensor_count(&self) -> usize {
         self.entries.len()
     }
+    /// What a tensor of `bytes` holds on the device.
+    pub(crate) fn held(&self, bytes: u64) -> u64 {
+        if self.device_ordinal.is_some() { varena::held_bytes(bytes) } else { bytes }
+    }
     #[inline]
     pub fn resident_tensor_bytes(&self) -> u64 {
         self.resident_tensor_bytes
     }
     /// What the tensors `ids` take on the device, or will once they are back there.
     pub(crate) fn bytes_of(&self, ids: &BTreeSet<u64>) -> u64 {
-        ids.iter().filter_map(|id| self.entries.get(id)).map(|entry| entry.byte_len).sum()
+        ids.iter().filter_map(|id| self.entries.get(id)).map(|entry| self.held(entry.byte_len)).sum()
     }
     /// [`Self::bytes_of`] with every tensor that [`Self::stays_on_device`].
     pub(crate) fn bytes_kept_with(&self, ids: &BTreeSet<u64>) -> u64 {
-        self.entries.iter().filter(|(id, entry)| entry.stays || ids.contains(*id)).map(|(_, entry)| entry.byte_len).sum()
+        self.entries.iter().filter(|(id, entry)| entry.stays || ids.contains(*id)).map(|(_, entry)| self.held(entry.byte_len)).sum()
     }
     /// What those of the tensors `ids` take that are on the device now.
     pub(crate) fn bytes_on_device(&self, ids: &BTreeSet<u64>) -> u64 {
@@ -983,7 +995,7 @@ impl DeviceTensorStore {
         if is_host_tier {
             self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_add(declared);
         } else {
-            self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_add(declared);
+            self.resident_tensor_bytes += self.held(declared);
         }
         Ok(handle)
     }
@@ -1302,7 +1314,7 @@ impl DeviceTensorStore {
                 detail: format!("{desc:?} doesn't fit where {:?} is", handle.desc),
             });
         };
-        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(entry.byte_len);
+        self.resident_tensor_bytes -= self.held(entry.byte_len);
         let TensorEntry { refcount, saved, saved_to, writer, backing, .. } = entry;
         let new = self.insert_resident(desc, bytes, backing, "reshape_cuda_device")?;
         let entry = self.entries.get_mut(&new.id).expect("inserted");
@@ -1430,7 +1442,7 @@ impl DeviceTensorStore {
             bytes,
             _budget_reservation: reserved,
         };
-        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(byte_len);
+        self.resident_tensor_bytes -= self.held(byte_len);
         self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_add(byte_len);
         Ok(byte_len)
     }
@@ -1455,7 +1467,7 @@ impl DeviceTensorStore {
         entry.backing = TensorBacking::CpuResident(bytes);
         entry.touch_seq = seq;
         self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_sub(byte_len);
-        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_add(byte_len);
+        self.resident_tensor_bytes += self.held(byte_len);
         Ok(byte_len)
     }
 
@@ -1517,7 +1529,7 @@ impl DeviceTensorStore {
             bytes,
             _budget_reservation: reserved,
         };
-        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(byte_len);
+        self.resident_tensor_bytes -= self.held(byte_len);
         self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_add(byte_len);
         Ok(byte_len)
     }
@@ -1545,7 +1557,7 @@ impl DeviceTensorStore {
         entry.backing = TensorBacking::CudaDevice(buf);
         entry.touch_seq = seq;
         self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_sub(byte_len);
-        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_add(byte_len);
+        self.resident_tensor_bytes += self.held(byte_len);
         Ok(byte_len)
     }
 
@@ -1883,7 +1895,7 @@ impl DeviceTensorStore {
     pub(crate) fn forget_on_device(&mut self, handle: &DeviceTensorId) -> Option<u64> {
         self.is_only_saved(handle).then_some(())?;
         let gone = self.entries.remove(&handle.id)?;
-        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(gone.byte_len);
+        self.resident_tensor_bytes -= self.held(gone.byte_len);
         self.forgot = true;
         Some(gone.byte_len)
     }
@@ -1921,8 +1933,7 @@ impl DeviceTensorStore {
                 self.host_ram_tier_bytes =
                     self.host_ram_tier_bytes.saturating_sub(removed.byte_len);
             } else {
-                self.resident_tensor_bytes =
-                    self.resident_tensor_bytes.saturating_sub(removed.byte_len);
+                self.resident_tensor_bytes -= self.held(removed.byte_len);
             }
         }
         Ok(remaining)

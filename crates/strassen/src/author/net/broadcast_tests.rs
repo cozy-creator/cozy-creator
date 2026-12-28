@@ -217,7 +217,7 @@ fn direct_cpu_dispatch_refuses_mismatched_views_before_reading() {
         .unwrap();
         let ladder = compile_plan_ladder(&graph, backend.target(), &budget()).unwrap();
         let plan = ladder.primary().unwrap();
-        backend.prepare(&graph, plan).unwrap();
+        backend.prepare(&graph, plan, 0).unwrap();
         let slice = |id| (id, plan.arena.value_slices[&id]);
         let a = slice(graph.inputs[0]);
         let b = slice(graph.inputs[1]);
@@ -317,7 +317,7 @@ fn scale_by_accepts_one_element_scalar_and_rejects_malformed_operands() {
 
         // Direct CPU dispatch checks the scalar's 1-element slice bounds separately from x's slice.
         let plan = ladder.primary().unwrap();
-        backend.prepare(&graph, plan).unwrap();
+        backend.prepare(&graph, plan, 0).unwrap();
         let x_slice = (graph.inputs[0], plan.arena.value_slices[&graph.inputs[0]]);
         let s_slice = (graph.inputs[1], plan.arena.value_slices[&graph.inputs[1]]);
         let y_slice = (graph.outputs[0], plan.arena.value_slices[&graph.outputs[0]]);

@@ -1567,7 +1567,7 @@ impl RequestHost for SessionRequestHost<'_> {
         let mut live: Vec<_> = self.handles.values().map(|t| (t.id(), t.byte_len())).collect();
         live.sort_unstable();
         live.dedup();
-        self.session.fit_experts(steps, live.iter().map(|&(_, bytes)| bytes).sum(), more)
+        self.session.fit_experts(steps, live.iter().map(|&(_, bytes)| varena::held_bytes(bytes)).sum(), more)
     }
 
     fn lookup_recorded_lm_graph(
@@ -1598,8 +1598,9 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.bring_back(&state.collect::<Vec<_>>())
     }
 
-    fn leave_last(&mut self, state: &[u64]) {
+    fn leave_last(&mut self, state: &[u64], more: u64) {
         self.session.backend_mut().leave_last(state.iter().filter_map(|id| self.handles.get(id)));
+        self.session.backend_mut().idle_tensors_leave_for(more);
     }
 
     fn run_lm_graph(

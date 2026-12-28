@@ -1886,6 +1886,13 @@ impl GpuMemoryManager {
         self.cap_shortfall_bytes(bytes).max(bytes.saturating_sub(free))
     }
 
+    /// The same without what comes free by itself when `owner_id` needs it: what is freed already, and what the hooks of other
+    /// owners would give back.
+    pub fn shortfall_bytes_for(&self, owner_id: Option<u64>, bytes: usize) -> usize {
+        let comes_free = self.tracked_resident_bytes().saturating_sub(self.bytes_in_use_for(owner_id));
+        self.shortfall_bytes(bytes).saturating_sub(comes_free)
+    }
+
     /// Ensure at least `min_free_bytes` are available under `min(driver_free, cap_remaining)`:
     /// always obeys `vram_cap_bytes` (`var-048`) and reclaims only the exact aligned shortfall
     /// needed (never bypassing the cap via raw NVML free memory alone).
@@ -1952,7 +1959,7 @@ impl GpuMemoryManager {
     /// hooks of other owners would give back.
     pub fn bytes_in_use_for(&self, owner_id: Option<u64>) -> usize {
         let pool = self.persistent_stats();
-        let freed = pool.idle_mapped_bytes.saturating_add(pool.pending_fence_bytes);
+        let freed = pool.idle_mapped_bytes.saturating_add(pool.freeing_bytes);
         self.tracked_resident_bytes()
             .saturating_sub(freed)
             .saturating_sub(self.idle_bytes_beside(owner_id))

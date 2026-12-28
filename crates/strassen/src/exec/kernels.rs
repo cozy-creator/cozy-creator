@@ -37,6 +37,11 @@ pub enum ExecTarget {
 }
 
 impl ExecTarget {
+    /// What an allocation of `bytes` holds there: on a card a slot of a shared page, or whole pages.
+    pub(crate) fn held_bytes(self, bytes: u64) -> u64 {
+        if self == Self::CpuRef { bytes } else { varena::held_bytes(bytes) }
+    }
+
     /// All execution targets covered by [`KERNEL_TABLE`].
     pub const ALL: &'static [Self] = &[
         Self::Sm80,

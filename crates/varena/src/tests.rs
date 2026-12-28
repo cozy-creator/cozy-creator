@@ -11,6 +11,7 @@ use crate::backend::{
 };
 use crate::chunk_slab::ChunkSha256;
 use crate::error::{Error, Result};
+use crate::held::{Held, held_bytes};
 use crate::hooks::{FnReclaimHook, HookPriority, ReclaimHook};
 use crate::host_cache::{PinnedHostBudget, compute_host_cache_limit_bytes};
 use crate::manager::{
@@ -4541,6 +4542,9 @@ fn freed_memory_and_what_other_owners_would_give_back_is_not_in_use() {
     let _own = mgr.register_hook(Arc::new(Cache(own.id(), 2 * MIB)));
     let _other = mgr.register_hook(Arc::new(Cache(other.id(), 6 * MIB)));
     assert_eq!(mgr.bytes_in_use_for(Some(own.id())), 10 * MIB);
+    // Before the owner lets go of anything, 54 MiB have room beside that.
+    assert_eq!([54, 60].map(|mib| mgr.shortfall_bytes_for(Some(own.id()), mib * MIB)), [0, 6 * MIB]);
+    assert_eq!([36, 54].map(|mib| mgr.shortfall_bytes(mib * MIB)), [0, 18 * MIB]);
 }
 
 #[test]
@@ -4749,4 +4753,35 @@ fn prefix_request_fills_nonmonotonic_budget_and_varena_redecides() {
         .take_while(|r| r.pin_class() == crate::regime::PinClass::LoopPrefix)
         .count();
     assert!(prefix >= 30, "varena's own prefix: {prefix}");
+}
+
+/// A plan was too large at first where its weights fit by their bytes, but not by what they hold.
+#[test]
+fn what_allocations_hold_is_what_the_pool_maps_for_them() {
+    let mgr = GpuMemoryManager::with_backend_and_reserve(Arc::new(MockBackend::new(0, 1024 * MIB, 0)), 0);
+    let mut held = Held::default();
+    let mut each = 0;
+    for bytes in [0, 100, 4096, 4097, 300 << 10, MIB, MIB + 1, 2 * MIB, 5 * MIB / 2, 7 * MIB].repeat(5) {
+        mgr.alloc_persistent(bytes, 1).unwrap();
+        held = held.and(bytes as u64);
+        each += held_bytes(bytes as u64) as usize;
+        let pool = mgr.persistent_stats();
+        assert_eq!(held.bytes(), pool.mapped_bytes as u64);
+        assert_eq!(each, pool.mapped_bytes - pool.free_slot_bytes);
+    }
+}
+
+/// What had to leave the card for the next step was too little: small ones counted as freed, though others were still in their page.
+#[test]
+fn a_page_is_in_use_until_all_in_it_is_freed() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    let [first, second] = [MIB / 4; 2].map(|bytes| mgr.alloc_persistent(bytes, 1).unwrap());
+    let in_use = || (mgr.bytes_in_use_for(None), mgr.persistent_stats().free_slot_bytes);
+    assert_eq!(in_use(), (2 * MIB, 3 * MIB / 2));
+    backend.set_events_start_pending(true);
+    mgr.free_persistent(first, 1).unwrap();
+    assert_eq!(in_use(), (2 * MIB, 7 * MIB / 4));
+    mgr.free_persistent(second, 1).unwrap();
+    assert_eq!(in_use(), (0, 0));
 }

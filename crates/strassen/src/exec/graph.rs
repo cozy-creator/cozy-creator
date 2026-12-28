@@ -571,6 +571,12 @@ impl WeightRef {
         self
     }
 
+    /// The size of the buffer that it has where it stays.
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        let tail = if self.encoding.is_ggml() { GGML_WEIGHT_TAIL_BYTES } else { 0 };
+        self.bytes.saturating_add(tail).max(256)
+    }
+
     /// Canonical `(slot, scoped_key)` cache identity distinguishing full-slot weight uses
     /// (`adapter_subset == None`) from subset-scoped `ops.slot_with` uses (`adapter_subset == Some`)
     /// so both can coexist safely in one graph, pinned map, or staging slot (`A11`).
@@ -4040,9 +4046,13 @@ impl OpGraph {
         let experts = self.expert_weights().filter(|_| !with_experts);
         let experts = experts.flat_map(|(w, _, slots)| w.parts().chain(slots.map(|s| &s.room)));
         let experts: BTreeSet<_> = experts.map(WeightRef::scoped_cache_key).collect();
-        let all = self.pinned_weights.iter().chain(self.blocks.iter().flat_map(|b| &b.weights));
-        let stay = all.map(|w| (w.scoped_cache_key(), w.bytes)).filter(|(key, _)| !experts.contains(key));
-        stay.collect()
+        let stay = self.weights().map(|w| (w.scoped_cache_key(), w.allocated_bytes()));
+        stay.filter(|(key, _)| !experts.contains(key)).collect()
+    }
+
+    /// All weights, those of the blocks too.
+    pub(crate) fn weights(&self) -> impl Iterator<Item = &WeightRef> {
+        self.pinned_weights.iter().chain(self.blocks.iter().flat_map(|b| &b.weights))
     }
 
     /// Total deduplicated weight bytes across all blocks.

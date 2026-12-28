@@ -229,8 +229,9 @@ pub(crate) trait RequestHost {
     /// Brings values back that had to leave the device, if there's room for all of these beside a language model's step.
     /// Each gets addresses for so many bytes.
     fn bring_back(&mut self, state: &[(u64, u64)]) -> AuthorResult<()>;
-    /// If the device has no room for more state of the chat that keeps these, other chats' leaves before them.
-    fn leave_last(&mut self, state: &[u64]);
+    /// If the device has no room for more state of the chat that keeps these, other chats' leaves before them: at once for `more`
+    /// bytes of it.
+    fn leave_last(&mut self, state: &[u64], more: u64);
     /// Runs one step of a language model: `graph.outputs[0]` comes back to the host if
     /// `first_to_host`, the rest stay on the device. `next` is how many tokens the step after it reads, and `ends_prompt`
     /// whether a prompt ends with this one or the next.
