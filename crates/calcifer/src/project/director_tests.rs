@@ -26,10 +26,10 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use strassen_media::timeline::{
-    AudioTrackClip, BlockingState, CONTINUITY_LEDGER_VERSION, Clip, ContinueFrom, ContinuityLedger,
-    EditSourceClip, EntityKind, EntityOrigin, EntityState, EntrySource, FrameSelector, PropState,
-    Rate, RefMediaKind, SettingState, Shot, ShotEditMode, ShotKeyframe, ShotRef, ShotRefRole,
-    StateLogEntry, TIMELINE_V2, Timeline, VideoTrack,
+    AudioTrackClip, BlockingState, CONTINUITY_LEDGER_VERSION, Clip, ClipAudioMode, ContinueFrom,
+    ContinuityLedger, EditSourceClip, EntityKind, EntityOrigin, EntityState, EntrySource,
+    FrameSelector, PropState, Rate, RefMediaKind, SettingState, Shot, ShotEditMode, ShotKeyframe,
+    ShotRef, ShotRefRole, StateLogEntry, TIMELINE_V2, Timeline, VideoTrack,
 };
 use tokio::sync::Notify;
 
@@ -4107,6 +4107,483 @@ fn untouched_short_or_empty_shot_never_blocks_editing_another_shot() {
         assert!(codes.contains(&("shot_prompt_empty", "shots[3].prompt")), "{codes:?}");
         // Untouched shots[1] and shots[2] must NEVER be blamed!
         assert!(!errs.iter().any(|e| e.path.starts_with("shots[1]") || e.path.starts_with("shots[2]")), "{codes:?}");
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn untouched_shot_prompt_grammar_never_blocks_editing_another_shot() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, img_sha) = plain_tests::stage(root.path()).await;
+
+        for (name, kind, tool) in [
+            ("Film", "video", Some("minimax-h3/generate")),
+            ("Hero", "image", None),
+        ] {
+            let mut body = json!({ "name": name, "exact": true, "kind": kind });
+            if let Some(t) = tool {
+                body["tool"] = json!(t);
+            }
+            assets::create(
+                State(api.clone()),
+                Path(project.id.clone()),
+                Ok(Bytes::from(body.to_string())),
+            )
+            .await
+            .unwrap();
+        }
+        project
+            .folder
+            .update_lock(|lock| {
+                lock.asset_mut("Hero", "image").versions.push(folder::Version {
+                    id: "hero-take-1".into(),
+                    number: 1,
+                    files: folder::Files::from([("image".into(), img_sha.clone())]),
+                    ..Default::default()
+                });
+            })
+            .unwrap();
+
+        let p1 = valid_base_prompt("Bright noon alley establishing shot.");
+        // Shot 2 has an unmentioned <Hero> dropped in its tray AND `<something>` text that
+        // matches no box in the project.
+        let p2 = "A close-up showing <something> glowing on the wet pavement.".to_owned();
+        let mut shot2 = make_shot("shot-2", 144, p2.clone());
+        shot2.refs = vec![ShotRef::Mention {
+            mention: "<Hero>".into(),
+            label: None,
+            role: Some(ShotRefRole::Reference),
+            voice_owner: None,
+        }];
+
+        let base = Timeline {
+            version: TIMELINE_V2,
+            fps: Rate { num: 24, den: 1 },
+            frames: 336,
+            shots: vec![make_shot("shot-1", 192, p1), shot2.clone()],
+            clips: vec![
+                Clip { id: "clip-1".into(), shot_id: "shot-1".into(), track: VideoTrack::V1, at: 0, start: 0, end: 192, audio_mode: None, audio_gain_db: None },
+                Clip { id: "clip-2".into(), shot_id: "shot-2".into(), track: VideoTrack::V1, at: 192, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
+            ],
+            edit_sources: Vec::new(),
+            audio_tracks: Vec::new(),
+            continuity: None,
+        };
+        project
+            .folder
+            .edit(|written| {
+                written
+                    .get_mut("Film")?
+                    .set(VIDEO_TIMELINE, serde_json::to_value(&base).unwrap());
+                Ok(())
+            })
+            .unwrap();
+
+        // Director call editing ONLY Shot 1 ("make shot 1 darker") MUST succeed and leave Shot 2
+        // (both its `<something>` text and its unmentioned `<Hero>` tray ref) untouched.
+        let darker_p1 = valid_base_prompt("Dark rainy midnight alley lit by dim sodium lamps.");
+        let edit_shot_1 = edits(
+            "c1",
+            "Make shot 1 darker",
+            json!([{
+                "op": "upsert_shot",
+                "id": "shot-1",
+                "prompt": darker_p1
+            }]),
+        );
+        let model = ScriptedDirector::with_raw_replies(
+            [
+                edit_shot_1,
+                DirectorModelReply {
+                    answer_text: "Made shot 1 darker.".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            [Ok(json!({ "text": "{\"why\": \"They asked to make shot 1 darker.\", \"asked\": [1]}" }))],
+        );
+        let reply = director_chat::run_director_turn(
+            &api,
+            &project,
+            "Film",
+            "make shot 1 darker",
+            &[],
+            &model,
+        )
+        .await
+        .unwrap();
+        assert!(
+            reply.timeline_committed,
+            "editing shot 1 must succeed despite unmentioned ref & unknown tag on untouched shot 2"
+        );
+
+        let after = plan_of(&project).unwrap();
+        assert_eq!(after.shot("shot-1").unwrap().prompt, darker_p1);
+        assert_eq!(after.shot("shot-2").unwrap().prompt, p2, "shot-2 prompt must stay untouched");
+        assert_eq!(after.shot("shot-2").unwrap().refs, shot2.refs, "shot-2 tray ref must stay untouched");
+
+        // `replace_plan` that only changes Shot 1 (leaving Shot 2's prompt & omitted refs intact)
+        // must ALSO succeed without blaming Shot 2.
+        let snap = project.folder.node_snapshot().unwrap();
+        let ctx = timeline_edit::ProjectContext::from_snapshot_for_box(
+            &project.folder,
+            &snap.written,
+            &snap.lock,
+            Some("Film"),
+        );
+        let darker_still_p1 = valid_base_prompt("Near-black alley in heavy fog.");
+        let replace_only_s1 = json!({
+            "summary": "Deepen shadows on shot 1",
+            "ops": [{
+                "op": "replace_plan",
+                "shots": [
+                    { "id": "shot-1", "duration_s": 8.0, "prompt": darker_still_p1 },
+                    { "id": "shot-2", "duration_s": 6.0, "prompt": p2 }
+                ]
+            }]
+        })
+        .to_string();
+        let applied = timeline_edit::parse_apply_and_validate(&replace_only_s1, Some(&after), &ctx)
+            .expect("replace_plan leaving shot 2 untouched must succeed");
+        assert_eq!(applied.timeline.shot("shot-2").unwrap().prompt, p2);
+        assert_eq!(applied.timeline.shot("shot-2").unwrap().refs, shot2.refs);
+
+        // Prompt grammar MUST still fire when THIS call sets refs or prompt on a shot!
+        let touch_s2_refs = json!({
+            "summary": "Set refs on shot 2",
+            "ops": [{ "op": "set_refs", "shot_id": "shot-2", "refs": ["<Hero>"] }]
+        })
+        .to_string();
+        let errs_refs = timeline_edit::parse_apply_and_validate(&touch_s2_refs, Some(&after), &ctx)
+            .expect_err("explicitly setting unmentioned ref on shot 2 must still fail grammar check");
+        assert!(
+            errs_refs
+                .iter()
+                .any(|e| e.code == "shot_prompt_grammar_violation" && e.path == "shots[1].prompt"),
+            "{errs_refs:?}"
+        );
+
+        let bad_s1_prompt = json!({
+            "summary": "Bad tag on shot 1",
+            "ops": [{ "op": "upsert_shot", "id": "shot-1", "prompt": "Walking past <UnknownBox>." }]
+        })
+        .to_string();
+        let errs_prompt =
+            timeline_edit::parse_apply_and_validate(&bad_s1_prompt, Some(&after), &ctx)
+                .expect_err("writing unknown tag on shot 1 must still fail grammar check");
+        assert!(
+            errs_prompt
+                .iter()
+                .any(|e| e.code == "shot_prompt_grammar_violation" && e.path == "shots[0].prompt"),
+            "{errs_prompt:?}"
+        );
+        assert!(
+            !errs_prompt.iter().any(|e| e.path.starts_with("shots[1]")),
+            "untouched shot 2 must not be blamed: {errs_prompt:?}"
+        );
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn replace_plan_preserves_clips_when_omitted_and_guards_explicit_clip_changes() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = video(root.path()).await;
+
+        let p1 = valid_base_prompt("Runner sprints down a neon corridor.");
+        let p2 = valid_base_prompt("Close-up cutaway of flashing security cameras.");
+        let p3 = valid_base_prompt("Wide rooftop exit into the storm.");
+
+        // Shot 1 (8.0s = 192f) is razor-split into 2 slices on V1 with a 1s gap (`[96..120)`) and
+        // custom audio_mode/gain on slice-1b, plus a V2 cutaway of Shot 2 (`[24..120)` at `48`)
+        // with custom audio_mode (`Mix`) and gain (`-6.0`).
+        let slice_1a = Clip {
+            id: "slice-1a".into(),
+            shot_id: "shot-1".into(),
+            track: VideoTrack::V1,
+            at: 0,
+            start: 0,
+            end: 96,
+            audio_mode: Some(ClipAudioMode::UseShot),
+            audio_gain_db: None,
+        };
+        let slice_1b = Clip {
+            id: "slice-1b".into(),
+            shot_id: "shot-1".into(),
+            track: VideoTrack::V1,
+            at: 120,
+            start: 96,
+            end: 192,
+            audio_mode: Some(ClipAudioMode::Mute),
+            audio_gain_db: Some(-3.0),
+        };
+        let cutaway_2 = Clip {
+            id: "cutaway-2".into(),
+            shot_id: "shot-2".into(),
+            track: VideoTrack::V2,
+            at: 48,
+            start: 24,
+            end: 120,
+            audio_mode: Some(ClipAudioMode::Mix),
+            audio_gain_db: Some(-6.0),
+        };
+
+        let base = Timeline {
+            version: TIMELINE_V2,
+            fps: Rate { num: 24, den: 1 },
+            frames: 216,
+            shots: vec![
+                make_shot("shot-1", 192, p1.clone()),
+                make_shot("shot-2", 144, p2.clone()),
+            ],
+            clips: vec![slice_1a.clone(), slice_1b.clone(), cutaway_2.clone()],
+            edit_sources: Vec::new(),
+            audio_tracks: Vec::new(),
+            continuity: None,
+        };
+        project
+            .folder
+            .edit(|written| {
+                written
+                    .get_mut("Film")?
+                    .set(VIDEO_TIMELINE, serde_json::to_value(&base).unwrap());
+                Ok(())
+            })
+            .unwrap();
+
+        // (a) `replace_plan` keeping Shot 1 and Shot 2 and adding Shot 3 WITHOUT specifying `clips`
+        //     must preserve BOTH slices of Shot 1 and the V2 cutaway in their exact tracks,
+        //     positions, trims, audio_mode, and audio_gain_db, and append Shot 3 on V1 after `216`.
+        let add_s3_ops = json!([{
+            "op": "replace_plan",
+            "shots": [
+                { "id": "shot-1", "duration_s": 8.0, "prompt": p1 },
+                { "id": "shot-2", "duration_s": 6.0, "prompt": p2 },
+                { "id": "shot-3", "duration_s": 6.0, "prompt": p3 }
+            ]
+        }]);
+        let m_preserve = ScriptedDirector::new([
+            edits("c1", "Append rooftop finale shot", add_s3_ops),
+            DirectorModelReply {
+                answer_text: "Added shot-3 after your existing edit.".to_owned(),
+                ..Default::default()
+            },
+        ]);
+        let reply = director_chat::run_director_turn(
+            &api,
+            &project,
+            "Film",
+            "Add a rooftop exit shot at the end",
+            &[],
+            &m_preserve,
+        )
+        .await
+        .unwrap();
+        assert!(reply.timeline_committed);
+        assert!(
+            m_preserve.raw_requests().is_empty(),
+            "adding a shot while preserving all existing clips must not trigger destructive takes"
+        );
+
+        let after_add = plan_of(&project).unwrap();
+        assert_eq!(after_add.clips.len(), 4, "clips: {:?}", after_add.clips);
+        assert_eq!(after_add.clips[0], slice_1a);
+        assert_eq!(after_add.clips[1], slice_1b);
+        assert_eq!(after_add.clips[2], cutaway_2);
+        assert_eq!(
+            after_add.clips[3],
+            Clip {
+                id: "clip-shot-3".into(),
+                shot_id: "shot-3".into(),
+                track: VideoTrack::V1,
+                at: 216,
+                start: 0,
+                end: 144,
+                audio_mode: None,
+                audio_gain_db: None,
+            }
+        );
+
+        // (b) Shortening Shot 1 from 8.0s (192f) to 6.0s (144f) without specifying `clips` clamps
+        //     ONLY `slice-1b`'s `end` to `144` while leaving `slice-1a` and `cutaway-2` intact.
+        let snap = project.folder.node_snapshot().unwrap();
+        let ctx = timeline_edit::ProjectContext::from_snapshot_for_box(
+            &project.folder,
+            &snap.written,
+            &snap.lock,
+            Some("Film"),
+        );
+        let shorten_s1 = json!({
+            "summary": "Shorten shot-1 to 6s",
+            "ops": [{
+                "op": "replace_plan",
+                "shots": [
+                    { "id": "shot-1", "duration_s": 6.0, "prompt": p1 },
+                    { "id": "shot-2", "duration_s": 6.0, "prompt": p2 },
+                    { "id": "shot-3", "duration_s": 6.0, "prompt": p3 }
+                ]
+            }]
+        })
+        .to_string();
+        let shortened =
+            timeline_edit::parse_apply_and_validate(&shorten_s1, Some(&after_add), &ctx)
+                .expect("shortening shot-1 without clips should clamp out_frame cleanly");
+        assert_eq!(shortened.timeline.clips[0], slice_1a);
+        assert_eq!(
+            shortened.timeline.clips[1],
+            Clip { end: 144, ..slice_1b.clone() }
+        );
+        assert_eq!(shortened.timeline.clips[2], cutaway_2);
+
+        // (c) Explicit `clips` that flattens the razor slices and removes the V2 cutaway MUST
+        //     trigger `functions::timeline_takes` AND name the lost clips in `warnings`!
+        let flatten_clips_ops = json!([{
+            "op": "replace_plan",
+            "shots": [
+                { "id": "shot-1", "duration_s": 8.0, "prompt": p1 },
+                { "id": "shot-2", "duration_s": 6.0, "prompt": p2 },
+                { "id": "shot-3", "duration_s": 6.0, "prompt": p3 }
+            ],
+            "clips": [
+                { "id": "clip-shot-1", "shot_id": "shot-1", "track": "V1", "at_s": 0.0 },
+                { "id": "clip-shot-2", "shot_id": "shot-2", "track": "V1", "at_s": 8.0 },
+                { "id": "clip-shot-3", "shot_id": "shot-3", "track": "V1", "at_s": 14.0 }
+            ]
+        }]);
+        let parsed_flatten = timeline_edit::parse_args(
+            &json!({ "summary": "Flatten timeline clips", "ops": flatten_clips_ops }).to_string(),
+        )
+        .unwrap();
+        let takes = functions::timeline_takes(
+            "Film",
+            Some(&after_add),
+            &parsed_flatten.ops,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .expect("explicitly replacing slices & V2 cutaway must trigger timeline_takes");
+        assert!(takes.does.contains("slice-1a"), "got: {}", takes.does);
+        assert!(takes.does.contains("slice-1b"), "got: {}", takes.does);
+        assert!(takes.does.contains("cutaway-2"), "got: {}", takes.does);
+
+        // Denied by `chat_asked` -> refused, keeping all slices and V2 cutaway intact!
+        let m_deny = ScriptedDirector::with_raw_replies(
+            [
+                edits("c2", "Flatten timeline clips", flatten_clips_ops.clone()),
+                DirectorModelReply {
+                    answer_text: "Left your cuts intact.".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            [Ok(json!({ "text": "{\"why\": \"They did not ask to drop their cuts.\", \"asked\": []}" }))],
+        );
+        let denied = director_chat::run_director_turn(
+            &api,
+            &project,
+            "Film",
+            "Just check the timing",
+            &[],
+            &m_deny,
+        )
+        .await
+        .unwrap();
+        assert!(!denied.timeline_committed);
+        assert_eq!(m_deny.raw_requests().len(), 1);
+        let asked_body = serde_json::to_string(&m_deny.raw_requests()[0]).unwrap();
+        assert!(
+            asked_body.contains("slice-1a")
+                && asked_body.contains("slice-1b")
+                && asked_body.contains("cutaway-2"),
+            "chat_asked payload must name lost clips, got: {asked_body}"
+        );
+        assert_eq!(plan_of(&project).unwrap().clips, after_add.clips);
+
+        // Approved by `chat_asked` -> commits AND `warnings` explicitly names the lost clips!
+        let m_allow = ScriptedDirector::with_raw_replies(
+            [
+                edits("c3", "Flatten timeline clips", flatten_clips_ops),
+                DirectorModelReply {
+                    answer_text: "Flattened the clips onto V1.".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            [Ok(json!({ "text": "{\"why\": \"They asked to flatten onto V1.\", \"asked\": [1]}" }))],
+        );
+        let allowed = director_chat::run_director_turn(
+            &api,
+            &project,
+            "Film",
+            "Flatten all cuts onto V1 sequentially",
+            &[],
+            &m_allow,
+        )
+        .await
+        .unwrap();
+        assert!(allowed.timeline_committed);
+        let tool_reply = m_allow.requests()[1]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let confirm: Value = serde_json::from_str(&tool_reply).unwrap();
+        let warn_str = confirm["warnings"].to_string();
+        assert!(
+            warn_str.contains("slice-1a")
+                && warn_str.contains("slice-1b")
+                && warn_str.contains("cutaway-2"),
+            "warnings must name lost slices and V2 cutaway, got: {warn_str}"
+        );
+
+        // (d) Explicit `clips` that keeps every existing clip identically and only adds a new one
+        //     must NOT trigger `timeline_takes` or clip warnings.
+        let keep_all_clips = timeline_edit::parse_args(
+            &json!({
+                "summary": "Keep all clips explicitly",
+                "ops": [{
+                    "op": "replace_plan",
+                    "shots": [
+                        { "id": "shot-1", "duration_s": 8.0, "prompt": p1 },
+                        { "id": "shot-2", "duration_s": 6.0, "prompt": p2 },
+                        { "id": "shot-3", "duration_s": 6.0, "prompt": p3 }
+                    ],
+                    "clips": [
+                        { "id": "slice-1a", "shot_id": "shot-1", "track": "V1", "at_s": 0.0, "in_s": 0.0, "out_s": 4.0, "audio_mode": "use_shot" },
+                        { "id": "slice-1b", "shot_id": "shot-1", "track": "V1", "at_s": 5.0, "in_s": 4.0, "out_s": 8.0, "audio_mode": "mute", "audio_gain_db": -3.0 },
+                        { "id": "cutaway-2", "shot_id": "shot-2", "track": "V2", "at_s": 2.0, "in_s": 1.0, "out_s": 5.0, "audio_mode": "mix", "audio_gain_db": -6.0 },
+                        { "id": "clip-shot-3", "shot_id": "shot-3", "track": "V1", "at_s": 9.0 }
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            functions::timeline_takes(
+                "Film",
+                Some(&base),
+                &keep_all_clips.ops,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+            )
+            .is_none(),
+            "preserving every existing clip identically in explicit `clips` must not trigger timeline_takes"
+        );
+        let applied_keep = timeline_edit::apply_and_validate(&keep_all_clips, Some(&base), &ctx)
+            .expect("explicit clips preserving all cuts should validate cleanly");
+        assert!(
+            applied_keep.warnings.is_empty(),
+            "no clip-loss warnings expected when all existing clips are kept, got: {:?}",
+            applied_keep.warnings
+        );
 
         api.down().await.unwrap();
     });

@@ -1110,7 +1110,7 @@ fn precheck_continuity_patch_json(
     }
 }
 
-fn sec_to_frames(s: f64, fps: Rate) -> u32 {
+pub(super) fn sec_to_frames(s: f64, fps: Rate) -> u32 {
     if !s.is_finite() || s <= 0.0 {
         0
     } else {
@@ -1243,6 +1243,93 @@ pub(super) fn removed_shot_refs(old_refs: &[ShotRef], new_specs: &[RefSpec]) -> 
         .iter()
         .filter(|old| !new_specs.iter().any(|spec| shot_ref_matches_spec(old, spec)))
         .map(shot_ref_display)
+        .collect()
+}
+
+fn shot_refs_differ(old_refs: &[ShotRef], new_specs: &[RefSpec]) -> bool {
+    if old_refs.len() != new_specs.len() {
+        return true;
+    }
+    old_refs.iter().zip(new_specs.iter()).any(|(old, spec)| {
+        if !shot_ref_matches_spec(old, spec) {
+            return true;
+        }
+        match old {
+            ShotRef::Mention { role, voice_owner, .. } => {
+                let old_role = role.unwrap_or(ShotRefRole::Reference);
+                let new_role = spec
+                    .role
+                    .as_deref()
+                    .and_then(parse_ref_role)
+                    .unwrap_or(ShotRefRole::Reference);
+                old_role != new_role || voice_owner.as_deref() != spec.voice_owner.as_deref()
+            }
+            ShotRef::Digest { media, .. } => match spec.role.as_deref() {
+                Some("video") => *media != RefMediaKind::Video,
+                Some("audio" | "voice_reference" | "voice") => *media != RefMediaKind::Audio,
+                Some(_) => *media != RefMediaKind::Image,
+                None => false,
+            },
+            ShotRef::ShotFrame { .. } => false,
+        }
+    })
+}
+
+pub(super) fn clip_display(clip: &Clip) -> String {
+    let track = match clip.track {
+        VideoTrack::V1 => "V1",
+        VideoTrack::V2 => "V2",
+    };
+    format!("{} ({track}, {})", clip.id, clip.shot_id)
+}
+
+fn clip_matches_spec(old: &Clip, spec: &ClipSpec, shot_frames: Option<u32>, fps: Rate) -> bool {
+    if name_key(&old.shot_id) != name_key(&spec.shot_id) {
+        return false;
+    }
+    if parse_track(&spec.track) != Some(old.track) {
+        return false;
+    }
+    if sec_to_frames(spec.at_s, fps) != old.at {
+        return false;
+    }
+    let spec_start = sec_to_frames(spec.in_s.unwrap_or(0.0), fps);
+    let spec_end = match spec.out_s {
+        Some(out_s) => sec_to_frames(out_s, fps),
+        None => shot_frames.unwrap_or(old.end),
+    };
+    if spec_start != old.start || spec_end != old.end {
+        return false;
+    }
+    let spec_audio_mode = spec.audio_mode.unwrap_or(match old.track {
+        VideoTrack::V1 => ClipAudioMode::UseShot,
+        VideoTrack::V2 => ClipAudioMode::Mute,
+    });
+    if old.effective_audio_mode() != spec_audio_mode {
+        return false;
+    }
+    match (old.audio_gain_db, spec.audio_gain_db) {
+        (None, None) => true,
+        (Some(a), Some(b)) => (a - b).abs() <= 1e-6,
+        _ => false,
+    }
+}
+
+pub(super) fn removed_or_replaced_clips(
+    prior_clips: &[Clip],
+    new_specs: &[ClipSpec],
+    new_shot_frames: &BTreeMap<String, u32>,
+    fps: Rate,
+) -> Vec<String> {
+    prior_clips
+        .iter()
+        .filter(|old| {
+            !new_specs.iter().any(|spec| {
+                let sf = new_shot_frames.get(&name_key(&spec.shot_id)).copied();
+                clip_matches_spec(old, spec, sf, fps)
+            })
+        })
+        .map(clip_display)
         .collect()
 }
 
@@ -1795,11 +1882,12 @@ pub(super) fn apply_and_validate(
 
     let mut pruned_shots = false;
     let mut dropped_rendered_shots: Vec<String> = Vec::new();
-    // Enforce the 5–15 s duration rule and non-empty prompt rule ONLY on shots created or
-    // modified in those fields by THIS call so a user's untouched short/blank shot never blocks
-    // editing another shot (structural `validate_detailed()` still runs on the whole plan).
+    // Enforce the 5–15 s duration rule, non-empty prompt rule, and prompt-grammar checks ONLY on
+    // shots created or modified in those fields by THIS call so a user's untouched shot never
+    // blocks editing another shot (structural `validate_detailed()` still runs on the whole plan).
     let mut duration_touched_shots: BTreeSet<String> = BTreeSet::new();
     let mut prompt_touched_shots: BTreeSet<String> = BTreeSet::new();
+    let mut refs_touched_shots: BTreeSet<String> = BTreeSet::new();
 
     // Execute every op in sequence.
     for (oi, op) in args.ops.iter().enumerate() {
@@ -1819,8 +1907,8 @@ pub(super) fn apply_and_validate(
                     .iter()
                     .map(|s| (name_key(&s.id), s))
                     .collect();
-                clips.clear();
-                clip_intents.clear();
+                let prior_clips = std::mem::take(&mut clips);
+                let prior_intents = std::mem::take(&mut clip_intents);
 
                 // Preserve existing `edit_sources` when omitted (`None`); warn on explicit removals.
                 if let Some(specs) = es_specs {
@@ -1897,6 +1985,9 @@ pub(super) fn apply_and_validate(
                         None => {
                             duration_touched_shots.insert(skey.clone());
                             prompt_touched_shots.insert(skey.clone());
+                            if spec.refs.is_some() {
+                                refs_touched_shots.insert(skey.clone());
+                            }
                         }
                         Some(old) => {
                             let old_dur_s = f64::from(old.frames) / fps.as_f64();
@@ -1909,6 +2000,11 @@ pub(super) fn apply_and_validate(
                             }
                             if spec.prompt != old.prompt {
                                 prompt_touched_shots.insert(skey.clone());
+                            }
+                            if let Some(new_refs) = &spec.refs
+                                && shot_refs_differ(&old.refs, new_refs)
+                            {
+                                refs_touched_shots.insert(skey.clone());
                             }
                         }
                     }
@@ -2052,12 +2148,124 @@ pub(super) fn apply_and_validate(
                             }
                             clips.push(clip);
                         }
+                        let new_shot_frames: BTreeMap<String, u32> = shots
+                            .iter()
+                            .map(|ws| (name_key(&ws.shot.id), ws.shot.frames))
+                            .collect();
+                        let lost_clips =
+                            removed_or_replaced_clips(&prior_clips, specs, &new_shot_frames, fps);
+                        if !lost_clips.is_empty() {
+                            warnings.push(format!(
+                                "replace_plan removed or replaced clip(s): {}. Tell the user these timeline cuts/clips were changed (Undo restores them).",
+                                lost_clips.join(", ")
+                            ));
+                        }
                     }
                     None => {
-                        // Auto-create 1:1 contiguous V1 clips in `shots` order.
-                        let mut cursor = 0u32;
+                        // Preserve all existing clips whose shot stayed in the new `shots` list
+                        // (keeping exact track V1/V2, `at`, `start`, `end`, `audio_mode`,
+                        // `audio_gain_db`, and multiple slices per shot — clamping `end` only if a
+                        // shot was explicitly shortened), then append any newly added shots
+                        // sequentially on V1 after the end of existing clips.
+                        let new_shot_by_key: BTreeMap<String, usize> = shots
+                            .iter()
+                            .enumerate()
+                            .map(|(i, ws)| (name_key(&ws.shot.id), i))
+                            .collect();
+                        let mut shots_with_clips: BTreeSet<String> = BTreeSet::new();
+                        let mut used_clip_ids: BTreeSet<String> = BTreeSet::new();
+                        let mut preserved_count = 0usize;
+
+                        for old_clip in prior_clips {
+                            let skey = name_key(&old_clip.shot_id);
+                            let Some(&si) = new_shot_by_key.get(&skey) else {
+                                continue;
+                            };
+                            let ws = &shots[si];
+                            if old_clip.start >= ws.shot.frames {
+                                warnings.push(format!(
+                                    "replace_plan dropped clip {} because shot `{}` was shortened past its in-point.",
+                                    clip_display(&old_clip),
+                                    ws.shot.id
+                                ));
+                                continue;
+                            }
+                            let mut kept_clip = old_clip;
+                            kept_clip.shot_id = ws.shot.id.clone();
+                            if kept_clip.end > ws.shot.frames {
+                                kept_clip.end = ws.shot.frames;
+                            }
+                            shots_with_clips.insert(skey);
+                            used_clip_ids.insert(kept_clip.id.clone());
+                            clips.push(kept_clip);
+                            preserved_count += 1;
+                        }
+
+                        for clip in &clips[..preserved_count] {
+                            let skey = name_key(&clip.shot_id);
+                            let Some(&si) = new_shot_by_key.get(&skey) else {
+                                continue;
+                            };
+                            let ws = &shots[si];
+                            if clip.start == 0 {
+                                if ws.shorthand_continue.is_some()
+                                    || ws.shorthand_carried.is_some()
+                                {
+                                    let cm = ws.shorthand_continue.unwrap_or_else(|| {
+                                        ws.shorthand_carried.is_some_and(|c| c > 0)
+                                    });
+                                    let cf = ws.shorthand_carried.unwrap_or(if cm { 22 } else { 0 });
+                                    clip_intents.insert(
+                                        clip.id.clone(),
+                                        ClipBoundaryIntent {
+                                            continue_motion: cm,
+                                            carried_frames: cf,
+                                        },
+                                    );
+                                } else if let Some(&intent) = prior_intents.get(&clip.id) {
+                                    if !intent.continue_motion {
+                                        clip_intents.insert(clip.id.clone(), intent);
+                                    } else {
+                                        let expected_prev_key = prior_by_key
+                                            .get(&skey)
+                                            .and_then(|s| s.continue_from.as_ref())
+                                            .map(|cf| name_key(&cf.shot_id));
+                                        let has_adjoining_prev =
+                                            clips[..preserved_count].iter().any(|other| {
+                                                other.track == clip.track
+                                                    && other.end_at() == clip.at
+                                                    && name_key(&other.shot_id) != skey
+                                                    && expected_prev_key
+                                                        .as_ref()
+                                                        .is_none_or(|k| {
+                                                            k.as_str() == name_key(&other.shot_id)
+                                                        })
+                                                    && other.len() >= intent.carried_frames
+                                            });
+                                        if has_adjoining_prev
+                                            && ws.shot.frames.saturating_add(intent.carried_frames)
+                                                <= MAX_SHOT_FRAMES_H3
+                                        {
+                                            clip_intents.insert(clip.id.clone(), intent);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut cursor = clips.iter().map(Clip::end_at).max().unwrap_or(0);
                         for ws in &shots {
-                            let clip_id = format!("clip-{}", ws.shot.id);
+                            let skey = name_key(&ws.shot.id);
+                            if shots_with_clips.contains(&skey) {
+                                continue;
+                            }
+                            let base_id = format!("clip-{}", ws.shot.id);
+                            let mut clip_id = base_id.clone();
+                            let mut suffix = 2u32;
+                            while used_clip_ids.contains(&clip_id) {
+                                clip_id = format!("{base_id}-{suffix}");
+                                suffix += 1;
+                            }
                             let len = ws.shot.frames;
                             clips.push(Clip {
                                 id: clip_id.clone(),
@@ -2069,6 +2277,7 @@ pub(super) fn apply_and_validate(
                                 audio_mode: None,
                                 audio_gain_db: None,
                             });
+                            used_clip_ids.insert(clip_id.clone());
                             if ws.shorthand_continue.is_some() || ws.shorthand_carried.is_some() {
                                 let cm = ws
                                     .shorthand_continue
@@ -2131,6 +2340,7 @@ pub(super) fn apply_and_validate(
                         ws.shot.prompt = p.clone();
                     }
                     if let Some(r) = refs {
+                        refs_touched_shots.insert(skey.clone());
                         ws.authored_refs = Some(r.clone());
                     }
                     if let Some(kfs) = keyframes {
@@ -2235,6 +2445,9 @@ pub(super) fn apply_and_validate(
                     };
                     duration_touched_shots.insert(name_key(id));
                     prompt_touched_shots.insert(name_key(id));
+                    if refs.is_some() {
+                        refs_touched_shots.insert(name_key(id));
+                    }
                     shots.push(WorkingShot {
                         shot: Shot {
                             id: id.clone(),
@@ -2370,6 +2583,7 @@ pub(super) fn apply_and_validate(
             }
             TimelineOp::SetRefs { shot_id, refs } => {
                 if let Some(ws) = shots.iter_mut().find(|s| name_key(&s.shot.id) == name_key(shot_id)) {
+                    refs_touched_shots.insert(name_key(shot_id));
                     ws.authored_refs = Some(refs.clone());
                 } else {
                     errors.push(TimelineValidationError::simple(
@@ -3496,17 +3710,21 @@ pub(super) fn apply_and_validate(
             }
         }
 
-        // 3. Validate H3 Prompt Grammar (`cl-1846` §4).
-        let is_ref_or_edit_mode = !ws.shot.refs.is_empty() || is_edit || has_intermediate_kf;
-        validate_shot_prompt_grammar(
-            si,
-            &ws.shot,
-            is_ref_or_edit_mode,
-            &named_ref_chips,
-            &shot_durations,
-            ctx,
-            &mut errors,
-        );
+        // 3. Validate H3 Prompt Grammar (`cl-1846` §4) ONLY on shots whose prompt or refs
+        //    were set/changed by THIS call so untouched user shots (e.g. a tray ref not yet cited
+        //    or stray `<something>` text) never block editing another shot.
+        if prompt_touched_shots.contains(&self_key) || refs_touched_shots.contains(&self_key) {
+            let is_ref_or_edit_mode = !ws.shot.refs.is_empty() || is_edit || has_intermediate_kf;
+            validate_shot_prompt_grammar(
+                si,
+                &ws.shot,
+                is_ref_or_edit_mode,
+                &named_ref_chips,
+                &shot_durations,
+                ctx,
+                &mut errors,
+            );
+        }
 
         // 4. Validate Audio Mode conflict (`hear_source_audio: true` without any audio source).
         if ws.shot.hear_source_audio == Some(true) {

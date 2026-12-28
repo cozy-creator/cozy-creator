@@ -491,8 +491,8 @@ pub(super) fn takes(project: &Project, edit: &str, name: &str, arguments: &Value
 
 /// What a call of `edit_video_timeline` on `box_name` would take from a person: deleting existing
 /// shots (unless created for this same message with no rendered films), overwriting non-empty
-/// shot prompts not authored during this same message, or removing existing source videos, audio
-/// tracks, per-shot references, or pinned keyframes.
+/// shot prompts not authored during this same message, or removing/replacing existing clips/cuts,
+/// source videos, audio tracks, per-shot references, or pinned keyframes.
 pub(super) fn timeline_takes(
     box_name: &str,
     current: Option<&strassen_media::timeline::Timeline>,
@@ -502,12 +502,16 @@ pub(super) fn timeline_takes(
     rendered_shots: &BTreeSet<String>,
 ) -> Option<Takes> {
     use super::timeline_edit::{
-        TimelineOp, audio_track_display, edit_source_display, removed_shot_keyframes,
-        removed_shot_refs, same_media_source,
+        DEFAULT_FPS, TimelineOp, audio_track_display, clip_display, edit_source_display,
+        removed_or_replaced_clips, removed_shot_keyframes, removed_shot_refs, same_media_source,
+        sec_to_frames,
     };
 
     let current = current.filter(|tl| {
-        !tl.shots.is_empty() || !tl.edit_sources.is_empty() || !tl.audio_tracks.is_empty()
+        !tl.shots.is_empty()
+            || !tl.clips.is_empty()
+            || !tl.edit_sources.is_empty()
+            || !tl.audio_tracks.is_empty()
     })?;
     let existing: BTreeMap<String, &strassen_media::timeline::Shot> = current
         .shots
@@ -517,14 +521,18 @@ pub(super) fn timeline_takes(
 
     let mut deleted: Vec<String> = Vec::new();
     let mut overwritten: Vec<String> = Vec::new();
+    let mut removed_clips: Vec<String> = Vec::new();
     let mut removed_sources: Vec<String> = Vec::new();
     let mut removed_audio: Vec<String> = Vec::new();
     let mut removed_refs: Vec<String> = Vec::new();
     let mut removed_keyframes: Vec<String> = Vec::new();
 
-    let is_user_shot = |shot: &strassen_media::timeline::Shot| -> bool {
-        let key = name_key(&shot.id);
+    let is_user_shot_key = |shot_id: &str| -> bool {
+        let key = name_key(shot_id);
         !own_created_shots.contains(&key) || rendered_shots.contains(&key)
+    };
+    let is_user_shot = |shot: &strassen_media::timeline::Shot| -> bool {
+        is_user_shot_key(&shot.id)
     };
     let mut record_delete = |shot: &strassen_media::timeline::Shot| {
         if is_user_shot(shot) && !deleted.contains(&shot.id) {
@@ -569,6 +577,16 @@ pub(super) fn timeline_takes(
                     record_delete(shot);
                 }
             }
+            TimelineOp::DeleteClip { id } => {
+                if let Some(clip) = current.clips.iter().find(|c| c.id == *id)
+                    && is_user_shot_key(&clip.shot_id)
+                {
+                    let display = clip_display(clip);
+                    if !removed_clips.contains(&display) {
+                        removed_clips.push(display);
+                    }
+                }
+            }
             TimelineOp::DeleteEditSource { id } => {
                 if let Some(es) = current.edit_sources.iter().find(|e| e.id == *id) {
                     let display = edit_source_display(es);
@@ -608,7 +626,7 @@ pub(super) fn timeline_takes(
                     }
                 }
             }
-            TimelineOp::ReplacePlan { shots, edit_sources, audio_tracks, .. } => {
+            TimelineOp::ReplacePlan { shots, clips, edit_sources, audio_tracks, .. } => {
                 let kept: BTreeSet<String> = shots.iter().map(|s| name_key(&s.id)).collect();
                 for shot in &current.shots {
                     if !kept.contains(&name_key(&shot.id)) {
@@ -623,6 +641,30 @@ pub(super) fn timeline_takes(
                         }
                         if let Some(new_kfs) = &spec.keyframes {
                             record_removed_keyframes(shot, new_kfs);
+                        }
+                    }
+                }
+                if let Some(new_clips) = clips {
+                    let fps = if current.fps.num > 0 && current.fps.den > 0 {
+                        current.fps
+                    } else {
+                        DEFAULT_FPS
+                    };
+                    let new_shot_frames: BTreeMap<String, u32> = shots
+                        .iter()
+                        .map(|s| (name_key(&s.id), sec_to_frames(s.duration_s, fps)))
+                        .collect();
+                    let user_clips: Vec<strassen_media::timeline::Clip> = current
+                        .clips
+                        .iter()
+                        .filter(|c| is_user_shot_key(&c.shot_id))
+                        .cloned()
+                        .collect();
+                    for display in
+                        removed_or_replaced_clips(&user_clips, new_clips, &new_shot_frames, fps)
+                    {
+                        if !removed_clips.contains(&display) {
+                            removed_clips.push(display);
                         }
                     }
                 }
@@ -669,6 +711,7 @@ pub(super) fn timeline_takes(
 
     if deleted.is_empty()
         && overwritten.is_empty()
+        && removed_clips.is_empty()
         && removed_sources.is_empty()
         && removed_audio.is_empty()
         && removed_refs.is_empty()
@@ -685,6 +728,10 @@ pub(super) fn timeline_takes(
     if !overwritten.is_empty() {
         let refs: Vec<&str> = overwritten.iter().map(String::as_str).collect();
         parts.push(format!("write over the prompt of {}", history::listing(&refs)));
+    }
+    if !removed_clips.is_empty() {
+        let refs: Vec<&str> = removed_clips.iter().map(String::as_str).collect();
+        parts.push(format!("remove or replace clips {}", history::listing(&refs)));
     }
     if !removed_sources.is_empty() {
         let refs: Vec<&str> = removed_sources.iter().map(String::as_str).collect();
