@@ -1,182 +1,47 @@
 name: journeys
-# Throwaway (cl-1481): encrypted projects, probed on a free runner. Never merged.
+# Throwaway: builds for one measurement on a card (cr-571, entry 11). Never merged.
 on:
   workflow_dispatch:
     inputs:
-      build_run:
-        description: "Take the binaries of this earlier run instead of building"
-        type: string
-        default: ""
-      damaged_runs:
-        description: "Earlier runs (space between) whose damaged projects enc_case takes too"
-        type: string
-        default: ""
-      mine:
-        type: string
-        default: ""
-      rc:
-        type: string
-        default: ""
-      scripts:
-        description: "JSON list of the scripts to run, each on its own runner"
-        type: string
-        default: '["first"]'
-      marks:
-        description: "Build with marks_patch.py"
-        type: string
-        default: ""
-      words:
-        description: "Build with words_patch.py"
-        type: string
-        default: ""
-      check:
-        description: "A SHA to run `commands` on, instead of building and probing"
-        type: string
-        default: ""
-      commands:
-        description: "JSON list of commands, each on its own runner"
-        type: string
-        default: "[]"
-      pins:
-        description: "Build with the kernel pins of release kernel-blobs-<this>, for a computer with a card"
-        type: string
-        default: ""
-      os:
-        description: "What the check job runs on"
-        type: string
-        default: ubuntu-24.04
+      builds: { description: "JSON list of {name, sha}", type: string, default: "[]" }
+      try_run: { description: "a run whose build 'base' is tried without a card", type: string, default: "" }
 permissions:
   contents: read
   actions: read
 jobs:
-  check:
-    if: inputs.check != ''
-    strategy:
-      fail-fast: false
-      matrix:
-        command: ${{ fromJSON(inputs.commands) }}
-    runs-on: ${{ inputs.os }}
-    timeout-minutes: 90
-    steps:
-      - run: git config --global core.longpaths true
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ inputs.check }}
-      - name: Check
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
-          CARGO_PROFILE_TEST_DEBUG: "0"
-          COMMAND: ${{ matrix.command }}
-        run: |
-          set -euo pipefail
-          if [ "$RUNNER_OS" = Linux ]; then
-            bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
-            set -a; . "$GITHUB_ENV"; set +a
-          fi
-          mkdir -p web/app/dist && [ -f web/app/dist/index.html ] || echo '<!doctype html><title>x</title>' > web/app/dist/index.html
-          bash -o pipefail -c "$COMMAND"
-        shell: bash
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: keep-${{ strategy.job-index }}
-          path: ${{ runner.temp }}/keep
-          if-no-files-found: ignore
-          retention-days: 2
-  build:
-    if: inputs.build_run == '' && inputs.check == ''
-    strategy:
-      fail-fast: false
-      matrix:
-        side: [mine, rc]
+  try:
+    if: inputs.try_run != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        if: inputs[matrix.side] != ''
-        with:
-          ref: ${{ inputs[matrix.side] }}
+      - env: { GH_TOKEN: "${{ github.token }}", FROM: "${{ inputs.try_run }}" }
+        run: |
+          gh run download "$FROM" -R "$GITHUB_REPOSITORY" -n cozy-base -D "$RUNNER_TEMP/b"; chmod +x "$RUNNER_TEMP/b/cozy"
+          mkdir -p ~/.cozy ~/store; printf '[machine]\nvisible_devices = "0"\nstore = "%s/store"\n' "$HOME" > ~/.cozy/config.toml; chmod 700 ~/.cozy
+          END=$(($(date +%s) + 400)) python3 -u scripts/probe/room.py "$RUNNER_TEMP/b/cozy" "$RUNNER_TEMP/out" base way writer held video 2>&1 | cut -c1-900; ls -la "$RUNNER_TEMP/out"
+          for w in "_/flux.3-klein/image" "_/qwen4/ask" "_/minimax-h3/generate"; do "$RUNNER_TEMP/b/cozy" run "$w" --describe 2>&1 | head -40; done
+  build:
+    if: inputs.try_run == ''
+    strategy:
+      fail-fast: false
+      matrix: { build: "${{ fromJSON(inputs.builds) }}" }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { ref: "${{ matrix.build.sha }}" }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        if: inputs[matrix.side] != ''
-        with:
-          node-version: 24
+        with: { node-version: 24 }
       - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
-        if: inputs[matrix.side] != ''
-        with:
-          package-json-file: web/app/package.json
-          install: false
+        with: { package-json-file: web/app/package.json, install: false }
       - name: Build
-        if: inputs[matrix.side] != ''
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
-          MARKS: ${{ inputs.marks }}
-          WORDS: ${{ inputs.words }}
-          PINS: ${{ inputs.pins }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # A .wasm run's reply says "completed", which the engine doesn't take: the one word both sides need to finish one.
-          sed -i '5080,5110s/terminal: "completed".into()/terminal: "succeeded".into()/' crates/cozy-runtime/src/server.rs; [ "$(grep -c 'terminal: "completed".into()' crates/cozy-runtime/src/server.rs)" = 0 ]
-          if [ "$MARKS" = true ]; then
-            git fetch -q --depth 1 origin claude/cl-1481-probe && git show FETCH_HEAD:scripts/probe/marks_patch.py > "$RUNNER_TEMP/marks_patch.py" && python3 "$RUNNER_TEMP/marks_patch.py"
-          fi
-          if [ "$WORDS" = true ]; then
-            git fetch -q --depth 1 origin claude/cl-1481-probe && git show FETCH_HEAD:scripts/probe/words_patch.py > "$RUNNER_TEMP/words_patch.py" && python3 "$RUNNER_TEMP/words_patch.py"
-          fi
           bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
           set -a; . "$GITHUB_ENV"; set +a
-          pnpm --dir web/app install --frozen-lockfile
-          pnpm --dir web/app build
-          kernels=dev-unpinned-kernels
-          if [ -n "$PINS" ]; then
-            gh release download "kernel-blobs-$PINS" -R "$GITHUB_REPOSITORY" -p "KERNEL-PINS-$PINS.toml" -O "$RUNNER_TEMP/kernel-pins.toml"; export COZY_KERNEL_PINS_FILE="$RUNNER_TEMP/kernel-pins.toml"; kernels=strict-kernel-pins-linux-x86_64
-          fi
-          cargo build --locked --profile rc-dev -p cozy --bin cozy --features "$kernels"
-          target/rc-dev/cozy __cozy_runtime --print-kernel-pins | head -c 300 || true; echo
-          mkdir -p "$RUNNER_TEMP/out"; cp target/rc-dev/cozy "$RUNNER_TEMP/out/cozy"; cargo build --locked --profile rc-dev -p tensorfs-tools --bin tfs && cp target/rc-dev/tfs "$RUNNER_TEMP/out/tfs"; ls -la "$RUNNER_TEMP/out"
-          rustup target add wasm32-wasip2 && cargo build --locked -p hero-shot-workflow --lib --release --target wasm32-wasip2 && cp target/wasm32-wasip2/release/hero_shot_workflow.wasm "$RUNNER_TEMP/out/" || echo "::warning::the example wasn't built"
+          pnpm --dir web/app install --frozen-lockfile; pnpm --dir web/app build
+          cargo build --locked --profile rc-dev -p cozy --bin cozy --features dev-unpinned-kernels
+          mkdir -p "$RUNNER_TEMP/out"; cp target/rc-dev/cozy "$RUNNER_TEMP/out/"; "$RUNNER_TEMP/out/cozy" --version; ls -la "$RUNNER_TEMP/out"; ldd --version | head -1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: inputs[matrix.side] != ''
-        with:
-          name: cozy-${{ matrix.side }}
-          path: ${{ runner.temp }}/out
-          retention-days: 2
-  probe:
-    needs: build
-    if: always() && inputs.check == '' && (inputs.build_run != '' || needs.build.result == 'success')
-    strategy:
-      fail-fast: false
-      matrix:
-        script: ${{ fromJSON(inputs.scripts) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Binaries
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BUILD_RUN: ${{ inputs.build_run }}
-          DAMAGED_RUNS: ${{ inputs.damaged_runs }}
-        run: |
-          set -euo pipefail
-          if [[ "$BUILD_RUN" = cozy-* ]]; then  # a finished build of the RC, by its file's name
-            for side in mine rc; do mkdir -p "$RUNNER_TEMP/bin/cozy-$side"; gh release download rc-0.30.0 -R "$GITHUB_REPOSITORY" -p "$BUILD_RUN" -O "$RUNNER_TEMP/bin/cozy-$side/cozy"; done
-          else gh run download "${BUILD_RUN:-$GITHUB_RUN_ID}" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/bin"; fi
-          for more in $DAMAGED_RUNS; do gh run download "$more" -R "$GITHUB_REPOSITORY" -p "damaged-*" -p cozy-mine -D "$RUNNER_TEMP/bin/more-$more"; done
-          chmod +x "$RUNNER_TEMP"/bin/*/cozy "$RUNNER_TEMP"/bin/*/tfs 2>/dev/null || true; ls -la "$RUNNER_TEMP"/bin/*
-          python3 -m venv "$RUNNER_TEMP/venv"; "$RUNNER_TEMP/venv/bin/pip" -q install wasmtime playwright
-        shell: bash
-      - name: Probe
-        run: |
-          set -euo pipefail
-          export PROBE_DIR="$RUNNER_TEMP/probe" COZY_MINE="$RUNNER_TEMP/bin/cozy-mine/cozy" COZY_RC="$RUNNER_TEMP/bin/cozy-rc/cozy"
-          mkdir -p "$PROBE_DIR"
-          "$RUNNER_TEMP/venv/bin/python" "scripts/probe/${{ matrix.script }}.py"
-      - name: Damaged projects (made here, with nobody's work in them)
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "damaged-${{ matrix.script }}", path: "${{ runner.temp }}/probe/damaged", if-no-files-found: ignore, retention-days: 5 }
-      - name: Logs
-        if: always()
-        run: |
-          cd "$RUNNER_TEMP/probe" && for home in home*; do echo "===== $home"; find "$home/.cozy" -name '*.log*' -size +0 | while read -r f; do echo "--- $f"; tail -c 20000 "$f"; done; done || true
+        with: { name: "cozy-${{ matrix.build.name }}", path: "${{ runner.temp }}/out", retention-days: 5 }
