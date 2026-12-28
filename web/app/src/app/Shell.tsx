@@ -5,7 +5,7 @@ import { flushSync } from "react-dom"
 import { Link, useLocation, useMatches, useNavigate, useOutlet } from "react-router-dom"
 import { TRIES } from "../api/client"
 import { DrawerFrame } from "../panels/Drawer"
-import { applyVaultLock, beginProjectLock, canLockVault, endProjectLock, isProjectLocking, lockingProjects, ProjectLocked, vaultKey, vaultQuery } from "../panels/ProjectVault"
+import { applyVaultLock, beginProjectLock, canLockVault, endProjectLock, isProjectLocking, lockingProjects, ProjectLocked, sayEnded, vaultKey, vaultQuery } from "../panels/ProjectVault"
 import { protectProjectView, privateProject } from "./view"
 import { say, setNoteProject } from "../ui/notes"
 import { appearanceQuery, projectQuery, projectsQuery, projectViewQuery } from "../api/queries"
@@ -589,6 +589,8 @@ export function Shell() {
   const lockingSet = useSignal(lockingProjects)
   const locking = Boolean(id && lockingSet.has(id))
   useReloadHold(lockingSet.size > 0)
+  const vaultState = vault.data?.state
+  useEffect(() => { if (id && vaultState === "unlocked") sayEnded(id) }, [id, vaultState])
   const canLock = canLockVault(vault.data, { id, readable, remote: Boolean(client.transport.channel) })
   const lockProject = useCallback(async () => {
     if (!id || isProjectLocking(id)) return

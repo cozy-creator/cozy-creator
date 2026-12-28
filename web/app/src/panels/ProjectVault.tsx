@@ -47,10 +47,11 @@ export function endProjectLock(id: string): void {
   lockingProjects.set(next)
 }
 
-/** The projects whose last lock from this page canceled runs: said on the locked screen, and kept nowhere else. */
+/** The projects whose last lock from this page canceled runs: said while they're locked, and kept nowhere else. */
 const endedByLock = signal<ReadonlySet<string>>(new Set())
 
-function sayEnded(id: string, runs: readonly number[] = []) {
+export function sayEnded(id: string, runs: readonly number[] = []) {
+  if (!runs.length && !endedByLock.get().has(id)) return
   const others = [...endedByLock.get()].filter((one) => one !== id)
   endedByLock.set(new Set(runs.length ? [...others, id] : others))
 }
@@ -308,7 +309,7 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
       <Failure error={ask.error} plain />
       {status.kept?.map((line) => <p className="warn" key={line}>{line}</p>)}
       {sourceRemoved && !error && status.encrypted && unlocked && <p>The unencrypted copy of the project was removed. Special tools can still read it until the disk reuses its space. If the project was open in a normal browser window, clear that browser's cache and its data for this page too.</p>}
-      {ended && <p className="muted">Locking the project stopped what was being made. Unlock it and render again.</p>}
+      {ended && !unlocked && <p className="muted">Locking the project stopped what was being made. Unlock it and render again.</p>}
       {skipped.length > 0 && !error && (!status.encrypted || unlocked) && <div className="warn">
         <p>Done, but these files were missing, so Cozy skipped them:</p>
         <ul>{skipped.map((file, at) => <li key={`${at}:${file}`}><code>{file}</code></li>)}</ul>
