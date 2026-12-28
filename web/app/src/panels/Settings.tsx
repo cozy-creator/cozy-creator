@@ -119,7 +119,7 @@ export function Settings() {
               />
               Send anonymous performance data
             </label>
-            <p className="muted">Sends each run's package, models, GPU, size, timings, and errors under a random install ID. Never sends prompts, images, names, or account.</p>
+            <p className="muted">Sends which of Cozy&apos;s own tools ran, its public models, GPU, size, timings, and error codes under a random install ID. Never sends prompts, images, names you gave, or your account, and nothing of an encrypted project.</p>
             <Failure error={ask.error} lead="Couldn't save the setting" />
           </>
         )}

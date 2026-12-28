@@ -197,11 +197,12 @@ media-src 'self' blob:; font-src 'self'; connect-src 'self'; base-uri 'none'; fo
   whether this computer runs models itself; `signed_in` is whether it holds a valid ML-DSA-65 device key for its Hub, which it answers
   without asking the Hub (`GET /v1/account` does).
 - `GET /v1/settings`: `{send_performance_data}`, this computer's settings Calcifer holds (config.toml's `[calcifer]`); `PUT` sends them
-  whole, written to config.toml first. `send_performance_data` (default true, cl-1006): each published function's run on any
-  machine is reported to the Hub (`POST /v1/run-reports`) with no credential, for troubleshooting and usage, never estimates: its
-  function, release, lane, models, versions, OS and its release, host memory, GPU, size, times, memory pressure, kernels, outcome,
-  error and warning codes, the stage a failed run was in and whether it was slow, under a random install ID this computer made
-  (`calcifer/report-id`); never its inputs, outputs, names, paths, keys or messages. Reports wait in memory and go 64 at once or 10 min
+  whole, written to config.toml first. `send_performance_data` (default true, cl-1006): each run of one of
+  Cozy's own functions on any machine is reported to the Hub (`POST /v1/run-reports`) with no credential, for troubleshooting and usage, never
+  estimates: its function, release, lane, models, versions, OS and its release, host memory, GPU, size, times, memory pressure, kernels,
+  outcome, error and warning codes, the stage a failed run was in and whether it was slow, under a random install ID this computer made
+  (`calcifer/report-id`). Every word in it is one that Cozy knows, and a model or LoRA that isn't known here as public goes as `private`; a
+  run in an encrypted project or of a person's own package isn't reported. Never its inputs, outputs, paths, keys or messages. Reports wait in memory and go 64 at once or 10 min
   after the first; a batch the Hub doesn't take is dropped. Off: nothing waits or goes, and the install ID is deleted, so on again
   makes a new one.
 

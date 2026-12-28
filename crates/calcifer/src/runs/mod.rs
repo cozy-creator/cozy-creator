@@ -2375,10 +2375,13 @@ pub(crate) mod tests {
 
     /// The Calcifer of the home in `dir`.
     fn calcifer_in(dir: &std::path::Path, hub: api::config::Origin) -> std::sync::Arc<crate::api::Api> {
+        calcifer_with(dir, api::config::Config { hub_url: hub, ..Default::default() })
+    }
+
+    fn calcifer_with(dir: &std::path::Path, cfg: api::config::Config) -> std::sync::Arc<crate::api::Api> {
         let home = platform::paths::Home::under(&dir.join("home"));
         home.open().unwrap();
         let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
-        let cfg = api::config::Config { hub_url: hub, ..Default::default() };
         let machines = crate::machines::Machines::start_with_resume(calcifer.clone(), home, dir, &cfg, false);
         crate::api::Api::new(calcifer, machines, "film-test")
     }
@@ -3441,6 +3444,100 @@ pub(crate) mod tests {
             let inside = traces(&view, &dir, &texts);
             assert!(["a still", "film 2"].iter().all(|text| inside.iter().any(|(found, _)| found == text)), "the search finds nothing: {inside:?}");
             shot.api.down().await.unwrap();
+        });
+    }
+
+    /// A report of a run has no word that a person gave, and none that Cozy doesn't know. Of an encrypted project, and of a package of one's
+    /// own, there is none.
+    #[test]
+    fn a_report_says_nothing_that_a_person_named() {
+        use crate::compute_machine::tests::FakeMachine;
+        use crate::project::vault::locking_tests::{VAULT_TEST_SERIAL, open_test_vault};
+        use ::api::machine as v1;
+        const MARK: &str = "annaschmidt";
+        fn ending(id: &str) -> FakeMachine {
+            let machine = FakeMachine::serving(id);
+            let own = format!("local/{MARK}-lora");
+            let measured = serde_json::json!({
+                "models": [
+                    {"slot": "model", "repository": "black-forest-labs/flux-3-klein", "release": "0.1.0", "lane": "nvfp4", "precision": "nvfp4",
+                        "adapters": [{"model": own}, {"model": format!("{MARK}/hers@1.0")}]},
+                    {"slot": MARK, "repository": format!("{MARK}/model"), "release": format!("1.0+{MARK}"), "lane": MARK, "precision": MARK},
+                    {"slot": "text_encoder", "repository": format!("{MARK} and more"), "release": "1.0", "lane": "bf16"},
+                ],
+                "software": {"engine": format!("0.30.0-dev+{MARK}"), "runtime": MARK, "tensorfs": "0.30.0-dev"},
+                "observations": [{"name": "kernel.planned"}, {"name": format!("kernel.{MARK}")}],
+                "attribution": {"stages": {(format!("loading {MARK}")): {"started_unix_ms": 1.0, "ended_unix_ms": 2.0, "total_ms": 1.0}}},
+            });
+            *machine.told.ended.lock().unwrap() = Some(v1::Outcome {
+                status: "failed".into(), execution_ms: 40, measurements: v1::Json::parse(measured.to_string()).ok(),
+                reason: Some(::api::machine::Reason { code: format!("{MARK}_code"), message: MARK.into(), ..Default::default() }), ..Default::default()
+            });
+            machine
+        }
+        deep(async {
+            let _serial = VAULT_TEST_SERIAL.lock().await;
+            let dir = tempfile::tempdir().unwrap();
+            let dir = platform::durable::canonical(dir.path()).unwrap();
+            // A Hub that has nothing, and keeps what it's asked.
+            let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+            let hears = heard.clone();
+            let hub = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+                let (parts, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                hears.lock().unwrap().push((format!("{} {} {:?}", parts.method, parts.uri, parts.headers), String::from_utf8_lossy(&body).into_owned()));
+                (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": {"code": "not_found", "message": "nothing"}})))
+            });
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut cfg = api::config::Config { hub_url: api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap(), ..Default::default() };
+            (cfg.calcifer.report_seconds, cfg.calcifer.send_performance_data) = (Some(1), Some(true));
+            tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+
+            let api = calcifer_with(&dir, cfg);
+            let sealed = open_test_vault(&api, &dir, MARK, "a passphrase of some length");
+            let base = served(&api).await;
+            let made = serde_json::json!({"path": dir.join(format!("{MARK}-film")), "unencrypted": true});
+            let made: serde_json::Value = reqwest::Client::new().post(format!("{base}/v1/projects")).json(&made).send().await.unwrap().json().await.unwrap();
+            up_with(&api, rented(&dir, "rental", ::api::calcifer::MachineState::Ready), ending);
+            // What it runs is said before its first run: the run's target has that release.
+            let node = v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::RELEASE.into(), platform: MARK.into(), os_release: format!("{MARK} 1.0"), ..Default::default() };
+            let gpus = vec![v1::Gpu { name: "NVIDIA H100".into(), memory_bytes: 80 << 30, ..Default::default() }];
+            api.machines.stream_test_frame("rental", v1::StatusFrame { node, gpus, serving_gpus: 1, files_memory_bytes: Some(1 << 30), swap: Some(v1::Swap::Off), ..Default::default() });
+            let mut rows = vec![];
+            for project in [sealed.id.clone(), made["id"].as_str().unwrap().to_owned()] {
+                let body = serde_json::json!({"target": "flux.3-klein/image", "on": ["rental"], "input": {"prompt": MARK}, "no_enhance": true});
+                let asked = reqwest::Client::new().post(format!("{base}/v1/projects/{project}/runs/submit")).header("idempotency-key", "cat").json(&body).send().await.unwrap();
+                assert!(asked.status().is_success(), "{}", asked.text().await.unwrap());
+                let row = run_that(&api, &project, "ends", |row| row.state == crate::store::State::Settled).await;
+                assert_eq!(row.outcome.as_ref().map(|outcome| outcome.execution_ms), Some(40), "its machine didn't end it: {:?}", row.reason);
+                assert!(row.target.ends_with(::api::RELEASE), "{}", row.target);
+                rows.push(row);
+            }
+            // The same run, had it been of a package of the person's own.
+            let mut own = rows[1].clone();
+            let Some(v1::Source::Release(release)) = &mut own.spec.source else { panic!("{:?}", own.spec.source) };
+            release.package = format!("{MARK}/tool");
+            api.machines.report_run(&own, own.outcome.as_ref().unwrap());
+
+            let reports = || heard.lock().unwrap().iter().filter(|(asked, _)| asked.contains("/v1/run-reports")).map(|(_, body)| body.clone()).collect::<Vec<_>>();
+            for _ in 0..500 {
+                if !reports().is_empty() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let said: Vec<serde_json::Value> = reports().iter().flat_map(|body| serde_json::from_str::<serde_json::Value>(body).unwrap()["runs"].as_array().unwrap().clone()).collect();
+            assert_eq!(said.len(), 1, "{said:?}");
+            let private = serde_json::json!({"slot": "", "model": "private"});
+            assert_eq!(said[0]["function"], "_/flux.3-klein/image");
+            assert_eq!(said[0]["models"], serde_json::json!([
+                {"slot": "model", "model": "black-forest-labs/flux-3-klein", "release": "0.1.0", "lane": "nvfp4", "precision": "nvfp4", "adapters": ["private", "private"]},
+                private, {"slot": "text_encoder", "model": "private"},
+            ]));
+            assert_eq!((&said[0]["error_code"], &said[0]["kernels"]), (&"other".into(), &serde_json::json!(["kernel.planned"])));
+            for (asked, body) in &*heard.lock().unwrap() {
+                assert!(!asked.contains(MARK) && !body.contains(MARK), "{asked}\n{body}");
+            }
+            api.down().await.unwrap();
         });
     }
 

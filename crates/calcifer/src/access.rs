@@ -255,12 +255,8 @@ impl Needs {
             requested.entry(model).or_default().push(release);
         }
         let failure = |error| Denied::by_hub(origin, error);
-        let known = |model: &str, version: &str| {
-            let key = (origin.to_string(), model.to_owned(), version.to_owned());
-            lock(&PUBLIC).get(&key).is_some_and(|said| said.elapsed() < PUBLIC_FOR)
-        };
         for (model, versions) in requested {
-            if versions.iter().all(|version| known(model, version)) {
+            if versions.iter().all(|version| said_public(origin, model, version)) {
                 continue;
             }
             let id = api::model_ref::ModelId::parse(model).map_err(refused)?;
@@ -685,6 +681,12 @@ fn remember_public(origin: &Origin, model: &str, versions: Vec<&str>) {
     let mut held = lock(&PUBLIC);
     held.retain(|_, said| said.elapsed() < PUBLIC_FOR);
     held.extend(versions.into_iter().map(|version| ((origin.to_string(), model.to_owned(), version.to_owned()), now)));
+}
+
+/// Whether the Hub at `origin` said here a moment ago that `release` of `model` is public. It isn't asked.
+pub(crate) fn said_public(origin: &Origin, model: &str, release: &str) -> bool {
+    let key = (origin.to_string(), model.to_owned(), release.to_owned());
+    lock(&PUBLIC).get(&key).is_some_and(|said| said.elapsed() < PUBLIC_FOR)
 }
 
 fn same_version(left: &str, right: &str) -> bool {

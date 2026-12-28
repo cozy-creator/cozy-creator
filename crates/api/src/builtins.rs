@@ -631,6 +631,14 @@ pub fn stays(model: &str) -> bool {
         .any(|held| held.split('@').next().is_some_and(|held| held.eq_ignore_ascii_case(model)))
 }
 
+/// Whether one of Cozy's own functions reads `model` (`org/name`) unless told otherwise.
+pub fn reads_by_default(model: &str) -> bool {
+    BUILTINS.iter()
+        .flat_map(|builtin| builtin.spec.entrypoints.iter().flat_map(|spec| spec.slots.unwrap_or(builtin.spec.slots)))
+        .filter_map(|slot| slot.default_ref)
+        .any(|held| held.split('@').next().is_some_and(|held| held.eq_ignore_ascii_case(model)))
+}
+
 /// Look up a built-in package by its `executor_api::Start.application` entrypoint (`flux_2:app`,
 /// `h3:app`, `orbit:app`). Only matches `module:attribute` strings so synthetic test labels do not
 /// accidentally override explicit schema defaults.
