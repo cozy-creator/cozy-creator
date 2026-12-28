@@ -13,7 +13,8 @@ use strassen_media::async_mux::ThreadedMp4Muxer;
 use strassen_media::image::RgbImage;
 use strassen_media::mux::DecodedAudioStereoF32;
 
-use crate::{ModelError, Result, WORK_DIR_RESOURCE_KEY, media_err};
+use crate::weights::WORK_DIR_RESOURCE_KEY;
+use crate::{ModelError, Result, media_err};
 
 pub fn staged_image_path(media: &StagedMedia) -> Result<&Path> {
     let resolved = media.resolved().ok_or_else(|| {
@@ -79,7 +80,7 @@ pub fn staged_media_digest(media: &StagedMedia) -> String {
 }
 
 /// Decode a `"sha256:<64 hex>"` or bare 64-character hex string into raw 32-byte SHA-256 digest bytes.
-pub fn parse_sha256_bytes(raw: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_sha256_bytes(raw: &str) -> Option<[u8; 32]> {
     let trimmed = raw.trim();
     let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
     if hex.len() != 64 || !hex.is_ascii() {

@@ -6,8 +6,6 @@ use std::sync::Arc;
 
 use cozy_model_catalog::models::seedvr2::{SPEC as SEEDVR2_SPEC, UpscaleImageInput, UpscaleInput};
 use serde_json::{Value, json};
-use strassen::DenoiseGeometry;
-use strassen::adapter::ModelWorkload;
 use strassen::prelude::*;
 use strassen_media::aspect::{ResolutionTier, picture_size};
 use strassen_media::color::ColorCorrection;

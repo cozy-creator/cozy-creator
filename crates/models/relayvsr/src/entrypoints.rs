@@ -11,8 +11,6 @@ use cozy_model_catalog::models::relayvsr::{
 };
 use cozy_plugin_spec::{ModelInputs as _, StagedMedia};
 use serde_json::{Value, json};
-use strassen::DenoiseGeometry;
-use strassen::adapter::ModelWorkload;
 use strassen::prelude::*;
 use strassen_media::aspect::{ResolutionTier, fit_video_canvas};
 use strassen_media::image::RgbImage;

@@ -29,19 +29,19 @@ pub const DEFAULT_VIDEO_SAMPLE_FPS: f64 = 2.0;
 
 /// Typed session host-resource key storing [`MountedLlmRuntime`] for pure `#[entrypoint]` LLM ops
 /// (zero per-token lookup, zero JSON round-trip for `&'static dyn LlmArchSpec` or prompt formatters).
-pub const LLM_RUNTIME_RESOURCE_KEY: &str = "strassen_model.llm_runtime";
+pub(crate) const LLM_RUNTIME_RESOURCE_KEY: &str = "strassen_model.llm_runtime";
 
 /// Immutable per-session native LLM runtime metadata resolved ONCE at checkpoint mount time and
 /// injected into `Request::host_resource::<MountedLlmRuntime>(LLM_RUNTIME_RESOURCE_KEY)`.
 #[derive(Clone)]
-pub struct MountedLlmRuntime {
-    pub spec: &'static dyn LlmArchSpec,
-    pub slot: String,
-    pub has_vision: bool,
-    pub default_system_prompt: Option<String>,
-    pub prompt_formatter: Option<Arc<dyn CheckpointTurnFormatter>>,
-    pub vision_sample_fps: f64,
-    pub retained_layers: usize,
+pub(crate) struct MountedLlmRuntime {
+    pub(crate) spec: &'static dyn LlmArchSpec,
+    pub(crate) slot: String,
+    pub(crate) has_vision: bool,
+    pub(crate) default_system_prompt: Option<String>,
+    pub(crate) prompt_formatter: Option<Arc<dyn CheckpointTurnFormatter>>,
+    pub(crate) vision_sample_fps: f64,
+    pub(crate) retained_layers: usize,
 }
 
 impl std::fmt::Debug for MountedLlmRuntime {

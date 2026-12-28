@@ -156,7 +156,7 @@ where
 
 /// Resolve `(checkpoint, component_name)` for a VAE slot (`vae_slot`, `"transformer"`, `dit_slot`,
 /// trying exact then leaf match in order) and enforce `cozytensors/2`.
-pub fn resolve_vae_checkpoint_component<'a>(
+pub(crate) fn resolve_vae_checkpoint_component<'a>(
     weights: &'a WeightSlots, vae_slot: &'a str, dit_slot: &str,
 ) -> Result<(&'a Arc<tensorfs::store::Checkpoint>, &'a str)> {
     let ckpt = [vae_slot, "transformer", dit_slot]

@@ -26,13 +26,13 @@ use tensorfs::format::{
 use tensorfs::store::Checkpoint;
 use tensorfs::ExecLayout;
 
+pub(crate) use crate::llm_arch::{LLM_RUNTIME_RESOURCE_KEY, MountedLlmRuntime};
 pub use crate::llm_arch::{
     CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
-    DEFAULT_VIDEO_SAMPLE_FPS, LLM_RUNTIME_RESOURCE_KEY, LlmArchRegistry, LlmArchSpec,
-    LlmSamplingDefaults, LlmWeightKeyMap, MountedArchFacts, MountedLlmRuntime, ParsedLlmConfig,
-    config_arch_tags, default_resolve_reasoning, extract_eos_token_ids, global_llm_arch_by_id,
-    register_global_llm_arch, register_global_llm_archs, register_global_prompt_asset_loader,
-    with_global_llm_arch_registry,
+    DEFAULT_VIDEO_SAMPLE_FPS, LlmArchRegistry, LlmArchSpec, LlmSamplingDefaults, LlmWeightKeyMap,
+    MountedArchFacts, ParsedLlmConfig, config_arch_tags, default_resolve_reasoning,
+    extract_eos_token_ids, global_llm_arch_by_id, register_global_llm_archs,
+    register_global_prompt_asset_loader, with_global_llm_arch_registry,
 };
 
 /// In every config handed to an [`LlmArchSpec`]: whether the weights hold llama.cpp's converter's values
