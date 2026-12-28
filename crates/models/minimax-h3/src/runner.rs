@@ -1887,6 +1887,7 @@ impl<'r> Denoiser<'_, 'r> {
         // Several cards would each have to hear which rows stay.
         if let Some(source) = source.filter(|_| start == 0 && all > 2 && !req.distributed().rank().is_distributed()) {
             let mut outcome = self.steps(req, plan, 0..1).await?;
+            let paused = matches!(outcome, H3DenoiseOutcome::Paused { .. });
             let (H3DenoiseOutcome::Completed(H3DenoiseOutput { target_video_f32: video, target_audio_f32: audio, .. })
             | H3DenoiseOutcome::Paused { target_video_f32: video, target_audio_f32: audio, .. }) = &mut outcome
             else {
@@ -1903,7 +1904,7 @@ impl<'r> Denoiser<'_, 'r> {
             if let Some(edited) = edited {
                 *video = with_rows(source, edited, video, true);
             }
-            if matches!(outcome, H3DenoiseOutcome::Paused { .. }) {
+            if paused {
                 return Ok(outcome);
             }
             plan.set_target_latents(video, audio).map_err(|e| invalid_op("set_target_latents", e))?;
@@ -3085,6 +3086,94 @@ mod tests {
             pair_to_row,
             block_rows_f32,
         })
+    }
+
+    #[test]
+    fn an_edit_goes_on_with_the_rows_it_changes_and_a_pause_changes_no_bit() {
+        use crate::ref2va::RefLayoutEntry;
+        use strassen::yield_gate::StepYieldGate;
+
+        let cfg = tiny_dit_cfg();
+        let (v_dim, a_dim, t_dim) = (cfg.video_patch_dim() as usize, cfg.audio_in_channels as usize, cfg.text_dim as usize);
+        let patch = [cfg.patch_size[0] as u32, cfg.patch_size[1] as u32, cfg.patch_size[2] as u32];
+        let schedule = H3DualSchedule::build(4, false).unwrap();
+        let text_tags = vec![H3_TEXT_TAG; 4];
+        // 2 latent frames of 6 x 10 tokens, and the source clip beside them.
+        let refs = [RefLayoutEntry::video(2, 12, 20, 0)];
+        let mut plan = Ref2VaPackedPlan::build_with_audio(&text_tags, &refs, 320, 192, 5, patch, v_dim, a_dim, true).unwrap();
+        plan.set_latents(det_vec(plan.video_indices.len() * v_dim, 601, 0.5), det_vec(plan.audio_indices.len() * a_dim, 602, 0.5)).unwrap();
+        plan.unprotect_reference_videos(&refs, 0).unwrap();
+        plan.build_timestep_plan(&schedule).unwrap();
+        let rows = plan.target_video_rows();
+        assert_eq!(rows, 120);
+        assert_eq!(format!("{:?}", plan.keeping_target(&KeptTokens::all(rows)).unwrap()), format!("{plan:?}"));
+
+        let text = HostTensor::from_f32_as(&det_vec(text_tags.len() * t_dim, 603, 0.5), vec![text_tags.len(), t_dim], DType::Bf16).unwrap();
+        let text_bytes = text.bytes().to_vec();
+        let adaln = build_synthetic_adaln_source(&cfg, &plan, &schedule);
+        let (policy, outliers) = (AttentionPolicy::auto(), vec![false; cfg.num_layers]);
+        let mut host = build_tiny_dit_host(&cfg);
+
+        // One start of the run, as a machine would do it: until its end, or until the next step where it's asked to pause.
+        let mut run = |plan: &Ref2VaPackedPlan, source: Option<&Vec<f32>>, edited: Option<KeptTokens>, start: usize, pauses: bool| {
+            let mut harness = LocalRunHarness::new();
+            if pauses {
+                let gate = StepYieldGate::new_arc();
+                gate.request_clean_yield();
+                harness = harness.with_yield_gate(gate);
+            }
+            let mut env = harness.env();
+            let arg = (&cfg, plan, &schedule, text_bytes.as_slice(), &adaln, &policy, &outliers, source, edited);
+            host.run_request_with(&mut env, 1, &arg, |r, (cfg, plan, schedule, text, adaln, policy, outliers, source, edited)| {
+                Box::pin(async move {
+                    let denoiser = Denoiser {
+                        cfg,
+                        schedule,
+                        text_cond: H3TextCondInput::HostBf16(text),
+                        pdd8_heads: None,
+                        adaln_source: adaln,
+                        attn_policy: policy,
+                        outlier_key_blocks: outliers,
+                        block_norm_weights: None,
+                        is_leader: true,
+                    };
+                    let (mut plan, mut edited) = ((*plan).clone(), edited.clone());
+                    let outcome = denoiser.run(r, &mut plan, source.cloned(), &mut edited, start).await?;
+                    Ok((outcome, edited))
+                })
+            })
+            .unwrap()
+        };
+
+        // What the first step expects of the clip, but for three columns that the source has otherwise.
+        let (H3DenoiseOutcome::Paused { target_video_f32: after, .. }, None) = run(&plan, None, None, 0, true) else { panic!("no pause") };
+        let whole = 1.0 / (1.0 - schedule.video.sigmas[1] / schedule.video.sigmas[0]);
+        let mut source: Vec<f32> = plan.target_video_slice().iter().zip(&after).map(|(x, y)| x + (y - x) * whole).collect();
+        source.chunks_mut(v_dim).enumerate().filter(|(row, _)| row % 10 < 3).for_each(|(_, row)| row.iter_mut().for_each(|v| *v += 9.0));
+
+        let (H3DenoiseOutcome::Completed(at_once), Some(edited)) = run(&plan, Some(&source), None, 0, false) else { panic!("not shortened") };
+        let expected: Vec<u32> = (0..rows as u32).filter(|row| row % 10 < 5).collect();
+        assert_eq!(edited.indices(), expected);
+        for (row, (out, source)) in at_once.target_video_f32.chunks(v_dim).zip(source.chunks(v_dim)).enumerate() {
+            assert_eq!(out == source, row % 10 >= 5, "row {row}");
+        }
+
+        let (mut plan, mut kept, mut starts) = (plan, None, vec![0]);
+        let paused_often = loop {
+            let start = *starts.last().unwrap();
+            let (outcome, edited) = run(&plan, (start == 0).then_some(&source), kept, start, true);
+            kept = edited;
+            match outcome {
+                H3DenoiseOutcome::Paused { next_step, target_video_f32, target_audio_f32, .. } => {
+                    plan.set_target_latents(&target_video_f32, &target_audio_f32).unwrap();
+                    starts.push(next_step);
+                }
+                H3DenoiseOutcome::Completed(out) => break out,
+                _ => panic!("one card"),
+            }
+        };
+        assert_eq!(starts, [0, 1, 2, 3]);
+        assert!(paused_often.target_video_f32 == at_once.target_video_f32 && paused_often.target_audio_f32 == at_once.target_audio_f32);
     }
 
     #[test]
