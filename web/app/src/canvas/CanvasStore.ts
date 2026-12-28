@@ -1432,8 +1432,9 @@ export class CanvasStore {
     return projectNodeTakes(rec, this.draftTakes.get(rec.id)?.drafts ?? []).items
   }
 
+  /** A sent draft's number too: it's that draft's again if its take is canceled. */
   private highestTakeNumberOf(rec: NodeRecord): number {
-    return projectNodeTakes(rec).highestNumber
+    return Math.max(projectNodeTakes(rec).highestNumber, ...(this.sentDrafts.get(rec.id) ?? []).map((draft) => draft.number))
   }
 
   /** Unless a switch is next (`keep` false), a box that refused a draft's words is read again first. */

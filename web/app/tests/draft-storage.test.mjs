@@ -46,7 +46,7 @@ const page = async (calcifer = { rev: 1, takes: [], fields: { prompt: "one" } })
     },
   }
   const store = new CanvasStore(client, outbox, "p")
-  const asset = () => ({ name: "hero", kind: "image", tool: calcifer.tool ?? "a/paint", etag: "0", versions: 1, prefixes: [{ number: 1 }], takes: [], making: [], fields: { ...calcifer.fields } })
+  const asset = () => ({ name: "hero", kind: "image", tool: calcifer.tool ?? "a/paint", etag: "0", versions: 1, last_number: 1, prefixes: [{ number: 1 }], takes: [], making: [], fields: { ...calcifer.fields } })
   store.commitRecord({ id: ID, localName: "hero", serverName: "hero", asset: asset(), serverAsset: asset(), overlay: { kind: "idle" }, pose: { kind: "synced", card: { x: 0, y: 0 } }, render: { kind: "quiet", takes: [], suppressedTakes: new Set() }, ui: { hereWords: true } })
   store.hearDrafts(ID, answer())
   const turn = async () => {
@@ -375,4 +375,19 @@ it("a returned draft that was written on is a draft of its own, and stays though
     assert.deepEqual(words(store), [[own.id, "two, in red ink"], ["a", "one"]], `${other}`)
     assert.deepEqual(calcifer.takes.map(({ id }) => id).sort(), ["a", own.id].sort(), `${other}`)
   }
+})
+
+it("a returned draft stands where it was made, between an earlier and a later one, under a number of its own", async () => {
+  const { store, calcifer, take, read, all } = await rendered(two())
+  await all(); read(true)
+  const later = await store.newDraftTake("hero"); await all()
+  store.cancelTake("hero", { id: take }); await all()
+  const drafts = (from) => from.draftStateOf("hero").drafts.map(({ id, number }) => [id, number])
+  assert.deepEqual(drafts(store), [[later.id, 4], [take, 3], ["a", 2]])
+  assert.equal(store.activeDraftIdOf("hero"), later.id)
+  const { projectNodeTakes } = await vite.ssrLoadModule("/src/canvas/takeOrder.ts")
+  const rail = projectNodeTakes(store.getById(ID), store.draftTakesOf("hero")).items
+  assert.deepEqual(rail.filter(({ kind }) => kind === "draft").map(({ draft }) => draft.id), [later.id, take, "a"])
+  const { store: again } = await page(structuredClone(calcifer))
+  assert.deepEqual(drafts(again), [[later.id, 4], [take, 3], ["a", 2]])
 })
