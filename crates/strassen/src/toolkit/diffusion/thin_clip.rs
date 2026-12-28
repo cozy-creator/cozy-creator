@@ -4,7 +4,7 @@
 //! a latent frame stays if it has changed since it was last kept, so a slow drift comes through as well. How much stays depends on the
 //! clip alone: one in which everything moves is read whole.
 //!
-//! Judged on H3's edits (eight clips, three seeds, 5 s at 1344 × 768, 27 December 2026): it keeps 31 to 87 % of a clip, 68 % on
+//! Judged on H3's edits in its mode `standard` (eight clips, three seeds, 5 s at 1344 × 768, 27 December 2026): it keeps 31 to 87 % of a clip, 68 % on
 //! average, and a video takes 19 % less time. What it costs: things at rest vanish or are invented more often than if the whole clip is
 //! read, which a blind judge preferred in 14 of 24 pairs and this in 2. So it's for modes that put speed first. Another model has to be
 //! judged by itself.
