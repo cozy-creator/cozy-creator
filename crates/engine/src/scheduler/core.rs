@@ -4739,7 +4739,8 @@ mod tests {
         let needs = |gib: u64| { let mut spec = called_by(1, job(2, Priority::Normal, "a", vec![1])); spec.needs_vram_bytes = Some(gib * GIB); spec };
         assert!(fails(&mut parked(leased(1, 1, 8), 2), needs(12)).is_some_and(|why| why.contains("lease is too small")));
         assert!(fails(&mut parked(leased(1, 1, 8), 3), needs(6)).is_some_and(|why| why.contains("lease is too small")), "its caller keeps 3 of the 8 GiB");
-        assert!(fails(&mut parked(leased(1, 1, 8), 2), needs(6)).is_none());
+        assert!(fails(&mut parked(leased(1, 1, 8), 2), needs(6)).is_some_and(|why| why.contains("lease is too small")), "and its worker needs some for itself");
+        assert!(fails(&mut parked(leased(1, 1, 8), 2), needs(5)).is_none());
         let mut gang = called_by(1, job(2, Priority::Normal, "a", vec![2]));
         gang.explicit_width = true;
         assert!(fails(&mut parked(leased(3, 2, 24), 2), gang.clone()).is_some_and(|why| why.contains("lease is too small")));
