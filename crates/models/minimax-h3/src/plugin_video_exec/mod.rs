@@ -2880,6 +2880,7 @@ pub fn emit_minimax_h3_video_on_request(
         .collect();
 
     let mut output_meta = BTreeMap::from([("seed".into(), json!(out.seed))]);
+    if !out.warnings.is_empty() { output_meta.insert("warnings".into(), json!(out.warnings)); }
     if let Some(ov) = out.override_output_meta {
         output_meta.extend(ov);
     } else {
@@ -2898,7 +2899,6 @@ pub fn emit_minimax_h3_video_on_request(
         if let Some(mode) = out.plate_mode { output_meta.insert("plate".into(), json!(mode)); }
         if let Some(receipt) = out.plate_adapter { output_meta.insert("plate_adapter".into(), receipt); }
         if !out.adapter_names.is_empty() { output_meta.insert("adapters".into(), json!(out.adapter_names)); }
-        if !out.warnings.is_empty() { output_meta.insert("warnings".into(), json!(out.warnings)); }
         if let Some(res) = out.upscale_resolution { output_meta.insert("resolution".into(), json!(res)); }
         if let Some(st) = out.upscale_strength { output_meta.insert("denoise".into(), json!(st)); }
         if out.composite != VideoCompositeMode::Off {
