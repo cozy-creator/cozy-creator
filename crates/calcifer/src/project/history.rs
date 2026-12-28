@@ -318,6 +318,13 @@ impl Entry {
         self.by.via == CHAT
     }
 
+    /// Whether take `version` was there as this entry made its box or brought it back: a dropped file's is named here, and a copy's or a
+    /// brought back box's are older. One of an unknown time wasn't.
+    fn came_with(&self, version: &super::folder::Version) -> bool {
+        let named = |change: &Change| matches!(change, Change::Take { id, before: Took::Absent, .. } if !id.is_empty() && *id == version.id);
+        version.created_at_ms.is_some_and(|at| at <= self.at_ms) || self.changes.iter().any(named)
+    }
+
     fn listed(&self) -> HistoryEntry {
         let mut names: Vec<String> = vec![];
         for change in &self.changes {
@@ -420,6 +427,9 @@ pub(super) fn renamed_in(rows: Vec<db::OpRow>, mut called: BTreeMap<String, Stri
 pub(super) struct Book {
     entries: Mutex<Arc<Vec<Entry>>>,
     stepping: tokio::sync::Mutex<()>,
+    /// The entries a step back on the canvas was refused for (`Now::creation_protected`): the next one passes them by,
+    /// until something new is done there.
+    refused: Mutex<BTreeSet<String>>,
 }
 
 impl Book {
@@ -445,7 +455,7 @@ fn book(folder: &Folder) -> Arc<Book> {
             let written = folder.written().ok();
             normalize_scopes(&mut entries, written.as_ref());
         }
-        Book { entries: Mutex::new(Arc::new(entries)), stepping: tokio::sync::Mutex::default() }
+        Book { entries: Mutex::new(Arc::new(entries)), stepping: tokio::sync::Mutex::default(), refused: Mutex::default() }
     })
 }
 
@@ -648,6 +658,8 @@ struct Now<'a> {
     folder: &'a Folder,
     written: Written,
     entries: Arc<Vec<Entry>>,
+    /// `Book::refused`.
+    refused: BTreeSet<String>,
     /// The texts of other computers that one in the project stood against. Each is told of, so with nothing told there are none.
     lost: Vec<super::crdt::Lost>,
 }
@@ -655,7 +667,8 @@ struct Now<'a> {
 impl<'a> Now<'a> {
     fn of(folder: &'a Folder, entries: Arc<Vec<Entry>>) -> Result<Self, Error> {
         let lost = if folder.crdt_conflicts()?.is_empty() { vec![] } else { folder.document()?.map(|document| document.lost()).unwrap_or_default() };
-        Ok(Self { folder, written: folder.written()?, entries, lost })
+        let refused = book(folder).refused.lock().expect("refused lock").clone();
+        Ok(Self { folder, written: folder.written()?, entries, refused, lost })
     }
 
     /// `entry` with what a step `way` can take of it now, each change as the step finds it and as it leaves it, and why the rest stays.
@@ -943,14 +956,14 @@ impl<'a> Now<'a> {
         (left, rest, why)
     }
 
-    /// Whether `now` currently holds any takes on record (`versions`, `discarded`, `unread`) or
-    /// in flight (`pending` / queued `asks`).
-    fn box_has_takes(&self, now: &Boxed) -> bool {
+    /// Whether `now`, a box `entry` made or brought back, has takes that came after that (`Entry::came_with`), or some on their way.
+    fn has_takes_since(&self, entry: &Entry, now: &Boxed) -> bool {
         let has_lock_takes = self
             .folder
             .reading_lock(|lock| {
                 lock.asset(&now.name).is_some_and(|held| {
-                    (held.id.is_empty() || now.id.is_empty() || held.id == now.id) && held.has_versions()
+                    (held.id.is_empty() || now.id.is_empty() || held.id == now.id)
+                        && (held.on_record().any(|version| !entry.came_with(version)) || !held.unread.is_empty())
                 })
             })
             .unwrap_or(false);
@@ -977,13 +990,11 @@ impl<'a> Now<'a> {
             .unwrap_or(false)
     }
 
-    /// Whether undoing `entry` on canvas would delete a newly created box that has since received
-    /// work (standing entries in its own node scope, takes on record or in flight, or modified
-    /// fields). Returns `"<Name> has changed since. Delete it instead."` when protected.
+    /// Whether undoing `entry` on canvas would delete a box it made or brought back that has since received
+    /// work (standing entries in its own node scope, takes that came since, or modified fields).
+    /// Returns `"<Name> has changed since. Delete it instead."` when protected. A box a chat made
+    /// stays by itself where its words changed (`parted`), so only its takes count here.
     fn creation_protected(&self, entry: &Entry) -> Option<String> {
-        if entry.is_chats() {
-            return None;
-        }
         for change in &entry.changes {
             let Change::Asset { name, before: None, after: Some(was) } = change else { continue };
             let Some(now) = self.written.get(name).filter(|now| was.id.is_empty() || was.id == now.id) else {
@@ -991,12 +1002,11 @@ impl<'a> Now<'a> {
             };
             let scope = node_scope(&now.id, &now.name);
             let legacy_scope = (!now.id.is_empty()).then(|| format!("node_name:{}", name_key(&now.name)));
-            let has_node_edits = self.entries.iter().any(|other| {
-                other.uid != entry.uid
-                    && other.undone.is_none()
+            let has_node_edits = after(&self.entries, &entry.uid).iter().any(|other| {
+                other.undone.is_none()
                     && (other.scope == scope || legacy_scope.as_deref() == Some(other.scope.as_str()))
             });
-            if has_node_edits || self.box_has_takes(now) || !same_fields(was, now) {
+            if (!entry.is_chats() && (has_node_edits || !same_fields(was, now))) || self.has_takes_since(entry, now) {
                 return Some(format!("{} has changed since. Delete it instead.", now.name));
             }
         }
@@ -1039,13 +1049,16 @@ impl<'a> Now<'a> {
     }
 
     /// What a step back takes with nothing named: the newest that stands (in `scope`, if given) and has something left to take back.
-    /// In `"canvas"` scope, a protected box creation stops the walk instead of being silently skipped.
+    /// In `"canvas"` scope, a protected box creation stops the walk instead of being silently skipped, until a step was refused for it: then
+    /// it's told, and what's older has its turn.
     fn undo_head(&self, scope: Option<&str>) -> Option<&Entry> {
         self.entries.iter().rev().find(|entry| {
             scope.is_none_or(|s| entry.scope == s)
                 && entry.undone.is_none()
-                && (self.takes(entry, Way::Back)
-                    || (scope == Some(SCOPE_CANVAS) && self.creation_protected(entry).is_some()))
+                && match scope == Some(SCOPE_CANVAS) && self.creation_protected(entry).is_some() {
+                    true => !self.refused.contains(&entry.uid),
+                    false => self.takes(entry, Way::Back),
+                }
         })
     }
 
@@ -1444,6 +1457,9 @@ pub(super) fn composed(folder: &Folder, made: Vec<Made>, written: &Written, extr
 pub(super) fn committed(folder: &Folder, entries: Option<Vec<Entry>>) {
     let Some(entries) = entries else { return };
     let book = book(folder);
+    if entries.last().is_some_and(|entry| entry.scope == SCOPE_CANVAS) {
+        book.refused.lock().expect("refused lock").clear();
+    }
     book.change(|held| *held = entries);
     tell(folder);
 }
@@ -1599,6 +1615,7 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             && scope == Some(SCOPE_CANVAS)
             && let Some(reason) = now.creation_protected(entry)
         {
+            book.refused.lock().expect("refused lock").insert(entry.uid.clone());
             return Err(Error::new(Kind::Conflict, "history_conflict", reason).next("cozy open"));
         }
         let projected = now.resolved_for_node_scope(entry);

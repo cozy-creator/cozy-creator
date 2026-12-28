@@ -4236,7 +4236,7 @@ export class CanvasStore {
       rec.id,
       key,
       step,
-      step.lost.length ? `${name} now uses ${toolName(tool)}, which doesn't take ${step.lost.join(" or ")}` : undefined,
+      `${name} now uses ${toolName(tool)}${step.lost.length ? `, which doesn't take ${step.lost.join(" or ")}` : ""}`,
     )
     this.syncActiveDraftFromLive(rec.id)
     if (tool.makes === "image" && holdsPictures(rec.asset)) this.patchUiById(rec.id, { hereWords: undefined })
@@ -4313,8 +4313,8 @@ export class CanvasStore {
     this.retool(rec.id, key, comingOff(rec.asset, valuesOf(rec), known), `Took ${word} off ${name}. ${words}`)
   }
 
-  private retool(id: NodeId, key: string, step: ToolStep, said?: string) {
-    const edit = this.stepNode(key, said ?? `Changed ${key}'s tool`)
+  private retool(id: NodeId, key: string, step: ToolStep, said: string) {
+    const edit = this.stepNode(key, said)
     const touched = new Set([...Object.keys(step.fields), ...Object.keys(step.row.fields ?? {})])
     const pruneTyped = this.pruneTouchedFields(id, touched)
     let note = 0
@@ -4334,7 +4334,7 @@ export class CanvasStore {
     )
     if (!step.row.tool) this.patchUiById(id, { hereWords: undefined })
     this.reshape(key)
-    if (said) note = this.offer(edit, said)
+    note = this.offer(edit, said)
   }
 
   pin(name: string, number: number, edit?: string) {
@@ -4358,13 +4358,16 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec) return
     const key = rec.localName
-    const edit = this.stepNode(key, `${on ? "Starred" : "Unstarred"} ${key}`)
+    const words = `${on ? "Starred" : "Unstarred"} ${key}`
+    const edit = this.stepNode(key, words)
+    const note = this.offer(edit, words)
     this.patch(
       key,
       { starred: on },
       { fields: { starred: on || null } },
       on ? "star" : "unstar",
       edit,
+      { refused: () => dismiss(note) },
     )
   }
 
