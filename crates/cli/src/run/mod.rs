@@ -107,6 +107,8 @@ struct RunArgs {
     #[arg(long = "rewriter", value_name = "ENHANCER")]
     rewriter: Option<String>,
     /// Skip automatic prompt enhancement and send the prompt verbatim.
+    ///
+    /// MiniMax-H3-Image wants a full description that also names what is to stay. Without one, a person can vanish from an edit.
     #[arg(long = "no-enhance", visible_alias = "raw")]
     no_enhance: bool,
 }
