@@ -274,10 +274,8 @@ fn a_lock_keeps_what_was_not_sent() {
         let vault = open_test_vault(&api, root.path(), "chats", "a passphrase");
         let project = api.projects.open(&api, &vault.root).unwrap();
         let mut chat = Chat::with(root, api, project, SMALL, 8_192).await;
-        // No machine is up for it, so it has no run.
-        chat.project.folder.set_machines(&["elsewhere".into()]).unwrap();
-        let asked = json!({"names": ["chat"], "on": ["elsewhere"], "question": "Remember FACT-marigold."});
-        chat.http.post(format!("{}/runs", chat.at)).json(&asked).send().await.unwrap();
+        // Neither has a GPU for it, so it has no run.
+        chat.post("runs", json!({"names": ["chat"], "on": ["rental", "local"], "question": "Remember FACT-marigold."})).await;
         let take = chat.row("chat").await.takes.pop().map(|take| take.id);
         chat.lines("RECALL", take.as_deref()).await;
 
@@ -303,6 +301,46 @@ fn a_lock_keeps_what_was_not_sent() {
             super::chat_line::locked(&chat.api, &chat.project).unwrap();
         }
         assert_eq!(texts(&chat.line().await), [("HOLD Go on.", true), ("and then", false)]);
+        chat.down().await;
+    });
+}
+
+/// The machine its project prefers may write its memory to a disk, which an encrypted project's words never go to: no person named it, so a
+/// message in line goes to one that keeps them, as the question before it did, and its render says why. A lock keeps it as it was asked.
+#[test]
+fn a_message_in_line_passes_over_the_projects_machine() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let vault = open_test_vault(&api, root.path(), "chats", "a passphrase");
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        let chat = Chat::with(root, api, project, SMALL, 8_192).await;
+        super::files_room_tests::rental(&chat.api, "rental", 1, Some(1 << 40));
+        super::files_room_tests::rental(&chat.api, "swaps", 2, Some(1 << 40));
+        let frame = chat.api.machines.frame("swaps").unwrap();
+        chat.api.machines.stream_test_frame("swaps", ::api::machine::StatusFrame { swap: Some(::api::machine::Swap::Disk), ..frame });
+        chat.project.folder.set_machines(&["swaps".into()]).unwrap();
+
+        chat.lets(true);
+        chat.post("runs", json!({"names": ["chat"], "on": [], "question": "HOLD Remember FACT-marigold."})).await;
+        let first = chat.row("chat").await.takes.pop().unwrap().id;
+        let take = new_key();
+        chat.post("assets/chat/messages", json!({"take": take, "text": "RECALL", "after": first, "on": []})).await;
+        chat.lets(false);
+        chat.till("both answers, or why not", |chat| chat.idle() && (chat.model.heard().len() == 2 || chat.project.folder.walk_now().unwrap().walk.messages.iter().any(|message| message.failure.is_some()))).await;
+        let line = chat.line().await;
+        assert!(line.is_empty(), "{line:?}");
+        assert_eq!(chat.shown("chat").await.pop().unwrap().2, "FACT-marigold");
+        let board = chat.project.jobs.board();
+        assert!(board.said.iter().any(|said| said.message.starts_with("swaps ")), "{:?}", board.said);
+
+        chat.lets(true);
+        chat.post("runs", json!({"names": ["chat"], "on": [], "question": "HOLD Go on."})).await;
+        chat.till("its run", |chat| chat.project.folder.walk_now().unwrap().pending.values().any(|pending| pending.run > 0)).await;
+        super::chat_line::locked(&chat.api, &chat.project).unwrap();
+        let kept = chat.project.folder.walk_now().unwrap().walk.messages.pop().unwrap();
+        assert!(kept.target.any && kept.target.on.is_empty(), "{:?}", kept.target);
         chat.down().await;
     });
 }

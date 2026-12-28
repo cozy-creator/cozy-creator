@@ -11,7 +11,7 @@ use std::{
 
 use api::{
     calcifer::{
-        Event, On,
+        Event, NoteLevel, On,
         project::{MessageChange, MessageNow, MessageSay, Pickup, Question, Returned},
     },
     error::{Error, Kind},
@@ -33,7 +33,7 @@ use super::{
     begin, chat,
     chat_work::{Working, runs},
     folder::{Ask, Lock, Target, WalkFile},
-    graph, keyed, new_key, planned, takes_held, unseen, vault, written,
+    graph, jobs::Told, keep_job, keyed, new_key, planned, takes_held, unseen, vault, written,
 };
 use crate::{
     api::{Api, Refusal, parse},
@@ -286,7 +286,12 @@ async fn asks(api: &Arc<Api>, project: &Arc<Project>, message: &Message, name: &
     };
     let how = Terms { with: Some(&with), ..Terms::default() };
     let plan = planned(api, &project.id, asked, &how).await.map_err(|Refusal(why)| why)?;
-    begin(api, plan, &how).map(drop).map_err(|Refusal(why)| why)
+    let asked = begin(api, plan, &how).map_err(|Refusal(why)| why)?;
+    // Nobody waits for this answer, so its render says what it warns of.
+    for said in asked.said.into_iter().filter(|said| said.level == NoteLevel::Warning) {
+        keep_job(&project.folder, project.jobs.told(Told::Warning { message: said.message, name: Some(name.to_owned()) }));
+    }
+    Ok(())
 }
 
 /// `message` isn't asked by itself any more, unless it was changed since.
@@ -360,7 +365,9 @@ pub(super) fn locked(api: &Api, project: &Project) -> Result<(), Error> {
             if walk.walk.messages.iter().any(|message| message.of == of && message.after == after && message.text == text) {
                 continue;
             }
-            let on = target.on.iter().filter(|on| !matches!(on, On::New(_))).cloned().collect::<Vec<_>>();
+            // Where it was going isn't what its person named.
+            let named = target.on.iter().filter(|on| !target.any && !matches!(on, On::New(_)));
+            let on = named.cloned().collect::<Vec<_>>();
             let target = Target { any: on.is_empty(), on, hub: target.hub.clone() };
             kept.push((take, Message { key: new_key(), of, text, pasted, after, returned, target, goes: Goes::Held, failure: None }));
         }
