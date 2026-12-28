@@ -168,7 +168,8 @@ function promptTransfer(fields: Fields, from: Tool | undefined, toField: string,
 /** Its words moved from where a box of `from` holds them to where `tool` reads them: the fields that change. */
 function wordsTo(fields: Fields, from: Tool | undefined, tool: Tool, overrideFromPrimary?: string): Fields {
   const reads = mainText(tool.fields)?.field ?? "prompt"
-  return promptTransfer(fields, from, reads, new Set(tool.fields.map((field) => field.field)), overrideFromPrimary)
+  const visibleAsks = new Set(tool.fields.filter((field) => !field.hidden).map((field) => field.field))
+  return promptTransfer(fields, from, reads, visibleAsks, overrideFromPrimary)
 }
 
 /**
@@ -272,11 +273,15 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
     }
     return { row: { ...row, ...numbered, fields: shown }, tool: tool.id, fields: sentFields, back, lost: [] }
   }
-  // A swap: what the new tool asks of keeps, and so do its words (including any unmigrated legacy fields), in the field it reads them from.
-  const asks = new Set(tool.fields.map((field) => field.field))
+  // A swap: what the new tool visibly asks of keeps, and so do its words (including any unmigrated legacy fields),
+  // in the field it reads them from. Never copy hidden (e.g. inferable) fields across tool switches (cl-1844).
+  const hiddenFrom = new Set((from?.fields ?? []).filter((field) => field.hidden).map((field) => field.field))
+  const asks = new Set(tool.fields.filter((field) => !field.hidden).map((field) => field.field))
   const { kept: addOns, lost } = addOnsOn(fields, from, tool)
   const send: Fields = { ...initial, node_kind: tool.makes }
-  for (const field of Object.keys(fields)) if (!asks.has(field) && !OWN.includes(field) && field !== "prompt") send[field] = null
+  for (const field of Object.keys(fields)) {
+    if ((!asks.has(field) || hiddenFrom.has(field)) && !OWN.includes(field) && field !== "prompt") send[field] = null
+  }
   Object.assign(send, wordsTo(fields, from, tool))
   if (JSON.stringify(addOns.lora ?? undefined) !== JSON.stringify(fields.lora)) send.lora = addOns.lora
   if (JSON.stringify(addOns.models ?? undefined) !== JSON.stringify(fields.models)) send.models = addOns.models

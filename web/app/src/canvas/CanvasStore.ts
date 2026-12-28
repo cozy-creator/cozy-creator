@@ -64,11 +64,8 @@ import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls
 import {
   angleOf,
   baseOf,
-  FPS,
-  framesIn,
   isEditMention,
   mentionRoleOf,
-  pickupAt,
   rolePrefixOf,
   slotFieldKey,
   splitRolePrefix,
@@ -1609,7 +1606,7 @@ export class CanvasStore {
       this.updateRecord(id, (cur) => ({
         ...cur,
         render: clearWatchOverlay(cur.render),
-        ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
+        ui: { ...cur.ui, hereWords: true, timelineOpen: undefined },
       }))
       return created.draft
     }
@@ -1645,7 +1642,7 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
+      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined },
     }))
     return created.draft
   }
@@ -1681,7 +1678,7 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
+      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined },
     }))
   }
 
@@ -1711,7 +1708,7 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({
             ...cur,
             render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
+            ui: { ...cur.ui, hereWords: true, timelineOpen: undefined },
           }))
         } else {
           this.notify(key)
@@ -1731,7 +1728,7 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({
             ...cur,
             render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: undefined, timelineOpen: undefined, viewed: undefined, continuing: undefined, continuingFps: undefined },
+            ui: { ...cur.ui, hereWords: undefined, timelineOpen: undefined, viewed: undefined },
           }))
         } else {
           this.notify(key)
@@ -1749,7 +1746,6 @@ export class CanvasStore {
       this.ensureDraftForId(rec.id, true)
     }
     if (this.inPlace?.name === rec.localName) this.ports.focusFit?.()
-    const alreadyOnDraft = Boolean(rec.ui.hereWords) && !watched(rec)
     this.focusing = rec.localName
     this.updateRecord(rec.id, (cur) => ({
       ...cur,
@@ -1758,7 +1754,6 @@ export class CanvasStore {
         ...cur.ui,
         hereWords: true,
         timelineOpen: undefined,
-        ...(alreadyOnDraft ? {} : { continuing: undefined, continuingFps: undefined }),
       },
     }))
   }
@@ -2484,12 +2479,8 @@ export class CanvasStore {
     }
 
     let nextHereWords = cur.ui.hereWords
-    let nextContinuing = cur.ui.continuing
-    let nextContinuingFps = cur.ui.continuingFps
     if (renderRes.clearVideoDraftMode) {
       nextHereWords = undefined
-      nextContinuing = undefined
-      nextContinuingFps = undefined
     }
     const newest = latest?.number
     if (
@@ -2521,8 +2512,6 @@ export class CanvasStore {
       warningsChanged ||
       cur.ui.viewed !== nextViewed ||
       cur.ui.hereWords !== nextHereWords ||
-      cur.ui.continuing !== nextContinuing ||
-      cur.ui.continuingFps !== nextContinuingFps ||
       cur.ui.slid !== nextSlid
     const nextRun = renderRes.updateRun ? renderRes.nextRun : cur.run
     const recordChanged =
@@ -2544,8 +2533,6 @@ export class CanvasStore {
             ...(warningsChanged ? { warnings: nextWarnings } : {}),
             viewed: nextViewed,
             hereWords: nextHereWords,
-            continuing: nextContinuing,
-            continuingFps: nextContinuingFps,
             slid: nextSlid,
           }
         : cur.ui
@@ -3104,7 +3091,7 @@ export class CanvasStore {
       render: clearWatchOverlay(cur.render),
       ui: {
         ...cur.ui,
-        ...(clearDraftMode ? { hereWords: undefined, continuing: undefined, continuingFps: undefined } : {}),
+        ...(clearDraftMode ? { hereWords: undefined } : {}),
       },
     }))
     if (asset.fields?.character) {
@@ -3190,85 +3177,12 @@ export class CanvasStore {
     }
   }
 
-  async beginVideoPickup(name: string, frame: number) {
-    const rec = this.get(name)
-    const shown = rec && shownOf(rec)
-    const tool = lookupTool(this.tools.get(), rec?.asset?.tool, rec?.asset?.kind)
-    if (!rec?.asset || shown?.field !== "video" || shown.number === undefined || !tool?.pickup || !this.projectId) return
-    const id = rec.id
-    const number = shown.number
-    try {
-      const source = (await this.client.asset(this.projectId, this.servedName(rec.localName))).versions.find(
-        (version) => version.number === number,
-      )
-      if (!this.active) return
-      const now = this.getById(id)
-      if (!now || shownOf(now)?.number !== number) return
-      const fields = source && "fields" in source ? source.fields : undefined
-      if (fields && typeof fields === "object" && !Array.isArray(fields)) {
-        const saved = fields as Record<string, unknown>
-        for (const field of new Set([...tool.fields.map((f) => f.field), "models", "lora"])) {
-          this.setDraft(now.localName, field, saved[field] ?? null)
-        }
-      }
-      const fps = shown.fps ?? FPS
-      const cut = pickupAt(frame, framesIn(shown, fps), tool.pickup)
-      this.ports.focusFit?.()
-      this.updateRecord(id, (cur) => ({
-        ...cur,
-        render: clearWatchOverlay(cur.render),
-        ui: {
-          ...cur.ui,
-          hereWords: true,
-          timelineOpen: undefined,
-          continuing: cut ? { take: `<${cur.localName}.${number}>`, out_frame: cut } : undefined,
-          continuingFps: fps,
-        },
-      }))
-      this.ensureDraftForId(id, false)
-      this.syncActiveDraftFromLive(id)
-      void this.keepDrafts(id)
-      this.focusing = now.localName
-    } catch (error) {
-      this.note("Couldn't load this video's prompts", error)
-    }
-  }
-
-  continueFrom(name: string, from: string, number: number) {
-    const rec = this.get(name)
-    if (!rec) return
-    const file = this.fileOf(`${from}.${number}`, rec.localName)
-    const snap = lookupTool(this.tools.get(), rec.asset?.tool, rec.asset?.kind)?.pickup
-    if (!snap || file?.field !== "video") return
-    const fps = file.fps ?? FPS
-    const last = framesIn(file, fps)
-    const end = pickupAt(last, last, snap)
-    if (end === null) return this.note(`Take ${number} of ${from} is too short for this tool to continue from`)
-    this.updateRecord(rec.id, (cur) => ({
-      ...cur,
-      render: clearWatchOverlay(cur.render),
-      ui: {
-        ...cur.ui,
-        hereWords: true,
-        timelineOpen: undefined,
-        continuing: { take: `<${mentionFrom(cur.localName, from, number)}>`, out_frame: end },
-        continuingFps: fps,
-      },
-    }))
-    this.ensureDraftForId(rec.id, true)
-    this.ports.openHere(rec.localName)
-  }
-
   playbackOf(name: string, fps: number): VideoPlayback {
     const id = this.byLocalName.get(name) ?? asNodeId(`orphan:${name}`)
     let held = this.playbacks.get(id)
     if (!held) this.playbacks.set(id, (held = new VideoPlayback(fps)))
     held.fps = fps
     return held
-  }
-
-  stopContinuing(name: string) {
-    this.patchUi(name, { continuing: undefined, continuingFps: undefined })
   }
 
   videoTakes(besides: string): Array<{ name: string; number: number }> {
@@ -3549,7 +3463,6 @@ export class CanvasStore {
     const id = rec.id
     // A timeline render owns the selected interval, independently of a draft prompt or pickup.
     if (!also.videoSpan && !also.take) this.sayLeftOut(key, asset)
-    if (!also.videoSpan && !also.pickup && rec.ui.continuing && also.question === undefined) also = { ...also, pickup: rec.ui.continuing }
     const wasEditingDraft = !also.videoSpan && Boolean(rec.ui.hereWords) && !watched(rec)
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
 
@@ -3602,7 +3515,7 @@ export class CanvasStore {
         ...cur.ui,
         waiting: undefined,
         scrub: undefined,
-        ...(wasEditingDraft ? { hereWords: undefined, continuing: undefined, continuingFps: undefined } : {}),
+        ...(wasEditingDraft ? { hereWords: undefined } : {}),
         ...(also.characterLook ? { characterDraft: false, characterPreview: take, viewed: undefined } : {}),
       },
     }))
@@ -4228,10 +4141,6 @@ export class CanvasStore {
       return true
     }
     const own = file.from !== undefined && nameKey(file.from) === nameKey(key)
-    if (!own && file.from && file.number && file.field === "video" && lookupTool(this.tools.get(), asset.tool, asset.kind)?.pickup) {
-      this.continueFrom(key, file.from, file.number)
-      return true
-    }
     if (this.joins(key)) {
       if (!own) this.joinVersion(key, { output: file.field, sha256: file.sha256, field: file.field, path: "" }, file.sha256, file.name)
       return true
@@ -5076,11 +4985,10 @@ export class CanvasStore {
           this.notify(this.getById(id)!.localName)
         })
       }
-      const { waiting, continuing, chat } = this.getById(id)!.ui
+      const { waiting, chat } = this.getById(id)!.ui
       const asked = chat?.sent?.map((one) => ({ ...one, asked: { ...one.asked, text: one.asked.text && String(change(one.asked.text) ?? "") } }))
       const line = chat?.line?.map((one) => ({ ...one, text: String(change(one.text) ?? "") }))
       if (chat && !(same(asked, chat.sent) && same(line, chat.line))) this.patchUiById(id, { chat: { ...chat, sent: asked, line } })
-      if (continuing && !same(change(continuing), continuing)) this.patchUiById(id, { continuing: change(continuing) as typeof continuing })
       if (waiting && !same(change(waiting), waiting)) {
         // It waits for a computer to be picked: a question goes back where it was written if a file it names won't come.
         const { question, ...rest } = change(waiting) as Also
