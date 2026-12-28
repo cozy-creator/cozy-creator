@@ -625,6 +625,24 @@ mod tests {
         }
     }
 
+    /// On a card that has 160 MiB less than it says, where the count leaves the whole step nothing to spare (cr-741): 4 MP from
+    /// five references then goes in groups of heads.
+    #[test]
+    fn a_step_gets_through_on_a_card_with_less_than_it_says() {
+        use strassen::exec::finer::gets_through;
+        let cfg = Flux3KleinConfig { num_mode_blocks: 2, num_single_blocks: 3, ..Flux3KleinConfig::distilled() };
+        let mut r = MemoryWeightResolver::new();
+        for t in derive_manifest_from_author_forward(&cfg).unwrap().weights {
+            let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+            let enc = if t.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 };
+            r.insert_shaped("model", &t.key, shape, enc).unwrap();
+        }
+        let step = record_graph(&cfg, &r, [16_384, 512, 5 * 4_096]).unwrap();
+        let whole = gets_through(&step, u64::MAX, u64::MAX, false, |_, _| 1 << 20).unwrap();
+        let there = whole - (160 << 20);
+        assert!(gets_through(&step, whole, there, false, |_, _| 1 << 20).unwrap() <= there);
+    }
+
     /// 4 MP from five references with Klein Base (cr-733): beside what one pass needs, both need no more than the rows of the
     /// one that waits, whether the two texts are as long as each other or not. And each block's weights are read once.
     #[test]
@@ -658,11 +676,18 @@ mod tests {
             })
             .unwrap()
         };
-        let least = |graph: &OpGraph, tight| {
+        let plans = |graph: &OpGraph, tight| {
             let budget = HardwareBudget { usable_vram_bytes: 64 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 4, block_compute_ms_hint: 10.0 };
             let policy = PlanSearchPolicy { tight, ..PlanSearchPolicy::default() };
-            compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(1 << 20)).unwrap().least_bytes().unwrap()
+            compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(1 << 20)).unwrap()
         };
+        // Shift, scale and gate of each block, spread where they're used and not written out.
+        for texts in [&[512][..], &[512, 512], &[512, 77]] {
+            let ladder = plans(&step(texts), false);
+            let spread = ladder.primary().unwrap().segment_opts.iter().map(|segment| segment.plan.segmented_broadcast.len()).sum::<usize>();
+            assert_eq!(spread, 3 * cfg.num_single_blocks * texts.len(), "{texts:?}");
+        }
+        let least = |graph: &OpGraph, tight| plans(graph, tight).least_bytes().unwrap();
         let waits = ((img + 512 + refs) * cfg.dim * 2) as u64;
         let needs = [1, 2, 4, 8].map(|groups| {
             let needs = [&[512][..], &[512, 512], &[512, 77]].map(|texts| {
