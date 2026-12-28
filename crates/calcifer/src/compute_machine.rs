@@ -1189,6 +1189,10 @@ pub(crate) mod tests {
         }
 
         fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>, _background: bool) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
+            // One that went since is no answer, as reading it fails (`RemoteMachine`).
+            if objects.iter().any(|(.., path)| !path.exists()) {
+                return Box::pin(async { Err(LinkError::Unanswered("a file to send is gone".into())) });
+            }
             let ranges = objects.into_iter().map(|(digest, length, path)| if damaged(&digest, &path) { vec![] } else { vec![(0, length)] }).collect();
             Box::pin(async move { Ok(ranges) })
         }
