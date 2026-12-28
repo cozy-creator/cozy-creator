@@ -140,6 +140,8 @@ struct Unit {
     lacks: Vec<(Reference, String)>,
     made: Vec<Made>,
     owes: Vec<Made>,
+    /// Projects it keeps, once for each time (`project_objects::change`), however many runs it accepted there then.
+    keeps: Vec<LocalPrivateStorage>,
     /// The same in every pass: when it is, and the ids of the runs it accepts, by their keys.
     now: Duration,
     ids: HashMap<String, i64>,
@@ -216,8 +218,10 @@ impl Unit {
             let open = crate::private_io::Open::of(&project);
             its.iter_mut().for_each(|made| made.open = Some(open.clone()));
             let made = crate::project_objects::change(&its[0].storage, keeps, durable, |project| its.iter().try_for_each(|made| made.change.make(project, &made.name)));
-            if let Err(error) = made {
-                its.iter_mut().for_each(|made| made.done = Err(crate::journal::again(&error)));
+            match made {
+                Err(error) => its.iter_mut().for_each(|made| made.done = Err(crate::journal::again(&error))),
+                Ok(()) if keeps => self.keeps.push(its[0].storage.clone()),
+                Ok(()) => {}
             }
             self.made.extend(its);
             owes = others;
@@ -227,17 +231,10 @@ impl Unit {
     /// Its rows are written, or never will be: payloads that none names go again. One that can't go now stays, and nothing reads it.
     fn end(self) {
         let mut gone: Vec<(LocalPrivateStorage, Vec<String>)> = vec![];
-        let mut kept: Vec<LocalPrivateStorage> = vec![];
-        for made in self.made {
-            match made.change {
-                Change::Keep if made.done.is_ok() => kept.push(made.storage),
-                Change::Payload { .. } if made.row == Row::None => {
-                    match gone.iter_mut().find(|(of, _)| of.project_id == made.storage.project_id) {
-                        Some((_, names)) => names.push(made.name),
-                        None => gone.push((made.storage, vec![made.name])),
-                    }
-                }
-                _ => {}
+        for made in self.made.into_iter().filter(|made| matches!(made.change, Change::Payload { .. }) && made.row == Row::None) {
+            match gone.iter_mut().find(|(of, _)| of.project_id == made.storage.project_id) {
+                Some((_, names)) => names.push(made.name),
+                None => gone.push((made.storage, vec![made.name])),
             }
         }
         for (storage, names) in gone {
@@ -245,7 +242,7 @@ impl Unit {
                 names.iter().try_for_each(|name| project.execute("DELETE FROM payloads WHERE id=?1", [name]).map(drop).map_err(failed))
             });
         }
-        crate::private_io::rest(&self.rests, &kept);
+        crate::private_io::rest(&self.rests, &self.keeps);
     }
 }
 
