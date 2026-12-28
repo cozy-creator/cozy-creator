@@ -366,16 +366,25 @@ impl Named {
     }
 }
 
-pub(super) fn named(folder: &Folder) -> Named {
+/// None: an edit on record is one that only a newer Cozy can read, so what it names can't be told.
+pub(super) fn named(folder: &Folder) -> Result<Option<Named>, Error> {
+    if folder.ops_unread()? {
+        return Ok(None);
+    }
     let mut named = Named::default();
-    for change in book(folder).entries().iter().flat_map(|entry| &entry.changes) {
-        match change {
-            Change::Asset { before, after, .. } => [before, after].into_iter().flatten().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value)),
-            Change::Fields { fields, .. } => fields.iter().for_each(|(field, (before, after))| [before, after].into_iter().for_each(|value| named.add(field, value))),
-            Change::Card { .. } | Change::Take { .. } | Change::Metadata { .. } | Change::Renamed { .. } => {}
+    for row in folder.ops()? {
+        // As it's stored: a field that a newer Cozy added to a change it knows may name a file too.
+        named.add("", &Value::String(row.changes.clone()));
+        let Some(entry) = Entry::of(row) else { return Ok(None) };
+        for change in &entry.changes {
+            match change {
+                Change::Asset { before, after, .. } => [before, after].into_iter().flatten().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value)),
+                Change::Fields { fields, .. } => fields.iter().for_each(|(field, (before, after))| [before, after].into_iter().for_each(|value| named.add(field, value))),
+                Change::Card { .. } | Change::Take { .. } | Change::Metadata { .. } | Change::Renamed { .. } => {}
+            }
         }
     }
-    named
+    Ok(Some(named))
 }
 
 /// `changes`, made by `by`, in `entries`: one more entry, or onto what `edits` began, if one did and it stands. The rows that change.

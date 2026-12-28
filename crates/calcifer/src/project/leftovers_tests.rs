@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 
-use super::{super::{chat_tests::make, plain_tests}, *};
+use super::{super::{chat_tests::make, now_ms, plain_tests}, *};
 
 /// What a test does as a deletion of its project's begins to read the files.
 type Then = Box<dyn FnOnce() + Send>;
@@ -59,7 +59,24 @@ async fn a_file_that_undo_brings_back_is_no_leftover() {
     assert!(undone.status().is_success(), "{}", undone.text().await.unwrap());
     let source = || folder.written().unwrap().get("Cut").unwrap().get("video_timeline").map(|timeline| timeline["source"]["sha256"].clone());
     assert_eq!((source(), at.exists()), (Some(json!(first)), true));
+
+    // A draft of a box names one.
+    let (third, _) = film(&project, "the third film");
+    let made = made_by_a_run(&third, "the third film");
+    let left = || found(&project, &made).unwrap().map(|left| left.len());
+    assert_eq!(left().unwrap(), 1);
+    let draft = format!("{base}/assets/Cut/drafts/a");
+    let says = json!({"number": 1, "at_ms": 1, "active": false, "tool": "fixture/video", "fields": {"video_timeline": {"source": {"sha256": third}}}});
+    assert!(http.put(&draft).json(&says).send().await.unwrap().status().is_success());
+    assert_eq!(left().unwrap(), 0);
+    assert!(http.delete(&draft).send().await.unwrap().status().is_success());
+    assert_eq!(left().unwrap(), 1);
     server.abort();
+
+    // An edit that only a newer Cozy can read may name any.
+    let newer = super::super::db::OpRow { uid: "newer".into(), id: 900, at_ms: now_ms(), by: r#"{"via": "page"}"#.into(), words: "Painted it".into(), edits: "[]".into(), changes: r#"[{"kind": "painted", "name": "Cut"}]"#.into(), undone: None };
+    folder.act(|| folder.write_ops(vec![newer], vec![])).unwrap();
+    assert_eq!(left().unwrap_err().code, "project_newer");
 
     let mut named = history::Named::default();
     named.add("approved", &Value::String(folder::hex_of(&first)[..12].to_owned()));

@@ -63,6 +63,12 @@ pub(super) fn read(folder: &Folder) -> Result<Kept, Error> {
     Ok(found.into_iter().map(|(held, takes)| (held, Drafts { rev: rev(), takes })).collect())
 }
 
+/// Every draft on record as it's stored, one that can't be read too, and those of a deleted box that Undo can bring back.
+pub(super) fn stored(folder: &Folder) -> Result<Vec<String>, Error> {
+    let records = |conn: &Connection| Ok(conn.prepare("SELECT record FROM project_drafts")?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?);
+    folder.journal_read(records).map_err(|_| unavailable())
+}
+
 fn write(project: &Project, name: &str, write: impl FnOnce(&Transaction<'_>, &str) -> store::Result<()>) -> Result<Drafts, Error> {
     let held = project.folder.reading_boxes(|written| written.get(name).map(id_of))?;
     let held = held.ok_or_else(|| Error::new(Kind::NotFound, "asset_unknown", format!("There's no box called {name} in this project.")))?;

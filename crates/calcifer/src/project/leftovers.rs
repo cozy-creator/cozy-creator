@@ -19,7 +19,7 @@ use axum::{
     http::StatusCode,
 };
 
-use super::{Doc, Project, blocking, folder, history, keyed, purge, vault, walker};
+use super::{Doc, Project, blocking, draft_takes, folder, history, keyed, purge, vault, walker};
 use crate::{
     api::{Api, Refusal, parse},
     store::{Made, RunJournal as _},
@@ -98,7 +98,7 @@ fn made(api: &Api, project: &Project) -> Result<BTreeMap<String, Made>, Refusal>
     Ok(made.into_iter().filter(|made| walker::is_owed_key(&made.key)).map(|made| (made.digest.clone(), made)).collect())
 }
 
-/// Those of `made` that are here as Cozy left them, and that nothing uses, nor an edit that Undo or Redo can bring back. Or why it can't be told.
+/// Those of `made` that are here as Cozy left them, and that nothing uses, nor names in a draft or an edit that Undo or Redo can bring back. Or why it can't be told.
 fn found(project: &Project, made: &BTreeMap<String, Made>) -> Result<Result<Vec<(Leftover, PathBuf)>, Error>, Error> {
     let folder = &project.folder;
     let (doc, lock) = (Doc::load(folder)?, folder.lock()?);
@@ -114,10 +114,14 @@ fn found(project: &Project, made: &BTreeMap<String, Made>) -> Result<Result<Vec<
     if let Some(why) = folder.history_lost(&lock, &kept) {
         return Ok(Err(Error::new(Kind::Conflict, "project_history_lost", why).next("cozy status")));
     }
-    let undoable = history::named(folder);
+    let Some(mut named) = history::named(folder)? else {
+        let said = "A newer Cozy has edited this project, and this one can't tell which files that still needs. Update Cozy, then look again.";
+        return Ok(Err(Error::new(Kind::Conflict, "project_newer", said).next("cozy update")));
+    };
+    draft_takes::stored(folder)?.into_iter().for_each(|draft| named.add("", &draft.into()));
     let going = |run: u64| used.runs.contains(&run) || lock.pending.values().any(|pending| pending.run == run);
     let mut left: Vec<(Leftover, PathBuf)> = made.values()
-        .filter(|made| !kept.contains(&made.digest) && !undoable.has(&made.digest) && !going(made.run))
+        .filter(|made| !kept.contains(&made.digest) && !named.has(&made.digest) && !going(made.run))
         .filter_map(|made| {
             let file = lock.files.get(&made.digest)?;
             let at = folder.path(&file.path)?;
