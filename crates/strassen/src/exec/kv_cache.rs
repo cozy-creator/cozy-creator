@@ -9,7 +9,7 @@
 //!   non-BF16 casts) quantize/dequantize directly on GPU (`compute_stream`) with zero D2H/H2D
 //!   bounce and zero CPU codec overhead.
 //! - **Tier 1 (`PinnedHost`):** Strictly governed by [`varena::PinnedHostBudget`] + cross-process
-//!   host ledger (`RS-10`), for which idle models make way, ALWAYS backed by real page-locked `PinnedHostBuf`
+//!   host ledger (`RS-10`) + `host_ram_reclaim`, ALWAYS backed by real page-locked `PinnedHostBuf`
 //!   on CUDA (never silently falling back to pageable `Vec<u8>`). On CUDA, `Fp8E4m3` quantizes on
 //!   GPU before DMAing the half-size FP8+scale slab D2H/H2D asynchronously on `copy_stream` into
 //!   double-buffered rotating VRAM staging slots (`>= 2`), fenced with `SyncEvent` (`ready_event`
@@ -2559,8 +2559,8 @@ impl TieredKvStore {
 
     /// Check ONLY `config.host_budget_bytes` (including staging pinned bytes, B11) and
     /// `PinnedHostBudget::limit_bytes()`. Intentionally does NOT short-circuit on
-    /// `remaining_bytes()` so `reserve_kv_host_budget` always gets a chance to ask
-    /// idle models (B8)!
+    /// `remaining_bytes()` so `reserve_kv_host_budget` always gets a chance to run
+    /// `host_ram_reclaim` (B8)!
     fn host_config_cap_allows(
         &self,
         store: &DeviceTensorStore,
@@ -3623,8 +3623,8 @@ impl TieredKvStore {
         }))
     }
 
-    /// B1 + B2: On CUDA, allocate real `PinnedHostBuf` (via `reserve_kv_host_budget`, which asks
-    /// idle models), quantize/cast on GPU if needed, and DMA compact bytes straight D2H
+    /// B1 + B2: On CUDA, allocate real `PinnedHostBuf` (via `reserve_kv_host_budget` invoking
+    /// `host_ram_reclaim`), quantize/cast on GPU if needed, and DMA compact bytes straight D2H
     /// into `PinnedHostBuf` with ZERO CPU `Vec<u8>` or CPU FP8 quant.
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
@@ -5762,22 +5762,28 @@ mod tests {
     }
 
     #[test]
-    fn idle_models_are_asked_before_failing_and_overwrites_are_atomic_b8_b9() {
-        // B8: An idle model's reservation occupies the entire 512 B host budget, and it lets go of
-        // that when asked. `write_layer` MUST ask it instead
+    fn host_ram_reclaim_is_invoked_before_failing_and_overwrites_are_atomic_b8_b9() {
+        // B8: Register an external reservation occupying the entire 512 B host budget + a reclaim
+        // callback that frees it on demand. `write_layer` MUST invoke `host_ram_reclaim` instead
         // of short-circuiting to Disk / OutOfMemory!
         let budget = varena::PinnedHostBudget::with_limit(512);
-        static IDLE: Mutex<Option<varena::PinnedHostReservation>> = Mutex::new(None);
-        static ASKED: AtomicUsize = AtomicUsize::new(0);
-        *IDLE.lock().unwrap() = budget.try_reserve(512);
+        let external_pin = Arc::new(Mutex::new(budget.try_reserve(512)));
         assert_eq!(budget.remaining_bytes(), 0);
-        budget.asks_idle(|enough| {
-            ASKED.fetch_add(1, Ordering::Relaxed);
-            drop(IDLE.lock().unwrap().take());
-            enough();
-        });
+
+        let reclaim_calls = Arc::new(AtomicUsize::new(0));
+        let ext_clone = Arc::clone(&external_pin);
+        let calls_clone = Arc::clone(&reclaim_calls);
 
         let mut store = DeviceTensorStore::with_host_ram_budget(None, Arc::clone(&budget));
+        store.set_host_ram_reclaim(Arc::new(move |_need| {
+            calls_clone.fetch_add(1, Ordering::Relaxed);
+            if let Some(pin) = ext_clone.lock().unwrap().take() {
+                drop(pin);
+                512
+            } else {
+                0
+            }
+        }));
 
         let mut kv = TieredKvStore::new(
             KvCacheConfig::new(1).with_policy(KvResidencyPolicy::ForceHost),
@@ -5790,7 +5796,7 @@ mod tests {
             .write_layer(&mut KvExecContext::cpu(&mut store), 0, &k0, &v0)
             .unwrap();
         assert_eq!(tier, KvTier::PinnedHost);
-        assert_eq!(ASKED.load(Ordering::Relaxed), 1);
+        assert_eq!(reclaim_calls.load(Ordering::Relaxed), 1);
 
         // B9: Attempt an oversized overwrite (1024 B > 512 B budget) of layer 0 -> MUST fail with
         // OutOfMemory AND leave layer 0's previous valid data completely intact!

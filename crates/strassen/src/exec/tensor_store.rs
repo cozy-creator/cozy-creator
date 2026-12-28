@@ -601,6 +601,7 @@ pub struct DeviceTensorStore {
     use_live_host_admission: bool,
     /// Something of a saved chat was forgotten since this was last asked.
     forgot: bool,
+    host_ram_reclaim: Option<Arc<dyn Fn(usize) -> usize + Send + Sync>>,
     #[cfg(feature = "cuda")]
     readback_staging: std::sync::Mutex<Option<crate::cuda_ffi::PinnedHostBuf>>,
 }
@@ -651,6 +652,7 @@ impl DeviceTensorStore {
             host_ram_budget,
             use_live_host_admission,
             forgot: false,
+            host_ram_reclaim: None,
             #[cfg(feature = "cuda")]
             readback_staging: std::sync::Mutex::new(None),
         }
@@ -667,7 +669,8 @@ impl DeviceTensorStore {
 
     /// Reserve `bytes` of pinned host RAM for a Tier 1 `KvCache` slab against the single
     /// authoritative `varena::PinnedHostBudget` (plus cross-process `RS-10` host ledger admission
-    /// when live admission is enabled). Idle models make way for it.
+    /// when live admission is enabled, and optional host-RAM reclaim hook on contention). Last, idle
+    /// models make way.
     pub(crate) fn reserve_kv_host_budget(
         &self,
         bytes: usize,
@@ -675,14 +678,45 @@ impl DeviceTensorStore {
         varena::PinnedHostReservation,
         Option<varena::ledger::host::HostPinReservation>,
     )> {
-        let ram = &self.host_ram_budget;
-        ram.or_from_idle(bytes, || {
+        let try_once = || {
             if self.use_live_host_admission {
-                ram.try_reserve_live_for_alloc(bytes).map(|(res, pin)| (res, Some(pin)))
+                self.host_ram_budget
+                    .try_reserve_live_for_alloc(bytes)
+                    .map(|(res, pin)| (res, Some(pin)))
             } else {
-                ram.try_reserve(bytes).map(|res| (res, None))
+                self.host_ram_budget
+                    .try_reserve(bytes)
+                    .map(|res| (res, None))
             }
-        })
+        };
+        if let Some(got) = try_once() {
+            return Some(got);
+        }
+        if let Some(reclaim) = self.host_ram_reclaim.as_ref() {
+            loop {
+                let limit = self.host_ram_budget.limit_bytes();
+                if bytes > limit {
+                    break;
+                }
+                let budget_deficit = bytes.saturating_sub(self.host_ram_budget.remaining_bytes());
+                // When live RS-10 admission rejects while `budget_deficit == 0` (system RAM below
+                // the safety floor despite local budget headroom), still ask the reclaim hook to
+                // evict `bytes.max(1)` of idle/reclaimable host pages before giving up.
+                let ask = if budget_deficit > 0 {
+                    budget_deficit
+                } else {
+                    bytes.max(1)
+                };
+                let freed = reclaim(ask);
+                if let Some(got) = try_once() {
+                    return Some(got);
+                }
+                if freed == 0 {
+                    break;
+                }
+            }
+        }
+        self.host_ram_budget.or_from_idle(bytes, try_once)
     }
 
     pub(crate) fn snapshot_admission_allows(&self, bytes: usize) -> bool {
@@ -698,13 +732,45 @@ impl DeviceTensorStore {
         self.use_live_host_admission = false;
     }
 
-    /// RAM for tensors that have to leave the device: idle models make way for it.
+    pub(crate) fn set_host_ram_reclaim(
+        &mut self,
+        reclaim: Arc<dyn Fn(usize) -> usize + Send + Sync>,
+    ) {
+        self.host_ram_reclaim = Some(reclaim);
+    }
+
+    /// RAM for tensors that have to leave the device. What this session only caches there makes way first, then idle models do.
     fn try_reserve_host_ram_tier(
         &self,
         len: usize,
         at: ShortAt,
         location: &'static str,
     ) -> Result<varena::PinnedHostReservation, ExecError> {
+        if let Some(res) = self.host_ram_budget.try_reserve(len) {
+            return Ok(res);
+        }
+        if let Some(reclaim) = self.host_ram_reclaim.as_ref() {
+            loop {
+                let limit = self.host_ram_budget.limit_bytes();
+                if len > limit {
+                    break;
+                }
+                let deficit = len.saturating_sub(self.host_ram_budget.remaining_bytes());
+                if deficit == 0 {
+                    if let Some(res) = self.host_ram_budget.try_reserve(len) {
+                        return Ok(res);
+                    }
+                    break;
+                }
+                let freed = reclaim(deficit);
+                if let Some(res) = self.host_ram_budget.try_reserve(len) {
+                    return Ok(res);
+                }
+                if freed == 0 {
+                    break;
+                }
+            }
+        }
         let ram = &self.host_ram_budget;
         ram.or_from_idle(len, || ram.try_reserve(len)).ok_or_else(|| ExecError::out_of_ram(at, location, len, ram))
     }
