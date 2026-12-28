@@ -590,6 +590,8 @@ struct WorkerClient {
     /// Constructions with an in-flight or unconfirmed `Release`; cleared once a FIFO `Hello`
     /// confirms absence so `EvictIdle` can retry ignored releases without keeping `loaded` stale.
     unconfirmed_unloads: Arc<Mutex<BTreeSet<String>>>,
+    /// The models it holds, as it last said: what a run that's canceled before it's computed is answered with.
+    resident: Arc<Mutex<Vec<executor_api::ResidentModel>>>,
     alive: Arc<AtomicBool>,
     stderr_from: Arc<AtomicU64>, progress_counter: Arc<AtomicU64>,
     /// Count of active `Event::Request` callbacks (e.g. `ModelNeed` fetches) handled by Engine on behalf of this worker.
@@ -620,6 +622,27 @@ impl WorkerClient {
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         seam::write_body(&mut guard, &bytes)
     }
+    /// Atomically latch `canceled` and write `Command::Cancel` under `self.writer` so any
+    /// concurrent `PrepareRequest` either precedes `Cancel` on the FIFO stream (guaranteeing the
+    /// worker registers `request_id` before seeing `Cancel`) or observes `canceled == true` and
+    /// aborts without sending `PrepareRequest`/`Invoke` (`cl-1599`).
+    fn send_cancel(&self, canceled: &AtomicBool, job_id: JobId) -> io::Result<()> {
+        let bytes = device_executor::encode_command(&WireCommand::Cancel(Cancel {
+            request_id: job_id.to_string(),
+        }));
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        canceled.store(true, Ordering::Release);
+        seam::write_body(&mut guard, &bytes?)
+    }
+    fn send_wire_gated(&self, cmd: &WireCommand, cancel_gate: Option<&AtomicBool>) -> io::Result<bool> {
+        let bytes = device_executor::encode_command(cmd)?;
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel_gate.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(false);
+        }
+        seam::write_body(&mut guard, &bytes)?;
+        Ok(true)
+    }
     fn send_with_slab_fd(&self, cmd: &WireCommand, slab: &SharedSlabRo) -> io::Result<()> {
         let bytes = device_executor::encode_command(cmd)?;
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -635,6 +658,13 @@ impl WorkerClient {
     fn start_rpc(
         &self, cmd: &WireCommand, slab: Option<&SharedSlabRo>, callbacks: Option<RankCallbacks>, with_wake: bool,
     ) -> io::Result<(Option<String>, &'static str, mpsc::Receiver<io::Result<Frame>>, Option<Arc<platform::signal::Signal>>)> {
+        self.start_rpc_gated(cmd, slab, callbacks, with_wake, None)
+            .map(|opt| opt.expect("ungated start_rpc never cancels before send"))
+    }
+    fn start_rpc_gated(
+        &self, cmd: &WireCommand, slab: Option<&SharedSlabRo>, callbacks: Option<RankCallbacks>,
+        with_wake: bool, cancel_gate: Option<&AtomicBool>,
+    ) -> io::Result<Option<(Option<String>, &'static str, mpsc::Receiver<io::Result<Frame>>, Option<Arc<platform::signal::Signal>>)>> {
         if !self.alive.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, format!("worker {} (incarnation {}) exited", self.gpu, self.incarnation)));
         }
@@ -642,13 +672,25 @@ impl WorkerClient {
         let (req_id, expected_reply, (tx, rx)) = (Self::cmd_request_id(cmd), cmd.name(), mpsc::channel());
         if let (Some(id), Some(cb)) = (&req_id, callbacks) { self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), cb); }
         self.pending_replies.lock().unwrap_or_else(|e| e.into_inner()).push(PendingReply { expected_reply, request_id: req_id.clone(), tx, wake: wake.clone() });
-        if let Err(err) = slab.map_or_else(|| self.send_wire(cmd), |slab| self.send_with_slab_fd(cmd, slab)) {
-            let mut list = self.pending_replies.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = list.iter().rposition(|p| p.expected_reply == expected_reply && p.request_id == req_id) { list.remove(pos); }
-            if let Some(id) = &req_id { self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).remove(id); }
-            return Err(err);
+        let sent = match slab {
+            Some(slab) => self.send_with_slab_fd(cmd, slab).map(|()| true),
+            None => self.send_wire_gated(cmd, cancel_gate),
+        };
+        match sent {
+            Ok(true) => Ok(Some((req_id, expected_reply, rx, wake))),
+            Ok(false) => {
+                let mut list = self.pending_replies.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = list.iter().rposition(|p| p.expected_reply == expected_reply && p.request_id == req_id) { list.remove(pos); }
+                if let Some(id) = &req_id { self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).remove(id); }
+                Ok(None)
+            }
+            Err(err) => {
+                let mut list = self.pending_replies.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = list.iter().rposition(|p| p.expected_reply == expected_reply && p.request_id == req_id) { list.remove(pos); }
+                if let Some(id) = &req_id { self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).remove(id); }
+                Err(err)
+            }
         }
-        Ok((req_id, expected_reply, rx, wake))
     }
 
     fn wait_rpc_observed(
@@ -719,7 +761,19 @@ impl WorkerClient {
         &self, cmd: &WireCommand, slab: Option<SharedSlabRo>, callbacks: Option<RankCallbacks>,
         liveness: &RpcLivenessCtx<'_>, inbox: &mpsc::Sender<InboxMsg>,
     ) -> io::Result<Frame> {
-        let (req_id, expected_reply, rx, wake) = self.start_rpc(cmd, slab.as_ref(), callbacks, self.birth.is_some())?;
+        self.rpc_observed_gated(cmd, slab, callbacks, liveness, inbox, None)
+            .map(|opt| opt.expect("ungated rpc_observed never cancels before send"))
+    }
+
+    fn rpc_observed_gated(
+        &self, cmd: &WireCommand, slab: Option<SharedSlabRo>, callbacks: Option<RankCallbacks>,
+        liveness: &RpcLivenessCtx<'_>, inbox: &mpsc::Sender<InboxMsg>, cancel_gate: Option<&AtomicBool>,
+    ) -> io::Result<Option<Frame>> {
+        let Some((req_id, expected_reply, rx, wake)) =
+            self.start_rpc_gated(cmd, slab.as_ref(), callbacks, self.birth.is_some(), cancel_gate)?
+        else {
+            return Ok(None);
+        };
         drop(slab);
         let res = self.wait_rpc_observed(expected_reply, matches!(cmd, WireCommand::Invoke(_)), &rx, wake.as_deref(), liveness, inbox);
         if let Some(id) = &req_id {
@@ -740,7 +794,7 @@ impl WorkerClient {
                 }
             }
         }
-        res
+        res.map(Some)
     }
 
     fn shutdown_with_reason(&self, reason: &str) {
@@ -851,6 +905,7 @@ struct ActiveJob {
     gang_gpus: Vec<PhysicalGpuId>,
     comm: Option<(u64, u64)>,
     yielded: Arc<AtomicBool>,
+    canceled: Arc<AtomicBool>,
     parent_paused: Arc<AtomicBool>,
 }
 
@@ -2752,6 +2807,7 @@ impl Reactor {
                     if let Some(a) = self.active_jobs.get(&job_id) {
                         a.parent_paused.store(false, Ordering::Release);
                     }
+                    let mut marked = false;
                     if let Some(w) = self
                         .workers
                         .get(&gpu)
@@ -2770,8 +2826,14 @@ impl Reactor {
                                         },
                                     ));
                                 }
-                                let _ = c.send_wire(&WireCommand::Cancel(Cancel { request_id: job_id.to_string() }));
+                                let _ = c.send_cancel(&active.canceled, job_id);
+                                marked = true;
                             }
+                        }
+                    }
+                    if !marked {
+                        if let Some(a) = self.active_jobs.get(&job_id) {
+                            a.canceled.store(true, Ordering::Release);
                         }
                     }
                 }
@@ -3034,6 +3096,7 @@ impl Reactor {
                     started_context: Arc::new(Mutex::new(None)), reused: Arc::new(AtomicBool::new(false)),
                     loaded: Arc::new(Mutex::new(BTreeSet::new())), wasm_loaded: Arc::new(Mutex::new(BTreeSet::new())),
                     unconfirmed_unloads: Arc::new(Mutex::new(BTreeSet::new())),
+                    resident: Default::default(),
                     alive: Arc::new(AtomicBool::new(true)), stderr_from,
                     progress_counter: Arc::new(AtomicU64::new(0)), in_flight_requests: Arc::new(AtomicUsize::new(0)),
                     exit_evidence,
@@ -3134,6 +3197,7 @@ impl Reactor {
         comm: Option<(u64, u64)>,
         rank_cmds: Vec<CoreCommand>,
         mut resume_state: Option<SharedSlabRo>,
+        canceled: &Arc<AtomicBool>,
     ) -> (Vec<u32>, u64, u64, Vec<DispatchedRank>) {
         let comm_info = comm.and_then(|k| self.comm_meta.get(&k));
         let ordered_physical_ranks: Vec<u32> = comm_info
@@ -3204,6 +3268,7 @@ impl Reactor {
                             host_ram_credit_bytes,
                             host_ram_most_bytes: self.core.host_budget_limit_bytes / u64::from(world_size.max(1)),
                             vram_budget_bytes,
+                            canceled: Arc::clone(canceled),
                             resume_state: Mutex::new(if resume_checkpoint { resume_state.take() } else { None }),
                         });
                     }
@@ -3242,6 +3307,7 @@ impl Reactor {
             .cloned()
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         yielded.store(false, Ordering::Release);
+        let canceled = Arc::new(AtomicBool::new(false));
         let parent_paused = Arc::new(AtomicBool::new(false));
         if let Some(&PausedAt { next_step, total_steps, .. }) = pending.paused.as_ref() {
             if let Some(gpu0) = gang_gpus.first() {
@@ -3263,6 +3329,7 @@ impl Reactor {
                 gang_gpus: gang_gpus.clone(),
                 comm,
                 yielded: Arc::clone(&yielded),
+                canceled: Arc::clone(&canceled),
                 parent_paused: Arc::clone(&parent_paused),
             },
         );
@@ -3297,7 +3364,7 @@ impl Reactor {
             }
             JobAction::OnDispatch(cb) => {
                 let (ordered_physical_ranks, host_credit, vram_budget, ranks) =
-                    self.build_dispatched_ranks(job_id, &gang_gpus, comm, rank_cmds, resume_state);
+                    self.build_dispatched_ranks(job_id, &gang_gpus, comm, rank_cmds, resume_state, &canceled);
                 // Only a single-rank grant may use a standalone executor.
                 // Never hand a partial gang to the one-device fallback.
                 if gang_gpus.len() > 1 {
@@ -3323,7 +3390,7 @@ impl Reactor {
             JobAction::GangInvoke { payload, reply } => {
                 let expected = gang_gpus.len();
                 let (_, _, _, ranks) =
-                    self.build_dispatched_ranks(job_id, &gang_gpus, comm, rank_cmds, resume_state);
+                    self.build_dispatched_ranks(job_id, &gang_gpus, comm, rank_cmds, resume_state, &canceled);
                 if let Err(msg) = self.require_all_ranks(job_id, expected, ranks.len()) {
                     let _ = reply.send(Err(io::Error::other(msg)));
                     return;
@@ -3370,15 +3437,14 @@ struct DispatchedRank {
     /// What Cozy has of the RAM for each rank.
     host_ram_most_bytes: u64,
     vram_budget_bytes: u64,
+    canceled: Arc<AtomicBool>,
     /// What rank 0 goes on from, until its worker has it.
     resume_state: Mutex<Option<SharedSlabRo>>,
 }
 
 fn cancel_gang_peers(ranks: &[DispatchedRank], failed_rank: u32) {
     for peer in ranks.iter().filter(|r| r.rank != failed_rank) {
-        let _ = peer.client.send_wire(&WireCommand::Cancel(Cancel {
-            request_id: peer.job_id.to_string(),
-        }));
+        let _ = peer.client.send_cancel(&peer.canceled, peer.job_id);
     }
 }
 
@@ -3750,6 +3816,28 @@ fn run_single_rank(
     leases: &Arc<WorkerLeaseTable>,
     stderr_end_out: Option<&AtomicU64>,
 ) -> io::Result<Frame> {
+    let canceled_reply = || {
+        record_rank0_stderr_end(r, stderr_end_out, true);
+        Frame {
+            reply: "invoke".into(),
+            ok: true,
+            request_id: r.job_id.to_string(),
+            quiescent: true,
+            outcome: Some(executor_api::Outcome {
+                terminal: "canceled".into(),
+                origin: "request".into(),
+                code: "canceled".into(),
+                message: "canceled cleanly".into(),
+                traceback: String::new(),
+                paused_checkpoint: None,
+            }),
+            resident_models: Some(r.client.resident.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+            ..Default::default()
+        }
+    };
+    if r.canceled.load(Ordering::Acquire) {
+        return Ok(canceled_reply());
+    }
     let owner = WorkerLeaseOwner::Permanent {
         gpu: r.client.gpu.clone(),
         incarnation: r.client.incarnation,
@@ -3790,8 +3878,13 @@ fn run_single_rank(
         start.devices = "0".into();
         let is_wasm = start.wasm_module.is_some();
         if r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()).as_ref() != Some(&start) {
-            let reply = r.client.rpc_observed(&WireCommand::Start(start.clone()), None, None, &liveness, inbox)
-                .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Start, reused_worker, err, inbox))?;
+            let Some(reply) = r
+                .client
+                .rpc_observed_gated(&WireCommand::Start(start.clone()), None, None, &liveness, inbox, Some(r.canceled.as_ref()))
+                .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Start, reused_worker, err, inbox))?
+            else {
+                return Ok(canceled_reply());
+            };
             if !reply.ok {
                 *r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let err = refusal_call_error(r, WorkerRpcPhase::Start, reused_worker, &reply);
@@ -3818,16 +3911,25 @@ fn run_single_rank(
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&payload.construction);
             if already {
+                if r.canceled.load(Ordering::Acquire) {
+                    return Ok(canceled_reply());
+                }
                 resident_lease_id = leases.ensure_warm_lease(&owner, r.pid, &payload.construction, &payload.load_lease_digests)?;
             } else {
+                if r.canceled.load(Ordering::Acquire) {
+                    return Ok(canceled_reply());
+                }
                 let attempt = leases.prepare_load_lease(&owner, r.pid, &payload.construction, &payload.load_lease_digests)?;
                 let mut load = load_tpl.clone();
                 load.devices = "0".into();
                 load.store_leases = attempt.lease_ids();
-                let reply = r
+                let Some(reply) = r
                     .client
-                    .rpc_observed(&WireCommand::Load(Box::new(load)), None, None, &liveness, inbox)
-                    .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Load, reused_worker, err, inbox))?;
+                    .rpc_observed_gated(&WireCommand::Load(Box::new(load)), None, None, &liveness, inbox, Some(r.canceled.as_ref()))
+                    .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Load, reused_worker, err, inbox))?
+                else {
+                    return Ok(canceled_reply());
+                };
                 let load_poisoned = !reply.quiescent || !reply.poisoned.is_empty() || crate::gpu_service::is_reply_cuda_poisoned(&reply);
                 if !reply.ok || load_poisoned {
                     if load_poisoned {
@@ -3877,10 +3979,13 @@ fn run_single_rank(
     }
     let request_id = r.job_id.to_string();
     let prepare = PrepareRequest { request_id: request_id.clone(), ..payload.prepare.clone() };
-    let prep = r
+    let Some(prep) = r
         .client
-        .rpc_observed(&WireCommand::PrepareRequest(prepare), None, None, &liveness, inbox)
-        .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::PrepareRequest, reused_worker, err, inbox))?;
+        .rpc_observed_gated(&WireCommand::PrepareRequest(prepare), None, None, &liveness, inbox, Some(r.canceled.as_ref()))
+        .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::PrepareRequest, reused_worker, err, inbox))?
+    else {
+        return Ok(canceled_reply());
+    };
     if !prep.ok {
         let poisoned = crate::gpu_service::is_reply_cuda_poisoned(&prep);
         if poisoned {
@@ -4011,6 +4116,9 @@ fn handle_worker_frame(
                         reason: "varena_poisoned in residency_report".into(),
                     });
                     continue;
+                }
+                if rep_gpu == *gpu {
+                    *client.resident.lock().unwrap_or_else(|e| e.into_inner()) = residency.resident_models.clone();
                 }
                 let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::ResidencyReport {
                     gpu: rep_gpu,
@@ -4334,6 +4442,7 @@ fn handle_worker_frame(
         }
     }
     if let Some(ref models) = frame.resident_models {
+        *client.resident.lock().unwrap_or_else(|e| e.into_inner()) = models.clone();
         let warm_models: Vec<String> = models
             .iter()
             .filter(|m| m.tier == executor_api::ResidencyTier::Gpu && !m.construction.is_empty())
@@ -7260,6 +7369,7 @@ mod tests {
             loaded: Arc::new(Mutex::new(BTreeSet::new())),
             wasm_loaded: Arc::new(Mutex::new(BTreeSet::new())),
             unconfirmed_unloads: Arc::new(Mutex::new(BTreeSet::new())),
+            resident: Default::default(),
             alive: Arc::new(AtomicBool::new(true)),
             stderr_from: Arc::clone(&stderr_from),
             progress_counter: Arc::new(AtomicU64::new(0)),
