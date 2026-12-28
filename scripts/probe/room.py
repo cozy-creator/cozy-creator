@@ -44,7 +44,7 @@ def write(i, words):
     p = cozy("run", "_/qwen4/ask", f"system={GUIDE}", f"prompt={words}", "thinking:=false", "max_tokens:=1024", "temperature:=0.35", "--on", "local", "--json"); a = time.time()
     r = next((v["run"] for v in lines(p.stdout) if v.get("type") == "run.completed"), {}); t = timing(r) or {}
     say("WRITE", json.dumps({"i": i, "ran": r.get("execution_ms"), "read ms": t.get("prefill_ms"), "read": t.get("prefill_tokens"), "wrote ms": t.get("decode_ms"), "tokens": t.get("decode_steps"), "uploaded GB": round((t.get("pinned_uploaded_bytes") or 0) / 1e9, 1), "exit": p.returncode})); return r, t
-def logs(): return [f for f in (HOME / ".cozy").rglob("*.log*") if f.is_file() and f.stat().st_size]
+def logs(): return [f for d in (".cozy", ".cache/cozy") for f in (HOME / d).rglob("*.log*") if f.is_file() and f.stat().st_size]
 def told(since, what):
     seen = set()
     for f in logs():
@@ -53,7 +53,7 @@ def told(since, what):
             if m and re.search(what, l) and (t := datetime.datetime.fromisoformat(m[1][:26] + "+00:00").timestamp()) >= since: seen.add((t, l[m.end():].strip()[:330]))
     return sorted(seen)
 LINES = r"TRIAL|experts on the card|lets go of loaded|released confirmed|left the card|leave RAM|lacked|streamed|scheduler_yield.*job_(paused|resumed)|panicked|ERROR"
-say(cozy("--version").stdout.strip(), f"{END - time.time():.0f} s left"); cozy("new", P, "--unencrypted", "--no-open", "--json", cwd=OUT); cozy("machine", "use", "local"); GUIDE = cozy("explain", "--guide", "flux.3-klein", quiet=True).stdout or "Rewrite the prompt for a picture in 120 words."; say("guide", len(GUIDE), "characters"); began = time.time()
+say(cozy("--version").stdout.strip(), f"{END - time.time():.0f} s left"); made = json.loads(cozy("new", P, "--unencrypted", "--no-open", "--json", cwd=OUT).stdout or "{}"); PROJECT = made.get("id") or (made.get("project") or {}).get("id"); cozy("machine", "use", "local"); GUIDE = cozy("explain", "--guide", "flux.3-klein", quiet=True).stdout or "Rewrite the prompt for a picture in 120 words."; say("guide", len(GUIDE), "characters"); began = time.time()
 if "way" in PARTS:
     rows = [picture(i, w + f", {ARM[-1]}", 100 + i) for i, w in enumerate(WORDS) if END - time.time() > 25]; whole = rows[1:]
     if whole: say("WAY middle of", len(whole), {k: round(st.median(r[k] or 0 for r in whole), 2) for k in ("all", "rewrite ran", "picture ran", "picture began", "read ms", "wrote ms", "tokens", "uploaded GB")})
@@ -62,15 +62,30 @@ for part in ("writer", "held"):
     if part == "held": cozy("machine", "update", "local", "--gpu-memory-limit", "14GiB", "-y"); time.sleep(1)
     got = [write(i, w) for i, w in enumerate(WORDS) if END - time.time() > 20][1:]
     if got: say(part.upper(), "middle of", len(got), "ran", st.median(r.get("execution_ms") or 0 for r, _ in got), "read", round(st.median(t.get("prefill_ms") or 0 for _, t in got)), "tokens/s", round(st.median(1000 * (t.get("decode_steps") or 0) / max(t.get("decode_ms") or 1, 1) for _, t in got), 1), "card", CARD and CARD[-1][1])
+def enhance(name, body):
+    import urllib.request, uuid
+    who = json.loads(next((HOME / ".cozy").rglob("calcifer.lock.holder")).read_text()); ID = json.loads(cozy("project", "show", "--json", quiet=True).stdout or "{}").get("id") or PROJECT
+    r = urllib.request.Request(f"http://{who['address']}/v1/projects/{ID}/assets/{name}/enhance", json.dumps(body).encode(), {"Content-Type": "application/json", "Authorization": f"Bearer {who['token']}", "Idempotency-Key": str(uuid.uuid4())}, method="POST")
+    try:
+        with urllib.request.urlopen(r, timeout=200) as a: return json.loads(a.read())
+    except urllib.error.HTTPError as e: return {"error": f"{e.code} {e.read()[:400]}"}
 if "video" in PARTS and END - time.time() > 100:
-    t = time.time(); p = subprocess.Popen([COZY, "run", "_/minimax-h3/generate", "prompt=A red fox trots along a snowy ridge at sunrise, breath steaming, powder kicked up behind it. The camera tracks beside it at a steady pace.", "duration_s:=5", "aspect_ratio=16:9", "turbo:=true", "seed:=607", "--no-enhance", "--on", "local", "--json", "-o", str(OUT / "video")], cwd=P, stdout=open(OUT / "video.jsonl", "w"), stderr=subprocess.STDOUT); steps = {}; asked = answered = None
-    while p.poll() is None and time.time() < END - 5:
+    import urllib.error
+    say("box:", cozy("apply", "-f", "/opt/room/box.json", "--json").returncode)
+    t = time.time(); p = subprocess.Popen([COZY, "run", "_/minimax-h3/generate", "prompt=A red fox trots along a snowy ridge at sunrise, breath steaming, powder kicked up behind it. The camera tracks beside it at a steady pace.", "duration_s:=5", "aspect_ratio=16:9", "turbo:=true", "seed:=607", "--lane", "int8", "--no-enhance", "--on", "local", "--json", "-o", str(OUT / "video")], cwd=P, stdout=open(OUT / "video.jsonl", "w"), stderr=subprocess.STDOUT); asked = None
+    def steps():
+        got = {}
         for v in lines(open(OUT / "video.jsonl").read()):
             g = v.get("progress") or {}
-            if g.get("total") and not g.get("unit"): steps.setdefault(g["completed"], round(time.time() - t, 2))
-        if asked is None and max(steps, default=0) >= 3: asked = time.time(); r, q = write(0, WORDS[0]); answered = time.time(); say("ANSWER after", round(answered - asked, 1), "s")
+            if g.get("total") and not g.get("unit"): got.setdefault((g.get("stage"), g["completed"]), round((g["at_ms"] / 1000 if g.get("at_ms") else time.time()) - t, 2))
+        return got
+    while p.poll() is None and time.time() < END - 5:
+        if asked is None and any(n >= 3 for _, n in steps()):
+            asked = time.time(); say("asked at", round(asked - t, 1)); r = enhance("lamp", {"speculative": False, "force": True, "on": ["local"]}); say("REWRITE after", round(time.time() - asked, 2), "s", str({k: x for k, x in r.items() if k != "prompt"})[:300], len(str(r.get("prompt", "")).split()), "words")
         time.sleep(.15)
-    say("VIDEO", p.poll(), "in", round(time.time() - t, 1), "s; steps", steps, "asked at", asked and round(asked - t, 1), "card", used(asked or t, time.time())); say("last lines", open(OUT / "video.jsonl").read()[-300:].replace("\n", " "))
-seen = told(began, LINES); (OUT / "told.txt").write_text("\n".join(f"{a - began:8.2f} {l}" for a, l in seen)); say(len(seen), "lines of the log; the last ones:")
+    said = steps(); say("VIDEO", p.poll(), "in", round(time.time() - t, 1), "s; card", used(asked or t, time.time())); say("STEPS", {f"{a} {n}": at for (a, n), at in said.items()})
+    at = [x for (_, n), x in said.items() if n]; gaps = [round(y - x, 2) for x, y in zip(at, at[1:])]; say("GAPS", gaps, "the longest", max(gaps, default=0), "the others in the middle", st.median(sorted(gaps)[:-1]) if len(gaps) > 1 else None)
+    import hashlib; say("FILES", [(f.name, hashlib.sha256(f.read_bytes()).hexdigest()[:16]) for f in (OUT / "video").rglob("*") if f.is_file()])
+seen = told(began, LINES); (OUT / "told.txt").write_text("\n".join(f"{a - began:8.2f} {l}" for a, l in seen)); say(len(seen), "lines of", len(logs()), "logs; the last ones:")
 for a, l in seen[-40:]: print(f"   {a - began:7.2f} {l[:250]}")
 (OUT / "card.json").write_text(json.dumps([(round(a - began, 2), m) for a, m in CARD]))
