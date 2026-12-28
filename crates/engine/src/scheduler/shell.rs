@@ -590,6 +590,8 @@ struct WorkerClient {
     /// Constructions with an in-flight or unconfirmed `Release`; cleared once a FIFO `Hello`
     /// confirms absence so `EvictIdle` can retry ignored releases without keeping `loaded` stale.
     unconfirmed_unloads: Arc<Mutex<BTreeSet<String>>>,
+    /// The models it holds, as it last said: what a run that's canceled before it's computed is answered with.
+    resident: Arc<Mutex<Vec<executor_api::ResidentModel>>>,
     alive: Arc<AtomicBool>,
     stderr_from: Arc<AtomicU64>, progress_counter: Arc<AtomicU64>,
     /// Count of active `Event::Request` callbacks (e.g. `ModelNeed` fetches) handled by Engine on behalf of this worker.
@@ -3094,6 +3096,7 @@ impl Reactor {
                     started_context: Arc::new(Mutex::new(None)), reused: Arc::new(AtomicBool::new(false)),
                     loaded: Arc::new(Mutex::new(BTreeSet::new())), wasm_loaded: Arc::new(Mutex::new(BTreeSet::new())),
                     unconfirmed_unloads: Arc::new(Mutex::new(BTreeSet::new())),
+                    resident: Default::default(),
                     alive: Arc::new(AtomicBool::new(true)), stderr_from,
                     progress_counter: Arc::new(AtomicU64::new(0)), in_flight_requests: Arc::new(AtomicUsize::new(0)),
                     exit_evidence,
@@ -3828,6 +3831,7 @@ fn run_single_rank(
                 traceback: String::new(),
                 paused_checkpoint: None,
             }),
+            resident_models: Some(r.client.resident.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             ..Default::default()
         }
     };
@@ -4112,6 +4116,9 @@ fn handle_worker_frame(
                         reason: "varena_poisoned in residency_report".into(),
                     });
                     continue;
+                }
+                if rep_gpu == *gpu {
+                    *client.resident.lock().unwrap_or_else(|e| e.into_inner()) = residency.resident_models.clone();
                 }
                 let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::ResidencyReport {
                     gpu: rep_gpu,
@@ -4435,6 +4442,7 @@ fn handle_worker_frame(
         }
     }
     if let Some(ref models) = frame.resident_models {
+        *client.resident.lock().unwrap_or_else(|e| e.into_inner()) = models.clone();
         let warm_models: Vec<String> = models
             .iter()
             .filter(|m| m.tier == executor_api::ResidencyTier::Gpu && !m.construction.is_empty())
@@ -7361,6 +7369,7 @@ mod tests {
             loaded: Arc::new(Mutex::new(BTreeSet::new())),
             wasm_loaded: Arc::new(Mutex::new(BTreeSet::new())),
             unconfirmed_unloads: Arc::new(Mutex::new(BTreeSet::new())),
+            resident: Default::default(),
             alive: Arc::new(AtomicBool::new(true)),
             stderr_from: Arc::clone(&stderr_from),
             progress_counter: Arc::new(AtomicU64::new(0)),

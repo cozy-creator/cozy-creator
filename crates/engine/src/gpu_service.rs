@@ -11348,6 +11348,14 @@ mod option_b_pool_tests {
         gate_tx.send(()).unwrap();
         machine.comes_to(&run, State::Canceled);
         assert!(machine.scopes.lock().unwrap().is_empty(), "canceled run must not send Invoke after Load");
+        // What it loaded stays on the GPU, and the engine knows it.
+        let (pool, loaded) = (machine.service.pool().unwrap(), machine.loads.lock().unwrap()[0].clone());
+        assert!(pool.levels.lock().unwrap().contains_key(&ConstructionLaneKey::new(&loaded.1, 0)));
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while pool.scheduler().gpu_status_overlays()[&loaded.0].warm_models != [loaded.1.clone()] {
+            assert!(Instant::now() < until, "{:?}", pool.scheduler().gpu_status_overlays()[&loaded.0].warm_models);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
 
         let next = machine.asks("after-load-cancel", OneGpu::GENERATION);
         machine.comes_to(&next, State::Completed);
