@@ -418,3 +418,31 @@ fn a_render_that_waits_for_a_file_says_so_and_stops() {
         }
     });
 }
+
+/// Auto sees a picture that's on another machine before it chooses its tool. If the picture can't be had, it isn't even asked.
+#[test]
+fn auto_sees_a_picture_from_another_machine() {
+    plain_tests::deep(async {
+        for ended in [false, true] {
+            let away = read_by(&format!("auto-{ended}"), ("image", "image/png", b"a face".to_vec()), "cozy/auto", serde_json::json!({"prompt": "<Source> in moody neon rain."})).await;
+            if ended {
+                let store = away.api.calcifer.maintenance_store();
+                let machine = store.machine("away").unwrap().unwrap();
+                store.put_machine(&crate::store::MachineRow { state: ::api::calcifer::MachineState::Ended, ..machine }).unwrap();
+            }
+            away.asked().await;
+            let asks = || RunOwner::of(&away.open, &away.api.calcifer).store().unwrap().run_by_number(2).unwrap();
+            let failed = || away.open.folder.lock().unwrap().asset("made").and_then(|made| made.failed.as_ref().map(|failed| failed.error.message.clone()));
+            until(|| asks().is_some() || failed().is_some()).await;
+            if ended {
+                assert_eq!((asks().is_none(), failed().as_deref()), (true, Some("made: <Source>'s picture was only on away, and Cozy can't get it from there.")));
+            } else {
+                let asks = asks().unwrap();
+                assert!(asks.target.contains("ask"), "{}", asks.target);
+                assert!(serde_json::to_string(&asks.spec).unwrap().contains(&away.digest), "it chooses without the picture");
+                away.whole();
+            }
+            off(&away.api).await;
+        }
+    });
+}

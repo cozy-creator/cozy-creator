@@ -7672,6 +7672,20 @@ impl Walk {
                         format!("{name}: write a prompt before rendering with cozy/auto."),
                     )
                 })?;
+                // It looks at the pictures as it chooses, so they have to be here first.
+                for read in &standing.reads {
+                    let of = &doc.assets[read.asset].name;
+                    for sha256 in read.files.values() {
+                        let Some(file) = lock.files.get(sha256).filter(|file| file.media() == Some("image")) else { continue };
+                        match self.reach(file, &[]).await {
+                            Reach::Fetch => self.fetching(&key, &name, of, sha256, &file.machine).await?,
+                            Reach::Gone if folder::main_of(&read.files) == Some(sha256) => {
+                                return Err(cannot(&name, format!("<{of}>'s picture was only on {}, and Cozy can't get it from there", file.machine)));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let api = self.host.api();
                 let backend = crate::vlm::VlmBackend::resolve(&api, Some(&self.project.id))?;
                 let (mentions, image_targets) = vlm_routes::collect_rewrite_context(
