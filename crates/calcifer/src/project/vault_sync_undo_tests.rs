@@ -285,7 +285,7 @@ async fn a_take_beside_the_emptied_row_of_its_box_is_kept() {
         conn.execute_batch("CREATE TABLE was_document AS SELECT * FROM crdt_document; CREATE TABLE was_changes AS SELECT * FROM crdt_changes; CREATE TABLE was_rows AS SELECT * FROM lock_assets; CREATE TABLE was_at AS SELECT * FROM meta WHERE key = 'rows_at';").unwrap();
         edit(&f.a, |lock, _| {
             lock.assets.retain(|key, _| !key.contains(folder::TOMBSTONE));
-            let take = folder::Version { id: crate::project::new_key(), number: 1, created_at_ms: Some(now_ms()), files: [("image".into(), hash.clone())].into(), imported: true, ..Default::default() };
+            let take = folder::Version { id: crate::project::new_key(), number: 1, files: [("image".into(), hash.clone())].into(), imported: true, ..Default::default() };
             lock.asset_mut("one", "image").list(take);
             lock.asset_mut("one", "image").id = id.clone();
         });
@@ -294,6 +294,10 @@ async fn a_take_beside_the_emptied_row_of_its_box_is_kept() {
         assert_eq!(rows, 2);
         drop(conn);
         assert_eq!((numbers(&f.a, "one", false), numbers(&f.a, "one", true)), (vec![1], vec![1]), "read, round {round}");
+        let landed = fs::metadata(f.a.join(folder::FILES).join(format!("{}.png", folder::hex_of(&hash)))).unwrap().modified().unwrap();
+        let landed = landed.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let made = || names::opened(&f.a).lock.asset("one").unwrap().versions[0].created_at_ms;
+        assert_eq!(made(), Some(landed));
         if synced_first {
             f.sync(&f.b).await;
             f.sync(&f.a).await;
@@ -304,6 +308,7 @@ async fn a_take_beside_the_emptied_row_of_its_box_is_kept() {
             assert_eq!((numbers(&f.a, "one", false), numbers(&f.a, "one", true)), (vec![1], vec![1]), "{description}, round {round}");
         }
         assert!(db::integrity(&db::open(&at).unwrap(), &at).unwrap().is_empty());
+        assert_eq!(made(), Some(landed), "saved, round {round}");
         for dir in [&f.a, &f.b, &f.a, &f.b] {
             f.sync(dir).await;
         }

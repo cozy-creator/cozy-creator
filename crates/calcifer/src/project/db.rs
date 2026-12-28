@@ -575,6 +575,18 @@ pub(crate) fn data_version(conn: &Connection) -> i64 {
     conn.pragma_query_value(None, "data_version", |r| r.get(0)).unwrap_or(0)
 }
 
+/// `rows` of the project at `at`, each take with a time: a rendered one gets it as the document first has it, which these missed. Their files say when.
+fn made_at(at: &Path, mut rows: BTreeMap<String, Asset>) -> BTreeMap<String, Asset> {
+    let files: Vec<_> = at.with_file_name(super::folder::FILES).read_dir().into_iter().flatten().flatten().collect();
+    for take in rows.values_mut().flat_map(|held| held.versions.iter_mut().chain(&mut held.discarded)).filter(|take| take.created_at_ms.is_none()) {
+        let Some(hex) = take.main().map(|sha256| super::folder::hex_of(sha256).to_owned()) else { continue };
+        let file = files.iter().find(|file| file.file_name().to_string_lossy().starts_with(&hex));
+        let landed = file.and_then(|file| file.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
+        take.created_at_ms = landed.map(|landed| landed.as_millis() as i64);
+    }
+    rows
+}
+
 /// `load` in one read transaction, and the `data_version` it's of.
 pub(crate) fn read(conn: &Connection, at: &Path) -> Result<(i64, Stored), Error> {
     let tx = conn.unchecked_transaction().map_err(|e| sql(at, e))?;
@@ -604,7 +616,7 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
     let others = crdt::second_rows(&lock.assets, &stored.written);
     if !others.is_empty() {
         // Rows of a Cozy before cl-1873: what the box made since it came back is in them, and not in the document.
-        let rows = crdt::part_rows(&mut lock.assets, others);
+        let rows = made_at(at, crdt::part_rows(&mut lock.assets, others));
         let mut doc = match &stored.crdt {
             Some(doc) => (**doc).clone(),
             None => read_document(conn, at)?,
@@ -1750,7 +1762,7 @@ pub(super) fn apply_synced_merge(
     let others = crdt::second_rows(&before_lock.assets, &doc.written());
     let mended = !others.is_empty();
     if mended {
-        let rows = crdt::part_rows(&mut before_lock.assets, others);
+        let rows = made_at(path, crdt::part_rows(&mut before_lock.assets, others));
         doc.mend_rows(&rows, &before_lock.files)?;
     }
 
