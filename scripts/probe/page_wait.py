@@ -38,9 +38,11 @@ with sync_playwright() as pw:
     # The machine says what it has once it has started: another function wakes it.
     o = p.cozy("run", "journeys/ends/wake", "words=up"); check("another function wakes the machine", o.code == 0, o)
     page.reload(); ready(); url = page.url.split("?")[0].rstrip("/"); number = p.runs()[0]["number"]; now = {}
+    held = []; page.on("response", lambda r: re.search(rf"/v1/projects/[^/]+/runs/{number}$", r.url) and r.status == 200 and held.append(r.json()))
+    page.goto(f"{url}/runs/{number}"); page.wait_for_timeout(3000); check("the run's own answer", bool(held)); say("  it:", str(held[:1])[:400])
     def play(route):
-        got = route.fetch(); d = got.json(); began = int(time.time() * 1000) - 174000
-        d.update(status="in_progress", settled_at_ms=None, started_at_ms=began, accepted_at_ms=began, created_at_ms=began, outputs=[], reason=None, execution_ms=None, progress=dict(stage="waiting for qwen-image-2.1-text-encoder-abliterated to download", completed=0, total=0, bytes_done=0, bytes_total=0, waiting_on=["download atomicchat/qwen-image-2.1-text-encoder-abliterated"], at_ms=int(time.time() * 1000), eta_confidence=0.8, **{"eta_basis": "machine", **now})); route.fulfill(response=got, json=d)
+        d = dict(held[0]); d.update(d["run"] if "run" in d else {}); began = int(time.time() * 1000) - 174000
+        d.update(status="in_progress", settled_at_ms=None, started_at_ms=began, accepted_at_ms=began, created_at_ms=began, outputs=[], reason=None, execution_ms=None, progress=dict(stage="waiting for qwen-image-2.1-text-encoder-abliterated to download", completed=0, total=0, bytes_done=0, bytes_total=0, waiting_on=["download atomicchat/qwen-image-2.1-text-encoder-abliterated"], at_ms=int(time.time() * 1000), eta_confidence=0.8, **{"eta_basis": "machine", **now})); route.fulfill(json=dict(held[0], run=d) if 'run' in held[0] else d)
     page.route(re.compile(rf"/runs/{number}(\?.*)?$"), lambda route: play(route) if route.request.resource_type in ("fetch", "xhr") else route.continue_())
     for n, eta, want in (("before-zero", 0, None), ("now-known", 156, "2m 36s left"), ("now-unknown", None, None)):
         try:
