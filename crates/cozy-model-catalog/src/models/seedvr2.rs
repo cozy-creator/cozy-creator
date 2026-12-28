@@ -20,25 +20,25 @@ pub struct UpscaleInput {
     pub resolution: String,
     #[cozy(default = 42)]
     pub seed: u64,
-    #[cozy(hidden, extra_json = "{\"ratios\":{\"max\":4,\"min\":0.25}}")]
+    #[cozy(extra_json = "{\"ratios\":{\"max\":4,\"min\":0.25}}")]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(range(1..=1024), hidden)]
+    #[cozy(range(1..=1024))]
     pub batch_size: Option<i64>,
-    #[cozy(default = false, hidden)]
+    #[cozy(default = false, advanced)]
     pub uniform_batch_size: bool,
-    #[cozy(default = 0, range(0..=16), hidden)]
+    #[cozy(default = 0, range(0..=16), advanced)]
     pub temporal_overlap: i64,
-    #[cozy(default = 0, range(0..=32), hidden)]
+    #[cozy(default = 0, range(0..=32), advanced)]
     pub prepend_frames: i64,
     #[cozy(
         choices("lab", "wavelet", "wavelet_adaptive", "hsv", "adain", "none"),
         default = "lab",
-        hidden
+        advanced
     )]
     pub color_correction: String,
-    #[cozy(default = 0.0, range(0.0..=1.0), hidden)]
+    #[cozy(default = 0.0, range(0.0..=1.0), advanced)]
     pub input_noise_scale: f64,
-    #[cozy(default = 0.0, range(0.0..=1.0), hidden)]
+    #[cozy(default = 0.0, range(0.0..=1.0), advanced)]
     pub latent_noise_scale: f64,
 }
 
@@ -57,12 +57,12 @@ pub struct UpscaleImageInput {
     #[cozy(
         choices("lab", "wavelet", "wavelet_adaptive", "hsv", "adain", "none"),
         default = "adain",
-        hidden
+        advanced
     )]
     pub color_correction: String,
-    #[cozy(default = 0.0, range(0.0..=1.0), hidden)]
+    #[cozy(default = 0.0, range(0.0..=1.0), advanced)]
     pub input_noise_scale: f64,
-    #[cozy(default = 0.0, range(0.0..=1.0), hidden)]
+    #[cozy(default = 0.0, range(0.0..=1.0), advanced)]
     pub latent_noise_scale: f64,
 }
 
