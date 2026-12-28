@@ -339,6 +339,8 @@ pub(crate) struct Job {
     pub cost: Option<Arc<::needs::Cost>>,
     /// Machines already holding remote artifact inputs referenced by this job (`REMOTE_ARTIFACTS_V1`).
     pub preferred_machines: Vec<String>,
+    /// Why its package won't do it (`request_refused`): on every machine, so none is offered (cr-760).
+    pub refused: Option<v1::Reason>,
     /// Its prompt's rewrite, once that was refused for want of room (`rewrite_without_room`).
     pub rewrite: Option<Rewrite>,
     /// What divides its words over its `goes`, on its own machine before the first (`goes::DIVIDER`): its name, and the models it reads.
@@ -952,6 +954,20 @@ fn most_urgent(store: &crate::store::Store, machine: &str) -> v1::Priority {
     if store.machine(machine).ok().flatten().is_some_and(guest) { v1::Priority::Normal } else { v1::Priority::Interactive }
 }
 
+/// Why the built-in `package` won't do `request`, as `function`'s worker would say it once everything is downloaded (cr-760).
+pub(crate) fn request_refused(package: &str, function: &str, attention_kernel: &str, request: &serde_json::Value, files: &[v1::InputFile]) -> Option<v1::Reason> {
+    let message = engine::request_refused(package, function, attention_kernel, request, files)?;
+    Some(v1::Reason { code: "invalid_request".into(), message, origin: "request".into(), ..Default::default() })
+}
+
+/// None of `offers` takes a job that its package refused, and nothing would be downloaded for it.
+pub(crate) fn refuse(offers: &mut [Offer], refused: Option<&v1::Reason>) {
+    for offer in offers.iter_mut().filter(|_| refused.is_some()) {
+        (offer.fits, offer.refusal) = (false, refused.cloned());
+        (offer.start_at_ms, offer.finish_at_ms, offer.fetch_bytes, offer.short_bytes, offer.roomless) = (None, None, 0, 0, None);
+    }
+}
+
 /// Each job quoted on each of `machines` as `pictured`.
 async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Result<Picture, String>], now: i64) -> (Vec<Vec<Offer>>, Vec<String>) {
     // What each job's function read of its models on any of them (cl-967).
@@ -1000,6 +1016,7 @@ async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Resu
     }
     for (job, offers) in jobs.iter().zip(&mut offers) {
         offers.sort_by_key(|offer| job.on.iter().position(|on| *on == offer.machine));
+        refuse(offers, job.refused.as_ref());
     }
     (offers, said)
 }
@@ -1597,6 +1614,20 @@ pub(crate) mod tests {
         assert!(line.contains("lower --gpus"));
         let err = cant(&[refused]).expect("cant error");
         assert_eq!(err.code, api::estimate::INSUFFICIENT_GPUS);
+    }
+
+    /// cr-760: no machine is offered for it, nothing would be downloaded, and it doesn't wait for another machine.
+    #[test]
+    fn a_job_that_its_package_wont_do_is_refused_by_every_offer() {
+        let no = v1::Reason { code: "invalid_request".into(), message: "up to 12 seconds".into(), origin: "request".into(), ..Default::default() };
+        let mut offers = [Offer { fetch_bytes: 38 << 30, ..offer("keena") }, Offer { short_bytes: 5 << 30, fits: false, ..offer("zodd") }];
+        refuse(&mut offers, None);
+        assert!(offers[0].fits && offers[0].fetch_bytes > 0);
+        refuse(&mut offers, Some(&no));
+        for offer in &offers {
+            assert_eq!((offer.fits, offer.fetch_bytes, offer.refusal.as_ref(), offer.unable()), (false, 0, Some(&no), false), "{}", offer.machine);
+        }
+        assert!(soonest(&offers, 0).is_none() && cant(&offers).is_none());
     }
 
     /// cl-1585: said as its machine says it, with what to do, and never as a disk that lacks 0 bytes.
