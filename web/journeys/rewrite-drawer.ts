@@ -77,9 +77,10 @@ test("a rewrite is only read, and one box can skip it", async ({ page }, info) =
     await refresh.click()
     await expect(badge).toHaveText("Enhancing…")
     await skip.click()
-    await expect(badge).toHaveText("Off")
+    // Nobody reads a length or a sound out of it then: what it's made with stands there (cl-1844).
+    await expect(badge).toHaveText("Off · 5 s long, with sound")
     await expect(words).toHaveCount(0)
-    await expect(drawer).toContainText("Renders send your prompt as you wrote it.")
+    await expect(drawer).toContainText("Renders send your prompt as you wrote it: 5 s long, with sound.")
     await expect(refresh).toBeDisabled()
     await expect.poll(() => saved(scratch)).toContain('rewriter: "off"')
     state.hold = false
@@ -133,16 +134,16 @@ test("a change of the guide video, its range, the edit mode, the length or the s
       await expect(words, what).toHaveText(new RegExp(`^Rewrite ${n + 1}\\.`))
     }
 
-    // The sound, by its switch, and one saved by a build that didn't say what it was written for, which stands.
-    const sound = page.getByLabel("Generate audio", { exact: true })
-    await sound.click()
+    // The sound, which has no switch in the page (cl-1844), and a rewrite saved by a build that didn't say what it was written for, which stands.
+    await expect(page.getByLabel("Generate audio", { exact: true })).toHaveCount(0)
+    await patch({ generate_audio: true })
     await expect(words).toHaveCount(0)
     await expect(drawer).toContainText(OUTDATED)
     await shots.snap(page, "sound")
     const { asset } = await page.evaluate(async (url) => (await fetch(url)).json(), url())
     await patch({ enhanced: { [VIDEO_EDIT_TOOL]: { prompt: "An earlier build's words.", active: true, basis: asset.basis.split("+")[0], rewriter: "qwen4" } } })
     await expect(words).toHaveText("An earlier build's words.")
-    await sound.click()
+    await patch({ generate_audio: false })
     await expect(words).toHaveText("An earlier build's words.")
     health.assertClean("at the end")
   } finally {

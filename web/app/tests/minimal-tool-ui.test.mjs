@@ -77,6 +77,8 @@ const {
   collectHiddenInferableOverrides,
   formatInferredParamChips,
   isHiddenInferableField,
+  lengthNotChosen,
+  madeAsWritten,
 } = await import("../src/canvas/inferredParams.ts")
 const { selectActiveEnhancedEntry } = await import("../src/canvas/EnhancedPromptDrawer.tsx")
 const { goingOn } = await import("../src/canvas/toolchange.ts")
@@ -249,26 +251,13 @@ describe("cl-1844: legacy/CLI sticky hidden-inferable override detection", () =>
       ],
     )
 
-    // Works when Calcifer omits `inferable` on known hidden fields (pre-PR-1A / skip_serializing_if),
-    // AND works for arbitrary custom tools declaring `hidden: true, inferable: true`.
-    const withoutFlag = [
+    // What a tool hides and Qwen4 chooses is what Calcifer says, for a tool of somebody's own too, and never by a field's name.
+    const own = [
       { field: "duration_s", type: "number", label: "Duration", hidden: true },
-      { field: "steps", type: "number", label: "Steps", hidden: true },
       { field: "motion_scale", type: "number", label: "Motion scale", hidden: true, inferable: true },
     ]
-    assert.equal(isHiddenInferableField(withoutFlag[0]), true)
-    assert.equal(isHiddenInferableField(withoutFlag[1]), false)
-    assert.equal(isHiddenInferableField(withoutFlag[2]), true)
-    assert.deepEqual(
-      collectHiddenInferableOverrides(withoutFlag, { duration_s: 5, steps: 20, motion_scale: 1.25 }).map((o) => [
-        o.key,
-        o.label,
-      ]),
-      [
-        ["duration_s", "5 s"],
-        ["motion_scale", "Motion scale: 1.25"],
-      ],
-    )
+    assert.equal(isHiddenInferableField(own[0]), false)
+    assert.deepEqual(collectHiddenInferableOverrides(own, { duration_s: 5, motion_scale: 1.25 }).map((o) => o.label), ["Motion scale: 1.25"])
 
     // Visible duration_s (e.g. LTX 2.5 before Phase 2) never triggers the hidden override pill.
     assert.deepEqual(collectHiddenInferableOverrides(LTX_GENERATE.fields, { duration_s: 12 }), [])
@@ -703,5 +692,22 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
     store.applyRows({ shot: { x: 0, y: 0, w: 240 } }, store.canvasSeq + 1)
     const { pose } = store.get("shot")
     assert.equal((pose.card ?? pose.target).x, 0)
+  })
+})
+
+describe("cl-1844: a prompt sent as it's written, and the time before a length is chosen", () => {
+  it("says what the box has, else what its tool has", () => {
+    assert.equal(madeAsWritten(H3_GENERATE.fields, { prompt: "Snow, 12 seconds, silent" }), "5 s long, with sound")
+    assert.equal(madeAsWritten(H3_GENERATE.fields, { duration_s: 12, generate_audio: false }), "12 s long, without sound")
+    assert.equal(madeAsWritten(H3_EDIT.fields, {}), "VFX edit, with the source's sound")
+    assert.equal(madeAsWritten(LTX_GENERATE.fields, {}), "")
+  })
+  it("names the length a time holds for until Qwen4 or somebody has chosen one", () => {
+    assert.equal(lengthNotChosen(H3_GENERATE.fields, {}, undefined), 5)
+    assert.equal(lengthNotChosen(H3_GENERATE.fields, {}, { generate_audio: false }), 5)
+    assert.equal(lengthNotChosen(H3_GENERATE.fields, {}, { duration_s: 12 }), undefined)
+    assert.equal(lengthNotChosen(H3_GENERATE.fields, { duration_s: 8 }, undefined), undefined)
+    assert.equal(lengthNotChosen(H3_EDIT.fields, {}, undefined), undefined)
+    assert.equal(lengthNotChosen(LTX_GENERATE.fields, {}, undefined), undefined)
   })
 })
