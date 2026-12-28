@@ -351,6 +351,7 @@ impl From<LeaseGrant> for ExternalGpuLease {
             vram_cap_bytes: g.vram_cap_bytes,
             gpu_vram_caps: std::collections::BTreeMap::new(),
             time_slice_ms: g.time_slice_ms,
+            requested_ideal_gpus: 0,
         }
     }
 }

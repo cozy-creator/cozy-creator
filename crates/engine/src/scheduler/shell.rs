@@ -942,6 +942,11 @@ struct PendingExternalYield {
     reply: mpsc::Sender<ExternalYieldDrainStatus>,
 }
 
+struct PendingIdleLeaseRelease {
+    lease_id: Option<String>,
+    reply: mpsc::Sender<Option<Option<String>>>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct ExternalPartialYieldDrainStatus {
     active_matched: bool,
@@ -1437,6 +1442,7 @@ impl NodeScheduler {
             next_acquire_seq: 1,
             lease_acquire_in_flight: None,
             pending_external_yield: None,
+            pending_idle_lease_release: None,
             external_yield_reply_pending: false,
             pending_external_partial_yield: None,
             external_partial_yield_reply_pending: false,
@@ -1445,6 +1451,7 @@ impl NodeScheduler {
             arbiter_gpu_uuids: BTreeMap::new(),
             upgrade_in_flight: false,
             lease_asked_for: None,
+            last_requested_ideal_gpus: 0,
             arbiter_disconnected_reason: None,
             stopped: Arc::clone(&stopped),
             spawning_gpus: BTreeSet::new(),
@@ -2277,6 +2284,7 @@ struct Reactor {
     next_acquire_seq: u64,
     lease_acquire_in_flight: Option<(u64, JobId, CancelHandle)>,
     pending_external_yield: Option<PendingExternalYield>,
+    pending_idle_lease_release: Option<PendingIdleLeaseRelease>,
     external_yield_reply_pending: bool,
     pending_external_partial_yield: Option<PendingExternalPartialYield>,
     external_partial_yield_reply_pending: bool,
@@ -2287,6 +2295,9 @@ struct Reactor {
     upgrade_in_flight: bool,
     /// The job that the last lease was asked for.
     lease_asked_for: Option<JobId>,
+    /// The `ideal_gpus` requested in the last `AcquireLease`, stamped onto the resulting
+    /// `ExternalGpuLease` to drive one-shot narrow-lease upgrades without thrashing (`cr-721` P1-3).
+    last_requested_ideal_gpus: u32,
     arbiter_disconnected_reason: Option<String>,
     stopped: Arc<AtomicBool>,
     spawning_gpus: BTreeSet<PhysicalGpuId>,
@@ -2470,6 +2481,9 @@ impl Reactor {
                 self.check_pending_vram_shrinks();
             }
             self.apply_event(CoreEvent::WorkerExited { gpu, worker_incarnation: incarnation, reason });
+            if self.core.has_waiting_work() {
+                self.maybe_request_external_lease();
+            }
         } else if self.workers.get(&gpu).is_none_or(|w| w.incarnation > incarnation) {
             self.leases.release_owner(&WorkerLeaseOwner::Permanent { gpu, incarnation });
         }
@@ -2763,16 +2777,26 @@ impl Reactor {
     }
 
     fn check_pending_external_yield(&mut self) {
+        let full_drained = self.core.is_drained_for_full_external_release();
         let ready = self
             .pending_external_yield
             .as_ref()
-            .is_some_and(|_| self.core.running.is_empty());
+            .is_some_and(|_| full_drained);
         if ready {
             if let Some(py) = self.pending_external_yield.take() {
                 let _ = py.reply.send(ExternalYieldDrainStatus {
                     active_matched: true,
                     any_paused: py.any_paused || !self.core.paused.is_empty(),
                 });
+            }
+        }
+        let idle_ready = self
+            .pending_idle_lease_release
+            .as_ref()
+            .is_some_and(|_| full_drained);
+        if idle_ready {
+            if let Some(pending) = self.pending_idle_lease_release.take() {
+                let _ = pending.reply.send(Some(pending.lease_id));
             }
         }
         let partial_ready = self
@@ -2818,9 +2842,14 @@ impl Reactor {
         if self.arbiter_disconnected_reason.is_some() || arbiter.is_disconnected() {
             return;
         }
-        // A lease that's too small for everybody who waits is given back for one that is asked for the most urgent of them. If this one was
-        // asked for that very job, a larger one can't be had, and the job ends.
-        if self.core.held_external_lease_insufficient_for_waiting()
+        // A lease that's too small for everybody who waits (or narrower than a waiting multi-GPU
+        // job's ideal width when the lease was previously requested for a narrower job, `cr-721`
+        // P1-3) is given back so we can re-acquire a properly sized lease. If an insufficient lease
+        // was already asked for that very job, a larger one can't be had, and the job ends.
+        let insufficient = self.core.held_external_lease_insufficient_for_waiting();
+        let wants_width_upgrade =
+            !insufficient && self.core.held_external_lease_wants_width_upgrade_for_waiting();
+        if (insufficient || wants_width_upgrade)
             && !self.external_yield_reply_pending
             && !self.external_partial_yield_reply_pending
             && !self.upgrade_in_flight
@@ -2832,7 +2861,7 @@ impl Reactor {
             ) else {
                 return;
             };
-            if self.lease_asked_for != Some(spec.job_id) {
+            if wants_width_upgrade || self.lease_asked_for != Some(spec.job_id) {
                 self.upgrade_in_flight = true;
                 arbiter.request_lease_upgrade(lease.lease_id.clone());
             } else {
@@ -2860,6 +2889,7 @@ impl Reactor {
         let cancel = CancelHandle::new();
         self.lease_acquire_in_flight = Some((acquire_seq, target_job_id, cancel.clone()));
         self.lease_asked_for = Some(target_job_id);
+        self.last_requested_ideal_gpus = spec.ideal_gpus.max(1);
         let tx = self.inbox_tx.clone();
         let req = LeaseRequest {
             min_vram_bytes: spec.min_vram_bytes,
@@ -3410,8 +3440,13 @@ impl Reactor {
                     self.apply_event(CoreEvent::ExternalArbiterConfigured { required: true });
                     self.maybe_request_external_lease();
                 }
-                InboxMsg::ExternalLeaseGranted(lease) => {
+                InboxMsg::ExternalLeaseGranted(mut lease) => {
                     self.upgrade_in_flight = false;
+                    if lease.requested_ideal_gpus == 0 {
+                        lease.requested_ideal_gpus = self
+                            .last_requested_ideal_gpus
+                            .max(lease.gpu_indices.len() as u32);
+                    }
                     let mut to_sync_by_cap: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
                     for &ord in &lease.gpu_indices {
                         let cap = lease.vram_cap_for_gpu(ord);
@@ -3503,7 +3538,7 @@ impl Reactor {
                             lease_id: lease_id.clone(),
                             reason,
                         });
-                        if self.core.running.is_empty() {
+                        if self.core.is_drained_for_full_external_release() {
                             let _ = reply.send(ExternalYieldDrainStatus {
                                 active_matched: true,
                                 any_paused: !self.core.paused.is_empty(),
@@ -3806,12 +3841,16 @@ impl Reactor {
                         || self.core.external_lease_yielding.is_some()
                         || !self.core.external_lease_yielding_gpus.is_empty()
                         || self.external_yield_reply_pending
-                        || self.external_partial_yield_reply_pending;
+                        || self.external_partial_yield_reply_pending
+                        || self.pending_idle_lease_release.is_some();
                     if busy {
                         let _ = reply.send(None);
                     } else {
                         let lease_id = self.core.external_lease.as_ref().map(|l| l.lease_id.clone());
-                        if lease_id.is_none() && !self.has_any_resident_weights_or_vram() {
+                        if lease_id.is_none()
+                            && !self.has_any_resident_weights_or_vram()
+                            && self.core.comms.is_empty()
+                        {
                             let _ = reply.send(None);
                         } else {
                             if let Some(id) = &lease_id {
@@ -3823,11 +3862,26 @@ impl Reactor {
                                     reason: "idle_vram_release".into(),
                                 });
                             }
-                            let _ = reply.send(Some(lease_id));
+                            if self.core.is_drained_for_full_external_release()
+                                || (lease_id.is_none()
+                                    && !self
+                                        .core
+                                        .comms
+                                        .values()
+                                        .any(|st| matches!(st, super::types::CommState::Aborting { .. })))
+                            {
+                                let _ = reply.send(Some(lease_id));
+                            } else {
+                                // Wait for in-flight `AbortNcclComm` acks to free communicator VRAM
+                                // BEFORE returning to `release_external_lease_if_idle` (`cr-721` P0-1).
+                                self.pending_idle_lease_release =
+                                    Some(PendingIdleLeaseRelease { lease_id, reply });
+                            }
                         }
                     }
                 }
                 InboxMsg::FinishIdleLeaseRelease { lease_id } => {
+                    self.pending_idle_lease_release = None;
                     if let Some(id) = lease_id {
                         self.apply_event(CoreEvent::ExternalLeaseReleased { lease_id: id });
                     }
@@ -3848,6 +3902,7 @@ impl Reactor {
                     self.external_partial_yield_reply_pending = false;
                     self.upgrade_in_flight = false;
                     self.pending_external_yield = None;
+                    self.pending_idle_lease_release = None;
                     self.pending_external_partial_yield = None;
                     self.pending_vram_shrinks.clear();
                     if let Some((_, _, cancel)) = self.lease_acquire_in_flight.take() {
@@ -3925,6 +3980,7 @@ impl Reactor {
             cancel.cancel();
         }
         self.pending_external_yield = None;
+        self.pending_idle_lease_release = None;
         self.pending_external_partial_yield = None;
         self.pending_vram_shrinks.clear();
         self.arbiter = None;
@@ -4359,13 +4415,25 @@ impl Reactor {
                         .filter(|w| w.incarnation == worker_incarnation)
                     {
                         if let Some(c) = &w.client {
-                            let _ = c.send_wire(&WireCommand::AbortNcclComm(AbortNcclComm {
+                            if let Err(err) = c.send_wire(&WireCommand::AbortNcclComm(AbortNcclComm {
                                 comm_id,
                                 gang_gpus,
                                 comm_generation,
                                 worker_incarnation,
                                 reason,
-                            }));
+                            })) {
+                                wedged_to_kill.push((
+                                    gpu,
+                                    worker_incarnation,
+                                    format!("AbortNcclComm send failed (comm_id={comm_id}, gen={comm_generation}): {err}"),
+                                ));
+                            }
+                        } else {
+                            wedged_to_kill.push((
+                                gpu,
+                                worker_incarnation,
+                                format!("AbortNcclComm missing worker client (comm_id={comm_id}, gen={comm_generation})"),
+                            ));
                         }
                     }
                 }
@@ -4684,6 +4752,9 @@ impl Reactor {
                 if was_spawn_fault && !self.hardware_faulted.contains(&gpu) {
                     self.apply_event(CoreEvent::GpuRecovered { gpu });
                 }
+                if self.core.has_waiting_work() {
+                    self.maybe_request_external_lease();
+                }
             }
             Ok(Some(spawned)) => {
                 if let Err(reason) = verify_worker_hello(&gpu, incarnation, &spawned.hello) {
@@ -4795,6 +4866,9 @@ impl Reactor {
                 }
                 if was_spawn_fault && !self.hardware_faulted.contains(&gpu) {
                     self.apply_event(CoreEvent::GpuRecovered { gpu });
+                }
+                if self.core.has_waiting_work() {
+                    self.maybe_request_external_lease();
                 }
             }
             Err(err) => {
@@ -11863,6 +11937,586 @@ mod tests {
             "Worker 0 must remain warm (1 spawn total) across Lease #1 -> Lease #2"
         );
         done_tx.send(()).unwrap();
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// `cr-721` P0-1: Both `idle_vram_release` (`ClientMsg::Release`) and full `ServerMsg::Yield`
+    /// (`ClientMsg::Released`) MUST abort all cached multi-GPU NCCL communicators on every rank
+    /// BEFORE sending `Release`/`Released` so `vram_bytes_remaining == 0` and the NVML watchdog
+    /// never sees orphaned ~380 MiB/GPU NCCL allocations after lease release!
+    #[cfg(unix)]
+    #[test]
+    fn cr721_p0_1_idle_vram_release_and_full_yield_abort_cached_nccl_comms_before_sending_release() {
+        use std::os::unix::net::UnixListener;
+        use crate::arbiter_client::{ClientMsg, ServerMsg, read_frame, write_frame};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-p0-1-nccl-abort.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let spawner = MockSpawner::new();
+        let aborts_for_srv = Arc::clone(&spawner.aborts);
+        let (job2_done_tx, job2_done_rx) = mpsc::channel::<()>();
+        let (yield_done_tx, yield_done_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _hello: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::Welcome {
+                    protocol_version: 1,
+                    server_version: "mock-arbiter/p0-1".into(),
+                    heartbeat_interval_ms: 50,
+                    vram_share_bytes: Some(48 * GIB),
+                },
+            )
+            .unwrap();
+
+            // Lease #1: 2-GPU grant -> 2-GPU job caches NCCL comm -> idle_vram_release fires!
+            let req1 = loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::AcquireLease { request_id, .. } => break request_id,
+                    other => panic!("expected AcquireLease #1, got {other:?}"),
+                }
+            };
+            write_frame(
+                &mut stream,
+                &ServerMsg::Grant {
+                    request_id: req1,
+                    lease_id: "lease-idle-nccl".into(),
+                    gpu_indices: vec![0, 1],
+                    vram_cap_bytes: 94 * GIB,
+                    time_slice_ms: 15_000,
+                },
+            )
+            .unwrap();
+
+            loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::Release {
+                        lease_id,
+                        vram_bytes_remaining,
+                    } => {
+                        assert_eq!(lease_id, "lease-idle-nccl");
+                        assert_eq!(
+                            vram_bytes_remaining, 0,
+                            "idle_vram_release must report 0 remaining VRAM after aborting NCCL comms"
+                        );
+                        // CRITICAL ORDERING INVARIANT: BOTH GPU 0 and GPU 1 MUST have received
+                        // AbortNcclComm BEFORE ClientMsg::Release was sent on the wire!
+                        let aborted: BTreeSet<PhysicalGpuId> = aborts_for_srv
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(g, _, _)| g.clone())
+                            .collect();
+                        assert_eq!(
+                            aborted,
+                            BTreeSet::from([gpu_id(0), gpu_id(1)]),
+                            "both NCCL ranks must abort before idle ClientMsg::Release"
+                        );
+                        break;
+                    }
+                    other => panic!("expected idle Release, got {other:?}"),
+                }
+            }
+            aborts_for_srv.lock().unwrap().clear();
+
+            // Lease #2: 2-GPU job caches a fresh NCCL comm -> full ServerMsg::Yield arrives!
+            let req2 = loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::AcquireLease { request_id, .. } => break request_id,
+                    other => panic!("expected AcquireLease #2, got {other:?}"),
+                }
+            };
+            write_frame(
+                &mut stream,
+                &ServerMsg::Grant {
+                    request_id: req2,
+                    lease_id: "lease-yield-nccl".into(),
+                    gpu_indices: vec![0, 1],
+                    vram_cap_bytes: 94 * GIB,
+                    time_slice_ms: 15_000,
+                },
+            )
+            .unwrap();
+            job2_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::Yield {
+                    lease_id: "lease-yield-nccl".into(),
+                    deadline_ms: 2_000,
+                    reason: "reclaim_full_with_cached_comm".into(),
+                    gpu_indices: Vec::new(),
+                    gpu_uuids: Vec::new(),
+                },
+            )
+            .unwrap();
+            loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::Released {
+                        lease_id,
+                        vram_bytes_remaining,
+                        ..
+                    } => {
+                        assert_eq!(lease_id, "lease-yield-nccl");
+                        assert_eq!(
+                            vram_bytes_remaining, 0,
+                            "full Yield must report 0 remaining VRAM after aborting NCCL comms"
+                        );
+                        let aborted: BTreeSet<PhysicalGpuId> = aborts_for_srv
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(g, _, _)| g.clone())
+                            .collect();
+                        assert_eq!(
+                            aborted,
+                            BTreeSet::from([gpu_id(0), gpu_id(1)]),
+                            "both NCCL ranks must abort before full ClientMsg::Released"
+                        );
+                        break;
+                    }
+                    other => panic!("expected full Released, got {other:?}"),
+                }
+            }
+            yield_done_tx.send(()).unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let sched = NodeScheduler::boot(
+            vec![
+                GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 96 * GIB },
+                GpuDeviceInfo { gpu: gpu_id(1), ordinal: 1, total_vram_bytes: 96 * GIB },
+            ],
+            PairwiseTopology::NvSwitchFull,
+            Arc::new(HostRamBudget::new(256 * GIB)),
+            Arc::clone(&spawner) as Arc<dyn WorkerSpawner>,
+        )
+        .expect("boot 2-GPU scheduler");
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched.gpu_occupancy().iter().filter(|o| !o.out_of_service).count() == 2
+        }));
+
+        let mut cfg = ArbiterClientConfig::new(&sock);
+        cfg.idle_vram_release = Some(Duration::from_millis(120));
+        let _arbiter = sched.attach_arbiter(cfg, None, None).expect("attach arbiter");
+
+        // Run #1: 2-GPU gang creates cached Ready NCCL comm, then finishes -> idle_vram_release.
+        let (r1_tx, r1_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(801),
+                priority: Priority::Normal,
+                model_key: "minimax-h3".into(),
+                allowed_widths: vec![2],
+                is_gang_capable: true,
+                explicit_width: true,
+                per_rank_vram_bytes: 6 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta::default(),
+            JobAction::GangInvoke {
+                payload: make_gang_payload("run-p01-idle", "minimax-h3"),
+                reply: r1_tx,
+            },
+        );
+        let f1 = r1_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(f1.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+
+        // Wait for idle_vram_release to release lease-idle-nccl cleanly with 0 NCCL VRAM!
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched.active_external_lease().is_none()
+        }));
+        assert_eq!(sched.reported_vram_used_bytes(), 0);
+
+        // Run #2: 2-GPU gang creates fresh cached NCCL comm -> full Yield aborts it before Released!
+        let (r2_tx, r2_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(802),
+                priority: Priority::Normal,
+                model_key: "minimax-h3".into(),
+                allowed_widths: vec![2],
+                is_gang_capable: true,
+                explicit_width: true,
+                per_rank_vram_bytes: 6 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta::default(),
+            JobAction::GangInvoke {
+                payload: make_gang_payload("run-p01-yield", "minimax-h3"),
+                reply: r2_tx,
+            },
+        );
+        let f2 = r2_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(f2.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+        job2_done_tx.send(()).unwrap();
+        yield_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched.active_external_lease().is_none()
+        }));
+        assert_eq!(sched.reported_vram_used_bytes(), 0);
+
+        done_tx.send(()).unwrap();
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// `cr-721` P1-3: On a 2-GPU container, after a 1-GPU `qwen4` job acquires and retains a
+    /// narrow `[0]` lease:
+    /// 1. When a `2×` elastic `minimax-h3` job arrives (`allowed_widths = [1, 2, 4]`), the engine
+    ///    cleanly upgrades the narrow lease `[0] -> [0, 1]` and executes `minimax-h3` at
+    ///    `world_size == 2`.
+    /// 2. When a busy fractional arbiter only grants `[0]` for the upgraded `ideal_gpus = 2`
+    ///    request, the engine immediately runs `minimax-h3` at `world_size == 1` on `[0]` with
+    ///    ZERO release/re-acquire thrash loop (including for a subsequent 2-GPU job).
+    #[cfg(unix)]
+    #[test]
+    fn cr721_p1_3_narrow_lease_upgrades_for_multi_gpu_job_and_no_thrash_on_partial_grant() {
+        use std::os::unix::net::UnixListener;
+        use crate::arbiter_client::{ClientMsg, ServerMsg, read_frame, write_frame};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-p1-3-upgrade.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let spawner = MockSpawner::new();
+        let (part1_done_tx, part1_done_rx) = mpsc::channel::<()>();
+        let (part2_done_tx, part2_done_rx) = mpsc::channel::<()>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _hello: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::Welcome {
+                    protocol_version: 1,
+                    server_version: "mock-arbiter/p1-3".into(),
+                    heartbeat_interval_ms: 60_000,
+                    vram_share_bytes: Some(48 * GIB),
+                },
+            )
+            .unwrap();
+
+            // --- Part A: 1-GPU qwen4 -> narrow lease-1 [0] -> upgrade to lease-2 [0, 1]! ---
+            let req1 = loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::AcquireLease {
+                        request_id,
+                        gpu_count,
+                        min_gpus,
+                        ideal_gpus,
+                        ..
+                    } => {
+                        assert_eq!(gpu_count, 1);
+                        assert_eq!(min_gpus, Some(1));
+                        assert_eq!(ideal_gpus, Some(1));
+                        break request_id;
+                    }
+                    other => panic!("expected AcquireLease #1 for qwen4, got {other:?}"),
+                }
+            };
+            write_frame(
+                &mut stream,
+                &ServerMsg::Grant {
+                    request_id: req1,
+                    lease_id: "lease-1".into(),
+                    gpu_indices: vec![0],
+                    vram_cap_bytes: 94 * GIB,
+                    time_slice_ms: 15_000,
+                },
+            )
+            .unwrap();
+
+            // When 2-GPU minimax-h3 arrives, engine MUST voluntarily release lease-1 and request
+            // AcquireLease(min_gpus=1, ideal_gpus=2)!
+            loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::Release { lease_id, .. } => {
+                        assert_eq!(lease_id, "lease-1");
+                        break;
+                    }
+                    other => panic!("expected upgrade Release(lease-1), got {other:?}"),
+                }
+            }
+            let req2 = loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::AcquireLease {
+                        request_id,
+                        gpu_count,
+                        min_gpus,
+                        ideal_gpus,
+                        ..
+                    } => {
+                        assert_eq!(gpu_count, 2);
+                        assert_eq!(min_gpus, Some(1));
+                        assert_eq!(ideal_gpus, Some(2));
+                        break request_id;
+                    }
+                    other => panic!("expected upgraded AcquireLease #2, got {other:?}"),
+                }
+            };
+            write_frame(
+                &mut stream,
+                &ServerMsg::Grant {
+                    request_id: req2,
+                    lease_id: "lease-2".into(),
+                    gpu_indices: vec![0, 1],
+                    vram_cap_bytes: 94 * GIB,
+                    time_slice_ms: 15_000,
+                },
+            )
+            .unwrap();
+
+            // Wait for Part A minimax-h3 to complete, then yield lease-2 to start Part B cleanly.
+            part1_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::Yield {
+                    lease_id: "lease-2".into(),
+                    deadline_ms: 2_000,
+                    reason: "reset_for_part_b".into(),
+                    gpu_indices: Vec::new(),
+                    gpu_uuids: Vec::new(),
+                },
+            )
+            .unwrap();
+            loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::Released { lease_id, .. } => {
+                        assert_eq!(lease_id, "lease-2");
+                        break;
+                    }
+                    other => panic!("expected Released(lease-2), got {other:?}"),
+                }
+            }
+
+            // --- Part B: Busy fractional host anti-thrash proof ---
+            // 1-GPU qwen4 acquires lease-3 [0].
+            let req3 = loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::AcquireLease {
+                        request_id,
+                        ideal_gpus,
+                        ..
+                    } => {
+                        assert_eq!(ideal_gpus, Some(1));
+                        break request_id;
+                    }
+                    other => panic!("expected AcquireLease #3 for qwen4, got {other:?}"),
+                }
+            };
+            write_frame(
+                &mut stream,
+                &ServerMsg::Grant {
+                    request_id: req3,
+                    lease_id: "lease-3".into(),
+                    gpu_indices: vec![0],
+                    vram_cap_bytes: 94 * GIB,
+                    time_slice_ms: 15_000,
+                },
+            )
+            .unwrap();
+
+            // 2-GPU minimax-h3 triggers ONE upgrade attempt (Release lease-3 -> AcquireLease ideal=2).
+            loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::Release { lease_id, .. } => {
+                        assert_eq!(lease_id, "lease-3");
+                        break;
+                    }
+                    other => panic!("expected upgrade Release(lease-3), got {other:?}"),
+                }
+            }
+            let req4 = loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::AcquireLease {
+                        request_id,
+                        min_gpus,
+                        ideal_gpus,
+                        ..
+                    } => {
+                        assert_eq!(min_gpus, Some(1));
+                        assert_eq!(ideal_gpus, Some(2));
+                        break request_id;
+                    }
+                    other => panic!("expected upgraded AcquireLease #4, got {other:?}"),
+                }
+            };
+            // Arbiter simulates busy GPU 1 and grants partial-width [0] ONLY!
+            write_frame(
+                &mut stream,
+                &ServerMsg::Grant {
+                    request_id: req4,
+                    lease_id: "lease-4-partial".into(),
+                    gpu_indices: vec![0],
+                    vram_cap_bytes: 94 * GIB,
+                    time_slice_ms: 15_000,
+                },
+            )
+            .unwrap();
+
+            // Verify ZERO thrash (no Release or extra AcquireLease while Part B's two 2-GPU jobs
+            // execute sequentially on lease-4-partial)!
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            loop {
+                if part2_done_rx.try_recv().is_ok() {
+                    break;
+                }
+                match read_frame::<_, ClientMsg>(&mut stream) {
+                    Ok(Some(ClientMsg::Heartbeat { .. })) => continue,
+                    Ok(Some(unexpected)) => {
+                        panic!("anti-thrash violated: unexpected arbiter message after partial grant: {unexpected:?}")
+                    }
+                    Ok(None) => break,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("unexpected read error: {e}"),
+                }
+            }
+        });
+
+        let sched = NodeScheduler::boot(
+            vec![
+                GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 96 * GIB },
+                GpuDeviceInfo { gpu: gpu_id(1), ordinal: 1, total_vram_bytes: 96 * GIB },
+            ],
+            PairwiseTopology::NvSwitchFull,
+            Arc::new(HostRamBudget::new(256 * GIB)),
+            Arc::clone(&spawner) as Arc<dyn WorkerSpawner>,
+        )
+        .expect("boot 2-GPU scheduler");
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched.gpu_occupancy().iter().filter(|o| !o.out_of_service).count() == 2
+        }));
+        let _arbiter = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach arbiter");
+
+        let submit_qwen = |id: u64, run: &str| {
+            let (tx, rx) = mpsc::channel();
+            sched.submit_job(
+                JobSpec {
+                    id: JobId(id),
+                    priority: Priority::Interactive,
+                    model_key: "qwen4".into(),
+                    allowed_widths: vec![1],
+                    per_rank_vram_bytes: 6 * GIB,
+                    per_rank_host_ram_bytes: 2 * GIB,
+                    ..JobSpec::default()
+                },
+                JobMeta::default(),
+                JobAction::GangInvoke {
+                    payload: make_gang_payload(run, "qwen4"),
+                    reply: tx,
+                },
+            );
+            let f = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(f.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+        };
+        let submit_h3 = |id: u64, run: &str| {
+            let (tx, rx) = mpsc::channel();
+            sched.submit_job(
+                JobSpec {
+                    id: JobId(id),
+                    priority: Priority::Normal,
+                    model_key: "minimax-h3".into(),
+                    allowed_widths: vec![1, 2, 4],
+                    is_gang_capable: true,
+                    per_rank_vram_bytes: 6 * GIB,
+                    per_rank_host_ram_bytes: 2 * GIB,
+                    ..JobSpec::default()
+                },
+                JobMeta::default(),
+                JobAction::GangInvoke {
+                    payload: make_gang_payload(run, "minimax-h3"),
+                    reply: tx,
+                },
+            );
+            let f = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(f.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+        };
+
+        // Part A: qwen4 -> [0], then minimax-h3 upgrades to [0, 1] and executes at width 2!
+        submit_qwen(810, "run-q4-a");
+        assert_eq!(
+            sched.active_external_lease().unwrap().gpu_indices,
+            vec![0]
+        );
+        spawner.invokes_seen.lock().unwrap().clear();
+        submit_h3(811, "run-h3-a");
+        let h3_a_worlds: Vec<u32> = spawner
+            .invokes_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, ws, _)| *ws)
+            .collect();
+        assert_eq!(
+            h3_a_worlds,
+            vec![2, 2],
+            "minimax-h3 must upgrade narrow lease [0] -> [0, 1] and execute at world_size == 2"
+        );
+        assert_eq!(
+            sched.active_external_lease().unwrap().gpu_indices,
+            vec![0, 1]
+        );
+
+        // Reset for Part B via full Yield.
+        part1_done_tx.send(()).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched.active_external_lease().is_none()
+        }));
+
+        // Part B: qwen4 -> [0], then minimax-h3 upgrades ONCE -> arbiter returns partial [0] ->
+        // both minimax-h3 runs execute at width 1 with ZERO release/re-acquire thrash!
+        submit_qwen(812, "run-q4-b");
+        spawner.invokes_seen.lock().unwrap().clear();
+        submit_h3(813, "run-h3-b1");
+        submit_h3(814, "run-h3-b2");
+        let h3_b_worlds: Vec<u32> = spawner
+            .invokes_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, ws, _)| *ws)
+            .collect();
+        assert_eq!(
+            h3_b_worlds,
+            vec![1, 1],
+            "partial grant [0] must execute immediately at world_size == 1 without thrash"
+        );
+        assert_eq!(
+            sched.active_external_lease().unwrap().lease_id,
+            "lease-4-partial"
+        );
+
+        part2_done_tx.send(()).unwrap();
         sched.stop();
         srv.join().unwrap();
     }

@@ -315,6 +315,10 @@ pub struct PausedJob {
     pub grows_from: Option<(Tick, Vec<PhysicalGpuId>)>,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// External GPU lease granted by an external coordinator (`--gpu-arbiter-socket`, `cr-721`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExternalGpuLease {
@@ -327,6 +331,12 @@ pub struct ExternalGpuLease {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gpu_vram_caps: BTreeMap<u32, u64>,
     pub time_slice_ms: u64,
+    /// The `ideal_gpus` requested when acquiring this lease (`0` = unspecified/legacy, never
+    /// triggers automatic narrow-lease upgrade; `> 0` enables one-shot upgrade when a waiting
+    /// multi-GPU job desires more GPUs than previously requested while preventing thrash if
+    /// the arbiter only granted a partial width on a busy host, `cr-721` P1-3).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub requested_ideal_gpus: u32,
 }
 
 impl ExternalGpuLease {

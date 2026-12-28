@@ -427,6 +427,85 @@ impl Core {
             })
         })
     }
+    /// Highest-priority waiting (paused or queued) job spec using the same deterministic ordering
+    /// as [`Self::external_lease_request_spec`].
+    fn best_waiting_spec(&self) -> Option<&JobSpec> {
+        self.paused
+            .values()
+            .map(|p| (&p.spec, true))
+            .chain(self.queued.values().map(|e| (&e.spec, false)))
+            .max_by(|(sa, pa), (sb, pb)| {
+                sa.priority
+                    .cmp(&sb.priority)
+                    .then_with(|| pa.cmp(pb))
+                    .then_with(|| sb.enqueued_at.cmp(&sa.enqueued_at))
+                    .then_with(|| sb.id.cmp(&sa.id))
+            })
+            .map(|(s, _)| s)
+    }
+
+    /// Best usable gang width `>= 1` for `spec` on the container's currently live GPUs,
+    /// respecting discrete `effective_widths`, topology islands, host RAM budget, and the
+    /// interconnect's minimum token threshold (`min_tokens_for_width`).
+    fn desired_ideal_gpus(&self, spec: &JobSpec) -> usize {
+        let need_vram = least_vram(spec);
+        let live_capable: BTreeSet<PhysicalGpuId> = self
+            .gpus
+            .iter()
+            .filter(|(_, r)| r.is_live() && (r.total_vram == 0 || r.total_vram >= need_vram))
+            .map(|(g, _)| g.clone())
+            .collect();
+        if live_capable.is_empty() {
+            return 1;
+        }
+        let live_vec: Vec<PhysicalGpuId> = live_capable.iter().cloned().collect();
+        let ic = self.topology.to_interconnect_class();
+        self.effective_widths(spec)
+            .into_iter()
+            .filter(|&w| {
+                let wu = w as usize;
+                wu >= 1
+                    && wu <= live_capable.len()
+                    && self.has_gang_subset_in(wu, &live_capable)
+                    && self.host_ram_fits_on_gpus(spec, &live_vec, wu)
+                    && (wu == 1
+                        || spec.explicit_width
+                        || spec.workload_tokens == 0
+                        || spec.workload_tokens
+                            >= api::estimate::min_tokens_for_width(ic, w, 0, 0))
+            })
+            .max()
+            .unwrap_or(1) as usize
+    }
+
+    /// Whether a narrow idle external lease (e.g. a 1-GPU lease acquired for `qwen4`) should be
+    /// upgraded before dispatching a waiting multi-GPU job whose `desired_ideal_gpus` exceeds
+    /// both the currently held GPU count and the `requested_ideal_gpus` we originally asked the
+    /// arbiter for (`cr-721` P1-3).
+    ///
+    /// Anti-thrash invariant: if the arbiter already granted a partial width for an `AcquireLease`
+    /// with `ideal_gpus >= desired`, `lease.requested_ideal_gpus >= desired` returns `false`, so
+    /// the job dispatches immediately on the granted subset and waits for `ExpandAvailable`.
+    pub(super) fn held_external_lease_wants_width_upgrade_for_waiting(&self) -> bool {
+        let Some(lease) = self.external_lease.as_ref().filter(|_| {
+            self.external_lease_required
+                && self.external_lease_yielding.is_none()
+                && self.external_lease_yielding_gpus.is_empty()
+                && self.running.is_empty()
+                && self.has_waiting_work()
+        }) else {
+            return false;
+        };
+        if lease.requested_ideal_gpus == 0 {
+            return false;
+        }
+        let Some(best) = self.best_waiting_spec() else {
+            return false;
+        };
+        let desired = self.desired_ideal_gpus(best);
+        desired > lease.gpu_indices.len() && (lease.requested_ideal_gpus as usize) < desired
+    }
+
     /// Whether a lease is held, nothing runs, and it's too small for every job that waits.
     pub(super) fn held_external_lease_insufficient_for_waiting(&self) -> bool {
         let Some(lease) = self.external_lease.as_ref().filter(|_| {
@@ -605,6 +684,15 @@ impl Core {
         }
     }
 
+    /// True iff no running job, suspended parent, pending comm bootstrap, or live/aborting NCCL
+    /// communicator remains before a full external lease release or idle VRAM release (`cr-721` P0-1).
+    pub(super) fn is_drained_for_full_external_release(&self) -> bool {
+        self.running.is_empty()
+            && self.parent_suspended.is_empty()
+            && self.pending_comm_inits.is_empty()
+            && self.comms.is_empty()
+    }
+
     /// True iff no running job, suspended parent, or live/aborting NCCL communicator holds
     /// any GPU whose ordinal is in `ordinals`.
     pub(super) fn are_ordinals_drained_for_partial_release(&self, ordinals: &[u32]) -> bool {
@@ -641,9 +729,78 @@ impl Core {
         true
     }
 
-    /// Abort any idle `Ready` NCCL communicators spanning GPUs currently draining for a partial
-    /// external arbiter yield so their communicator VRAM is freed BEFORE `PartialReleased` is sent.
-    fn abort_idle_comms_on_yielding_gpus(&mut self, cmds: &mut Vec<Command>) {
+    /// Abort idle/obsolete NCCL communicators during full or partial external arbiter yields so
+    /// their communicator VRAM is released BEFORE `Release`/`Released` or `PartialReleased` is
+    /// sent (`cr-721` P0-1).
+    ///
+    /// - Full external yield (`self.external_lease_yielding.is_some()`): once `self.running` is
+    ///   empty (so no running parent can still call a multi-GPU child under `lease_lets_waiting`),
+    ///   tears down ALL remaining pending/in-flight/`Ready` communicators unconditionally.
+    /// - Partial external yield (`!self.external_lease_yielding_gpus.is_empty()`): aborts idle
+    ///   `Ready` communicators spanning any draining GPU.
+    fn abort_idle_comms_for_external_yield(&mut self, at: Tick, cmds: &mut Vec<Command>) {
+        if self.external_lease_yielding.is_some() {
+            if !self.running.is_empty() {
+                return;
+            }
+            for p in std::mem::take(&mut self.pending_comm_inits) {
+                self.release_paused_comm_wait(at, p.job_id, cmds);
+            }
+            let to_teardown: Vec<(CommKey, CommState)> = self
+                .comms
+                .iter()
+                .filter(|(_, st)| !matches!(st, CommState::Aborting { .. }))
+                .map(|(k, st)| (k.clone(), st.clone()))
+                .collect();
+            for (key, st) in to_teardown {
+                if self.active_comm_init.as_ref() == Some(&key) {
+                    self.active_comm_init = None;
+                }
+                match st {
+                    CommState::Minting { waiting_jobs, .. } => {
+                        self.comms.remove(&key);
+                        self.comm_last_used.remove(&key);
+                        for jid in waiting_jobs {
+                            self.release_paused_comm_wait(at, jid, cmds);
+                        }
+                    }
+                    CommState::Initializing {
+                        comm_id,
+                        comm_generation,
+                        waiting_jobs,
+                        ..
+                    } => {
+                        for jid in waiting_jobs {
+                            self.release_paused_comm_wait(at, jid, cmds);
+                        }
+                        self.abort_comm_peers(
+                            &key,
+                            comm_id,
+                            comm_generation,
+                            None,
+                            "external_arbiter_yield",
+                            cmds,
+                        );
+                    }
+                    CommState::Ready {
+                        comm_id,
+                        comm_generation,
+                        ..
+                    } => {
+                        self.abort_comm_peers(
+                            &key,
+                            comm_id,
+                            comm_generation,
+                            None,
+                            "external_arbiter_yield",
+                            cmds,
+                        );
+                    }
+                    CommState::Aborting { .. } => {}
+                }
+            }
+            return;
+        }
         if self.external_lease_yielding_gpus.is_empty() {
             return;
         }
@@ -692,19 +849,7 @@ impl Core {
     ///   live via `ServerMsg::ShrinkVram` when neighbors arrive while keeping `min_vram_bytes` at
     ///   its streaming floor.
     pub(super) fn external_lease_request_spec(&self) -> Option<ExternalLeaseRequestSpec> {
-        let best = self
-            .paused
-            .values()
-            .map(|p| (&p.spec, true))
-            .chain(self.queued.values().map(|e| (&e.spec, false)))
-            .max_by(|(sa, pa), (sb, pb)| {
-                sa.priority
-                    .cmp(&sb.priority)
-                    .then_with(|| pa.cmp(pb))
-                    .then_with(|| sb.enqueued_at.cmp(&sa.enqueued_at))
-                    .then_with(|| sb.id.cmp(&sa.id))
-            })
-            .map(|(s, _)| s)?;
+        let best = self.best_waiting_spec()?;
         let min_vram = best.needs_vram_bytes.unwrap_or(best.per_rank_vram_bytes);
         let base_ideal = best
             .effective_concurrent_vram_bytes()
@@ -1381,7 +1526,7 @@ impl Core {
                         );
                     }
                     self.prune_fairness_state();
-                    self.abort_idle_comms_on_yielding_gpus(&mut cmds);
+                    self.abort_idle_comms_for_external_yield(at, &mut cmds);
                     self.pump_all(at, &mut cmds);
                 } else {
                     // Its worker's end was heard first and ended the job: whoever waits for it to go on is told, and its state goes.
@@ -1440,7 +1585,7 @@ impl Core {
                         }
                     }
                     self.prune_fairness_state();
-                    self.abort_idle_comms_on_yielding_gpus(&mut cmds);
+                    self.abort_idle_comms_for_external_yield(at, &mut cmds);
                     self.pump_all(at, &mut cmds);
                 }
             }
@@ -1817,6 +1962,9 @@ impl Core {
                             }
                         }
                     }
+                    // Abort cached idle NCCL communicators immediately when already idle so their
+                    // VRAM is released BEFORE `Release`/`Released` is sent (`cr-721` P0-1).
+                    self.abort_idle_comms_for_external_yield(at, &mut cmds);
                     // What was kept for others is free now for those that go on.
                     self.pump_all(at, &mut cmds);
                 }
@@ -1958,7 +2106,7 @@ impl Core {
                             }
                         }
                     }
-                    self.abort_idle_comms_on_yielding_gpus(&mut cmds);
+                    self.abort_idle_comms_for_external_yield(at, &mut cmds);
                     self.pump_all(at, &mut cmds);
                 }
             }
@@ -2091,6 +2239,32 @@ impl Core {
                 if self.external_lease_yielding.as_deref() == Some(lease_id.as_str()) {
                     self.external_lease_yielding = None;
                 }
+                if self.running.is_empty() {
+                    let stale_comms: Vec<(CommKey, u64, u64)> = self
+                        .comms
+                        .iter()
+                        .filter_map(|(k, st)| match *st {
+                            CommState::Ready {
+                                comm_id,
+                                comm_generation,
+                                ..
+                            } if !self.comm_is_in_use(k, comm_id, comm_generation) => {
+                                Some((k.clone(), comm_id, comm_generation))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for (key, cid, cgen) in stale_comms {
+                        self.abort_comm_peers(
+                            &key,
+                            cid,
+                            cgen,
+                            None,
+                            "external_arbiter_release",
+                            &mut cmds,
+                        );
+                    }
+                }
                 if !self.external_lease_required {
                     self.pump_all(at, &mut cmds);
                 }
@@ -2150,6 +2324,7 @@ impl Core {
             self.gpu_attached_slabs.remove(&gpu);
         }
         self.isolate_gpu_fault(at, &gpu, exited_inc.map(|_| dead_inc), &reason, cmds);
+        self.abort_idle_comms_for_external_yield(at, cmds);
         if let Some(next_incarnation) = respawn {
             cmds.push(Command::SpawnWorker { gpu, next_incarnation });
         }
@@ -3709,6 +3884,9 @@ impl Core {
             }
             if self.fail_jobs_no_gpu_can_hold(at, cmds) || self.fail_blocked_parked_children(at, cmds) {
                 continue;
+            }
+            if self.held_external_lease_wants_width_upgrade_for_waiting() {
+                return;
             }
             let mut made_progress = false;
             let plan = self.build_and_plan(at);
@@ -5757,5 +5935,172 @@ mod tests {
             },
         );
         assert_eq!(dispatched(&d), vec![JobId(3)]);
+    }
+
+    /// `cr-721` P0-1: Full external lease yield / `idle_vram_release` MUST abort all cached idle
+    /// `Ready` NCCL communicators and report `is_drained_for_full_external_release() == false`
+    /// until every rank completes `NcclCommAborted` (clearing `nccl_comm_bytes` to `0`).
+    #[test]
+    fn cr721_p0_1_full_external_yield_and_idle_release_abort_cached_nccl_comms_before_drained() {
+        let mut c = leased(2, 2, 24);
+        let mut gang = job(10, Priority::Normal, "minimax-h3", vec![2]);
+        gang.explicit_width = true;
+        let mint_cmds = c.apply(Tick(5), Event::SubmitJob(gang));
+        let (cid, cgen, gang_gpus) = match &mint_cmds[0] {
+            Command::MintNcclUniqueId { comm_id, comm_generation, gang_gpus, .. } => {
+                (*comm_id, *comm_generation, gang_gpus.clone())
+            }
+            other => panic!("expected MintNcclUniqueId, got {other:?}"),
+        };
+        let _ = c.apply(
+            Tick(6),
+            Event::NcclUniqueIdMinted {
+                comm_id: cid,
+                comm_generation: cgen,
+                gang_gpus: gang_gpus.clone(),
+                unique_id_b64: "U-p0-1".into(),
+                worker_incarnation: 1,
+            },
+        );
+        let _ = c.apply(
+            Tick(7),
+            Event::NcclCommReady {
+                comm_id: cid,
+                comm_generation: cgen,
+                gang_gpus: gang_gpus.clone(),
+                gpu: gang_gpus[0].clone(),
+                worker_incarnation: 1,
+                comm_vram_bytes: 380 << 20,
+            },
+        );
+        let disp = c.apply(
+            Tick(8),
+            Event::NcclCommReady {
+                comm_id: cid,
+                comm_generation: cgen,
+                gang_gpus: gang_gpus.clone(),
+                gpu: gang_gpus[1].clone(),
+                worker_incarnation: 1,
+                comm_vram_bytes: 380 << 20,
+            },
+        );
+        assert_eq!(dispatched(&disp), vec![JobId(10)]);
+
+        // Job completes cleanly, leaving the 2-GPU NCCL communicator cached (`Ready`, 380 MiB/GPU).
+        let _ = c.apply(Tick(12), ends(10));
+        assert_eq!(c.running_len(), 0);
+        assert_eq!(c.gpu_status_overlays()[&gpu(0)].nccl_comm_bytes, 380 << 20);
+        assert_eq!(c.gpu_status_overlays()[&gpu(1)].nccl_comm_bytes, 380 << 20);
+
+        // Idle VRAM release (full ExternalLeaseYieldRequested) MUST emit AbortNcclComm for BOTH
+        // ranks and stay NOT drained until both NcclCommAborted acks arrive!
+        let ycmds = c.apply(
+            Tick(20),
+            Event::ExternalLeaseYieldRequested {
+                lease_id: "lease-a".into(),
+                reason: "idle_vram_release".into(),
+            },
+        );
+        let aborted_gpus: BTreeSet<PhysicalGpuId> = ycmds
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Command::AbortNcclComm { gpu, comm_id, comm_generation, .. }
+                    if (*comm_id, *comm_generation) == (cid, cgen) =>
+                {
+                    Some(gpu.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            aborted_gpus,
+            BTreeSet::from([gpu(0), gpu(1)]),
+            "idle_vram_release must emit AbortNcclComm on every rank: {ycmds:?}"
+        );
+        assert!(
+            !c.is_drained_for_full_external_release(),
+            "must NOT report drained before NcclCommAborted acks arrive"
+        );
+
+        let _ = c.apply(
+            Tick(21),
+            Event::NcclCommAborted {
+                comm_id: cid,
+                comm_generation: cgen,
+                gang_gpus: gang_gpus.clone(),
+                gpu: gang_gpus[0].clone(),
+                worker_incarnation: 1,
+            },
+        );
+        assert!(
+            !c.is_drained_for_full_external_release(),
+            "must wait for rank 1 NcclCommAborted too"
+        );
+        let _ = c.apply(
+            Tick(22),
+            Event::NcclCommAborted {
+                comm_id: cid,
+                comm_generation: cgen,
+                gang_gpus: gang_gpus.clone(),
+                gpu: gang_gpus[1].clone(),
+                worker_incarnation: 1,
+            },
+        );
+        assert!(
+            c.is_drained_for_full_external_release(),
+            "must report drained once all NCCL comm abort acks return"
+        );
+        assert_eq!(c.gpu_status_overlays()[&gpu(0)].nccl_comm_bytes, 0);
+        assert_eq!(c.gpu_status_overlays()[&gpu(1)].nccl_comm_bytes, 0);
+    }
+
+    /// `cr-721` P1-3: A narrow 1-GPU idle lease acquired with `requested_ideal_gpus = 1` holds
+    /// dispatch of a waiting 2-GPU elastic job so the shell can upgrade `[0] -> [0, 1]`, while a
+    /// partial grant (`gpu_indices = [0]`, `requested_ideal_gpus = 2`) dispatches immediately at
+    /// width 1 with zero thrash.
+    #[test]
+    fn cr721_p1_3_narrow_idle_lease_holds_for_upgrade_and_partial_grant_dispatches_without_thrash() {
+        let mut c = boot(2, PairwiseTopology::NvSwitchFull, 96, 256);
+        let _ = c.apply(Tick(2), Event::ExternalArbiterConfigured { required: true });
+        // Lease #1 acquired for a 1-GPU job (`requested_ideal_gpus = 1`).
+        let _ = c.apply(
+            Tick(3),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-1gpu".into(),
+                gpu_indices: vec![0],
+                vram_cap_bytes: 94 * GIB,
+                requested_ideal_gpus: 1,
+                ..Default::default()
+            }),
+        );
+
+        // Submit elastic 2-GPU job (`allowed_widths = [1, 2, 4]` on 2-GPU container).
+        let h3 = job(20, Priority::Normal, "minimax-h3", vec![1, 2, 4]);
+        let cmds = c.apply(Tick(5), Event::SubmitJob(h3));
+        assert!(
+            cmds.is_empty(),
+            "must hold 2-GPU job for narrow-lease upgrade instead of locking onto width 1: {cmds:?}"
+        );
+        assert!(c.held_external_lease_wants_width_upgrade_for_waiting());
+        assert_eq!((c.queued_len(), c.running_len()), (1, 0));
+
+        // Release narrow lease and simulate a busy fractional host returning partial `[0]` for
+        // `requested_ideal_gpus = 2`: must dispatch immediately at width 1 with ZERO thrash!
+        let _ = c.apply(Tick(6), Event::ExternalLeaseReleased { lease_id: "lease-1gpu".into() });
+        let partial = c.apply(
+            Tick(7),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-partial".into(),
+                gpu_indices: vec![0],
+                vram_cap_bytes: 94 * GIB,
+                requested_ideal_gpus: 2,
+                ..Default::default()
+            }),
+        );
+        assert!(
+            !c.held_external_lease_wants_width_upgrade_for_waiting(),
+            "partial grant matching requested_ideal_gpus must NOT re-trigger upgrade"
+        );
+        assert_eq!(dispatched(&partial), vec![JobId(20)]);
     }
 }

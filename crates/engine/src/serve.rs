@@ -270,11 +270,12 @@ fn run_machine(
     api.set_nonblocking(true)?;
     let booting = runtime.spawn(crate::api::booting(api.try_clone()?, &identity, boot.clone())?);
     boot.at("store");
-    let lifecycle = crate::machine::lifecycle::Lifecycle::open(
+    let lifecycle = crate::machine::lifecycle::Lifecycle::open_with_arbiter(
         layout.state.join("idle.json"),
         rental,
         fresh,
         grant.idle_ms,
+        gpu_arbiter_socket.is_some(),
     )?;
     let engine = layout.engine();
     let generations = engine.join("generations");
