@@ -18,7 +18,7 @@ export interface DraftTake {
   readonly tool: string | null
   /** Deep-cloned snapshot of editable fields (prompt, parameters, models, lora, etc.). */
   readonly fields: Readonly<Record<string, unknown>>
-  /** Creation timestamp in epoch milliseconds. */
+  /** Creation timestamp in epoch milliseconds. Its editor is known by it: the id changes once if it's written on after a cancel. */
   readonly createdAt: number
 }
 

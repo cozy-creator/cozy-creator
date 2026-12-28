@@ -98,6 +98,7 @@ import {
   shownOf,
   takeScope,
   toolName,
+  isTakeId,
   newTakeId,
   type Taking,
   takingOf,
@@ -122,6 +123,7 @@ import {
   followBox,
   forgetProjectDraftTakes,
   loadProjectDraftTakes,
+  newDraftId,
   type NodeDraftState,
   removeDraftTake,
   resolveInheritedVersionState,
@@ -1459,9 +1461,16 @@ export class CanvasStore {
     if (!rec.ui.hereWords || watched(rec)) return null
     const cur = this.draftTakes.get(id)
     if (!cur?.activeDraftId) return null
-    const updated = updateDraftTake(cur, cur.activeDraftId, this.liveSeedFor(rec))
-    if (updated === cur) return cur.drafts.find((draft) => draft.id === cur.activeDraftId) ?? null
+    let updated = updateDraftTake(cur, cur.activeDraftId, this.liveSeedFor(rec))
+    const was = cur.drafts.find((draft) => draft.id === cur.activeDraftId) ?? null
+    if (updated === cur) return was
+    // Changed after its take was canceled, it's that take's no more, should that one still land.
+    if (was && isTakeId(was.id) && !asksSame(was, this.liveSeedFor(rec))) {
+      const own = newDraftId()
+      updated = { ...updated, drafts: updated.drafts.map((draft) => (draft.id === was.id ? { ...draft, id: own } : draft)), activeDraftId: own }
+    }
     this.draftTakes.set(id, updated)
+    if (updated.activeDraftId !== cur.activeDraftId) void this.keepDrafts(id)
     return updated.drafts.find((draft) => draft.id === updated.activeDraftId) ?? null
   }
 

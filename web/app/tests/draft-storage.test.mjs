@@ -303,3 +303,21 @@ it("a draft whose take was missed for a moment goes once that take is there", as
   assert.deepEqual(words(store), [["a", "one"]])
   assert.deepEqual(calcifer.takes.map(({ id }) => id), ["a"])
 })
+
+it("a returned draft that was written on is a draft of its own, and stays though its take lands after all", async () => {
+  for (const other of [false, true]) {
+    const { store, calcifer, take, read, all } = await rendered(two())
+    await all(); read(true)
+    store.cancelTake("hero", { id: take }); await all()
+    const made = store.activeDraftOf("hero").createdAt
+    store.setDraft("hero", "prompt", "two, in red")
+    const own = store.activeDraftOf("hero")
+    assert.ok(own.id !== take && own.createdAt === made, "its editor stays the same one")
+    store.setDraft("hero", "prompt", "two, in red ink"); await all()
+    assert.equal(store.activeDraftIdOf("hero"), own.id)
+    if (other) { store.selectDraftTake("hero", "a"); await all() }
+    read(false, [{ number: 3, id: take }]); await all()
+    assert.deepEqual(words(store), [[own.id, "two, in red ink"], ["a", "one"]], `${other}`)
+    assert.deepEqual(calcifer.takes.map(({ id }) => id).sort(), ["a", own.id].sort(), `${other}`)
+  }
+})

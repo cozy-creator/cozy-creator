@@ -327,6 +327,8 @@ export function activeTakeOf(node: NodeRecord, runNumber?: number): Taking | und
   return pending.length === 1 ? pending[0] : undefined
 }
 
+export const isTakeId = (id: string): boolean => /^project-[0-9a-f]{32}$/.test(id)
+
 export function newTakeId(): string {
   return `project-${Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("")}`
 }
