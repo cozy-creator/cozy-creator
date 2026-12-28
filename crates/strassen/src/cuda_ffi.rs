@@ -5141,6 +5141,19 @@ impl CublasLt {
                             (self.desc_set_attr)(desc, attr, (&value as *const c_int).cast(), std::mem::size_of::<c_int>())
                         })?;
                     }
+                    // Without an address there is no algorithm. The real ones are set for each product.
+                    let aligned = 256 as *const c_void;
+                    for attr in [CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER] {
+                        // SAFETY: `desc` is live, the attribute is an address, and finding an algorithm doesn't read there.
+                        check_cublas("cublasLtMatmulDescSetAttribute(NVFP4 address)", unsafe {
+                            (self.desc_set_attr)(
+                                desc,
+                                attr,
+                                (&aligned as *const *const c_void).cast(),
+                                std::mem::size_of::<*const c_void>(),
+                            )
+                        })?;
+                    }
                 }
                 CublasLtScaleMode::Scalar {
                     has_a_scale,

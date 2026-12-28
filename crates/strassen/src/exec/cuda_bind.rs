@@ -433,8 +433,8 @@ fn quant_gemm_encoding(kernel_id: &str) -> Option<WeightEncoding> {
 
 /// A quantized GEMM reads `w` (`[n, k]`) packed per [`WeightEncoding::quant_layout`]: its label
 /// must be the kernel's encoding, its declared bytes that layout's, `(rows, n, k)` strictly
-/// non-zero (avoiding host SIGFPE in `quantize_activations.cu`), `n % 8 == 0` for `Int8`/`Fp8`
-/// CUTLASS epilogues (`AlignC = 8` / `AlignmentD = 8`), and `k` within the kernel's block size.
+/// non-zero (avoiding host SIGFPE in `quantize_activations.cu`), `n % 8 == 0` for the
+/// CUTLASS epilogues (`AlignC = 8` / `AlignmentD = 8`) and cuBLASLt, and `k` within the kernel's block size.
 fn check_quant_weight(
     kernel_id: &str,
     enc: WeightEncoding,
@@ -453,11 +453,9 @@ fn check_quant_weight(
     ensure(rows > 0 && n > 0 && k > 0, || {
         format!("{kernel_id} requires non-zero rows/n/k, got rows={rows}, n={n}, k={k}")
     })?;
-    if matches!(enc, WeightEncoding::Int8 | WeightEncoding::Fp8) {
-        ensure(n.is_multiple_of(8), || {
-            format!("{kernel_id} requires n a multiple of 8, got {n}")
-        })?;
-    }
+    ensure(n.is_multiple_of(8), || {
+        format!("{kernel_id} requires n a multiple of 8, got {n}")
+    })?;
     let in_all = w.rows_in_all(n);
     let expected = enc.device_bytes(&[in_all, k]);
     ensure(expected == Some(w.bytes), || {
@@ -466,11 +464,11 @@ fn check_quant_weight(
             w.key, w.bytes
         )
     })?;
-    // int8 rotates the activation in 256-wide Hadamard blocks; fp8 and nvfp4 read 16-wide blocks.
+    // int8 rotates the activation in 256-wide Hadamard blocks, fp8 reads 16-wide ones, and cuBLASLt takes NVFP4 by 16 bytes.
     let (align, max_k) = match enc {
         WeightEncoding::Int8 => (256, 32_768),
         WeightEncoding::Fp8 => (16, 32_768),
-        _ => (16, i32::MAX as usize),
+        _ => (32, i32::MAX as usize),
     };
     ensure(k.is_multiple_of(align) && k <= max_k, || {
         format!("{kernel_id} needs k a multiple of {align} up to {max_k}, got {k}")
@@ -3319,9 +3317,11 @@ mod tests {
             assert_eq!(compute_kernel(&plan), kernel);
             bind_cuda_plan(&g, &plan).unwrap_or_else(|e| panic!("{enc} binds: {e}"));
         }
-        // NVFP4 handles arbitrary non-multiple-of-8 scalar tails (`n = 12`).
-        let nvfp4_tail = linear_graph(&quant_resolver(WeightEncoding::NvFp4, 12, 256), 12, 256);
-        bind_on_sm120(&nvfp4_tail).expect("nvfp4 allows arbitrary n > 0");
+        // What cuBLASLt has no NVFP4 product for is refused beforehand.
+        for (n, k) in [(12, 256), (16, 240)] {
+            let odd = linear_graph(&quant_resolver(WeightEncoding::NvFp4, n, k), n, k);
+            assert!(bind_on_sm120(&odd).unwrap_err().to_string().contains("multiple of"), "[{n}, {k}]");
+        }
         // sm_103 has no INT8 tensor cores: refused at planning, before Ready.
         let int8 = linear_graph(&quant_resolver(WeightEncoding::Int8, n, k), n, k);
         assert!(matches!(

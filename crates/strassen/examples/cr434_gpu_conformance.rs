@@ -8277,7 +8277,7 @@ fn merged_alike(
 fn nvfp4_for_any_rows(engine: &Arc<Engine>) -> Result<(), String> {
     const STEPS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
     // Neither whole tiles of 128 rows nor of 4 blocks.
-    let (n, k) = (200usize, 1040usize);
+    let (n, k) = (200usize, 1056usize);
     let on_steps = |len: usize, seed: usize| -> Vec<f32> {
         let value = |i: usize| {
             let at = (i * 7919 + seed) % 8191;
