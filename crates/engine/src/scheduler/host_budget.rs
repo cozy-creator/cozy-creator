@@ -155,8 +155,8 @@ impl std::fmt::Debug for BudgetState {
 
 impl HostRamBudget {
     /// Default node-wide host-RAM budget ceiling: 75% of the computer's RAM, or of a container's.
-    /// Not of the limit that this machine is in: other programs' share is off that already, and it moves with what they hold, while
-    /// this is asked for once. Workers go by the live limit themselves (`varena::compute_lock_limit_bytes`).
+    /// Where a machine has put itself in a limit, not of that: other programs' share is off it already, and it moves with what they
+    /// hold, while this is asked for once. Workers go by the live limit themselves (`varena::compute_lock_limit_bytes`).
     pub fn default_node_host_budget_bytes() -> u64 {
         let total_host = platform::contain::host_memory::computer().unwrap_or(64 << 30);
         total_host.saturating_mul(3) / 4

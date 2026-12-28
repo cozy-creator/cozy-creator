@@ -101,15 +101,10 @@ fn host_ledger() -> Option<(Arc<super::Table>, Option<usize>)> {
     Some((table, pin_slot))
 }
 
-/// What cozy's executors hold that the kernel cannot take back, as each publishes it in the host's
-/// ledger page; 0 with no page.
+/// What this process holds that the kernel cannot take back, page-locked memory with it; 0 where unreadable. Without it the
+/// [`reserve`] would shrink with every byte an executor takes, and other programs would be left less than their quarter.
 fn cozy_held() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        host_ledger().map_or(0, |(table, _)| table.held())
-    }
-    #[cfg(not(target_os = "linux"))]
-    0
+    host_memory::resident(std::process::id()).map_or(0, |now| now.anon)
 }
 
 /// Total in-flight pinned host-RAM bytes currently reserved across all live processes (`RS-10`).
@@ -324,7 +319,7 @@ fn budget_from_memory(
 }
 
 /// The number now, for this process. Unreadable: no room at all. Uncontained, the memory in play is
-/// what the host has available plus what cozy's executors hold (the host's ledger page).
+/// what the host has available plus what this process holds.
 pub fn budget() -> Budget {
     budget_from_memory(host_memory::read(), host_memory::computer(), cozy_held())
 }
@@ -332,6 +327,27 @@ pub fn budget() -> Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_an_executor_holds_takes_nothing_from_the_reserve() {
+        let ram = 32 * GIB;
+        let at = |held: u64| {
+            let left = (ram - held) as i64;
+            let now = host_memory::HostMemory { available: left, mem_available: left, bound: ram as i64, ..Default::default() };
+            budget_from_memory(now, Some(ram), held)
+        };
+        assert!(at(0).reserve >= 8 * GIB as i64);
+        for held in [8 * GIB, 20 * GIB] {
+            assert_eq!((at(held).total, at(held).reserve), (at(0).total, at(0).reserve), "{held}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let before = cozy_held();
+            let held = std::hint::black_box(vec![1u8; 256 << 20]);
+            assert!(cozy_held() >= before + (200 << 20), "{} after {before}", cozy_held());
+            drop(held);
+        }
+    }
 
     #[test]
     fn budget_multitenant_container_preserves_available_room_and_cache() {
