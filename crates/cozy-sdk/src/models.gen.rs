@@ -31,6 +31,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "ideogram-4-6/generate",
     "ideogram-4-6/image",
     "ideogram-4-6/quantize",
+    "ltx-2.5/generate",
     "minimax-h3-image/generate",
     "minimax-h3-image/quantize",
     "minimax-h3/edit",
@@ -102,6 +103,11 @@ pub mod targets {
         pub const GENERATE: &str = "ideogram-4-6/generate";
         pub const IMAGE: &str = "ideogram-4-6/image";
         pub const QUANTIZE: &str = "ideogram-4-6/quantize";
+    }
+    /// Canonical endpoint targets for `_/ltx-2.5`.
+    pub mod ltx_2_5 {
+        pub const PACKAGE: &str = "ltx-2.5";
+        pub const GENERATE: &str = "ltx-2.5/generate";
     }
     /// Canonical endpoint targets for `_/minimax-h3`.
     pub mod minimax_h3 {
@@ -522,6 +528,25 @@ pub struct Ideogram46QuantizeRequest {
 
 impl ModelRequest for Ideogram46QuantizeRequest {
     const TARGET: &'static str = "ideogram-4-6/quantize";
+}
+
+/// Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ltx25GenerateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+}
+
+impl ModelRequest for Ltx25GenerateRequest {
+    const TARGET: &'static str = "ltx-2.5/generate";
 }
 
 /// Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture.
@@ -1949,6 +1974,11 @@ impl<'a> CozyModels<'a> {
         Ideogram46Models { ctx: self.ctx }
     }
 
+    /// Typed entrypoints for `_/ltx-2.5`.
+    pub fn ltx_2_5(&self) -> Ltx25Models<'a> {
+        Ltx25Models { ctx: self.ctx }
+    }
+
     /// Typed entrypoints for `_/minimax-h3`.
     pub fn minimax_h3(&self) -> MinimaxH3Models<'a> {
         MinimaxH3Models { ctx: self.ctx }
@@ -2163,6 +2193,24 @@ impl<'a> Ideogram46Models<'a> {
 
     /// Build a [`CallSpec`] for `ideogram-4-6/quantize` (for `CozyCtx::join_all` or memoized calls).
     pub fn quantize_spec(&self, req: &Ideogram46QuantizeRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+}
+
+/// Typed endpoint helpers for `_/ltx-2.5`.
+#[derive(Clone, Copy)]
+pub struct Ltx25Models<'a> {
+    ctx: &'a CozyCtx,
+}
+
+impl<'a> Ltx25Models<'a> {
+    /// Invoke `ltx-2.5/generate`.
+    pub async fn generate(&self, req: Ltx25GenerateRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `ltx-2.5/generate` (for `CozyCtx::join_all` or memoized calls).
+    pub fn generate_spec(&self, req: &Ltx25GenerateRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
 }

@@ -69,6 +69,7 @@ ModelTarget: TypeAlias = Literal[
     "ideogram-4-6/generate",
     "ideogram-4-6/image",
     "ideogram-4-6/quantize",
+    "ltx-2.5/generate",
     "minimax-h3/edit",
     "minimax-h3/fl2va_segment",
     "minimax-h3/generate",
@@ -123,6 +124,7 @@ FLUX_3_KLEIN_UPSCALE: Final[Literal["flux.3-klein/upscale"]] = "flux.3-klein/ups
 IDEOGRAM_4_6_GENERATE: Final[Literal["ideogram-4-6/generate"]] = "ideogram-4-6/generate"
 IDEOGRAM_4_6_IMAGE: Final[Literal["ideogram-4-6/image"]] = "ideogram-4-6/image"
 IDEOGRAM_4_6_QUANTIZE: Final[Literal["ideogram-4-6/quantize"]] = "ideogram-4-6/quantize"
+LTX_2_5_GENERATE: Final[Literal["ltx-2.5/generate"]] = "ltx-2.5/generate"
 MINIMAX_H3_EDIT: Final[Literal["minimax-h3/edit"]] = "minimax-h3/edit"
 MINIMAX_H3_FL2VA_SEGMENT: Final[Literal["minimax-h3/fl2va_segment"]] = "minimax-h3/fl2va_segment"
 MINIMAX_H3_GENERATE: Final[Literal["minimax-h3/generate"]] = "minimax-h3/generate"
@@ -177,6 +179,7 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     IDEOGRAM_4_6_GENERATE,
     IDEOGRAM_4_6_IMAGE,
     IDEOGRAM_4_6_QUANTIZE,
+    LTX_2_5_GENERATE,
     MINIMAX_H3_EDIT,
     MINIMAX_H3_FL2VA_SEGMENT,
     MINIMAX_H3_GENERATE,
@@ -371,6 +374,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "output": "multi",
         "internal": False,
         "aliases": ("ideogram-4.6", "ideogram46"),
+    },
+    LTX_2_5_GENERATE: {
+        "target": LTX_2_5_GENERATE,
+        "package": "ltx-2.5",
+        "function": "generate",
+        "title": "LTX 2.5",
+        "summary": "LTX 2.5: a video of up to 20 seconds with its sound, from text.",
+        "runtime": "strassen",
+        "output": "video",
+        "internal": False,
+        "aliases": ("ltx-2-5", "ltx25"),
     },
     MINIMAX_H3_EDIT: {
         "target": MINIMAX_H3_EDIT,
@@ -993,6 +1007,16 @@ class Ideogram46QuantizeRequest(TypedDict, total=False):
     package: str
     release: str
     recipe: str
+
+
+class Ltx25GenerateRequest(TypedDict, total=False):
+    """Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text."""
+
+    prompt: PromptInput
+    duration_s: float
+    aspect_ratio: str | None
+    resolution: Literal["540p", "720p", "1080p"]
+    seed: int | None
 
 
 class MinimaxH3EditRequest(TypedDict, total=False):
@@ -2239,6 +2263,46 @@ class Ideogram46Models:
         """Invoke `ideogram-4-6/quantize`."""
         return self._client.run(
             IDEOGRAM_4_6_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Ltx25Models:
+    """Typed endpoint helpers for `_/ltx-2.5`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Ltx25GenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ltx-2.5/generate`."""
+        return self._client.run(
+            LTX_2_5_GENERATE,
             request,
             project=project,
             on=on,
@@ -3593,6 +3657,7 @@ class CozyModels:
         self.character: Final[CharacterModels] = CharacterModels(client)
         self.flux_3_klein: Final[Flux3KleinModels] = Flux3KleinModels(client)
         self.ideogram_4_6: Final[Ideogram46Models] = Ideogram46Models(client)
+        self.ltx_2_5: Final[Ltx25Models] = Ltx25Models(client)
         self.minimax_h3: Final[MinimaxH3Models] = MinimaxH3Models(client)
         self.minimax_h3_image: Final[MinimaxH3ImageModels] = MinimaxH3ImageModels(client)
         self.orbit: Final[OrbitModels] = OrbitModels(client)
@@ -3655,6 +3720,9 @@ __all__: list[str] = [
     "Ideogram46ImageRequest",
     "Ideogram46Models",
     "Ideogram46QuantizeRequest",
+    "LTX_2_5_GENERATE",
+    "Ltx25GenerateRequest",
+    "Ltx25Models",
     "MINIMAX_H3_EDIT",
     "MINIMAX_H3_FL2VA_SEGMENT",
     "MINIMAX_H3_GENERATE",

@@ -53,6 +53,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/character",
     "_/flux.3-klein",
     "_/ideogram-4-6",
+    "_/ltx-2.5",
     "_/qwen-image-2",
     "_/minimax-h3",
     "_/orbit",
@@ -138,7 +139,6 @@ const REMOVED: &[Removed] = &[
     gone("_/ideogram-4", &[], "Ideogram 4", None),
     gone("_/kandinsky-6", &["_/kandinsky-6.0"], "Kandinsky 6.0", None),
     gone("_/krea-2", &[], "Krea 2", None),
-    gone("_/ltx-2.5", &[], "LTX-2.5", None),
     gone("_/minimax-h3-tools", &[], "MiniMax H3 Tools", None),
     gone("_/moss-image", &[], "MOSS-Image", None),
     gone("_/pan2", &[], "Pan2", None),
@@ -758,7 +758,7 @@ mod tests {
         for name in ["sdxl", "_/sdxl", "SDXL/image", "_/sdxl/image@0.13.2", "stable-diffusion-xl/upscale"] {
             assert_eq!(removed(name).map(|model| model.title), Some("SDXL"), "{name}");
         }
-        for (name, title) in [("ltx25", "LTX-2.5"), ("flux2_klein/image", "FLUX.2 Klein"), ("Qwen_Image/image", "Qwen-Image")] {
+        for (name, title) in [("flux2_klein/image", "FLUX.2 Klein"), ("Qwen_Image/image", "Qwen-Image")] {
             assert_eq!(removed(name).map(|model| model.title), Some(title), "{name}");
         }
         for name in ["acme/sdxl/image", "sdxl/image/generate", "acme/sdxl@1.0.0", "flux.3-klein/image", "ideogram-4-6/image", "qwen3.5/ask", ""] {
@@ -768,7 +768,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 15);
+        assert_eq!(BUILTINS.len(), 16);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -1362,7 +1362,7 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 15);
+        assert_eq!(actual_servable.len(), 16);
 
         for target in [
             "_/birefnet",
@@ -1381,6 +1381,8 @@ mod tests {
             "_/ideogram-4-6",
             "ideogram-4-6/image",
             "ideogram-4.6/generate",
+            "_/ltx-2.5",
+            "ltx-2.5/generate",
             "_/qwen-image-2",
             "qwen-image-2/image",
             "_/minimax-h3",
