@@ -107,6 +107,8 @@ cozy doctor          # checks this computer; --fix repairs
 
 ## Built-In Models
 
+`cozy package ls` lists them too, and `cozy run <package>/<function> --describe` says what one takes.
+
 | Package | Functions | What it does |
 |---|---|---|
 | `flux.3-klein` | `image`, `generate`, `generate_turbo`, `upscale` | FLUX.3 Klein: pictures of up to 4 MP, and edits with up to 10 pictures as references |
