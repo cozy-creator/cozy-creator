@@ -1009,7 +1009,7 @@ impl Doc {
             graph::mention(inner).is_some_and(|m| shot_ids.contains(&name_key(m.name)))
         };
         let mut out = Vec::new();
-        let mut push_text = |text: &str, place: String, filter_local: bool| {
+        let push_text = |out: &mut Vec<(String, String)>, text: &str, place: String, filter_local: bool| {
             if include_raw_text {
                 for raw in mentions(text) {
                     if !filter_local || !is_local_shot(raw) {
@@ -1029,12 +1029,13 @@ impl Doc {
         if let Some(spans) = timeline.get("generate").and_then(Value::as_array) {
             for (si, span) in spans.iter().enumerate() {
                 if let Some(prompt) = span.get("prompt").and_then(Value::as_str) {
-                    push_text(prompt, format!("{VIDEO_TIMELINE}.generate[{si}].prompt"), false);
+                    push_text(&mut out, prompt, format!("{VIDEO_TIMELINE}.generate[{si}].prompt"), false);
                 }
                 if let Some(segs) = span.get("segments").and_then(Value::as_array) {
                     for (pi, seg) in segs.iter().enumerate() {
                         if let Some(prompt) = seg.get("prompt").and_then(Value::as_str) {
                             push_text(
+                                &mut out,
                                 prompt,
                                 format!("{VIDEO_TIMELINE}.generate[{si}].segments[{pi}].prompt"),
                                 false,
@@ -1054,7 +1055,7 @@ impl Doc {
         if let Some(shots) = timeline.get("shots").and_then(Value::as_array) {
             for (si, shot) in shots.iter().enumerate() {
                 if let Some(prompt) = shot.get("prompt").and_then(Value::as_str) {
-                    push_text(prompt, format!("{VIDEO_TIMELINE}.shots[{si}].prompt"), true);
+                    push_text(&mut out, prompt, format!("{VIDEO_TIMELINE}.shots[{si}].prompt"), true);
                 }
                 if let Some(refs) = shot.get("refs").and_then(Value::as_array) {
                     for (ri, r) in refs.iter().enumerate() {
