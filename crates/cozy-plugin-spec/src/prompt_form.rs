@@ -30,6 +30,30 @@ impl PromptForm {
         matches!(self, Self::Json { .. })
     }
 
+    /// `prompt` with the brackets at its end put right: Qwen4 now and then closes one too few or one too many there, after a text that's
+    /// whole. None: it needs nothing, or that isn't what's wrong.
+    pub fn closed(self, prompt: &str) -> Option<String> {
+        let is_json = |text: &str| serde_json::from_str::<Value>(text).is_ok();
+        if !matches!(self, Self::Json { .. }) || is_json(prompt) {
+            return None;
+        }
+        let body = prompt.trim_end_matches(|c: char| c.is_whitespace() || c == ']' || c == '}');
+        let (mut open, mut quoted, mut escaped) = (vec![], false, false);
+        for c in body.chars() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '{' if !quoted => open.push('}'),
+                '[' if !quoted => open.push(']'),
+                '}' | ']' if !quoted && open.pop() != Some(c) => return None,
+                _ => {}
+            }
+        }
+        let closed: String = body.chars().chain(open.into_iter().rev()).collect();
+        (!quoted && is_json(&closed)).then_some(closed)
+    }
+
     /// What's wrong with `prompt`, as its writer is told. None: it's in the form.
     pub fn missed_by(self, prompt: &str, with_pictures: bool) -> Option<String> {
         match self {

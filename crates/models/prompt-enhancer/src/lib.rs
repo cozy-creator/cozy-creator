@@ -1276,7 +1276,7 @@ mod tests {
             detailed_description:\n[Shot 1] <Subject 1> waves.\noverall_soundscape:\nN/A\nnon_diegetic_music:\nN/A";
         let cases = [
             ("qwen4", "ideogram-4-6/generate", "A poster for a swim club", json!([]), &*poster, "A poster for a swim club, with a lake.", Some(&*poster), "high_level_description"),
-            ("qwen4", "ideogram-4-6/generate", "A poster for a swim club", json!([]), &*poster, poster.trim_end_matches('}'), None, "valid JSON object"),
+            ("qwen4", "ideogram-4-6/generate", "A poster for a swim club", json!([]), &*poster, &poster[..poster.len() / 2], None, "valid JSON object"),
             ("qwen4", "ideogram-4-6/generate", "Make the coat in image 1 red", picture("image 1", "edit"), &*edit, &*poster.replace("lake", "lake in image 1"), Some(&*edit), "instruction_caption"),
             ("qwen4", "minimax-h3/generate", "A fox crosses a road", json!([]), shot, "A fox crosses a snowy road at dusk.", Some(shot), "no part under"),
             ("qwen4", "minimax-h3/generate", "A fox crosses a road", json!([]), "[Detailed Description]\nA fox crosses a snowy road.\nOverall Soundscape: Wind.", "A fox crosses a snowy road at dusk.", None, "no part under"),
@@ -1320,6 +1320,26 @@ mod tests {
                 let (kept, calls) = ask(written, written, wrong);
                 assert_eq!((kept.as_deref(), calls.len()), (Ok(written), 1), "{target}");
             }
+        }
+    }
+
+    /// Qwen4's answers for Ideogram of 2026-12-27, cut short: the text is whole, and only the brackets at its end are miscounted. A wrong
+    /// bracket further in, or a text that breaks off, isn't mended.
+    #[test]
+    fn brackets_miscounted_at_the_end_are_put_right() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ask = |answer: &str| {
+            let request = json!({"prompt": "a chalkboard with tomorrow's weather", "target_model": "ideogram-4-6/image"});
+            let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), json!({"texts": [answer], "finish_reason": "stop"}));
+            (made.map(|made| made["prompt"].as_str().unwrap().to_owned()).ok(), calls.len())
+        };
+        let text = r#"{"high_level_description":"A chalkboard displaying tomorrow's weather.","compositional_deconstruction":{"background":"Slate, a \"{\" in chalk.","elements":[{"type":"text","text":"SUN ]","desc":"Loose lettering."}"#;
+        let whole = format!("{text}]}}}}");
+        for end in ["]}}", "]}", "]}]}", "]", "", "]}}}", "]}\n"] {
+            assert_eq!(ask(&format!("{text}{end}")), (Some(whole.clone()), 1), "{end:?}");
+        }
+        for broken in [text.replace(r#"chalk.","#, r#"chalk."],"#), text[..text.len() - 6].to_owned()] {
+            assert_eq!(ask(&broken), (None, 2), "{broken}");
         }
     }
 

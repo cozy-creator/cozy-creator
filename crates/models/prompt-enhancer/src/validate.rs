@@ -233,6 +233,7 @@ fn before_negative_prompt(text: &str) -> &str {
 /// `raw` as a rewrite of `canonical` for a model that reads `form`. The request itself is none, unless it was in that form already.
 pub fn read_rewrite(canonical: &CanonicalPrompt, form: PromptForm, raw: &str) -> Result<String, ValidationError> {
     let prompt = validate_enhanced_output(canonical, raw)?;
+    let prompt = form.closed(&prompt).unwrap_or(prompt);
     let missed = |text: &str| form.missed_by(text, !canonical.media.is_empty());
     let words = |text: &str| text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
     if words(&prompt) == words(&canonical.prompt) && (form == PromptForm::Words || missed(&canonical.prompt).is_some()) {
