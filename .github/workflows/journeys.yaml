@@ -19,8 +19,8 @@ jobs:
         run: |
           gh run download "$FROM" -R "$GITHUB_REPOSITORY" -n cozy-base -D "$RUNNER_TEMP/b"; chmod +x "$RUNNER_TEMP/b/cozy"
           mkdir -p ~/.cozy ~/store; printf '[machine]\nvisible_devices = "0"\nstore = "%s/store"\n' "$HOME" > ~/.cozy/config.toml; chmod 700 ~/.cozy
-          sudo mkdir -p /opt/room; sudo cp scripts/probe/* /opt/room/; sudo chmod -R a+rX /opt/room; END=$(($(date +%s) + 700)) python3 -u /opt/room/rows.py "$RUNNER_TEMP/b/cozy" "$RUNNER_TEMP/out" base klein qwen4 q30 h3image qwenimage h3 rounds:8 tight:6 2>&1 | cut -c1-900; ls -la "$RUNNER_TEMP/out"
-          for w in "_/minimax-h3-image/generate" "_/qwen-image-2/image"; do "$RUNNER_TEMP/b/cozy" run "$w" --describe 2>&1 | head -40; done
+          sudo mkdir -p /opt/room; sudo cp scripts/probe/* /opt/room/; sudo chmod -R a+rX /opt/room; END=$(($(date +%s) + 700)) python3 -u /opt/room/rows.py "$RUNNER_TEMP/b/cozy" "$RUNNER_TEMP/out" base klein qwen4 q30 h3image qwenimage h3 rounds:8 tight:6 ltx 2>&1 | cut -c1-900; ls -la "$RUNNER_TEMP/out"
+          for w in "ltx-2.5/generate" "_/ideogram-4-6/image" "_/flux.3-klein/image"; do "$RUNNER_TEMP/b/cozy" run "$w" --describe 2>&1 | head -40; done
   build:
     if: inputs.try_run == ''
     strategy:

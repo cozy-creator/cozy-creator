@@ -1,7 +1,6 @@
-"""rows.py <cozy> <folder> <arm> <part>[:<GiB>]…: cr-745, step 1. A model gives up only the room another one lacks. Each row is written to rows.jsonl.
-klein, qwen4, h3, h3image: that model alone, several runs in a row, each in a start of its own; h3 is a video of 5 s with Turbo, 8 steps. turns: four rounds with three models as a person has them: the next question in a chat, a new prompt that Qwen4 rewrites
-and Klein draws, a picture by H3-Image. chat: a chat of 32,000 tokens, a picture, the next question, twice. edit: with 31 GiB of RAM left, a question to Qwen4, an edit with four references by
-Qwen-Image, Qwen4 again, twice. raw: ten new prompts for Klein with the aspect ratio left open. models: puts the models on the disk."""
+"""rows.py <cozy> <folder> <arm> <part>[:<GiB>]…: the closed RC against the version that is out, one RTX 4090. Each row is written to rows.jsonl. Each part in a start of its own, with a project and an engine that know nothing of the others, so no result comes back from another build.
+klein (from text, then with a picture), qwen4 (short), q30 (a chat of 30,000 tokens and its next questions), h3image, qwenimage, h3 (5 s): that model alone, several in a row, a new prompt each.
+rounds: a question in a chat, a picture that Qwen4 words and Klein draws, a video of 5 s by H3, twice. tight: one of each where room is short. ltx: H3, then LTX 2.5, then the first picture of `klein` again. ideogram: an edit at 4 megapixels of a picture whose sides don't come out even. models, more: put the models on the disk."""
 exec(open("/opt/room/room.py").read().split('\nsay(cozy("--version")')[0])
 import hashlib, signal, struct
 ROWS, GIB = [], None; KINDS = (".webp", ".png", ".jpg", ".avif", ".jxl", ".mp4", ".webm", ".mov")
@@ -10,10 +9,10 @@ def left(need): return END - time.time() > need
 def sha(folder): return [hashlib.sha256(f.read_bytes()).hexdigest()[:12] for f in sorted(Path(folder).rglob("*")) if f.is_file() and f.suffix in KINDS]
 def made(folder): return [f for f in sorted(Path(folder).rglob("*")) if f.is_file() and f.suffix in KINDS]
 def draws(what, target, words, seed, *more):
-    global N; N += 1; to = OUT / f"pic-{N}"; before = runs(); a = time.time(); p = cozy("run", target, words if ":=" in words[:9] else f"prompt={words}", f"seed:={seed}", *more, "--on", "local", "--json", "-o", to); b = time.time()
+    global N; N += 1; to = OUT / f"pic-{N}"; before = runs(); a = time.time(); p = cozy("run", target, words if ":=" in words[:9] else f"prompt={words}", f"seed:={seed}", *more, "--on", "local", "--json", "-o", to); b = time.time(); why = "" if p.returncode == 0 else next(iter(re.findall(r'"message":"([^"]{0,300})', p.stdout + p.stderr)), (p.stdout + p.stderr)[-200:])
     new = [one(r["name"]) for k, r in runs().items() if k not in before]; w = next((r for r in new if "enhance" in r.get("target", "")), {}); d = next((r for r in new if "enhance" not in r.get("target", "")), {}); asked = [c for c in w.get("calls") or [] if not c.get("memoized")]
     (OUT / f"runs-{N}.json").write_text(json.dumps(new))
-    return row(what, wall=round(b - a, 2), rewrite=(w.get("execution_ms") or 0) / 1000 or None, asked=len(asked) or None, drew=(d.get("execution_ms") or 0) / 1000, peak_mib=(((d.get("measurements") or {}).get("memory") or {}).get("peak_allocated_bytes") or 0) >> 20, sha=sha(to), prompt=hashlib.sha256(str((w.get("result") or {}).get("prompt")).encode()).hexdigest()[:8] if w else None, card=used(a, b), ram=ram(), stages={x["name"][:12]: (x["ms"], (x.get("steps") or {}).get("each_ms")) for m in ((d.get("report") or {}).get("measured") or [])[:1] for x in m.get("stages") or []}, exit=p.returncode, state=d.get("status"))
+    return row(what, wall=round(b - a, 2), rewrite=(w.get("execution_ms") or 0) / 1000 or None, asked=len(asked) or None, drew=(d.get("execution_ms") or 0) / 1000, peak_mib=(((d.get("measurements") or {}).get("memory") or {}).get("peak_allocated_bytes") or 0) >> 20, sha=sha(to), prompt=hashlib.sha256(str((w.get("result") or {}).get("prompt")).encode()).hexdigest()[:8] if w else None, card=used(a, b), ram=ram(), why=why, kept=(p.returncode == 0 and not d.get("execution_ms")) or None, exit=p.returncode, state=d.get("status"))
 def ram(): return int(re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read())[1]) >> 10
 def walk(v, got):
     if isinstance(v, dict):
@@ -35,6 +34,11 @@ CLIPS = ["A potter in a sunlit studio pulls a tall clay vase upwards on a spinni
 SCENES = ["A market square at noon seen from a balcony, striped awnings, a tiled fountain, photograph.", "A ferry leaves a small harbour in the evening, gulls behind it, long reflections, photograph.", "A workshop full of half-finished cellos, dust in the light, photograph.", "A snowed-in petrol station at night, one lamp on, photograph."]
 REFS = ["A narrow alley with blue doors after rain, photograph.", "Portrait photograph of a fisherman with a red beard and an orange cap.", "Portrait photograph of a woman with a silver braid and a green coat, plain background.", "A wicker basket full of lemons on a stone step, photograph."]
 def klein(what, words, seed, *more): return draws(what, "_/flux.3-klein/image", words, seed, "megapixels:=1", "aspect_ratio=1:1", *more)
+CHANGES = ["The scene of <a>, but at night with a full moon.", "The scene of <a> in deep snow.", "The scene of <a>, everything made of folded paper."]
+def edits(what, target, text, files, seed, size="megapixels:=1"):
+    refs = [dict(key="abcd"[i], type="image", **({"role": "edit"} if i == 0 else {})) for i in range(len(files))]
+    return draws(what, target, "prompt:=" + json.dumps(dict(text=text, references=refs)), seed, size, "--no-enhance", *[x for i, f in enumerate(files) for x in ("--file", f"prompt.references.{i}.file={f}")])
+def video(what, clip, seed): return draws(what, "_/minimax-h3/generate", CLIPS[clip], seed, "duration_s:=5", "aspect_ratio=16:9", "turbo:=true", "--lane", "int8", "--no-enhance")
 def hold(keep): # another program holds all but `keep` GiB of what the rental may use
     most = next(f.read_text().strip() for f in map(Path, ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes")) if f.exists()); total = os.sysconf("SC_PHYS_PAGES") * 4096; most = min(int(most) if most.isdigit() else total, total); part = max(most - (keep << 30), 0) // 8
     code = f"import time; b=bytearray({part}); b[::4096]=bytes([1])*len(range(0,{part},4096)); print(1,flush=True); time.sleep(7200)"; got = [subprocess.Popen(["python3", "-I", "-c", code], stdout=subprocess.PIPE) for _ in range(8)]
@@ -46,20 +50,47 @@ for PART in PARTS:
     if what == "models":
         def gets(m): p = cozy("model", "install", *m.split(), "--on", "local", "-y"); say("model", m, p.returncode, p.stdout[-120:].replace("\n", " "))
         got = [threading.Thread(target=gets, args=(m,)) for m in open("/opt/room/models").read().splitlines()]; [t.start() for t in got]; [t.join() for t in got]
+        # What else each of them takes by itself on this card comes with a first run.
+        asks("first qwen4", [], "Say good morning."); klein("first klein", NEW[0], 1, "--no-enhance"); draws("first h3-image", "_/minimax-h3-image/generate", SCENES[0], 1, "megapixels:=4", "aspect_ratio=1:1", "--no-enhance"); draws("first qwen-image", "_/qwen-image-2/image", SCENES[0], 1, "megapixels:=1", "--no-enhance")
         say(subprocess.run("df -h ~ | tail -1; free -g | sed -n 2p", shell=True, capture_output=True, text=True).stdout.replace("\n", " | ")); continue
     if gib != GIB and (gib or GIB): cozy("machine", "update", "local", "--gpu-memory-limit", f"{gib}GiB" if gib else "off", "-y"); GIB = gib; time.sleep(1)
     # Each of these four in a start of its own, so nothing else was ever on the card. A new prompt each time, so the text encoder is needed again.
     if what == "klein":
-        for i in range(5): left(20) and klein(f"klein {i}", NEW[i] + ", watercolour", 40 + i, "--no-enhance")
+        for i in range(4): left(20) and klein(f"klein {i}", NEW[i] + ", watercolour", 40 + i, "--no-enhance")
+        for i in range(3): left(20) and edits(f"klein with a picture {i}", "_/flux.3-klein/image", CHANGES[i], [made(OUT / f"pic-{i + 1}")[0]], 45 + i)
+    if what == "qwenimage":
+        for i in range(3): left(30) and draws(f"qwen-image {i}", "_/qwen-image-2/image", SCENES[i], 55 + i, "megapixels:=1", "aspect_ratio=1:1", "--no-enhance")
+        for i in range(2): left(30) and edits(f"qwen-image with a picture {i}", "_/qwen-image-2/image", CHANGES[i], [made(OUT / f"pic-{i + 1}")[0]], 58 + i)
+    if what == "q30":
+        chat = []; asks("a chat of 30,000 is read", chat, diary(33000, 7))
+        for i in range(4): left(20) and asks(f"question {i}", chat, NEXT[i], 200)
+    if what == "rounds":
+        chat = []
+        for i in range(2):
+            if not left(90): say("!! no time for round", i); break
+            a = time.time(); asks(f"round {i} chat", chat, diary(8000, 5) if not chat else NEXT[i - 1]); klein(f"round {i} klein", NEW[4 + i], 70 + i); video(f"round {i} h3 video", 1 + i, 80 + i); row(f"round {i} all", wall=round(time.time() - a, 2))
+        asks("the chat after all", chat, NEXT[2])
+    if what == "tight":
+        chat = []; asks("tight chat", chat, diary(8000, 9)); klein("tight klein", NEW[6], 110, "--no-enhance"); one_pic = made(OUT / f"pic-{N}")
+        if one_pic: edits("tight klein with a picture", "_/flux.3-klein/image", CHANGES[0], one_pic[:1], 111)
+        draws("tight h3-image", "_/minimax-h3-image/generate", SCENES[3], 112, "megapixels:=4", "aspect_ratio=1:1", "--no-enhance")
+        if one_pic: edits("tight qwen-image with two pictures", "_/qwen-image-2/image", "The scene of <a> in the light and colours of <b>.", [one_pic[0], one_pic[0]], 113)
+        asks("tight chat goes on", chat, NEXT[0])
+    if what in ("ltx", "more"):
+        if what == "ltx": video("h3 before ltx", 0, 30)
+        draws("ltx 2.5", "ltx-2.5/generate", "A lighthouse keeper climbs a spiral staircase with a lantern, his steps echo.", 755, "duration_s:=5", "--lane", "int8", "--no-enhance")
+        klein("klein 0 after ltx", NEW[0] + ", watercolour", 40, "--no-enhance")
+    if what in ("ideogram", "more"):
+        draws("the source", "_/qwen-image-2/image", SCENES[0], 90, "megapixels:=4", "aspect_ratio=1:1", "--no-enhance"); from PIL import Image
+        for i, size in enumerate([(2524, 1683)] if what == "more" else [(2524, 1683), (1700, 2392)]):
+            p = Image.open(made(OUT / f"pic-{N - i}")[0]).convert("RGB"); w, h = p.size; k = min(w / size[0], h / size[1]); at = OUT / f"source-{i}.png"; p.crop((0, 0, round(size[0] * k), round(size[1] * k))).resize(size, Image.LANCZOS).save(at)
+            edits(f"ideogram edit {i}", "_/ideogram-4-6/image", "The scene of <a> at dusk, the lamps are lit.", [at], 91 + i, "megapixels:=4")
     if what == "qwen4":
         for i in range(5): left(20) and asks(f"qwen4 {i}", [], f"Describe {NEW[i]} for a painter, in some 200 words.", 260)
     if what == "h3":
         for i in range(3): left(75) and draws(f"h3 video {i}", "_/minimax-h3/generate", CLIPS[i], 30 + i, "duration_s:=5", "aspect_ratio=16:9", "turbo:=true", "--lane", "int8", "--no-enhance")
-    if what == "h3long": # Paul's rule: H3 is measured at 15 s
-        n = int(os.environ.get("CLIP", 0)); draws(f"h3 15 s, clip {n}", "_/minimax-h3/generate", CLIPS[n], 60 + n, "duration_s:=15", "aspect_ratio=16:9", "turbo:=true", "--lane", "int8", "--no-enhance")
     if what == "h3image":
         for i in range(3): left(45) and draws(f"h3-image {i}", "_/minimax-h3-image/generate", SCENES[i], 50 + i, "megapixels:=4", "aspect_ratio=1:1", "--no-enhance")
-    if what == "first": asks("first answer", [], diary(2000, 5)); time.sleep(.3)
     if what == "turns":
         chat = []
         for i in range(4):
@@ -79,7 +110,6 @@ for PART in PARTS:
     if what == "raw":
         for i, w in enumerate(NEW): left(20) and draws(f"open {i}", "_/flux.3-klein/image", w, 180 + i, "megapixels:=1")
         if os.path.exists("/tmp/trial-raw.txt"): print(open("/tmp/trial-raw.txt").read()[-60000:])
-    if what == "box": NEW = [f"{w}, {how}" for how in ("at dawn", "in winter", "seen from above", "in an old photograph") for w in NEW]
     if what == "box": # the way a box in the canvas asks: settings it leaves open are asked for as JSON
         import urllib.request, urllib.error, uuid
         who = json.loads(next((HOME / ".cozy").rglob("calcifer.lock.holder")).read_text()); ID = NEWP.get("id") or (NEWP.get("project") or {}).get("id"); (OUT / "box.json").write_text(json.dumps({f"box{i}": {"kind": "image", "rewriter": "qwen4", "flux.3-klein/image": {"prompt": w}} for i, w in enumerate(NEW)})); say("box:", cozy("apply", "-f", OUT / "box.json", "--json").returncode)
@@ -89,7 +119,6 @@ for PART in PARTS:
             r = urllib.request.Request(f"http://{who['address']}/v1/projects/{ID}/assets/box{i}/enhance", json.dumps({"speculative": False, "force": True, "on": ["local"]}).encode(), {"Content-Type": "application/json", "Authorization": f"Bearer {who['token']}", "Idempotency-Key": str(uuid.uuid4())}, method="POST"); a = time.time()
             try: got = json.loads(urllib.request.urlopen(r, timeout=60).read())
             except urllib.error.HTTPError as e: got = {"error": f"{e.code} {e.read()[:300]}"}
-            row(f"box {i}", wall=round(time.time() - a, 2), status=got.get("status"), error=got.get("error"), negative="negative prompt" in str(got.get("prompt")).lower(), bold="**" in str(got.get("prompt")), prompt=str(got.get("prompt"))[-160:])
+            row(f"box {i}", wall=round(time.time() - a, 2), status=got.get("status"), error=got.get("error"), params=got.get("params"))
         if os.path.exists("/tmp/trial-raw.txt"): print(open("/tmp/trial-raw.txt").read()[-90000:])
-        whole = [one(r["name"]) for r in runs().values() if "enhance" in r.get("target", "")]; row("boxes", rewrites=len(whole), asked_twice=sum(len(r.get("calls") or []) > 1 for r in whole))
 seen = told(began, LINES + "|idle models|leaves the card|dropped|stage timings|tile_batch|tiles at a time|make way|pressure relief"); (OUT / "told.txt").write_text("\n".join(f"{a - began:8.2f} {l}" for a, l in seen)); (OUT / "all.txt").write_text("\n".join(f"{a - began:8.3f} {l}" for a, l in told(began, "INFO|WARN|DEBUG"))); (OUT / "card.json").write_text(json.dumps([(round(a - began, 2), m) for a, m in CARD])); say(len(seen), "lines of the logs; errors:", [l[:200] for _, l in seen if re.search("panicked|ERROR", l)][:6])
