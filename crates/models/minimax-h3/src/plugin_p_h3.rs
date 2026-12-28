@@ -682,6 +682,7 @@ async fn run_ph3_entrypoint<'r>(
         H3ImageSampleOutcome::Paused(paused) => match finish_h3_image_paused(
             req,
             H3ImageCheckpointKind::PH3Image,
+            0,
             paused,
             H3ImageResumeMeta {
                 first_step,
@@ -725,6 +726,7 @@ async fn run_ph3_entrypoint<'r>(
             output_tap_name: TAP_PH3_OUTPUT,
             output_format: norm.output_format,
             outpaint_paste: true,
+            last_try: true,
             snapback: InPlaceEditSnapback {
                 has_edit_target: norm.has_edit_target,
                 upscale: norm.upscale,
@@ -735,7 +737,8 @@ async fn run_ph3_entrypoint<'r>(
             },
         },
     )
-    .await
+    .await?
+    .ok_or_else(|| invalid_op("p_h3_image", "its only try gave no picture"))
 }
 
 // ============================================================================

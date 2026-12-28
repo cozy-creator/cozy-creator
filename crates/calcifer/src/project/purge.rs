@@ -229,6 +229,12 @@ fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> Option<i64>
     }
 }
 
+/// Every box deleted in the project at `dir` is gone for good, as if its window had ended.
+#[cfg(test)]
+pub(crate) fn past_undo(dir: &Path) {
+    purge(&Folder::at(dir), now_ms() + window_ms() + 1, &[]).unwrap();
+}
+
 /// `folder`'s deleted boxes whose undo window ended by `now`, gone for good: each file of theirs that no box still there, nothing on its
 /// way, no run's output and no box Undo can still bring back holds, from `files/`, its record and the `caches` named by its hash, and a
 /// cut's film at the root. A box keeps its name, its id and when, so an Undo of it says its files were removed, until the history no
@@ -369,7 +375,7 @@ fn next_due(lock: &Lock, window: i64) -> Option<i64> {
 
 /// What Calcifer made of each of `freed` and keeps by its hash, gone: thumbnails, posters and previews (`<hex>-…`) in the project's own
 /// store, and clips (`<hex>.…`) in Calcifer's caches and a private project's.
-fn forget_derived(dir: &Path, freed: &BTreeSet<String>, caches: &[PathBuf]) {
+pub(super) fn forget_derived(dir: &Path, freed: &BTreeSet<String>, caches: &[PathBuf]) {
     if freed.is_empty() {
         return;
     }

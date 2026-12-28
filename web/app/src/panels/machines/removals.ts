@@ -25,6 +25,9 @@ export const stillGone = (status?: MachineStatus) =>
       !status?.models.some((model) => model.repository === one.subject && model.checkpoints.some((held) => held.lane === one.lane && held.complete !== false)),
   )
 
+/** What `status`'s machine cleared by itself, if that was much or took long. */
+export const cleared = (status?: MachineStatus) => (status?.finished ?? []).filter((one) => one.kind === "clear")
+
 /** `Nothing had used it for 20 days. `, as its machine says. */
 function unused({ used_ms, ended_at_ms }: Operation): string {
   if (!used_ms || !ended_at_ms) return ""

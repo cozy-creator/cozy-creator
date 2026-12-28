@@ -65,6 +65,11 @@ pub struct Segment {
     /// The moment it ends on, where the next one begins.
     #[serde(default)]
     pub ends: String,
+    /// Whom the picture shows at that moment, and whether it shows the place. None: nobody said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_picture: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place_in_picture: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -562,6 +562,7 @@ dependencies = [
 name = "character-workflow"
 version = "0.30.0-dev"
 dependencies = [
+ "birefnet",
  "cozy-model-catalog",
  "cozy-plugin-spec",
  "cozytensors",
@@ -924,6 +925,7 @@ dependencies = [
  "cozy-wasm-host",
  "executor-api",
  "flux-3-klein",
+ "gemma-lm",
  "ideogram-4-6",
  "minimax-h3",
  "platform",
@@ -1814,6 +1816,17 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gemma-lm"
+version = "0.30.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-model",
+ "tensorfs",
 ]
 
 [[package]]

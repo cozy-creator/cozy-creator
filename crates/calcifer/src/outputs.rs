@@ -1095,6 +1095,7 @@ impl Calcifer {
             let store_ms = store_began.elapsed().as_secs_f64() * 1000.0;
             let publish_began = Instant::now();
             self.publish(&run.id, events);
+            self.found_late(run);
             (
                 rename_ms,
                 project_ms,

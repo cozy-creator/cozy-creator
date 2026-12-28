@@ -1014,10 +1014,12 @@ impl Service {
             }
             Ok(swept)
         };
+        let began = std::time::Instant::now();
         match sweep() {
             Ok(swept) => {
                 if !swept.is_empty() {
                     tracing::info!("reclaimed {swept}");
+                    crate::activity::cleared(swept.bytes(), began.elapsed());
                     crate::reclaim::environments_changed();
                 }
                 swept

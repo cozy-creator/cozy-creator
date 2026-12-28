@@ -1610,15 +1610,22 @@ impl HostAuthorSession {
                     // Only declared Image fields convey an artifact. An arbitrary
                     // JSON object with image-shaped metadata remains plain JSON.
                     let mut images = Vec::new();
-                    for field in fields.iter().filter(|f| f["schema"]["asset"] == "image") {
+                    for field in fields {
+                        let (single, listed) = (field["schema"]["asset"] == "image", field["schema"]["list"]["asset"] == "image");
+                        if !single && !listed { continue }
                         let name = field["name"].as_str().ok_or_else(|| {
                             ModelError::Execution("image output is missing its field name".into())
                         })?;
-                        let image = record.get(name)
-                            .and_then(|v| serde_json::from_value::<Image>(v.clone()).ok())
-                            .ok_or_else(|| ModelError::Execution(format!("missing image output {name:?}")))?;
-                        outcome.meta.named_image_outputs.push(name.to_owned());
-                        images.push(image);
+                        let missing = || ModelError::Execution(format!("missing image output {name:?}"));
+                        let value = record.get(name).ok_or_else(missing)?;
+                        let items = match listed {
+                            true => value.as_array().ok_or_else(missing)?.iter().enumerate().map(|(n, item)| (format!("{name}[{n}]"), item)).collect(),
+                            false => vec![(name.to_owned(), value)],
+                        };
+                        for (name, item) in items {
+                            images.push(serde_json::from_value::<Image>(item.clone()).map_err(|_| missing())?);
+                            outcome.meta.named_image_outputs.push(name);
+                        }
                     }
                     images
                 } else {

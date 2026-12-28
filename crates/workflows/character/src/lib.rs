@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use cozy_model_catalog::models::{
-    character::{CropInput, LookInput, PrepareInput, SPEC},
+    character::{CropInput, FindInVideoInput, FramesInput, LookInput, PrepareInput, SPEC},
     qwen_image_2::ImageInput,
     qwen4::AskInput,
 };
@@ -17,6 +17,7 @@ use strassen_media::{RoundingMode, resize_lanczos_rgba8_premultiplied};
 use strassen_model::{EntrypointPrepareHints, TypedEntrypointPackage, TypedPrepareCtx};
 
 mod expressions;
+mod find;
 mod photos;
 
 #[derive(Debug, Clone, Serialize, Deserialize, WireSchema)]
@@ -375,6 +376,7 @@ fn crop_input(source: &Image, rect: CropRect) -> Result<CropInput> {
         width: rect.width,
         height: rect.height,
         canvas: None,
+        side: None,
     })
 }
 
@@ -546,6 +548,8 @@ pub fn package() -> TypedEntrypointPackage {
         .with_entrypoint(&CROP_REGISTRATION, |input: &CropInput, ctx| {
             stage(ctx, std::slice::from_ref(&input.image), true)
         })
+        .with_entrypoint(&FIND_IN_VIDEO_REGISTRATION, |_: &FindInVideoInput, ctx| stage(ctx, &[], false))
+        .with_entrypoint(&FRAMES_REGISTRATION, |_: &FramesInput, ctx| stage(ctx, &[], false))
         .with_entrypoint(&LOOK_REGISTRATION, |input: &LookInput, ctx| {
             stage(ctx, &[input.body.clone(), input.face.clone()], true)
         })
@@ -734,13 +738,33 @@ async fn crop(req: &mut Request<'_>, input: CropInput) -> Result<Image> {
         region,
     )
     .map_err(invalid)?;
-    let canvas = input.canvas.unwrap_or_default().max(input.width);
-    let pixels = widen_rgba8(&pixels, input.width as usize, canvas as usize);
+    let (width, height) = (input.canvas.unwrap_or_default().max(input.width), input.height);
+    let pixels = widen_rgba8(&pixels, input.width as usize, width as usize);
+    let longer = f64::from(width.max(height));
+    let scaled = |side: u32, wanted: u32| (f64::from(side) * f64::from(wanted) / longer).round().max(1.0) as u32;
+    let (width, height, pixels) = match input.side.map(|side| (scaled(width, side), scaled(height, side))) {
+        Some((w, h)) if (w, h) != (width, height) => {
+            let sizes = [width, height, w, h].map(|side| side as usize);
+            let scaled = resize_lanczos_rgba8_premultiplied(&pixels, sizes[0], sizes[1], sizes[2], sizes[3], RoundingMode::TiesToEven);
+            (w, h, scaled.map_err(invalid)?)
+        }
+        _ => (width, height, pixels),
+    };
     req.image_from_host(
-        HostImage::from_rgba8(canvas, input.height, pixels)?,
+        HostImage::from_rgba8(width, height, pixels)?,
         &ImageEncode::rgba_png(),
     )
     .await
+}
+
+#[entrypoint(package = "_/character")]
+async fn find_in_video(req: &mut Request<'_>, input: FindInVideoInput) -> Result<find::Found> {
+    find::find(req, input).await
+}
+
+#[entrypoint(package = "_/character")]
+async fn frames(req: &mut Request<'_>, input: FramesInput) -> Result<find::Frames> {
+    find::frames(req, input).await
 }
 
 const FRONT_VIEW: &str = "Single head-to-toe studio catalog photograph of one adult standing upright and square to the camera. Head upright and level, eyes straight at the lens, with a calm neutral resting facial expression, relaxed cheeks, and closed lips at rest even if a source photo smiles. Arms relaxed slightly clear of the sides, open hands, feet shoulder-width apart, full shoes and top of head visible with comfortable margin. Copy this person's exact facial identity, facial proportions, skin texture, hairline, coloring, and age from <image2>. Take their clothing and build from <image1>. Pose them afresh with all props and scenery removed on a plain solid pure white seamless studio background with soft even light. No extra figures, split panels, lettering, or borders.";

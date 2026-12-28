@@ -156,7 +156,8 @@ pub(super) fn divided(timeline: &Value, ends: &[u32]) -> Option<api::calcifer::g
         return None;
     }
     let strassen_media::timeline::Same { look, people, place, light, camera, sound, music } = same;
-    let segments = segments.into_iter().map(|part| Segment { happens: part.prompt, ends: part.ends }).collect();
+    let segments = segments.into_iter()
+        .map(|part| Segment { happens: part.prompt, ends: part.ends, in_picture: part.in_picture, place_in_picture: part.place_in_picture }).collect();
     Some(Divided { same: Same { look, people, place, light, camera, sound, music }, segments, warnings: vec![] })
 }
 

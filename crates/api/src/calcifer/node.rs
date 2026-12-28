@@ -246,7 +246,9 @@ pub fn schema(tools: &[Tool]) -> Value {
                         "segments":{"type":["array","null"],"description":"What happens in each part of a long shot. They fill it without gaps",
                             "items":{"type":"object","required":["start","end","prompt"],"additionalProperties":false,
                                 "properties":{"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":1},
-                                    "prompt":{"type":"string"},"ends":{"type":"string"}}}}}}}
+                                    "prompt":{"type":"string"},"ends":{"type":"string"},
+                                    "in_picture":{"type":["array","null"],"items":{"type":"string"},"description":"Whom the picture shows as it ends"},
+                                    "place_in_picture":{"type":["boolean","null"],"description":"Whether it shows the place then"}}}}}}}
             }
         })),
         ("character".to_owned(), json!({

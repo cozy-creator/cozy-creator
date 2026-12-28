@@ -1265,6 +1265,12 @@ pub fn preserve_unchanged_rgba8_masked(
     Ok((output_rgba, kept))
 }
 
+/// Left, top, right and bottom of the original on its canvas; `mask` is 255 on the added sides.
+pub(crate) fn place_of_original(mask: &[u8], width: usize) -> Option<[usize; 4]> {
+    let (first, last) = (mask.iter().position(|&m| m < 255)?, mask.iter().rposition(|&m| m < 255)?);
+    Some([first % width, first / width, last % width + 1, last / width + 1])
+}
+
 /// Puts the original back into its place on a picture painted around it (cr-629). `canvas` holds the source at its place, `mask` is 255 on
 /// the added sides. The whole painted picture first gets the original's colour: mean and spread of each channel, measured where both exist.
 /// What still differs along the source's edge runs out over the added sides, so that no step shows. Without `paste` the colour is all.
@@ -1283,10 +1289,7 @@ pub fn paste_original_rgba8(painted: &mut [u8], canvas: &SourceImage, mask: &[u8
             painted.len()
         )));
     }
-    let (Some(first), Some(last)) = (mask.iter().position(|&m| m < 255), mask.iter().rposition(|&m| m < 255)) else {
-        return Ok(());
-    };
-    let (x0, y0, x1, y1) = (first % width, first / width, last % width + 1, last / width + 1);
+    let Some([x0, y0, x1, y1]) = place_of_original(mask, width) else { return Ok(()) };
     let original = |i: usize| -> Option<[f32; 3]> {
         let px = &canvas.pixels[i * channels..][..channels];
         (channels == 3 || px[3] == 255).then(|| [0, 1, 2].map(|c| f32::from(px[c])))
