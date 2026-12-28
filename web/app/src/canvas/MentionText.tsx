@@ -678,23 +678,26 @@ export function MentionText({
     [asset, emit, literal, missing, paint, store, unused],
   )
 
+  // With nothing typed since its box was opened, Undo and Redo are the box's.
   const undo = useCallback(() => {
     const history = historyRef.current
+    if (history.entries.length < 2 && store.focusedName.get() === asset) return store.undo()
     if (history.index <= 0) return
     history.entries[history.index].pasted = pastedRef.current?.()
     history.index -= 1
     history.lastEditKind = null
     applySnapshot(history.entries[history.index])
-  }, [applySnapshot])
+  }, [applySnapshot, asset, store])
 
   const redo = useCallback(() => {
     const history = historyRef.current
+    if (history.entries.length < 2 && store.focusedName.get() === asset) return store.redo()
     if (history.index < 0 || history.index >= history.entries.length - 1) return
     history.entries[history.index].pasted = pastedRef.current?.()
     history.index += 1
     history.lastEditKind = null
     applySnapshot(history.entries[history.index])
-  }, [applySnapshot])
+  }, [applySnapshot, asset, store])
 
   /** Closes the currently open mention, re-parsing it via `chipFor`. Pass `null` on blur to avoid restoring selection. */
   const closeOpenMention = useCallback(
