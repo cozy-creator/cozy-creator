@@ -285,7 +285,12 @@ mod tests {
 
     /// A shot whose segments end with these in the picture, of `people` in a yard; `*` is the yard.
     fn leaving(people: &[&str], ends: &[&[&str]]) -> Goes {
-        let prompt = json!({"text": "a yard", "references": [{"key": "Tom", "type": "image", "file": "sha256:aa"}]});
+        leaving_beside("Tom", people, ends)
+    }
+
+    /// The request has a picture named `key`.
+    fn leaving_beside(key: &str, people: &[&str], ends: &[&[&str]]) -> Goes {
+        let prompt = json!({"text": "a yard", "references": [{"key": key, "type": "image", "file": "sha256:aa"}]});
         let mut goes = asked(json!({"duration_s": 60.0, "prompt": prompt}), true).unwrap();
         let segment = |(n, there): (usize, &&[&str])| Segment {
             happens: format!("Step {n}"), ends: "All rest".into(),
@@ -328,6 +333,22 @@ mod tests {
         // The camera walks off with her, and the yard comes back by itself. Tom has a picture of his own.
         let walk: [&[&str]; 5] = [&["the old woman", "<Tom>", "*"], &["the old woman"], &[], &["<Tom>", "the old woman"], &["*"]];
         assert_eq!(looked_for(&mut leaving(&[old, "<Tom>"], &walk)), [none(), none(), vec![of(old, 294, 872)], vec![yard(0, 583)]]);
+    }
+
+    /// H3 takes "Old_Woman" and "old woman" for one name, and the last picture of it.
+    #[test]
+    fn a_still_has_a_name_of_its_own() {
+        let ends: [&[&str]; 5] = [&["the old woman", "*"], &["*"], &["the old woman", "*"], &[], &[]];
+        let mut goes = leaving_beside("Old_Woman", &["the old woman: a grey shawl"], &ends);
+        for (n, end) in [(1, 294), (2, 583)] {
+            goes.done(&outcome("film", end), n).unwrap();
+        }
+        assert!(goes.looks_for().is_some());
+        let still = Still { run: api::ids::RunId::mint([1; 12]), index: 1, file: api::calcifer::goes::Left { digest: "her".into(), length: 5 }, media_type: "image/webp".into() };
+        goes.found(vec![(0, still)]);
+        let (payload, _, words) = goes.go(true);
+        let shown: Vec<_> = payload["prompt"]["references"].as_array().unwrap().iter().filter(|one| one["role"] == "returns").map(|one| one["key"].as_str().unwrap()).collect();
+        assert_eq!((shown, words.contains("<old woman 2>")), (vec!["old woman 2"], true), "{words}");
     }
 
     #[test]

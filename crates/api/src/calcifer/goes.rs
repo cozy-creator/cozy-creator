@@ -313,9 +313,12 @@ impl Goes {
     fn comes_back(&self) -> Vec<Back> {
         let Some(divided) = &self.divided else { return vec![] };
         let (same, segments) = (&divided.same, &divided.segments);
-        let mut keys: Vec<String> = self.prompt().get("references").and_then(Value::as_array).into_iter().flatten()
-            .filter_map(|reference| Some(reference.get("key")?.as_str()?.to_owned())).collect();
-        let shown: Vec<String> = keys.iter().map(|key| format!("<{key}>")).collect();
+        let asked: Vec<&str> = self.prompt().get("references").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|reference| reference.get("key")?.as_str()).collect();
+        let shown: Vec<String> = asked.iter().map(|key| format!("<{key}>")).collect();
+        // A model may take "Old_Woman" and "old woman" for one name.
+        let plain = |key: &str| words(key).join(" ");
+        let mut keys: Vec<String> = asked.into_iter().map(plain).collect();
         let shown = |text: &str| shown.iter().any(|label| text.starts_with(label.as_str()));
         let mut back = vec![];
         for entry in same.people.iter().filter(|entry| !shown(entry)) {
@@ -328,8 +331,8 @@ impl Goes {
                 None => telling(name).join(" "),
             };
             let mut numbered = (1..).map(|n| if n == 1 { word.clone() } else { format!("{word} {n}") });
-            let key = numbered.find(|key| key != PLACE && !keys.contains(key)).unwrap_or_default();
-            keys.push(key.clone());
+            let key = numbered.find(|key| key != PLACE && !keys.contains(&plain(key))).unwrap_or_default();
+            keys.push(plain(&key));
             back.push(Back { entry: entry.clone(), key, place: false, from, until, still: None });
         }
         let place = same.place.trim();

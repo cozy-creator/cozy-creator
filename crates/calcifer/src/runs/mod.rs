@@ -2830,6 +2830,19 @@ pub(crate) mod tests {
         });
     }
 
+    /// The files under `dir`, but not `but`, that hold one of `texts`.
+    fn traces(dir: &std::path::Path, but: &std::path::Path, texts: &[&str]) -> Vec<(String, std::path::PathBuf)> {
+        let mut found = vec![];
+        for entry in std::fs::read_dir(dir).unwrap().flatten().filter(|entry| entry.path().as_path() != but) {
+            let (path, Ok(kind)) = (entry.path(), entry.file_type()) else { continue };
+            if kind.is_dir() { found.extend(traces(&path, but, texts)); }
+            if !kind.is_file() { continue }
+            let held = String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned();
+            found.extend(texts.iter().filter(|text| held.contains(**text)).map(|text| ((*text).to_owned(), path.clone())));
+        }
+        found
+    }
+
     /// A shot of a minute being made, asked on the machine "rental".
     struct Shooting {
         api: std::sync::Arc<crate::api::Api>,
@@ -2873,7 +2886,7 @@ pub(crate) mod tests {
             let keep = reqwest::Client::new().put(format!("{base}/v1/projects/{id}/machines")).header("idempotency-key", "kept").json(&serde_json::json!({"machines": ["rental", "second"]}));
             assert!(keep.send().await.unwrap().status().is_success());
             if boxed {
-                return Self { api, base, id, run: ::api::ids::RunId::mint([0; 12]), told }.beside("Walk").await;
+                return Self { api, base, id, run: ::api::ids::RunId::mint([0; 12]), told }.beside("Walk", away).await;
             }
             let ask = RunRequest {
                 target: "minimax-h3/generate".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
@@ -2885,7 +2898,7 @@ pub(crate) mod tests {
         }
 
         /// The same words and seed again, of box `name`.
-        async fn beside(&self, name: &str) -> Self {
+        async fn beside(&self, name: &str, away: &[usize]) -> Self {
             let is_one = |row: &crate::store::RunRow| row.target.contains("minimax-h3/generate");
             let store = || self.api.calcifer.project_store(&self.id).unwrap();
             let had: Vec<_> = store().runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().filter(is_one).map(|row| row.id).collect();
@@ -2897,7 +2910,7 @@ pub(crate) mod tests {
                 assert!(answer.status().is_success(), "{route}: {}", answer.text().await.unwrap());
             }
             let run = run_that(&self.api, &self.id, "is the box's", |row| is_one(row) && !had.contains(&row.id)).await.id;
-            Self { api: self.api.clone(), base: self.base.clone(), id: self.id.clone(), run, told: self.told.clone() }.divided(&[]).await
+            Self { api: self.api.clone(), base: self.base.clone(), id: self.id.clone(), run, told: self.told.clone() }.divided(away).await
         }
 
         async fn divided(self, away: &[usize]) -> Self {
@@ -3123,21 +3136,54 @@ pub(crate) mod tests {
         });
     }
 
+    /// `count` files hold one of `texts` under `root`, all staged for a run.
+    async fn staged_only(root: &std::path::Path, texts: &[&str], count: usize) {
+        let mut found = vec![];
+        for _ in 0..1000 {
+            found = traces(root, root, texts);
+            if found.len() == count && found.iter().all(|(_, path)| path.starts_with(root.join(".vault-inputs"))) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{texts:?}: {found:?}");
+    }
+
+    /// The stills are in the project only until the segment they're for has them, and staged for it only until the shot ends, as is the film
+    /// it goes on from. Once its box is deleted for good, nothing of the shot is left.
+    #[test]
+    fn the_stills_of_a_shot_are_gone_before_its_film_is() {
+        deep(async {
+            for boxed in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let shot = Shooting::begun_by(dir.path(), false, boxed, &[4]).await;
+                for n in 1..=4 {
+                    shot.makes(n, &shot.sent(n, n as u32).await, &[]);
+                }
+                shot.finds(&shot.finder().await);
+                let fifth = shot.sent(5, 5).await;
+                let root = crate::project::vault::resolve_path(crate::project::of_landing(&shot.row().out_dir).unwrap()).unwrap();
+                let here = |texts: &[&str]| traces(&root, &root, texts);
+                staged_only(&root, &["a still"], 1).await;
+                shot.makes(5, &fifth, &[]);
+                shot.ended(5, &[1, 2, 3, 4, 5]).await;
+                staged_only(&root, &["a still", "film 4"], 0).await;
+                assert!(!here(&["film 5"]).is_empty());
+                if boxed {
+                    let deleted = reqwest::Client::new().delete(format!("{}/v1/projects/{}/assets/Walk", shot.base, shot.id)).header("idempotency-key", "gone").send().await.unwrap();
+                    assert!(deleted.status().is_success(), "{}", deleted.text().await.unwrap());
+                    crate::project::purge::past_undo(&root);
+                    assert_eq!(here(&["a still", "film 4", "film 5", "latents 5"]), []);
+                }
+                shot.api.down().await.unwrap();
+            }
+        });
+    }
+
     /// Of a shot in an encrypted project, neither the stills nor whom they show, the words or the film are anywhere on this computer but in it.
     #[test]
     fn the_stills_of_an_encrypted_shot_are_only_in_its_project() {
         use crate::project::vault::{self, locking_tests::{VAULT_TEST_SERIAL, open_test_vault}};
-        fn traces(dir: &std::path::Path, but: &std::path::Path, texts: &[&str]) -> Vec<(String, std::path::PathBuf)> {
-            let mut found = vec![];
-            for entry in std::fs::read_dir(dir).unwrap().flatten().filter(|entry| entry.path().as_path() != but) {
-                let (path, kind) = (entry.path(), entry.file_type().unwrap());
-                if kind.is_dir() { found.extend(traces(&path, but, texts)); }
-                if !kind.is_file() { continue }
-                let held = String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned();
-                found.extend(texts.iter().filter(|text| held.contains(**text)).map(|text| ((*text).to_owned(), path.clone())));
-            }
-            found
-        }
         deep(async {
             let _serial = VAULT_TEST_SERIAL.lock().await;
             let dir = tempfile::tempdir().unwrap();
@@ -3208,7 +3254,7 @@ pub(crate) mod tests {
     fn a_long_shot_with_a_segment_made_is_not_taken_back() {
         deep(async {
             let dir = tempfile::tempdir().unwrap();
-            let shot = Shooting::begun_by(dir.path(), false, true).await;
+            let shot = Shooting::begun_by(dir.path(), false, true, &[]).await;
             // As it's in the queue again once its machine ended.
             let back = || crate::project::taken_back(&shot.api, &crate::store::RunRow { started_at_ms: None, ..shot.row() });
             let first = shot.sent(1, 1).await;
@@ -3287,7 +3333,7 @@ pub(crate) mod tests {
         deep(async {
             let dir = tempfile::tempdir().unwrap();
             let one = Shooting::begun_by(dir.path(), false, true, &[]).await;
-            let other = one.beside("Run").await;
+            let other = one.beside("Run", &[]).await;
             for n in 1..=5 {
                 for (shot, beside) in [(&one, n - 1), (&other, n)] {
                     shot.makes(n, &shot.sent(n, n as u32).await, &[]);

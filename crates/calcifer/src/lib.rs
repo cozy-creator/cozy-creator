@@ -3171,9 +3171,11 @@ impl Calcifer {
         // Whoever comes back into the picture in it is shown to its model, out of the film so far.
         let file = |still: &Still| self.output_file(&still.run, FOUND, still.index, &still.file.digest);
         for still in goes.stills() {
-            if file(&still)?.is_none() { goes.look_again(); }
+            if file(&still)?.is_none() && staged(&still.file).is_none() { goes.look_again(); }
         }
-        if let Some(asks) = goes.looks_for() {
+        let looks = goes.looks_for();
+        let looked = looks.is_some();
+        if let Some(asks) = looks {
             self.waiting(id, format!("looking for {} in the film so far, for {}", goes.looked_for(), goes.said()));
             let Some(answered) = Box::pin(self.asked_first(run, machine, wake, FINDER, asks)).await? else { return Ok(true) };
             let mut stills = vec![];
@@ -3227,6 +3229,7 @@ impl Calcifer {
             }
             Ok::<_, StoreError>(events)
         })?;
+        if looked && let Some(goes) = prompt.goes.as_deref() { self.forget_found(id, goes); }
         // Its clock is made again, for this go.
         if let Some(live) = lock(&self.live).get_mut(id) {
             (live.clock, live.width) = (None, 0);
@@ -5049,15 +5052,40 @@ impl Calcifer {
         }
     }
 
+    /// The pictures that were found in the film of shot `run` as it was made go: the segment that's shown them has them staged, and nobody
+    /// asked for them. What can't go now goes as the shot ends.
+    fn forget_found(&self, run: &RunId, goes: &::api::calcifer::goes::Goes) {
+        let filter = store::RunFilter { target: Some(::api::calcifer::goes::FINDER.into()), limit: 1000, ..Default::default() };
+        let Ok((finders, ..)) = self.with_run_store(run.as_str(), |store| store.runs(&filter)) else { return };
+        let of_it = |finder: &RunRow| {
+            let asked: Option<serde_json::Value> = finder.spec.payload.as_ref().and_then(|asked| serde_json::from_str(asked.get()).ok());
+            asked.is_some_and(|asked| goes.made.iter().any(|made| asked["video"] == made.film.digest))
+        };
+        for finder in finders.iter().filter(|finder| finder.state == State::Settled && of_it(finder)) {
+            let gone = match project::of_landing(&finder.out_dir) {
+                Some(project) => project::drop_run(project, &finder.id).map_err(|error| error.code.clone()),
+                None => self.record(finder).map_err(|error| error.to_string()).map(|made| made.output.iter().filter_map(|output| output.path.as_ref()).for_each(|path| drop(std::fs::remove_file(path)))),
+            };
+            if let Err(why) = gone { warn!(run = %finder.id, "the pictures found in a shot's film stay: {why}"); }
+        }
+    }
+
     /// Deletes the staged inputs of a settled run that no unsettled run names.
     fn release_inputs(&self, run: &RunRow) {
+        let goes = self.prompt(run).ok().and_then(|prompt| prompt.goes);
+        if let Some(goes) = &goes { self.forget_found(&run.id, goes); }
         // Project inputs are part of its retained execution/source closure.
         // Their lifetime follows the project, including completed run history.
-        if matches!(self.run_store(run.id.as_str()),Ok(store::RunStore::Project(_))) { return; }
+        // What a shot's segments went on from and were shown isn't: nobody asked for it.
+        let kept: &[v1::InputFile] = match (self.run_store(run.id.as_str()), &goes) {
+            (Ok(store::RunStore::Project(_)), None) => return,
+            (Ok(store::RunStore::Project(_)), Some(goes)) => goes.files(),
+            _ => &[],
+        };
         // A locked private view defers cleanup, never redirects it to plaintext staging.
         let Ok(input_root) = self.run_input_root(run) else { return };
         let _staging = lock(&self.staging);
-        for (digest, _) in &run.inputs {
+        for (digest, _) in run.inputs.iter().filter(|(digest, _)| !kept.iter().any(|file| file.digest == digest.to_string())) {
             if let Ok(false) = self.with_run_store(run.id.as_str(), |store| store.input_in_use(digest)) {
                 let _ = std::fs::remove_file(input_root.join(hex::encode(digest.bytes())));
             }
