@@ -388,7 +388,7 @@ kernels). Each run is held to its bar: what its function took at its lane on thi
 on another card scaled as their benchmarks compare, never in a run that warned of either or was itself slow; scaled to what it asks
 (megapixels and steps, frames, tokens, its media's `duration`s) and timed from its first stage where the bar's runs have stages. Over
 1.4× its bar and 20 s more, its record gets one `slow_run` warning naming the likely cause (heat, missing kernels, Sol dense while its
-kernel built, kernels compiled, another degree): as soon as its time so far is and a cause is known, else at its end, before it settles. A machine's Status says `heat` and `runtime_kernels` while either holds; the page marks it red.
+kernel built, kernels compiled, another degree): as soon as its time so far is and a cause is known, else at its end, before it settles. One for which no cause was found stays in its record alone: no answer shows it. A machine's Status says `heat` and `runtime_kernels` while either holds; the page marks it red.
 
 ### Machines on another version
 
