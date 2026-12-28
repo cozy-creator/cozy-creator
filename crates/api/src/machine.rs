@@ -1750,7 +1750,7 @@ pub struct Quote {
     pub key: String,
     /// It can run here at all; one that can't has no times.
     pub fits: bool,
-    /// Why it can't: `gpu_lost`, `no_gpu` (none, and nothing measured says it runs without one), `machine_memory_small` (its files, which
+    /// Why it can't: `gpu_lost`, `no_gpu` (none, and nothing measured says it runs without one), `gpu_unusable` (one that Cozy can't use), `machine_memory_small` (its files, which
     /// an encrypted project keeps only in memory there: `StatusFrame::files_memory_bytes`), `machine_disk_full` (its weights,
     /// the disk).
     #[serde(skip_serializing_if = "Option::is_none")]

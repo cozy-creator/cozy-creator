@@ -143,7 +143,7 @@ const REMOVED: &[Removed] = &[
     gone("_/moss-image", &[], "MOSS-Image", None),
     gone("_/pan2", &[], "Pan2", None),
     gone("_/qwen-image", &[], "Qwen-Image", Some("qwen-image-2/image")),
-    gone("_/qwen3.6", &[], "Qwen3.6", None),
+    gone("_/qwen3.6", &[], "Qwen3.6", Some("qwen3/write")),
     gone("_/rmbg-3", &["_/rmbg-3.0", "_/fibo-edit-rmbg"], "RMBG 3.0", None),
     gone("_/sdxl", &["_/stable-diffusion-xl"], "SDXL", None),
     gone("_/upscale-models", &["_/upscale-dat2"], "DAT2", Some("seedvr2/upscale_image")),
@@ -376,6 +376,23 @@ type SchemaHashes = BTreeMap<(String, String), String>;
 
 static BUILT_IN: OnceLock<fn() -> Vec<(String, String, String)>> = OnceLock::new();
 static RUNTIME_SCHEMA_HASHES: OnceLock<RwLock<SchemaHashes>> = OnceLock::new();
+
+/// What a built-in package answers to `(package, function, attention kernel, request)` before its weights and the request's files are
+/// there: the words it refuses with.
+pub type Asked = fn(&str, &str, &str, &serde_json::Value) -> Option<String>;
+
+static ASKED: OnceLock<Asked> = OnceLock::new();
+
+/// Who asks the packages built into this program ([`refuses`]).
+pub fn asked_through(ask: Asked) {
+    let _ = ASKED.set(ask);
+}
+
+/// Why the built-in `package` doesn't take this request, in the words its worker would use once everything is downloaded. None: it
+/// takes it, knows nothing yet, or nobody here can ask it.
+pub fn refuses(package: &str, function: &str, attention_kernel: &str, request: &serde_json::Value) -> Option<String> {
+    ASKED.get().and_then(|ask| ask(find(package)?.package, function, attention_kernel, request))
+}
 
 /// Where the hashes of the runtime built into this program come from: read at the first look-up, since building its registry takes
 /// tens of milliseconds and most commands look none up.

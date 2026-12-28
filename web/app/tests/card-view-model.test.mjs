@@ -534,17 +534,17 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(vmRest.showTakesRail, false)
   })
 
-  it("8. video_editing enables LeadIn, ContinueFrom, Corner, AssetEdit, and 320px footerRoom", () => {
+  it("8. video_editing enables Corner, AssetEdit, and 320px footerRoom without legacy pickup controls", () => {
     const node = makeNode({
       asset: makeAsset({ kind: "video", tool: VIDEO_TOOL.id }),
-      ui: { here: true, hereWords: true, continuing: true },
+      ui: { here: true, hereWords: true },
     })
     const vm = derive(node)
-    assert.deepEqual(vm.surface, { kind: "video_editing", showLeadIn: true })
+    assert.deepEqual(vm.surface, { kind: "video_editing" })
     assert.equal(vm.plays, false)
     assert.equal(vm.editing, true)
-    assert.equal(vm.showLeadIn, true)
-    assert.equal(vm.showContinueFrom, true)
+    assert.equal("showLeadIn" in vm, false)
+    assert.equal("showContinueFrom" in vm, false)
     assert.equal(vm.showCorner, true)
     assert.equal(vm.showToolLine, true)
     assert.equal(vm.showAssetEdit, true)

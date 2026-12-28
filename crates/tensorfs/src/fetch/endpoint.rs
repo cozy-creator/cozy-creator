@@ -15,7 +15,7 @@
 use std::fs;
 use std::io::Read as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use bytes::Bytes;
@@ -53,6 +53,8 @@ pub struct Endpoint {
     pulse: Arc<Pulse>,
     /// The commit or model its objects belong to, read under one grant (xs-210).
     grant: Option<Grant>,
+    /// Until one has reached it, an ask that reaches nothing isn't made again ([`Endpoint::at_once`]).
+    at_once: AtomicBool,
 }
 
 enum At {
@@ -169,7 +171,13 @@ impl Endpoint {
             At::Http(_) => token,
             At::Dir(..) => None,
         };
-        Ok(Endpoint { url, at, client: client.clone(), token, sent: Arc::default(), pulse: Pulse::new(), grant: None })
+        Ok(Endpoint { url, at, client: client.clone(), token, sent: Arc::default(), pulse: Pulse::new(), grant: None, at_once: AtomicBool::new(false) })
+    }
+
+    /// An ask that reaches nothing isn't made again, until one has: a person waits for it, at a computer that may have no network.
+    pub fn at_once(mut self) -> Self {
+        self.at_once = AtomicBool::new(true);
+        self
     }
 
     pub(crate) fn with_store(self, store: Store) -> Self {
@@ -527,11 +535,24 @@ impl Endpoint {
     async fn exchange(&self, ask: Ask<'_>) -> Result<Reply> {
         let mut backoff = Backoff::transfer();
         loop {
+            let at_once = self.at_once.load(Ordering::Acquire);
+            if at_once && ask::just_unreached(&self.url) {
+                return refuse(Code::HUB_UNREACHABLE, format!("{} couldn't be reached a moment ago", shown(ask.url)));
+            }
             let Weather { status, why, wait } = match self.challenged(&ask).await {
-                Ok(reply) if !ask::weather(reply.status) => return Ok(reply),
                 Ok(reply) => {
+                    if self.at_once.swap(false, Ordering::AcqRel) {
+                        ask::unreached(&self.url, false);
+                    }
+                    if !ask::weather(reply.status) {
+                        return Ok(reply);
+                    }
                     let wait = reply.header("retry-after").and_then(|s| s.trim().parse().ok()).map(std::time::Duration::from_secs);
                     Weather { status: Some(reply.status), why: format!("{} {}: {}", ask.method, shown(ask.url), reply.status), wait }
+                }
+                Err(GetError::Exchange(refusal)) if at_once && refusal.code == Code::HUB_UNREACHABLE => {
+                    ask::unreached(&self.url, true);
+                    return Err(refusal);
                 }
                 Err(GetError::Exchange(refusal)) if ask::transient(&refusal) => refusal.into(),
                 Err(error) => return Err(error.refusal()),

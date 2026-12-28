@@ -332,6 +332,8 @@ pub(crate) enum CaptureSegmentError {
 #[cfg(feature = "cuda")]
 pub(crate) struct CudaEngineInner {
     cublas_workspace: DeviceBuf,
+    /// F32 1.0 and 0.0 on the card, for what reads its factors there.
+    one_zero: DeviceBuf,
     capturing: AtomicBool,
     graph_slots: Mutex<GraphSlotTable>,
     max_graph_slots: usize,
@@ -564,6 +566,9 @@ impl Engine {
                 .max(1024 * 1024),
             compute_stream,
         )?;
+        let one_zero = [1.0f32, 0.0].map(f32::to_le_bytes).concat();
+        let one_zero_on_card = DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, one_zero.len(), compute_stream)?;
+        one_zero_on_card.upload_sync(&one_zero, compute_stream)?;
         let physical_total_vram_bytes = runtime
             .mem_info()
             .map(|(_, total)| total as u64)
@@ -597,6 +602,7 @@ impl Engine {
                 signs,
                 backend: EngineBackend::Cuda(Arc::new(CudaEngineInner {
                     cublas_workspace,
+                    one_zero: one_zero_on_card,
                     capturing: AtomicBool::new(false),
                     graph_slots: Mutex::new(GraphSlotTable::new(config.max_graph_slots)),
                     max_graph_slots: config.max_graph_slots,
@@ -727,10 +733,10 @@ impl Engine {
         R: Fn() -> usize + Send + Sync + 'static,
         F: Fn(usize) -> usize + Send + Sync + 'static,
     {
-        self.register_idle_model(name, reclaimable_fn, reclaim_fn, || false)
+        self.register_idle_model(name, reclaimable_fn, reclaim_fn, |_| false)
     }
 
-    /// The same for a model that keeps some of itself in page-locked RAM: `ram_fn` lets go of that and says whether there was any.
+    /// The same for a model that keeps some of itself in RAM: `ram_fn` lets go of that as `varena::ReclaimHook::reclaim_ram` says.
     pub fn register_idle_model<R, F, M>(
         &self,
         name: impl Into<String>,
@@ -741,7 +747,7 @@ impl Engine {
     where
         R: Fn() -> usize + Send + Sync + 'static,
         F: Fn(usize) -> usize + Send + Sync + 'static,
-        M: Fn() -> bool + Send + Sync + 'static,
+        M: Fn(&dyn Fn() -> u64) -> bool + Send + Sync + 'static,
     {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(c) = &self.backend {
@@ -1174,6 +1180,11 @@ impl CudaEngineInner {
     #[inline]
     pub(crate) fn cublas_workspace(&self) -> &DeviceBuf {
         &self.cublas_workspace
+    }
+
+    #[inline]
+    pub(crate) fn one_zero(&self) -> [CuDevicePtr; 2] {
+        [self.one_zero.ptr(), self.one_zero.ptr() + 4]
     }
 
     /// Lock-free async D2D copy on `compute_stream` (safe during CUDA Graph capture!).

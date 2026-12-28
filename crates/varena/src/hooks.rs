@@ -53,9 +53,9 @@ pub trait ReclaimHook: Send + Sync + 'static {
         0
     }
 
-    /// Lets go of what it keeps in page-locked RAM if it's idle, and says whether it kept any. What it reserves meanwhile may only be
-    /// [spare](crate::PinnedHostReservation::set_spare).
-    fn reclaim_ram(&self) -> bool {
+    /// Lets go of what it keeps in RAM if it's idle, and says whether that was any: all that is page-locked, and of the rest as much as
+    /// the computer is `short` of now. What it reserves meanwhile may only be [spare](crate::PinnedHostReservation::set_spare).
+    fn reclaim_ram(&self, _short: &dyn Fn() -> u64) -> bool {
         false
     }
 
@@ -65,6 +65,8 @@ pub trait ReclaimHook: Send + Sync + 'static {
     /// Always invoked strictly **outside** `GpuMemoryManager`'s internal `state` lock.
     fn reclaim(&self, target_bytes: usize) -> usize;
 }
+
+type GivesRam = Box<dyn Fn(&dyn Fn() -> u64) -> bool + Send + Sync>;
 
 /// Closure-backed convenience [`ReclaimHook`].
 pub struct FnReclaimHook<F>
@@ -76,7 +78,7 @@ where
     owner_id: Option<u64>,
     runs_with: Option<u64>,
     reclaimable_fn: Option<Box<dyn Fn() -> usize + Send + Sync>>,
-    ram_fn: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    ram_fn: Option<GivesRam>,
     reclaim_fn: F,
 }
 
@@ -109,8 +111,8 @@ where
         self
     }
 
-    /// How it [lets go of its page-locked RAM](ReclaimHook::reclaim_ram).
-    pub fn with_ram(mut self, lets_go: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+    /// How it [lets go of its RAM](ReclaimHook::reclaim_ram).
+    pub fn with_ram(mut self, lets_go: impl Fn(&dyn Fn() -> u64) -> bool + Send + Sync + 'static) -> Self {
         self.ram_fn = Some(Box::new(lets_go));
         self
     }
@@ -146,8 +148,8 @@ where
         self.runs_with.or(self.owner_id)
     }
 
-    fn reclaim_ram(&self) -> bool {
-        self.ram_fn.as_ref().is_some_and(|lets_go| lets_go())
+    fn reclaim_ram(&self, short: &dyn Fn() -> u64) -> bool {
+        self.ram_fn.as_ref().is_some_and(|lets_go| lets_go(short))
     }
 
     fn reclaim(&self, target_bytes: usize) -> usize {

@@ -207,12 +207,17 @@ pub(crate) fn start(api: Arc<Api>) {
     });
 }
 
+/// Where Calcifer's clips of every project's files are.
+pub(super) fn caches(api: &Api) -> [PathBuf; 2] {
+    let home = api.machines.hubs.home();
+    [home.cache_dir().join("clips"), home.root().join("cache").join("clips")]
+}
+
 /// Project `id`, at `path`, admitted (`_access`), purged: when its next deleted box is due, if any is; unreadable now, a try later.
 fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> Option<i64> {
     let again = || Some(now_ms() + AGAIN.as_millis() as i64);
     let Ok(dir) = vault::resolve_path(path) else { return again() };
-    let home = api.machines.hubs.home();
-    let caches = [home.cache_dir().join("clips"), home.root().join("cache").join("clips")];
+    let caches = caches(api);
     let folder = Folder::at(&dir);
     let next = purge(&folder, now_ms(), &caches);
     // After it: its writer makes the table of a project no earlier one opened.
@@ -288,7 +293,18 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
         let doc = Doc::load(folder)?;
         let kept = kept(&doc, &lock, &gone, &stray);
         let strays = lock.runs.iter().filter(|row| stray.contains(&row_key(row))).map(|row| row.sha256.clone());
-        let freed: BTreeSet<String> = gone.iter().flat_map(|key| lock.assets[key].files().cloned()).chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
+        let mut freed: BTreeSet<String> = gone.iter().flat_map(|key| lock.assets[key].files().cloned()).chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
+        // What a box had only named itself, now or earlier, another's edit or draft can name too: its Undo puts it back.
+        let made: BTreeSet<&String> = gone.iter().flat_map(|key| lock.assets[key].on_record()).flat_map(super::folder::Version::kept).collect();
+        if gone.iter().any(|key| !lock.assets[key].held_media.is_empty()) {
+            let (over, stay): (Vec<_>, Vec<_>) = lock.assets.iter().partition(|(key, held)| set_aside(key) && held.lapsed(now));
+            // Undo can have brought one back since, without its files and beside this row: what it names counts again.
+            let back = |held: &super::folder::Asset| if held.id.is_empty() { doc.find(&held.name).is_some() } else { doc.assets.iter().any(|asset| asset.id == held.id) };
+            let boxes: Vec<(String, String)> = over.into_iter().filter(|(_, held)| !back(held)).map(|(_, held)| (held.id.clone(), held.name.clone())).collect();
+            let takes = stay.into_iter().flat_map(|(_, held)| held.on_record()).chain(lock.pending.values().map(|pending| &pending.version));
+            let named = history::named_beside(folder, &boxes, takes)?;
+            freed.retain(|sha256| made.contains(sha256) || !gone.iter().any(|key| lock.assets[key].held_media.contains(sha256)) || named.as_ref().is_some_and(|named| !named.has(sha256)));
+        }
         let paths: Vec<PathBuf> = freed
             .iter()
             .filter_map(|sha256| lock.files.get(sha256))
@@ -349,13 +365,13 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
 /// Every file something still in the project holds: its boxes' versions, discarded too, their pins and a cut's clips, what's on its way,
 /// a run's outputs, and what a box Undo can still bring back holds.
 /// A run row, by its run (id and number) and its file.
-type RowKey = (Option<String>, u64, String);
+pub(super) type RowKey = (Option<String>, u64, String);
 
 fn row_key(row: &RunFile) -> RowKey {
     (row.run_id.as_ref().map(|id| id.as_str().to_owned()), row.run, row.sha256.clone())
 }
 
-fn kept(doc: &Doc, lock: &Lock, gone: &[String], stray: &BTreeSet<RowKey>) -> BTreeSet<String> {
+pub(super) fn kept(doc: &Doc, lock: &Lock, gone: &[String], stray: &BTreeSet<RowKey>) -> BTreeSet<String> {
     let live = |key: &str| doc.find(key).is_some();
     let mut kept: BTreeSet<String> = lock.named(live).into_iter().map(str::to_owned).collect();
     kept.extend(doc.assets.iter().filter_map(|asset| asset.pin.clone()));
@@ -382,22 +398,22 @@ fn next_due(lock: &Lock, window: i64, now: i64) -> Option<i64> {
 
 /// What the renders on record of a project still use: each reads the project as it was asked.
 #[derive(Default)]
-struct Used {
+pub(super) struct Used {
     /// Something of them can't be told, so it may be any box.
-    any: bool,
-    /// The boxes they read, by id, and by name key for one that has none.
+    pub any: bool,
+    /// The boxes they read, by id and by name key: a row whose box came back without it isn't that box's any more (`crdt::part_rows`).
     boxes: BTreeSet<String>,
     /// The runs whose files are on their way: a box that has the take of one waits for them.
-    runs: BTreeSet<u64>,
+    pub runs: BTreeSet<u64>,
     /// The files that what they read names itself: a box that has one waits, or nothing would take that file later.
-    files: BTreeSet<String>,
+    pub files: BTreeSet<String>,
 }
 
 impl Used {
-    fn of(folder: &Folder, lock: &Lock) -> Self {
+    pub(super) fn of(folder: &Folder, lock: &Lock) -> Self {
         let mut used = Self { runs: lock.walk.runs.keys().copied().collect(), ..Self::default() };
         // What a run on its way makes is its box's, and what it reads is its render's.
-        used.boxes.extend(lock.pending.values().map(|pending| pending.box_id.clone()).filter(|id| !id.is_empty()));
+        used.boxes.extend(lock.pending.values().flat_map(|pending| [pending.box_id.clone(), graph::name_key(&pending.asset)]).filter(|key| !key.is_empty()));
         used.any = lock.pending.values().any(|pending| pending.box_id.is_empty() || !lock.walk.asks.iter().any(|ask| ask.id == pending.ask));
         // Asks of the same words share them: a project may have thousands of boxes.
         let mut docs: BTreeMap<&str, Doc> = BTreeMap::new();
@@ -433,15 +449,14 @@ impl Used {
             let asset = &doc.assets[i];
             // A mention of one certain take is only in `reads`, a text box's only in `inlined`.
             next.extend(doc.upstream[i].iter().chain(&asset.inlined).copied().chain(asset.reads.iter().map(|read| read.asset)));
-            self.boxes.insert(if asset.id.is_empty() { graph::name_key(&asset.name) } else { asset.id.clone() });
+            self.boxes.extend([asset.id.clone(), graph::name_key(&asset.name)].into_iter().filter(|key| !key.is_empty()));
             self.files.extend(asset.pin.iter().cloned().chain(media_refs::of_asset(asset).map(str::to_owned)));
         }
         true
     }
 
-    fn uses(&self, held: &super::folder::Asset) -> bool {
-        let key = if held.id.is_empty() { graph::name_key(&held.name) } else { held.id.clone() };
-        self.any || self.boxes.contains(&key) || held.files().any(|file| self.files.contains(file)) || held.on_record().any(|version| version.run.is_some_and(|run| self.runs.contains(&run)))
+    pub(super) fn uses(&self, held: &super::folder::Asset) -> bool {
+        self.any || self.boxes.contains(&held.id) || self.boxes.contains(&graph::name_key(&held.name)) || held.files().any(|file| self.files.contains(file)) || held.on_record().any(|version| version.run.is_some_and(|run| self.runs.contains(&run)))
     }
 }
 

@@ -39,6 +39,7 @@ import type {
   InstalledPackages,
   JsonValue,
   Keepalive,
+  Leftovers,
   Machine,
   MachineList,
   MachineUpdate,
@@ -93,6 +94,8 @@ import type {
   VaultEvent,
   WorkNow,
   WorkSay,
+  Deleted,
+  Restored,
 } from "./calcifer"
 import { readEvents } from "./events"
 import type { MachineLogName, Rent } from "../types"
@@ -131,6 +134,7 @@ export interface EnhanceAssetResponse {
   reused?: boolean
   timing_ms?: number
   note?: string
+  inferred_params?: Record<string, JsonValue>
 }
 
 /** Normalized `[0..1]` source-image crop payload for `POST /v1/projects/{id}/assets/{name}/crop`. */
@@ -160,6 +164,7 @@ export interface NodeTakeSnapshot {
   run_id?: string
   tool?: string
   routed?: AutoRouteProvenance | null
+  inferred_params?: Record<string, JsonValue> | null
   seed?: number
   fields?: Record<string, JsonValue> | null
   error?: ErrorBody | null
@@ -745,6 +750,11 @@ export class Client {
     return this.write("PUT", `${project(id)}/name`, { name })
   }
 
+  /** Files its renders made and nothing in it uses any more (cl-1841). */
+  leftovers(id: string, signal?: AbortSignal): Promise<Leftovers> {
+    return this.json(`${project(id)}/leftovers`, { signal })
+  }
+
   /** Its folder moved to the trash (cl-1097). */
   deleteProject(id: string): Promise<ProjectMoved> {
     return this.write("DELETE", project(id), undefined)
@@ -844,9 +854,11 @@ export class Client {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/crop`, body, undefined, write)
   }
 
-  /** The project's history, newest first. */
-  history(id: string, limit: number): Promise<History> {
-    return this.json(`${project(id)}/history?limit=${limit}`)
+  /** The project's history, newest first (optionally filtered to a scope: `"canvas"` or `"node:<box_id>"`). */
+  history(id: string, limit: number, scope?: string): Promise<History> {
+    const query = new URLSearchParams({ limit: String(limit) })
+    if (scope) query.set("scope", scope)
+    return this.json(`${project(id)}/history?${query}`)
   }
 
   /** An entry taken back: by its id, or the edit this page called it. */
@@ -857,6 +869,20 @@ export class Client {
   /** What undo took back, done again. */
   redo(id: string, target: HistoryStep, write: Write = {}): Promise<HistoryStepped> {
     return this.write("POST", `${project(id)}/history/redo`, target, undefined, write)
+  }
+
+  /** What was deleted and can still come back, newest first. */
+  deleted(id: string): Promise<Deleted> {
+    return this.json(`${project(id)}/deleted`)
+  }
+
+  restoreDeleted(id: string, item: string, write: Write = {}): Promise<Restored> {
+    return this.write("POST", `${project(id)}/deleted/${encodeURIComponent(item)}`, {}, undefined, write)
+  }
+
+  /** One of them gone for good now, if it's still as it was listed. */
+  async forgetDeleted(id: string, item: string): Promise<void> {
+    await this.send(`${project(id)}/deleted/${encodeURIComponent(item)}`, { method: "DELETE" })
   }
 
   /** What can be dropped on a canvas: installed tools only (`cozy/edit`, local code, built-in Strassen/LLM packages, and installed `.wasm` packages). */

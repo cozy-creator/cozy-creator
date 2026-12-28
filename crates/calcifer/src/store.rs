@@ -336,6 +336,16 @@ pub(crate) enum State {
     Settled,
 }
 
+/// A file that a run made: the key the run was sent under, its number, when it ended, and what the file is.
+pub(crate) struct Made {
+    pub key: String,
+    pub run: u64,
+    pub at_ms: i64,
+    pub digest: String,
+    pub length: u64,
+    pub media_type: String,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RunRow {
     pub project_root: Option<PathBuf>,
@@ -1929,6 +1939,21 @@ pub(crate) trait RunJournal {
             }
             events.sort_by_key(Event::sequence_number);
             Ok(events)
+        })
+    }
+
+    /// Every file that the runs sent under a key that begins with `prefix` made, each output's newest.
+    fn made(&self, prefix: &str) -> Result<Vec<Made>> {
+        self.journal_read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT runs.idempotency_key, runs.number, COALESCE(runs.settled_at, runs.created_at), outputs.digest, outputs.length, outputs.media_type
+                 FROM outputs JOIN runs ON runs.id = outputs.run
+                 WHERE substr(runs.idempotency_key, 1, length(?2)) = ?2 AND outputs.digest <> '' AND (?1 IS NULL OR runs.owner = ?1)",
+            )?;
+            let made = statement.query_map(params![self.journal_owner_id(), prefix], |row| Ok(Made {
+                key: row.get(0)?, run: row.get::<_, i64>(1)? as u64, at_ms: row.get(2)?, digest: row.get(3)?, length: row.get::<_, i64>(4)? as u64, media_type: row.get(5)?,
+            }))?;
+            Ok(made.collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -3560,6 +3585,7 @@ impl From<&MachineRow> for Machine {
             rc: None,
             held: None,
             unheld: None,
+            disk_full: None,
             operations: vec![],
         }
     }
@@ -4039,6 +4065,12 @@ fn run_name(conn: &Connection, row: &RunRow) -> String {
     key.map_or_else(|| row.number.to_string(), |key| api::calcifer::project::run_label(&key, row.number))
 }
 
+/// `path` by its names below `folder`, as every system writes them on the wire.
+fn file_in(folder: Option<&Path>, path: Option<&Path>) -> Option<String> {
+    let names: Vec<&str> = path?.strip_prefix(folder?).ok()?.iter().map(|name| name.to_str()).collect::<Option<_>>()?;
+    Some(names.join("/"))
+}
+
 fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
     let mut statement = conn.prepare(&format!(
         "SELECT name, idx, rev, length, digest, media_type, label, done,
@@ -4047,6 +4079,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
          FROM outputs WHERE run = ?1 ORDER BY created_seq"
     ))?;
     let settled_ok = row.status == Some(Status::Completed);
+    let folder = row.project_root.as_deref().filter(|root| !crate::project::vault::encrypted(root));
     // Its outputs that stay on its machine, read once: STAYS read the run's row again for each output, through its outcome (cl-1010).
     let stays: Vec<String> = conn.query_row("SELECT stays FROM runs WHERE id = ?1", [row.id.as_str()], |r| r.get::<_, String>(0)).optional()?
         .and_then(|stays| serde_json::from_str(&stays).ok()).unwrap_or_default();
@@ -4088,6 +4121,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
             name,
             index,
             url,
+            file: file_in(folder, path.as_deref().filter(|_| checkpoint.is_none())),
             width: measured(12)?,
             height: measured(13)?,
             duration_ms: Some(if measured_ms > 0 { measured_ms } else { grown_us / 1000 }).filter(|ms| *ms > 0),

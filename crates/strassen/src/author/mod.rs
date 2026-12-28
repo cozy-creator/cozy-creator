@@ -41,7 +41,11 @@ pub mod tile;
 mod tool_calls;
 pub mod weights;
 
-pub use crate::exec::graph::{FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, RouterScore, WeightEncoding};
+pub use crate::adapter::{InferenceProfile, ModelWorkload};
+pub use crate::exec::graph::{
+    AccumulationMask, FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, RouterScore, WeightEncoding,
+};
+pub use crate::models::DenoiseGeometry;
 pub use callbacks::{NoopCallbacks, RunCallbacks};
 pub use child::{
     CancelToken, Child, ChildByteGrant, ChildCompleter, ChildDispatcher, ChildEvent, ChildEvents,

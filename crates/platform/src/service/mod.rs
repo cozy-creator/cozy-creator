@@ -29,6 +29,17 @@ pub struct ServiceSpec {
     pub environment: Option<BTreeMap<String, String>>,
 }
 
+impl ServiceSpec {
+    /// `home`'s Calcifer, as the installed cozy at `program` runs it: the one text that whoever writes its definition writes.
+    pub fn calcifer(program: PathBuf, home: &Home, environment: BTreeMap<String, String>) -> Self {
+        let mut args: Vec<OsString> = vec!["calcifer".into()];
+        if home.is_explicit() {
+            args.extend(["--home".into(), home.root().as_os_str().to_owned()]);
+        }
+        Self { name: "calcifer".into(), program, args, log: None, environment: Some(environment) }
+    }
+}
+
 /// One home's user services, defined for this OS's manager (systemd, launchd, the `Run` key).
 #[derive(Clone, Debug)]
 pub struct Services {
@@ -69,7 +80,13 @@ impl Services {
         Ok(true)
     }
 
-    /// Starts it now from the definition kept here, which only `install` and `ensure` write. One
+    /// Brings a definition written by a version before up to `spec`, for the service itself: an update runs in its place, so nobody
+    /// else would. One that isn't there stays so, and one that a person disabled stays disabled. True when it wrote one.
+    pub fn renew(&self, spec: &ServiceSpec) -> Result<bool> {
+        sys::renew(&self.dir, spec)
+    }
+
+    /// Starts it now from the definition kept here, which only `install`, `ensure` and `renew` write. One
     /// already running is left as it is. With no manager to start it (Windows), the process this
     /// call started: its starter sees it exit.
     pub fn start(&self, spec: &ServiceSpec) -> Result<Option<Detached>> {
@@ -81,6 +98,12 @@ impl Services {
     /// throttle; Windows has no manager.
     pub fn clear(&self, spec: &ServiceSpec) -> Result<()> {
         sys::clear(&self.dir, spec)
+    }
+
+    /// How `spec`'s service ended, as its manager says it, once it isn't running any more; none while it runs, or when it ended as it
+    /// should. Windows has no manager: there the process `start` answered is watched.
+    pub fn ended(&self, spec: &ServiceSpec) -> Option<String> {
+        sys::ended(spec)
     }
 
     /// Called by the running service itself, first thing: records its birth where `stop` looks

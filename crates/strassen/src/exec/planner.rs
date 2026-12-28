@@ -1866,7 +1866,8 @@ pub fn plan_residency_ladder_with_policy(
     let mut try_push_tier = |mode: ResidencyMode,
                              resident: usize,
                              ring_slots: usize,
-                             striped: Option<usize>|
+                             striped: Option<usize>,
+                             keeps_scratch: bool|
      -> Result<bool, PlanError> {
         if super::cancel::requested() { return Err(PlanError::Cancelled); }
         if candidates_evaluated >= policy.max_candidates {
@@ -1906,6 +1907,10 @@ pub fn plan_residency_ladder_with_policy(
                 let strictly_smaller = tiers.last().is_none_or(|prev| with_scratch < prev.peak_total);
                 if with_scratch <= cap && strictly_smaller {
                     (raw_quant_scratch, quant_scratch_vmm, with_scratch)
+                } else if keeps_scratch && tiers.last().is_some_and(|prev| prev.quant_scratch_vmm > 0) {
+                    // Without it norms and gates round to BF16 before they go to 8 bits, and the same seed gives another
+                    // picture. Plans that stream more blocks come first, and what goes without it last (cr-780).
+                    return Ok(false);
                 } else {
                     (0, 0, base_peak)
                 }
@@ -2028,9 +2033,9 @@ pub fn plan_residency_ladder_with_policy(
         {
             false
         } else {
-            let kept = try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None)?;
+            let kept = try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None, true)?;
             if kept {
-                try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None)?;
+                try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None, true)?;
             }
             kept
         }
@@ -2056,7 +2061,7 @@ pub fn plan_residency_ladder_with_policy(
             };
             for resident_blocks in (1..=max_k).rev() {
                 let mode = ResidencyMode::PartialResidentPin { resident_blocks, ring_slots: 2 };
-                try_push_tier(mode, resident_blocks, 2, None)?;
+                try_push_tier(mode, resident_blocks, 2, None, true)?;
             }
         }
     }
@@ -2069,12 +2074,24 @@ pub fn plan_residency_ladder_with_policy(
             0,
             2,
             None,
+            true,
         )?;
     }
 
     // Tier 4: SingleSlot (1 block resident at a time).
     if policy.allow_single_slot && num_blocks >= 1 {
-        try_push_tier(ResidencyMode::SingleSlot, 0, 1, None)?;
+        try_push_tier(ResidencyMode::SingleSlot, 0, 1, None, true)?;
+    }
+    // The smallest once more without the scratch, before the step would find no plan at all. A single block takes as much in a slot
+    // as if it stays, and would be copied for every step.
+    let smallest = [
+        (policy.allow_single_slot && num_blocks >= 2, ResidencyMode::SingleSlot, 0, 1),
+        (policy.allow_double_buffered && num_blocks >= 2, ResidencyMode::FullDoubleBuffered { ring_slots: 2 }, 0, 2),
+        (policy.allow_full_resident, ResidencyMode::FullResident, num_blocks, 0),
+        (policy.allow_single_slot && num_blocks >= 1, ResidencyMode::SingleSlot, 0, 1),
+    ];
+    if let Some((_, mode, resident, ring_slots)) = smallest.into_iter().find(|(allowed, ..)| *allowed) {
+        try_push_tier(mode, resident, ring_slots, None, false)?;
     }
 
     // Tier 5: ActivationStriped { stripes: 2 | 4 } using REAL physically-tiled ArenaLayouts.
@@ -2086,6 +2103,7 @@ pub fn plan_residency_ladder_with_policy(
                 0,
                 ring_for_striped,
                 Some(at),
+                false,
             )?;
         }
     }

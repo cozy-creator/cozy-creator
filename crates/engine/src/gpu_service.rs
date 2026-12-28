@@ -60,6 +60,7 @@ fn view(binding: &Binding) -> Option<executor_api::View> {
     crate::storage::view(&binding.snapshot).map(|view| executor_api::View {
         header: STANDARD.encode(&view.header),
         own: view.own.iter().map(|o| STANDARD.encode(o)).collect(),
+        base: view.recipe.base.clone(),
     })
 }
 
@@ -457,14 +458,67 @@ const STRASSEN_ACTIVATION_OVERHEAD_CAP_BYTES: u64 = 4 << 30;
 
 /// Uncapped per-rank VRAM demand for Tier-1 co-residency and Tier-2 preemption/borrowing (`B5`):
 /// encoded GPU weights plus activation/workspace overhead for Strassen/`.wasm`.
+///
+/// `min_activation_vram_bytes` optionally raises the activation floor above
+/// [`STRASSEN_ACTIVATION_OVERHEAD_FLOOR_BYTES`] when a package declares a higher working-set floor
+/// via [`api::EntrypointCapabilities::min_activation_vram_mib`].
 pub(super) fn plan_concurrent_vram_bytes(
     plan: &Plan,
     native: Option<&crate::native_executor::NativeExecutor>,
+    min_activation_vram_bytes: u64,
 ) -> u64 {
     let base = plan_gpu_bytes_for_executor(plan, native);
     if base == 0 { return 0; }
-    let activation = (plan_gpu_bytes(plan) / 8).clamp(STRASSEN_ACTIVATION_OVERHEAD_FLOOR_BYTES, STRASSEN_ACTIVATION_OVERHEAD_CAP_BYTES);
+    let floor = STRASSEN_ACTIVATION_OVERHEAD_FLOOR_BYTES.max(min_activation_vram_bytes);
+    let activation = (plan_gpu_bytes(plan) / 8).clamp(floor, STRASSEN_ACTIVATION_OVERHEAD_CAP_BYTES.max(floor));
     base.saturating_add(activation)
+}
+
+/// Resolves declarative [`api::EntrypointCapabilities`] for `(held, package, entrypoint)`,
+/// merging any built-in `min_activation_vram_mib` floor so already-cached manifests also honor
+/// updated activation headroom.
+pub(super) fn entrypoint_capabilities_for_plan(
+    held: &HeldGeneration,
+    package: Option<&str>,
+    entrypoint: &str,
+) -> api::EntrypointCapabilities {
+    let builtin = package
+        .and_then(|pkg| api::builtins::entrypoint_capabilities(pkg, entrypoint))
+        .or_else(|| {
+            api::builtins::find_by_application(&held.record.application)
+                .map(|b| b.entrypoint_capabilities(entrypoint))
+        });
+    let from_interface = api::interface::entrypoint(&held.record.interface, entrypoint)
+        .and_then(api::interface::function_capabilities);
+    match (from_interface, builtin) {
+        (Some(mut caps), Some(b)) => {
+            caps.min_activation_vram_mib =
+                caps.min_activation_vram_mib.max(b.min_activation_vram_mib);
+            caps
+        }
+        (Some(caps), None) => caps,
+        (None, Some(b)) => b,
+        (None, None) => api::EntrypointCapabilities::default(),
+    }
+}
+
+pub(super) fn min_activation_vram_bytes_for(caps: api::EntrypointCapabilities) -> u64 {
+    u64::from(caps.min_activation_vram_mib) << 20
+}
+
+/// Incoming VRAM demand for idle-eviction checks (`EvictTarget::FitIncoming`): GPU-resident
+/// weights plus any package-declared `min_activation_vram_mib` floor (0 for weightless plans).
+fn plan_incoming_vram_bytes(held: &HeldGeneration, plan: &Plan) -> u64 {
+    let base = plan_gpu_bytes_for_executor(plan, held.record.native_executor.as_ref());
+    if base == 0 {
+        return 0;
+    }
+    let min_activation = min_activation_vram_bytes_for(entrypoint_capabilities_for_plan(
+        held,
+        None,
+        &plan.entrypoint,
+    ));
+    base.saturating_add(min_activation)
 }
 
 /// Total GPU-resident encoded bytes for a plan's eager slots (or all slots when none are eager).
@@ -708,7 +762,27 @@ struct StandaloneWorker {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct ResidentAccounting { pid: Option<u32>, last_used_seq: u64, vram_bytes: u64 }
+struct ResidentAccounting { pid: Option<u32>, last_used_seq: u64, vram_bytes: u64, session: u64 }
+
+/// Idle models that leave together, as they share a session: when one of them was last used, their names and what they hold.
+type Leaves = (u64, Vec<String>, u64);
+
+/// `models` by the session they share. Each session holds what it holds once.
+fn by_session<'a>(models: impl Iterator<Item = (&'a str, ResidentAccounting)>) -> Vec<Leaves> {
+    let mut alone: Vec<Leaves> = vec![];
+    let mut sessions: BTreeMap<u64, Leaves> = BTreeMap::new();
+    for (name, held) in models {
+        if held.session == 0 {
+            alone.push((held.last_used_seq, vec![name.to_owned()], held.vram_bytes));
+            continue;
+        }
+        let (used, names, bytes) = sessions.entry(held.session).or_default();
+        (*used, *bytes) = ((*used).max(held.last_used_seq), (*bytes).max(held.vram_bytes));
+        names.push(name.to_owned());
+    }
+    alone.extend(sessions.into_values());
+    alone
+}
 
 #[derive(Clone, Copy, Debug)]
 enum EvictTarget { All, FitIncoming(u64), Shortfall(u64) }
@@ -2116,20 +2190,32 @@ impl Pool {
         let mut map = self.resident_accounting.lock().unwrap();
         map.entry(ConstructionLaneKey::new(construction, ordinal))
             .and_modify(|e| { e.last_used_seq = seq; if pid.is_some() { e.pid = pid; } if vram_bytes > 0 { e.vram_bytes = vram_bytes; } })
-            .or_insert(ResidentAccounting { pid, last_used_seq: seq, vram_bytes });
+            .or_insert(ResidentAccounting { pid, last_used_seq: seq, vram_bytes, session: 0 });
     }
     pub(super) fn ensure_resident_vram(&self, ordinal: usize, pid: Option<u32>, construction: &str, vram_bytes: u64) {
         if construction.is_empty() { return; }
         let mut map = self.resident_accounting.lock().unwrap();
         map.entry(ConstructionLaneKey::new(construction, ordinal))
             .and_modify(|e| { if e.pid.is_none() && pid.is_some() { e.pid = pid; } if e.vram_bytes == 0 && vram_bytes > 0 { e.vram_bytes = vram_bytes; } })
-            .or_insert(ResidentAccounting { pid, last_used_seq: 0, vram_bytes });
+            .or_insert(ResidentAccounting { pid, last_used_seq: 0, vram_bytes, session: 0 });
+    }
+    /// The session that a model's worker says it runs in ([`executor_api::ResidentModel::session`]).
+    pub(super) fn resident_session_is(&self, ordinal: usize, construction: &str, session: u64) {
+        if let Some(held) = self.resident_accounting.lock().unwrap().get_mut(&ConstructionLaneKey::new(construction, ordinal)) {
+            held.session = session;
+        }
     }
     /// What a model holds, as its worker says: less than it did once it gave room to another (cr-745).
     pub(super) fn resident_vram_is(&self, ordinal: usize, construction: &str, vram_bytes: u64) {
         if let Some(held) = self.resident_accounting.lock().unwrap().get_mut(&ConstructionLaneKey::new(construction, ordinal)) {
             held.vram_bytes = vram_bytes;
         }
+    }
+    /// Whether both are names of one session there, as a model's with and without a LoRA. Then neither can make way for the other.
+    fn share_a_session(&self, ordinal: usize, one: &str, other: &str) -> bool {
+        let held = self.resident_accounting.lock().unwrap();
+        let session = |name: &str| held.get(&ConstructionLaneKey::new(name, ordinal)).map_or(0, |held| held.session);
+        one == other || session(one) != 0 && session(one) == session(other)
     }
     pub(super) fn remove_resident_vram_on(&self, ordinal: usize, pid: Option<u32>, construction: &str) {
         let key = ConstructionLaneKey::new(construction, ordinal);
@@ -2148,9 +2234,9 @@ impl Pool {
     }
 
     fn tracked_resident_bytes_on(&self, ordinal: usize, pid: Option<u32>) -> u64 {
-        self.resident_accounting.lock().unwrap().iter()
-            .filter(|(k, e)| k.start == ordinal && pid.is_none_or(|p| e.pid.is_none_or(|ep| ep == p)))
-            .map(|(_, e)| e.vram_bytes).fold(0u64, u64::saturating_add)
+        let held = self.resident_accounting.lock().unwrap();
+        let here = held.iter().filter(|(k, e)| k.start == ordinal && pid.is_none_or(|p| e.pid.is_none_or(|ep| ep == p)));
+        by_session(here.map(|(k, e)| (k.construction.as_str(), *e))).into_iter().map(|(_, _, bytes)| bytes).fold(0u64, u64::saturating_add)
     }
     /// Shortfall bytes to fit `needed_bytes` alongside current warm residents (`Some(0)` if both
     /// fit, `None` when no free-VRAM telemetry is observed -> fail closed on selected GPU, `#5158`).
@@ -2255,21 +2341,22 @@ impl Pool {
         };
         let constructions = self.resident_constructions_for_permanent_rank(gpu, inc, pid, ordinal, keep);
         let Some(pid) = pid.filter(|_| !constructions.is_empty()) else { return (0, 0); };
-        let mut cands: Vec<(u64, String, u64)> = {
+        let running: Vec<String> = self.models.lock().unwrap().get(&pid).map(|entry| entry.live.keys().cloned().collect()).unwrap_or_default();
+        let mut cands = {
             let acct = self.resident_accounting.lock().unwrap();
-            constructions.into_iter().map(|n| {
-                let m = acct.get(&ConstructionLaneKey::new(&n, ordinal)).copied().unwrap_or_default();
-                (m.last_used_seq, n, m.vram_bytes)
-            }).collect()
+            let of = |name: &str| acct.get(&ConstructionLaneKey::new(name, ordinal)).copied().unwrap_or_default();
+            // What shares a session with one that stays gives nothing.
+            let stay: BTreeSet<u64> = running.iter().map(String::as_str).chain(keep).map(|name| of(name).session).filter(|&session| session != 0).collect();
+            by_session(constructions.iter().map(|name| (name.as_str(), of(name))).filter(|(_, held)| !stay.contains(&held.session)))
         };
-        cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        cands.sort();
         let (mut confirmed, mut reclaimed) = (Vec::new(), 0u64);
-        for (_, name, est) in cands {
-            if !self.release_constructions(pid, std::slice::from_ref(&name), "its GPU memory is needed") {
-                tracing::warn!(gpu = %gpu, ordinal, pid, construction = %name, "idle permanent construction release unconfirmed; keeping accounting charged");
+        for (_, names, est) in cands {
+            if !self.release_constructions(pid, &names, "its GPU memory is needed") {
+                tracing::warn!(gpu = %gpu, ordinal, pid, constructions = ?names, "idle permanent construction release unconfirmed; keeping accounting charged");
                 continue;
             }
-            confirmed.push(name);
+            confirmed.extend(names);
             reclaimed = reclaimed.saturating_add(est);
             if let Some(rem) = shortfall.as_mut().filter(|_| est > 0) { *rem = rem.saturating_sub(est); if *rem == 0 { break; } }
         }
@@ -3427,7 +3514,12 @@ impl Pool {
         }
         let job_id = self.host_budget.alloc_job_id();
         let (tx, rx) = std::sync::mpsc::channel();
-        let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref());
+        let min_activation = min_activation_vram_bytes_for(entrypoint_capabilities_for_plan(
+            held,
+            None,
+            &plan.entrypoint,
+        ));
+        let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref(), min_activation);
         let spec = JobSpec {
             id: job_id,
             priority: Priority::Batch,
@@ -3436,7 +3528,7 @@ impl Pool {
             is_gang_capable: false,
             per_rank_vram_bytes,
             needs_vram_bytes: Some(per_rank_vram_bytes),
-            concurrent_vram_bytes: plan_concurrent_vram_bytes(plan, held.record.native_executor.as_ref()),
+            concurrent_vram_bytes: plan_concurrent_vram_bytes(plan, held.record.native_executor.as_ref(), min_activation),
             per_rank_host_ram_bytes: self
                 .plan_strassen_host_ram_bytes(plan)
                 .min(self.host_budget.total_budget_bytes()),
@@ -4553,7 +4645,10 @@ impl Pool {
     /// streaming) so 6 GiB caps remain admissible on single-GPU boxes while mixed-VRAM nodes
     /// (e.g. 8 + 48 GiB) do NOT clamp an isolated 1-GPU worker to the 8 GiB card (`B5`).
     pub(super) fn plan_per_rank_vram_bytes(
-        &self, plan: &Plan, native: Option<&crate::native_executor::NativeExecutor>,
+        &self,
+        plan: &Plan,
+        native: Option<&crate::native_executor::NativeExecutor>,
+        min_activation_vram_bytes: u64,
     ) -> u64 {
         let mut effs: Vec<u64> = self.devices.iter().filter_map(|dev| {
             let total = memory::row(&dev.entry, &self.config.inventory).map_or(0, |r| r.memory_bytes);
@@ -4566,12 +4661,19 @@ impl Pool {
         }).collect();
         effs.sort_unstable_by(|a, b| b.cmp(a));
         let ref_vram = effs.get((plan.degree.max(1) as usize).saturating_sub(1)).or_else(|| effs.last()).copied().unwrap_or(0);
-        let raw = plan_concurrent_vram_bytes(plan, native);
+        let raw = plan_concurrent_vram_bytes(plan, native, min_activation_vram_bytes);
         if ref_vram == 0 || raw == 0 { return 0; }
         let usable_cap = (ref_vram.saturating_mul(3) / 4).max(1);
         let independent =
             native.is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
-        if independent { raw.min(usable_cap) } else { plan_gpu_bytes_for_executor(plan, native).min(STRASSEN_STREAMING_ADMISSION_CAP_BYTES).min(usable_cap) }
+        if independent {
+            raw.min(usable_cap)
+        } else {
+            plan_gpu_bytes_for_executor(plan, native)
+                .saturating_add(min_activation_vram_bytes)
+                .min(STRASSEN_STREAMING_ADMISSION_CAP_BYTES.max(min_activation_vram_bytes))
+                .min(usable_cap)
+        }
     }
 
     /// What run `id` of `construction` waits for after its worker, on the GPUs at `ordinals`, had too little memory for it; `beside` is what
@@ -4601,7 +4703,15 @@ impl Pool {
                 // A permanent worker says what it has right before it answers, and that goes to the scheduler by another way.
                 self.scheduler.caught_up();
                 let gpus = gpus();
-                let others = gpus.iter().any(|gpu| gpu.warm_models.iter().any(|model| model != construction));
+                // Also one that has given all its weights: it holds more than those (cr-777). Not the run's own model under another name.
+                let occupied = self.scheduler.gpu_occupancy();
+                let others = occupied.iter().any(|on| {
+                    let ordinal = ordinals.iter().map(|&ordinal| ordinal as usize).find(|&ordinal| self.gpu_ids.get(ordinal) == Some(&on.gpu));
+                    ordinal.is_some_and(|ordinal| {
+                        let beside = self.resident_constructions_for_permanent_rank(&on.gpu, on.worker_incarnation, on.worker_pid, ordinal, Some(construction));
+                        beside.iter().any(|model| !self.share_a_session(ordinal, model, construction))
+                    })
+                });
                 let has = gpus.iter().filter(|gpu| gpu.telemetry_reported).map(|gpu| gpu.nvml_free_bytes.saturating_add(gpu.varena_reclaimable_bytes)).min();
                 (others || has.is_some_and(|has| has < usual)).then_some(usual)
             }
@@ -4669,15 +4779,11 @@ impl Pool {
             let committed = self.plan_strassen_host_ram_bytes(plan).min(credit);
             (committed, credit)
         };
-        let ep_caps = api::interface::entrypoint(&held.record.interface, &record.invocation.entrypoint)
-            .and_then(api::interface::function_capabilities)
-            .or_else(|| {
-                api::builtins::entrypoint_capabilities(
-                    &record.invocation.package,
-                    &record.invocation.entrypoint,
-                )
-            })
-            .unwrap_or_default();
+        let ep_caps = entrypoint_capabilities_for_plan(
+            held,
+            Some(&record.invocation.package),
+            &record.invocation.entrypoint,
+        );
         let concurrency = if uses_custom_gpu
             || is_wasm
             || api::builtins::find(&record.invocation.package)
@@ -4717,8 +4823,9 @@ impl Pool {
                     .map(|f| f.round() as u64)
             })
             .filter(|&s| s > 0);
-        let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, native);
-        let concurrent_vram_bytes = plan_concurrent_vram_bytes(plan, native);
+        let min_activation = min_activation_vram_bytes_for(ep_caps);
+        let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, native, min_activation);
+        let concurrent_vram_bytes = plan_concurrent_vram_bytes(plan, native, min_activation);
         let scope_id = self.job_scope_id(engine, record);
         JobSpec {
             id: self.host_budget.alloc_job_id(),
@@ -5239,11 +5346,13 @@ impl Pool {
         self.record_gpu_grant(engine, id, &grant);
 
         // On one GPU its worker has idle models give the run what it lacks and no more (`varena`'s `reclaim`, cr-745). They leave whole
-        // only once that wasn't enough for it, or on several GPUs, whose workers don't agree on what gives.
+        // only once that wasn't enough for it, on several GPUs, whose workers don't agree on what gives, or if the computer has no RAM
+        // left for the run's weights: what idle models keep there would slow down each of its steps.
+        let incoming = plan_gpu_bytes_for_executor(plan, held.record.native_executor.as_ref());
         let target = if engine.get(id)?.needs_vram.is_some() {
             EvictTarget::All
-        } else if width > 1 {
-            EvictTarget::FitIncoming(plan_gpu_bytes_for_executor(plan, held.record.native_executor.as_ref()))
+        } else if width > 1 || varena::live_host_shortage(incoming) > 0 {
+            EvictTarget::FitIncoming(plan_incoming_vram_bytes(held, plan))
         } else {
             EvictTarget::Shortfall(0)
         };
@@ -5764,7 +5873,12 @@ impl Pool {
                 }
             }
         }
-        let usual = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref());
+        let min_activation = min_activation_vram_bytes_for(entrypoint_capabilities_for_plan(
+            held,
+            None,
+            &plan.entrypoint,
+        ));
+        let usual = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref(), min_activation);
         if let Some(needs) = self.waits_for_vram(engine, id, &plan.construction, usual, &ordinals, 0, &reply)? {
             return Err(io::Error::other(ShortOfVram::of(needs, reply)));
         }
@@ -5849,8 +5963,7 @@ impl Pool {
         if let Some(ref g) = grant {
             // P1-11 / #5158: surgically reclaim idle resident VRAM on the granted GPU BEFORE
             // launching the standalone worker, leaving warm models resident when both fit, unless that was too little for it once.
-            let incoming_bytes =
-                plan_gpu_bytes_for_executor(&plan, held.record.native_executor.as_ref());
+            let incoming_bytes = plan_incoming_vram_bytes(&held, &plan);
             let lacked = engine.get(id)?.needs_vram.is_some();
             let target = if lacked { EvictTarget::All } else { EvictTarget::FitIncoming(incoming_bytes) };
             let released_perm = self.evict_idle_for_grant(g, None, target);
@@ -6604,7 +6717,12 @@ impl Pool {
                 );
             }
         }
-        let usual = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref());
+        let min_activation = min_activation_vram_bytes_for(entrypoint_capabilities_for_plan(
+            held,
+            None,
+            &plan.entrypoint,
+        ));
+        let usual = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref(), min_activation);
         let ordinals: Vec<u32> = (0..degree.min(1)).map(|_| start as u32).collect();
         if let Some(needs) = self.waits_for_vram(engine, id, &plan.construction, usual, &ordinals, ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES, &reply)? {
             return Err(io::Error::other(ShortOfVram::of(needs, reply)));
@@ -6800,8 +6918,7 @@ impl Pool {
         }
         let start = grant.primary_ordinal() as usize;
         let host_credit = grant.host_ram_credit_bytes;
-        let incoming_bytes =
-            plan_gpu_bytes_for_executor(&plan, held.record.native_executor.as_ref());
+        let incoming_bytes = plan_incoming_vram_bytes(held, &plan);
         let _ = self.evict_idle_for_grant(&grant, None, EvictTarget::FitIncoming(incoming_bytes));
         let mut worker =
             self.spawn_standalone_worker(engine, held, &plan, start, 1, |_, _| Ok(()))?;
@@ -6873,7 +6990,14 @@ impl Pool {
                     }
                     let job_id = pool.host_budget.alloc_job_id();
                     let (tx, rx) = std::sync::mpsc::channel();
-                    let per_rank_vram_bytes = pool.plan_per_rank_vram_bytes(&plan, held.record.native_executor.as_ref());
+                    let min_activation = min_activation_vram_bytes_for(
+                        entrypoint_capabilities_for_plan(&held, None, &plan.entrypoint),
+                    );
+                    let per_rank_vram_bytes = pool.plan_per_rank_vram_bytes(
+                        &plan,
+                        held.record.native_executor.as_ref(),
+                        min_activation,
+                    );
                     let spec = JobSpec {
                         id: job_id,
                         priority: Priority::Batch,
@@ -6885,6 +7009,7 @@ impl Pool {
                         concurrent_vram_bytes: plan_concurrent_vram_bytes(
                             &plan,
                             held.record.native_executor.as_ref(),
+                            min_activation,
                         ),
                         per_rank_host_ram_bytes: pool
                             .plan_strassen_host_ram_bytes(&plan)
@@ -10358,7 +10483,7 @@ mod option_b_pool_tests {
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         let gens_dir = dir.path().join("gens");
         let h3 = api::builtins::find_by_application("h3:app").expect("h3 builtin");
-        crate::published::publish_native_generation(&gens_dir, "66666666666666666666666666666666", "_/minimax-h3", "0.30.0", &h3.interface_value(), "sha256:h3", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
+        crate::published::publish_native_generation(&gens_dir, "66666666666666666666666666666666", "_/minimax-h3", "0.30.0", &h3.interface_value(), "sha256:h3", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin.clone())).unwrap();
         let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
         let held_h3 = catalog.resolve("66666666666666666666666666666666").unwrap();
         let accept = |id: &str, prio: api::machine::Priority| {
@@ -10384,6 +10509,58 @@ mod option_b_pool_tests {
         assert_eq!((h3_spec.per_rank_vram_bytes, h3_spec.concurrent_vram_bytes), (4 * GIB, 27 * GIB));
         let h3_cap6 = pool6.build_job_spec(&engine, &accept("r-h3-6g", api::machine::Priority::Normal), &held_h3, &mk_plan(&held_h3, 24 * GIB));
         assert_eq!(h3_cap6.per_rank_vram_bytes, 4 * GIB);
+
+        // `_/birefnet` declares a 784 MiB activation floor so fp16 weights (~419 MiB) budget ~1,203 MiB
+        // in both `per_rank_vram_bytes` and `concurrent_vram_bytes` (above the ~1,040 MiB real
+        // Blackwell peak) without changing other models.
+        const MIB: u64 = 1 << 20;
+        let biref = api::builtins::find_by_application("birefnet:app").expect("birefnet builtin");
+        crate::published::publish_native_generation(&gens_dir, "77777777777777777777777777777777", "_/birefnet", "0.30.0", &biref.interface_value(), "sha256:birefnet", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin.clone())).unwrap();
+        // Also verify a stale cached `_/birefnet` manifest lacking `min_activation_vram_mib` still
+        // inherits the built-in 784 MiB floor via `entrypoint_capabilities_for_plan`.
+        let mut stale_biref_iface = biref.interface_value();
+        if let Some(funcs) = stale_biref_iface.get_mut("functions").and_then(serde_json::Value::as_array_mut) {
+            for func in funcs {
+                if let Some(caps) = func.get_mut("capabilities").and_then(serde_json::Value::as_object_mut) {
+                    caps.remove("min_activation_vram_mib");
+                }
+            }
+        }
+        assert!(
+            api::interface::entrypoint(&stale_biref_iface, "remove_background")
+                .and_then(api::interface::function_capabilities)
+                .is_some_and(|c| c.min_activation_vram_mib == 0),
+            "stale fixture must omit min_activation_vram_mib"
+        );
+        crate::published::publish_native_generation(&gens_dir, "88888888888888888888888888888888", "_/birefnet", "0.30.0", &stale_biref_iface, "sha256:birefnet-stale", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
+        let catalog_biref = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let held_biref = catalog_biref.resolve("77777777777777777777777777777777").unwrap();
+        let held_biref_stale = catalog_biref.resolve("88888888888888888888888888888888").unwrap();
+        let biref_rec = engine.accept_runs("u", vec![crate::journal::Accepting {
+            id: "r-biref", digest: "sha256:r-biref",
+            invocation: crate::journal::Invocation { package: "_/birefnet".into(), entrypoint: "remove_background".into(), gpus: 1, priority: api::machine::Priority::Normal, ..Default::default() },
+            objects: &[], spec: b"{}",
+        }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        let mut biref_plan = mk_plan(&held_biref, 419 * MIB);
+        biref_plan.entrypoint = "remove_background".into();
+        let biref_spec = pool48.build_job_spec(&engine, &biref_rec, &held_biref, &biref_plan);
+        assert_eq!(biref_spec.per_rank_vram_bytes, (419 + 784) * MIB);
+        assert_eq!(biref_spec.concurrent_vram_bytes, (419 + 784) * MIB);
+        assert_eq!(plan_incoming_vram_bytes(&held_biref, &biref_plan), (419 + 784) * MIB);
+
+        let mut stale_plan = mk_plan(&held_biref_stale, 419 * MIB);
+        stale_plan.entrypoint = "remove_background".into();
+        let stale_spec = pool48.build_job_spec(&engine, &biref_rec, &held_biref_stale, &stale_plan);
+        assert_eq!(stale_spec.per_rank_vram_bytes, (419 + 784) * MIB);
+        assert_eq!(stale_spec.concurrent_vram_bytes, (419 + 784) * MIB);
+        assert_eq!(plan_incoming_vram_bytes(&held_biref_stale, &stale_plan), (419 + 784) * MIB);
+
+        // Other small models without a custom activation floor remain unchanged (419 MiB per-rank, +512 MiB concurrent).
+        let small_h3_plan = mk_plan(&held_h3, 419 * MIB);
+        let small_h3_spec = pool48.build_job_spec(&engine, &accept("r-h3-small", api::machine::Priority::Normal), &held_h3, &small_h3_plan);
+        assert_eq!(small_h3_spec.per_rank_vram_bytes, 419 * MIB);
+        assert_eq!(small_h3_spec.concurrent_vram_bytes, (419 + 512) * MIB);
+        assert_eq!(plan_incoming_vram_bytes(&held_h3, &small_h3_plan), 419 * MIB);
 
         pool48.stop().expect("stop pool48");
         pool6.stop().expect("stop pool6");
@@ -11223,6 +11400,19 @@ mod option_b_pool_tests {
         assert_eq!(ends(&run, "device_out_of_memory"), None, "it had what runs usually ask");
         assert_eq!(ends_as(&run, "another model", "device_out_of_memory"), Some(8 * GIB), "an idle one was beside it");
         assert_eq!(ends_as(&run, "another model", "execution_failed"), None);
+        for (session, waits) in [(7, None), (0, Some(8 * GIB))] {
+            for name in [&own(), "its other name"] {
+                pool.note_resident_vram(0, None, name, GIB);
+                pool.resident_session_is(0, name, session);
+            }
+            assert_eq!(ends_as(&run, "its other name", "device_out_of_memory"), waits, "session {session}: a run's own second name can't make way for it");
+        }
+        let (held, worker) = (own(), pool.scheduler().gpu_occupancy()[0].worker_incarnation);
+        pool.scheduler().update_warm_models(one.clone(), worker, Vec::new());
+        pool.scheduler().caught_up();
+        assert_eq!(own(), "", "it gave all its weights");
+        assert_eq!(ends_as(&run, "another model", "device_out_of_memory"), Some(8 * GIB), "it holds more than those");
+        assert_eq!(ends_as(&run, &held, "device_out_of_memory"), None, "the run's own model");
         machine.reads(4 * GIB, Some(0));
         machine.short.lock().unwrap().push((GIB, 8 * GIB));
         let run = machine.asks("again", OneGpu::GENERATION);
@@ -12519,7 +12709,7 @@ mod option_b_pool_tests {
         let writer = open_active_writer(&dir.path().join("store"));
         let h = writer.lock().unwrap().handle();
         let (ba, bb, bc, bg1) = (h.put_bytes(&[0x11u8; 4096]).unwrap(), h.put_bytes(&[0x22u8; 8192]).unwrap(), h.put_bytes(&[0x33u8; 2048]).unwrap(), h.put_bytes(&[0x44u8; 1024]).unwrap());
-        let bd = h.put_bytes(&[0x55u8; 512]).unwrap();
+        let (bd, be) = (h.put_bytes(&[0x55u8; 512]).unwrap(), h.put_bytes(&[0x66u8; 256]).unwrap());
         let store = Arc::new(writer.lock().unwrap().store().clone());
         let (g0, g1) = (PhysicalGpuId::new("GPU-surg-0"), PhysicalGpuId::new("GPU-surg-1"));
         let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" })).unwrap();
@@ -12571,6 +12761,29 @@ mod option_b_pool_tests {
         assert!(sp.released.lock().unwrap().is_empty(), "A->B->A fitting on GPU 0 must perform 0 evictions");
         assert_eq!(*sp.loads.lock().unwrap(), vec![(g0.clone(), "model-a".into()), (g0.clone(), "model-b".into())]);
         assert_eq!(lease_counts(&writer), (2, 4096 + 8192));
+        // Two names of one session, as a model with and without a LoRA: they hold it once, and it stays for as long as one of them does.
+        let evict = |keep: Option<&str>| {
+            let on = pool.scheduler().gpu_occupancy()[0].clone();
+            pool.evict_idle_permanent_worker_on_gpu(&g0, on.worker_incarnation, on.worker_pid, 0, keep, EvictTarget::All)
+        };
+        let share = |session: u64| ["model-a", "model-b"].map(|name| pool.resident_session_is(0, name, session));
+        assert_eq!(pool.tracked_resident_bytes_on(0, None), 5 * GIB);
+        share(7);
+        assert_eq!(pool.tracked_resident_bytes_on(0, None), 3 * GIB);
+        assert_eq!(evict(Some("model-a")), (0, 0));
+        // Nor does its idle name go while the other one runs.
+        let pid = pool.scheduler().gpu_occupancy()[0].worker_pid.expect("its worker");
+        let runs = |calls: Option<usize>| {
+            let mut models = pool.models.lock().unwrap();
+            let live = &mut models.entry(pid).or_default().live;
+            live.remove("model-a");
+            live.extend(calls.map(|calls| ("model-a".to_owned(), calls)));
+        };
+        runs(Some(1));
+        assert_eq!(evict(None), (0, 0));
+        runs(None);
+        assert!(sp.released.lock().unwrap().is_empty());
+        share(0);
         // A computer short of RAM gets none back from a card's own memory, so both stay (cr-514).
         assert!(pool.give_host_ram(false).is_none() && sp.released.lock().unwrap().is_empty());
 
@@ -12582,14 +12795,14 @@ mod option_b_pool_tests {
         let full = |models: &[&str]| {
             let resident = |model: &&str| executor_api::ResidentModel { construction: (*model).into(), gpu: 0, tier: executor_api::ResidencyTier::Gpu, ..Default::default() };
             pool.scheduler().residency_report(g0.clone(), inc0, executor_api::GpuResidency {
-                gpu: g0.clone(), local_ordinal: 0, worker_incarnation: inc0, nvml_free_bytes: 2 * GIB, varena_reclaimable_bytes: 5 * GIB,
+                gpu: g0.clone(), local_ordinal: 0, worker_incarnation: inc0, nvml_free_bytes: GIB / 2, varena_reclaimable_bytes: 5 * GIB,
                 resident_models: models.iter().map(resident).collect(), ..Default::default()
             });
-            wait_pred(|| pool.scheduler().gpu_status_overlays().get(&g0).is_some_and(|ov| ov.nvml_free_bytes == 2 * GIB));
+            wait_pred(|| pool.scheduler().gpu_status_overlays().get(&g0).is_some_and(|ov| ov.nvml_free_bytes == GIB / 2));
         };
         full(&["model-a", "model-b"]);
         sp.nvml_free.lock().unwrap().insert(g0.clone(), 8 * GIB);
-        run_on("r-c1", "model-c", &bc.sha256, 4 * GIB, &g0);
+        run_on("r-c1", "model-c", &bc.sha256, GIB, &g0);
         assert!(sp.released.lock().unwrap().is_empty(), "nobody leaves beforehand");
         full(&["model-a", "model-b", "model-c"]);
         lacked.set(Some(4 * GIB));
@@ -12598,9 +12811,20 @@ mod option_b_pool_tests {
         for model in ["model-a", "model-b", "model-c"] {
             assert!(rels.iter().any(|(g, v)| *g == g0 && v.iter().any(|c| c == model)), "{model}");
         }
-        assert!(!rels.iter().any(|(_, v)| v.iter().any(|c| c == "model-d")));
+        let gone = |model: &str| sp.released.lock().unwrap().iter().any(|(_, v)| v.iter().any(|c| c == model));
+        assert!(!gone("model-d"));
+        // No computer has RAM for these weights, so the idle one leaves whole beforehand, but not for one that's there already.
+        full(&["model-d"]);
+        run_on("r-e1", "model-e", &be.sha256, 1 << 50, &g0);
+        assert!(gone("model-d"));
+        run_on("r-d2", "model-d", &bd.sha256, GIB, &g0);
+        full(&["model-d", "model-e"]);
+        sp.released.lock().unwrap().clear();
+        run_on("r-e2", "model-e", &be.sha256, 1 << 50, &g0);
+        assert!(!gone("model-d"));
+        let rels = sp.released.lock().unwrap().clone();
         assert!(!rels.iter().any(|(g, _)| *g == g1) && pool.scheduler().gpu_status_overlays()[&g1].warm_models.iter().any(|m| m == "model-gpu1"));
-        assert_eq!(lease_counts(&writer), (2, 1024 + 512));
+        assert_eq!(lease_counts(&writer), (3, 1024 + 512 + 256));
 
         // (c) Failed/ignored release_constructions keeps resident accounting & bytes charged intact.
         let occ1 = pool.scheduler().gpu_occupancy()[1].clone();
@@ -12611,7 +12835,7 @@ mod option_b_pool_tests {
         assert_eq!(pool.tracked_resident_bytes_on(1, Some(pid1)), 3 * GIB);
         assert!(pool.models.lock().unwrap()[&pid1].constructions.contains_key("model-gpu1") && pool.levels.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-gpu1", 1)));
         assert!(pool.scheduler().gpu_status_overlays()[&g1].warm_models.iter().any(|m| m == "model-gpu1"));
-        assert_eq!(lease_counts(&writer), (2, 1024 + 512));
+        assert_eq!(lease_counts(&writer), (3, 1024 + 512 + 256));
         sp.ignore_release.lock().unwrap().remove(&g1);
         pool.evict_idle().expect("final evict");
         assert_eq!(lease_counts(&writer), (0, 0));
@@ -12646,6 +12870,21 @@ mod option_b_pool_tests {
             wait_pred(|| pool.scheduler().gpu_occupancy().iter().all(|o| !o.busy));
         }
         host.stop();
+
+        // (e) The two names of a session leave together. One of them alone gives nothing back.
+        run_on("r-h1", "model-a", &ba.sha256, 2 * GIB, &g0);
+        run_on("r-h2", "model-b", &bb.sha256, 3 * GIB, &g0);
+        share(7);
+        let all = pool.tracked_resident_bytes_on(0, None);
+        pool.remove_resident_vram_on(0, None, "model-a");
+        assert_eq!(pool.tracked_resident_bytes_on(0, None), all);
+        pool.note_resident_vram(0, None, "model-a", 2 * GIB);
+        share(7);
+        let before = sp.released.lock().unwrap().len();
+        let (names, bytes) = evict(None);
+        assert_eq!((bytes, pool.tracked_resident_bytes_on(0, None)), (all, 0));
+        let gone = sp.released.lock().unwrap()[before..].to_vec();
+        assert!(names >= 2 && gone.contains(&(g0.clone(), vec!["model-a".to_owned(), "model-b".to_owned()])), "{gone:?}");
         pool.stop().expect("stop pool");
     }
 

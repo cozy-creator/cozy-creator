@@ -26,7 +26,7 @@ use super::audio::{
     locked_audio_clip_window, locked_audio_deliver_offset_s, sound_for_latents, with_source_sound,
 };
 use super::av_context::export_h3_av_context_sidecar;
-use super::composite::{finalize_bypassed_splicing_mp4, over_its_source};
+use super::composite::H3CompositeSink;
 use super::pause_packet::H3PostDenoiseMeta;
 use super::step_rows::{reference_image_vision_tokens, reference_video_vision_tokens};
 use super::upscale::upscale_window_step_attention_policy;
@@ -239,7 +239,7 @@ fn an_edit_laid_over_its_source_leaves_no_latents_to_go_on_from() {
     let left_as_it_is = VideoCompositeReport { bypassed: true, ..laid_over.clone() };
     let mut decoded = H3DecodedMuxResult {
         mp4_bytes: vec![], video, num_frames: 124, seams: vec![], sound_warning: None, composite_warning: None, composite_report: None,
-        video_ncthw_f32: vec![0.5; 24 * 37 * 8 * 8], f_lat: 37, h_lat: 8, w_lat: 8,
+        latent_snapback: None, video_ncthw_f32: vec![0.5; 24 * 37 * 8 * 8], f_lat: 37, h_lat: 8, w_lat: 8,
     };
     let sample = H3DenoiseOutput { target_video_f32: vec![], target_audio_f32: vec![], target_audio_rows: 0, target_audio_cols: 32 };
     let meta = H3PostDenoiseMeta { effective_num_frames: 124, deliver_end_frame: 124, ..Default::default() };
@@ -294,30 +294,54 @@ fn an_edit_is_kept_and_says_what_became_of_it_over_its_source() {
         out
     };
     let source = made("source.mp4", "320x192", "null");
-    let writer = Mp4StreamWriterConfig::new(dir.path().join("any.mp4"), 320, 192).with_fps(24).with_preset("ultrafast");
-    let over = |edit: &Path, source: &Path, mode| over_its_source(edit.to_path_buf(), source, mode, &writer, None);
+    let stream_over = |edit_mp4: &Path, source: &Path, mode, tag: &str| {
+        let decoded = Mp4Reader::read_video_frames_rgb8(edit_mp4, 0, None).unwrap();
+        let sub = dir.path().join(tag);
+        fs::create_dir_all(&sub).unwrap();
+        let out_mp4 = sub.join("minimax-h3-out.mp4");
+        let writer = Mp4StreamWriterConfig::new(&out_mp4, decoded.width, decoded.height)
+            .with_fps(24)
+            .with_preset("ultrafast");
+        let mut sink = H3CompositeSink::start(source, mode, &writer, None).unwrap();
+        let frame_bytes = decoded.width as usize * decoded.height as usize * 3;
+        // Stream in 6-frame chunks just like tiled GPU VAE windows (4 × 6 = 24 frames).
+        for start in (0..decoded.frame_count).step_by(6) {
+            let end = (start + 6).min(decoded.frame_count);
+            sink.push_chunk(strassen_media::tiling::Rgb8FrameChunk {
+                num_frames: end - start,
+                width: decoded.width as usize,
+                height: decoded.height as usize,
+                data: decoded.data[start * frame_bytes..end * frame_bytes].to_vec(),
+            })
+            .unwrap();
+        }
+        let res = sink.finish(decoded.frame_count).unwrap();
+        (out_mp4, res)
+    };
 
     let darker = made("darker.mp4", "320x192", "lutrgb=r=val*0.8:g=val*0.8:b=val*0.8");
-    let (path, report, said) = over(&darker, &source, VideoCompositeMode::Auto);
-    assert!(path != darker && !report.bypassed && report.mean_edited_fraction < 0.5, "{report:?}");
+    let (bypass_path, (path, report, said)) =
+        stream_over(&darker, &source, VideoCompositeMode::Auto, "darker_auto");
+    assert!(path != bypass_path && !report.bypassed && report.mean_edited_fraction < 0.5, "{report:?}");
     let again = format!("about {:.0}% of the picture is the source video again. ", (1.0 - report.mean_edited_fraction) * 100.0);
     assert!(said.as_deref().is_some_and(|said| said.starts_with(&again)), "{said:?}, not {again:?}");
 
     let other_shape = made("tall.mp4", "192x320", "null");
-    let (path, report, said) = over(&other_shape, &source, VideoCompositeMode::Auto);
-    assert_eq!((path, report.bypassed), (other_shape.clone(), true));
+    let (bypass_path, (path, report, said)) =
+        stream_over(&other_shape, &source, VideoCompositeMode::Auto, "tall_auto");
+    assert_eq!((path, report.bypassed), (bypass_path, true));
     assert_eq!(said.as_deref(), Some("the edit isn't laid over the source video, as the two have different shapes"));
 
     let broken = dir.path().join("broken.mp4");
     fs::write(&broken, b"no video").unwrap();
     let log = dir.path().join("log");
     let to_log = tracing_subscriber::fmt().with_writer(Arc::new(fs::File::create(&log).unwrap())).finish();
-    let (path, report, said) = tracing::subscriber::with_default(to_log, || {
-        over(&darker, &source, VideoCompositeMode::On);
-        over(&other_shape, &source, VideoCompositeMode::Auto);
-        over(&darker, &broken, VideoCompositeMode::On)
+    let (bypass_path, (path, report, said)) = tracing::subscriber::with_default(to_log, || {
+        stream_over(&darker, &source, VideoCompositeMode::On, "log_on");
+        stream_over(&other_shape, &source, VideoCompositeMode::Auto, "log_bypass");
+        stream_over(&darker, &broken, VideoCompositeMode::On, "log_broken")
     });
-    assert_eq!(path, darker);
+    assert_eq!(path, bypass_path);
     assert_eq!(Mp4Reader::probe(&path).unwrap().frame_count, Some(24));
     assert_eq!(said.as_deref(), Some("the edit couldn't be laid over the source video, so it's here as H3 made it"));
     let (why, folder) = (report.bypass_reason.unwrap(), dir.path().to_str().unwrap());
@@ -329,6 +353,40 @@ fn an_edit_is_kept_and_says_what_became_of_it_over_its_source() {
         "an edit is laid over its source", "an edit isn't laid over its source, as it doesn't suit it",
         "an edit couldn't be laid over its source (media runtime error)",
     ], "{lines}");
+
+    // Mid-stream corrupt/truncated source (`moov` intact via `+faststart`, `mdat` corrupted after
+    // the first ~13 frames): even in `VideoCompositeMode::On`, `H3CompositeSink` recovers cleanly
+    // from the compact `for_keeping()` fallback MP4 instead of losing the finished render.
+    let faststart_src = dir.path().join("faststart_corrupt.mp4");
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=320x192:r=24:d=1,lutrgb=r=60+val*0.35:g=60+val*0.35:b=60+val*0.35",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart",
+            ])
+            .arg(&faststart_src)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut raw_bytes = fs::read(&faststart_src).unwrap();
+    let corrupt_from = (raw_bytes.len() * 60) / 100;
+    raw_bytes[corrupt_from..].fill(0xFF);
+    fs::write(&faststart_src, &raw_bytes).unwrap();
+    assert_eq!(
+        Mp4Reader::probe_frame_times(&faststart_src).unwrap().1.len(),
+        24,
+        "faststart fixture must keep all 24 frame timestamps in moov so failure happens mid-stream"
+    );
+    let (bypass_path, (path, report, said)) =
+        stream_over(&darker, &faststart_src, VideoCompositeMode::On, "midstream_corrupt_on");
+    assert_eq!(path, bypass_path);
+    assert!(report.bypassed, "mid-stream corrupt source in On mode must fall back: {report:?}");
+    assert!(!bypass_path.with_file_name("minimax-h3-composited.mp4").exists());
+    assert_eq!(Mp4Reader::probe(&path).unwrap().frame_count, Some(24));
+    assert_eq!(said.as_deref(), Some("the edit couldn't be laid over the source video, so it's here as H3 made it"));
 }
 
 #[test]
@@ -692,6 +750,38 @@ fn a_trunk_with_adaln_weights_and_tables_computes_turbos_modulation_from_the_wei
             assert_eq!((next.is_some(), gone), (another, another), "{to}, denoise {denoise}, own steps: {own_steps}");
         }
     }
+}
+
+/// Through a run's own request: Turbo never reads the model's output layers, so a run says what it left out of a LoRA.
+#[test]
+fn a_loras_output_layers_are_left_out_under_turbo_and_the_run_says_so() {
+    use strassen::SmArch;
+    use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+    use strassen::engine::Engine;
+
+    let store = Arc::new(CheckpointWeightStore::new());
+    for module in ["proj_in", "proj_out", "audio_proj_out"] {
+        store.insert_f32("model", &format!("{module}.weight"), [2, 2], &[0.0; 4]).unwrap();
+    }
+    let mut host = strassen_model::HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm89), store).unwrap().with_default_slot("model");
+    let mut harness = strassen_model::LocalRunHarness::new();
+    let mut said = |loras: &[&[&str]]| {
+        let layer = |m: &&str| LoraLayerDelta::new(*m, 2, 2, 1, 1.0, vec![1.0; 2], vec![1.0; 2], None, LoraFormat::StandardLora).unwrap();
+        let set = loras.iter().enumerate().fold(LoraSet::empty(), |set, (i, modules)| {
+            set.with_adapter(LoraAdapter::from_layers(format!("lora {i}"), LoraFormat::StandardLora, 1.0, modules.iter().map(layer).collect()))
+        });
+        let mut env = harness.env().with_loras(Arc::new(set));
+        host.run_request(&mut env, 1, |req| {
+            Box::pin(async move { super::adapters::turbo_leaves_out(&req.host_resource::<LoraSet>(strassen_model::LORAS_RESOURCE_KEY).unwrap()) })
+        })
+    };
+    assert_eq!(said(&[]).unwrap(), None);
+    assert_eq!(said(&[&["proj_in"]]).unwrap(), None);
+    for loras in [&[&["proj_in", "proj_out"][..]][..], &[&["proj_in"], &["proj_in", "audio_proj_out"]]] {
+        assert!(said(loras).unwrap().unwrap().contains("output layers was left out"));
+    }
+    let refused = said(&[&["proj_in"], &["proj_out", "audio_proj_out"]]).unwrap_err().to_string();
+    assert!(refused.contains("Turn Turbo off"), "{refused}");
 }
 
 #[test]
@@ -1600,60 +1690,103 @@ fn locked_video_ref_pickup_audio_seeks_to_pickup_window_and_matches_delivery_off
 }
 
 #[test]
-fn bypassed_composite_transcodes_splicing_crf8_to_keeping_and_stays_splice_compatible() {
+fn bypassed_streaming_composite_encodes_keeping_once_with_retry_and_stays_splice_compatible() {
     if !ffmpeg_available() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let raw_crf8 = dir.path().join("minimax-h3-out.mp4");
+    let source_path = dir.path().join("source.mp4");
+    let out_mp4 = dir.path().join("minimax-h3-out.mp4");
     let (w, h) = (320u32, 192u32);
     let n_frames = 48usize;
-    let rgb: Vec<u8> = (0..n_frames)
+    let frame_bytes = w as usize * h as usize * 3;
+    let src_rgb: Vec<u8> = (0..n_frames)
         .flat_map(|f| {
             (0..h as usize).flat_map(move |y| {
                 (0..w as usize).flat_map(move |x| {
                     [
-                        ((x * 3 + f * 11) & 0xff) as u8,
-                        ((y * 5 + f * 7) & 0xff) as u8,
-                        (((x ^ y) + f * 13) & 0xff) as u8,
+                        ((x * 3 + f * 5) & 0xff) as u8,
+                        ((y * 5 + f * 3) & 0xff) as u8,
+                        (((x ^ y) + f * 7) & 0xff) as u8,
                     ]
                 })
             })
+        })
+        .collect();
+    let mut sw = Mp4StreamWriter::start(
+        Mp4StreamWriterConfig::new(&source_path, w, h)
+            .with_fps(24)
+            .with_crf(8)
+            .with_preset("ultrafast")
+            .with_color_range(VideoColorRange::Limited),
+        None,
+    )
+    .unwrap();
+    sw.push_rgb8_chunk(&src_rgb, n_frames).unwrap();
+    sw.finish().unwrap();
+
+    // Global chromatic relight edit so `Auto` bypasses at EOF and delivers the compact
+    // `for_keeping()` fallback MP4 encoded alongside the compositor (zero CRF 8 round-trip or
+    // raw RGB8 scratch file!).
+    let relit_rgb: Vec<u8> = src_rgb
+        .chunks_exact(3)
+        .flat_map(|px| {
+            [
+                (f32::from(px[2]) * 0.35) as u8,
+                (f32::from(px[0]) * 0.35) as u8,
+                (f32::from(px[1]) * 1.15 + 75.0).min(255.0) as u8,
+            ]
         })
         .collect();
     let audio: Vec<f32> = (0..(n_frames * 32_000 / 24))
         .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 32_000.0).sin())
         .collect();
 
-    // Intermediate written with CRF 8 `for_splicing()` video + AAC (`lossless_audio = false`).
-    let keeping_cfg = Mp4StreamWriterConfig::new(&raw_crf8, w, h)
+    let keeping_cfg = Mp4StreamWriterConfig::new(&out_mp4, w, h)
         .with_fps(24)
         .with_color_range(VideoColorRange::Limited)
         .with_metadata_tag("title", "cozy-runtime minimax-h3")
         .for_keeping();
-    let mut splicing_cfg = keeping_cfg.clone().for_splicing();
-    splicing_cfg.lossless_audio = false;
-    let mut writer = Mp4StreamWriter::start(splicing_cfg, Some((&audio, &audio))).unwrap();
-    writer.push_rgb8_chunk(&rgb, n_frames).unwrap();
-    writer.finish().unwrap();
-    let crf8_bytes = fs::metadata(&raw_crf8).unwrap().len();
+    let mut sink =
+        H3CompositeSink::start(&source_path, VideoCompositeMode::Auto, &keeping_cfg, Some((&audio, &audio)))
+            .unwrap();
+    // Simulate a tiled-VAE OOM retry after 8 frames to confirm clean reset with zero duplication!
+    sink.push_chunk(strassen_media::tiling::Rgb8FrameChunk {
+        num_frames: 8,
+        width: w as usize,
+        height: h as usize,
+        data: relit_rgb[..8 * frame_bytes].to_vec(),
+    })
+    .unwrap();
+    sink.reset_for_retry().unwrap();
 
-    let kept_path = finalize_bypassed_splicing_mp4(raw_crf8.clone(), &keeping_cfg);
-    assert_ne!(kept_path, raw_crf8);
-    let kept_bytes = fs::metadata(&kept_path).unwrap().len();
+    for start in (0..n_frames).step_by(8) {
+        let end = (start + 8).min(n_frames);
+        sink.push_chunk(strassen_media::tiling::Rgb8FrameChunk {
+            num_frames: end - start,
+            width: w as usize,
+            height: h as usize,
+            data: relit_rgb[start * frame_bytes..end * frame_bytes].to_vec(),
+        })
+        .unwrap();
+    }
+    let (kept_path, report, warning) = sink.finish(n_frames).unwrap();
+    assert!(report.bypassed, "global relight must Auto-bypass: {report:?}");
+    assert!(warning.is_some());
+    assert_eq!(kept_path, out_mp4);
     assert!(
-        kept_bytes < crf8_bytes,
-        "transcoded keeping MP4 ({kept_bytes} B) should be smaller than CRF 8 ultrafast intermediate ({crf8_bytes} B)"
+        !out_mp4.with_file_name("minimax-h3-composited.mp4").exists(),
+        "speculative composited MP4 must be deleted on Auto bypass"
     );
     let probe = Mp4Reader::probe(&kept_path).unwrap();
     assert_eq!((probe.width, probe.height, probe.frame_count), (w, h, Some(n_frames as u64)));
-    assert!(probe.has_audio, "AAC audio must be stream-copied cleanly");
+    assert!(probe.has_audio, "AAC audio must be written cleanly on direct bypass encode");
     assert_eq!(probe.color_range.as_deref(), Some("tv"));
 
-    // Verify `splice_video` stream-copies the transcoded keeping MP4 (`encoded_again.is_none()`).
+    // Verify `splice_video` stream-copies the bypassed keeping MP4 (`encoded_again.is_none()`).
     let part_path = dir.path().join("part.mp4");
     let part_frames = 49usize;
-    let part_rgb = vec![120u8; part_frames * w as usize * h as usize * 3];
+    let part_rgb = vec![120u8; part_frames * frame_bytes];
     let part_audio = vec![0.1f32; part_frames * 32_000 / 24];
     let mut pw = Mp4StreamWriter::start(
         Mp4StreamWriterConfig::new(&part_path, w, h)
@@ -1680,7 +1813,7 @@ fn bypassed_composite_transcodes_splicing_crf8_to_keeping_and_stays_splice_compa
     .unwrap();
     assert_eq!(
         spliced.encoded_again, None,
-        "transcoded bypassed composite MP4 must stay splice::WRITTEN-compatible (zero re-encode on subsequent joins)"
+        "Auto-bypassed streaming composite MP4 must stay splice::WRITTEN-compatible (zero re-encode on subsequent joins)"
     );
 }
 
@@ -1708,4 +1841,158 @@ fn white_margins_stay_where_they_are_meant() {
 
     let edit_ref = H3ReferenceInput { is_edit: true, ..base_ref };
     assert!(!has_margins_to_cut(InferenceProfile::Fast, &edit_ref));
+}
+
+#[test]
+fn lossless_attention_pins_in_h3_block_attention_approx() {
+    use strassen::SmArch;
+    use strassen::adapter::{AttentionBackend, ModelWorkload};
+    use strassen::kernels::QuantLane;
+    use crate::plugin_video_req::h3_turbo_sparse_schedule;
+    use crate::runner::H3DitBlockSpec;
+
+    let make_spec = |policy: AttentionPolicy, step_idx: usize, global_seq_len: usize| {
+        let mut outliers = vec![false; 50];
+        outliers[45] = true;
+        H3DitBlockSpec {
+            segments: Vec::new(),
+            step_idx,
+            total_steps: 8,
+            global_seq_len,
+            protected_prefix: 128,
+            attn_policy: policy,
+            outlier_key_blocks: outliers,
+            sequence_parallel: false,
+            ff_stripes: 1,
+            fold_norm_weights: false,
+        }
+    };
+
+    // 1. Pinning any 16-bit lossless backend on a Fast Sol policy (where `dense_step_backend`
+    //    was `Int8Mma`) updates `dense_step_backend` and forces `Approx::Exact` on all 50 blocks.
+    let fast_sol = AttentionPolicy::from_sparse_schedule(
+        h3_turbo_sparse_schedule(InferenceProfile::Fast),
+        InferenceProfile::Fast,
+        SmArch::Sm120,
+    );
+    assert_eq!(fast_sol.dense_step_backend, AttentionBackend::Int8Mma);
+    for pin in [
+        AttentionBackend::Auto,
+        AttentionBackend::Cudnn,
+        AttentionBackend::FlashAttention,
+        AttentionBackend::Fp16Accum,
+    ] {
+        let pinned = fast_sol.clone().with_validated_backend(pin, SmArch::Sm120).unwrap();
+        assert_eq!(pinned.dense_step_backend, pin);
+        for step_idx in [0usize, 5usize] {
+            let spec = make_spec(pinned.clone(), step_idx, 48_000);
+            for blk in 0..50 {
+                assert_eq!(
+                    spec.block_attention_approx(blk),
+                    Approx::Exact,
+                    "lossless pin {pin:?} leaked non-Exact attention at step={step_idx} blk={blk}"
+                );
+            }
+        }
+    }
+
+    // Even a manually constructed non-sparse lossless policy with stale `dense_step_backend = Int8Mma`
+    // must never consult `dense_step_backend`.
+    let stale_dense_backend = fast_sol.clone().with_backend(AttentionBackend::Cudnn);
+    assert_eq!(stale_dense_backend.dense_step_backend, AttentionBackend::Int8Mma);
+    let stale_spec = make_spec(stale_dense_backend, 0, 48_000);
+    for blk in 0..50 {
+        assert_eq!(stale_spec.block_attention_approx(blk), Approx::Exact);
+    }
+
+    // 2. Default non-sparse ImageDit (`Int8Mma`) keeps `Approx::Int8Dense` unchanged on 1 MP images
+    //    (e.g. 1024 tokens), while an explicit lossless pin switches it to `Approx::Exact`.
+    let img_pol = AttentionPolicy::from_table_for_lane(
+        ModelWorkload::ImageDit,
+        InferenceProfile::Quality,
+        SmArch::Sm120,
+        QuantLane::Int8ConvRot,
+    );
+    assert_eq!(img_pol.backend, AttentionBackend::Int8Mma);
+    let short_spec = make_spec(img_pol.clone(), 0, 1024);
+    assert_eq!(short_spec.block_attention_approx(0), Approx::Exact);
+    assert_eq!(short_spec.block_attention_approx(1), Approx::Exact);
+    assert_eq!(short_spec.block_attention_approx(45), Approx::Exact);
+    assert_eq!(short_spec.block_attention_approx(10), Approx::Int8Dense);
+
+    let pinned_img = img_pol
+        .with_validated_backend(AttentionBackend::Cudnn, SmArch::Sm120)
+        .unwrap();
+    let short_pinned = make_spec(pinned_img, 0, 1024);
+    for blk in 0..50 {
+        assert_eq!(short_pinned.block_attention_approx(blk), Approx::Exact);
+    }
+}
+
+#[test]
+fn export_h3_av_context_sidecar_exports_on_audio_only_carried_context() {
+    use cozy_plugin_spec::ModelInputs as _;
+    let input = cozy_model_catalog::models::minimax_h3::GenerateInput::from_wire_value(
+        json!({"prompt": {"text": "Ocean waves."}}),
+    )
+    .unwrap();
+    let Ok(MinimaxH3PreparedRequest::Standard(mut req)) =
+        crate::plugin_video_req::prepare_generate_request(&input, (None, None))
+    else {
+        panic!("expected Standard request");
+    };
+    (req.width, req.height) = (128, 128);
+    req.export_av_context = true;
+    req.successor_carry_frames = 22;
+    req.successor_carry_audio = true;
+
+    let video: Mp4Probe = serde_json::from_value(json!({
+        "width": 128, "height": 128, "fps_num": 24, "fps_den": 1, "frame_count": 124,
+        "duration_secs": null, "has_audio": true, "time_base": [1, 24], "metadata": {},
+    }))
+    .unwrap();
+    let decoded = H3DecodedMuxResult {
+        mp4_bytes: vec![],
+        video,
+        num_frames: 124,
+        seams: vec![],
+        sound_warning: None,
+        composite_warning: None,
+        composite_report: None,
+        latent_snapback: None,
+        video_ncthw_f32: vec![0.25; 24 * 37 * 8 * 8],
+        f_lat: 37,
+        h_lat: 8,
+        w_lat: 8,
+    };
+    let n_aud = crate::continuation::audio_ticks(124) as usize;
+    let sample = H3DenoiseOutput {
+        target_video_f32: vec![],
+        target_audio_f32: vec![0.1; 2 * n_aud * 32],
+        target_audio_rows: 2 * n_aud,
+        target_audio_cols: 32,
+    };
+    // Audio-only carried input (`carried_frames == 0`, `carried_audio == true`): head_frames() = 24,
+    // delivered = 100, sample = 124 (`Carry::new(0, true)`).
+    let meta = H3PostDenoiseMeta {
+        effective_num_frames: 124,
+        deliver_start_frame: 24,
+        deliver_end_frame: 124,
+        carried_frames: 0,
+        carried_audio: true,
+        ..Default::default()
+    };
+    let (latents, prov) = export_h3_av_context_sidecar(
+        &MinimaxH3Config::fl2va(),
+        &req,
+        &H3RequestAdapterBundle::default(),
+        &sample,
+        &decoded,
+        &meta,
+    )
+    .unwrap();
+    assert!(prov.is_some());
+    let bytes = latents.expect("audio-only carried context must export AVContext sidecar");
+    let ctx = AVContext::decode_safetensors(&bytes).unwrap();
+    assert_eq!(ctx.carry(), Carry::new(22, true).unwrap());
 }

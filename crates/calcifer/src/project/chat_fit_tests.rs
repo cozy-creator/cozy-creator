@@ -230,7 +230,8 @@ impl Chat {
         tokio::time::timeout(Duration::from_secs(120), waits).await.unwrap_or_else(|_| {
             let heard: Vec<_> = self.model.heard().iter().map(|heard| (heard.summary, heard.refused, heard.messages().len())).collect();
             let walk = self.project.folder.walk_now().unwrap();
-            panic!("{what} didn't come\nasks: {:#?}\nin line: {:#?}\npending: {:?}\nended: {:?}\nheard: {heard:?}", walk.walk.asks, walk.walk.messages, walk.pending.keys(), self.project.jobs.board().ended)
+            let versions: Vec<_> = self.project.folder.lock().unwrap().asset("chat").into_iter().flat_map(|held| &held.versions).map(|version| (version.number, version.is_failed(), version.stopped(), version.failure.clone())).collect();
+            panic!("{what} didn't come\nversions: {versions:?}\nasks: {:#?}\nin line: {:#?}\npending: {:?}\nended: {:?}\nheard: {heard:?}", walk.walk.asks, walk.walk.messages, walk.pending.keys(), self.project.jobs.board().ended)
         });
     }
 

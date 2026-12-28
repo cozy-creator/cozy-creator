@@ -210,6 +210,9 @@ pub(crate) struct Rewriting {
 pub(crate) const UNWRITTEN: &str = "prompt_unwritten";
 
 impl Rewriting {
+    /// What this rewrite is known by in `project`, to `EnhancerService::runs`.
+    pub(crate) fn key(&self, project: &str) -> String { owned(project, &self.cache_key) }
+
     /// The same words written another way: they take the place of those written before (`cache_key`).
     fn anew(mut self) -> Self {
         self.input.insert("seed".into(), json!(fresh_seed()));
@@ -233,6 +236,8 @@ pub(crate) struct Place {
     /// Its box's turn to have a rewrite made ahead (cl-1766), kept until its run has ended or is being stopped: whoever asks may go while
     /// that is still being recorded.
     pub turn: Option<Turn>,
+    /// Told its run, once there is one.
+    pub began: Option<Box<dyn FnOnce(&crate::RunId) + Send + Sync>>,
 }
 
 pub(crate) type Turn = Arc<tokio::sync::OwnedMutexGuard<()>>;
@@ -339,6 +344,8 @@ pub(crate) struct EnhancerService {
     in_flight: Arc<Mutex<HashMap<String, (u64, WeakShared<Rewrite>)>>>,
     /// Counts the rewrites as they begin: of two with one key, as a Refresh makes them, the later one's words count.
     numbers: Arc<AtomicU64>,
+    /// The run that makes each rewrite under way, by its key, with its number.
+    runs: Arc<Mutex<HashMap<String, (u64, crate::RunId)>>>,
     /// The keys of those whose rewriter gave no usable answer: asked again, each needs another seed, or it gives the same one.
     refused: Arc<Mutex<HashSet<String>>>,
 }
@@ -352,10 +359,17 @@ impl Drop for InFlight {
         if in_flight.get(&self.1).is_some_and(|(number, _)| *number == self.2) {
             in_flight.remove(&self.1);
         }
+        drop(in_flight);
+        self.0.runs.lock().expect("enhancer runs lock").retain(|key, (number, _)| (&*key, *number) != (&self.1, self.2));
     }
 }
 
 impl EnhancerService {
+    /// The run that rewrites the prompts `project` waits for under each key now (`Rewriting::key`).
+    pub(crate) fn runs(&self) -> HashMap<String, crate::RunId> {
+        self.runs.lock().expect("enhancer runs lock").iter().map(|(key, (_, run))| (key.clone(), run.clone())).collect()
+    }
+
     /// `project` is let go, by a lock for one: how its prompts were rewritten isn't kept.
     pub(crate) fn forget(&self, project: &str) {
         let (its, mut cache) = (owned(project, ""), self.cache.lock().expect("enhancer cache lock"));
@@ -388,7 +402,7 @@ impl EnhancerService {
             force,
             hard_fail,
             None,
-            |_| run_enhancer(),
+            |_, _| run_enhancer(),
         )
         .await
     }
@@ -409,7 +423,7 @@ impl EnhancerService {
         run_enhancer: F,
     ) -> Result<EnhanceOutcome, Error>
     where
-        F: FnOnce(Option<oneshot::Sender<()>>) -> Fut,
+        F: FnOnce(Option<oneshot::Sender<()>>, u64) -> Fut,
         Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     {
         if *mode == EnhancerMode::Off {
@@ -445,7 +459,7 @@ impl EnhancerService {
                     None => {
                         let (fallback_label, allowed_params, run_enhancer) = asks.take().expect("asked for itself once");
                         let number = self.numbers.fetch_add(1, Ordering::Relaxed);
-                        let rewrite = self.rewrite(cache_key.clone(), number, mode.clone(), fallback_label, allowed_params, run_enhancer(in_line.take()));
+                        let rewrite = self.rewrite(cache_key.clone(), number, mode.clone(), fallback_label, allowed_params, run_enhancer(in_line.take(), number));
                         in_flight.insert(cache_key.clone(), (number, rewrite.downgrade().expect("not polled yet")));
                         (rewrite, false)
                     }
@@ -579,14 +593,22 @@ impl EnhancerService {
         let (api, project) = (api.clone(), place.project.clone().unwrap_or_default());
         let in_line = place.in_line.take();
         let key = owned(&project, &cache_key);
+        let (runs, by) = (self.runs.clone(), key.clone());
         if self.refused.lock().expect("refused lock").contains(&key) {
             input.insert("seed".into(), json!(fresh_seed()));
         }
-        let outcome = self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line| async move {
+        let outcome = self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line, number| async move {
             if own {
                 without_unknown_seed(&api, &place, &target, &mut input).await;
             }
-            EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, ..place }, &target, input).await?)
+            let began: Option<Box<dyn FnOnce(&crate::RunId) + Send + Sync>> =
+                Some(Box::new(move |run| {
+                    let mut runs = runs.lock().expect("enhancer runs lock");
+                    if runs.get(&by).is_none_or(|(newer, _)| *newer < number) {
+                        runs.insert(by, (number, run.clone()));
+                    }
+                }));
+            EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, began, ..place }, &target, input).await?)
         })
         .await?;
         let EnhanceOutcome::Skipped { refused: Some(why), no_room, unsent, .. } = outcome else {
@@ -1937,7 +1959,7 @@ mod tests {
                 false,
                 false,
                 None,
-                |_| async {
+                |_, _| async {
                     Ok(EnhancerPackageReply {
                         prompt: "A sweeping wide panoramic sunset over ridges.".into(),
                         rewriter: Some("qwen4".into()),

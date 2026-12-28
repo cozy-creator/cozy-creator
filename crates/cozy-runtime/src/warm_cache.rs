@@ -1029,7 +1029,7 @@ impl<T: WarmCacheValue> Drop for WarmLease<'_, T> {
     fn drop(&mut self) {
         let val = self.value.take();
         if self.discard || std::thread::panicking() {
-            tracing::info!(key = ?self.key, "a loaded model leaves the GPU: its run hit a device fault or panicked");
+            tracing::info!(key = ?self.key, "a loaded model leaves the GPU: its run hit a device fault or panicked, or a part of it couldn't be loaded");
             self.cache.release_lease(self.lease_id, self.key.clone(), None);
             drop(val);
         } else {
@@ -1097,7 +1097,7 @@ impl<T: WarmCacheValue, U> Drop for TypedWarmLease<'_, T, U> {
     fn drop(&mut self) {
         let val = self.value.take();
         if self.discard || std::thread::panicking() {
-            tracing::info!(key = ?self.key, "a loaded model leaves the GPU: its run hit a device fault or panicked");
+            tracing::info!(key = ?self.key, "a loaded model leaves the GPU: its run hit a device fault or panicked, or a part of it couldn't be loaded");
             self.cache.release_lease(self.lease_id, self.key.clone(), None);
             drop(val);
         } else if let Some(u) = val {

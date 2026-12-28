@@ -16,6 +16,7 @@ import { NameField } from "./NameField"
 import { onlyHere } from "./pageFiles"
 import { isDraftMode, makingRun, orbitOf, shownOf, takeScope, takingOf, valueIn, viewedFailedVersion, watched } from "./shown"
 import { RunDone, RunFace, useArriving } from "./RunFace"
+import { WhyItFailed } from "./FailedTakePanel"
 import { StateDot, viewState } from "./StateDot"
 import { noHash } from "./text"
 import { useSignal } from "../ui/signal"
@@ -67,7 +68,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   // MentionText's `plaintext-only`).
   const hereWords = Boolean(view?.ui.hereWords)
   const draftState = useDraftTakes(name)
-  const activeDraftId = draftState.activeDraftId
+  const activeDraftMade = draftState.drafts.find((draft) => draft.id === draftState.activeDraftId)?.createdAt
   useEffect(() => {
     if (entering || !shown || !hereWords || store.get(name)?.ui.draftName !== undefined) return
     let frame = 0
@@ -83,7 +84,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     }
     if (!place()) frame = requestAnimationFrame(() => { place() })
     return () => cancelAnimationFrame(frame)
-  }, [entering, shown, hereWords, activeDraftId, name, store])
+  }, [entering, shown, hereWords, activeDraftMade, name, store])
   useEffect(() => {
     const held = element.current
     if (!held) return
@@ -241,6 +242,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
           </m.div>
         )}
       </AnimatePresence>
+      {!store.chatOf(name) && !failedTake && <WhyItFailed view={view} name={view.localName} />}
       <div className="focus-body"><FocusedCard name={name} actionsSlot={actionsSlot} /></div>
       {said.map((line) => <p key={line} className="muted focus-said">{noHash(line)}</p>)}
       {lacks && <p className="muted focus-said focus-lacks">Its tool says it needs {lacks}; you have {status.version.split("+")[0]}.</p>}

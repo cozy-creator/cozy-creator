@@ -12,13 +12,14 @@
 //!     per-head split `attn_q` -> `(q, gate)`, per-head RMSNorm on `q`/`k`, partial interleaved
 //!     3-axis M-RoPE, `kv.attend(..., Cache::Full, ...)`, multiply by `sigmoid(gate)` BEFORE
 //!     `attn_output`.
-//!   - Returns `LmOut { logits: requested_projection, hidden: Some(carry_rows(p, h)) }`, preserving
+//!   - Returns `LmOut { logits, hidden: Some(carry_rows(p, h)) }`, preserving
 //!     ALL valid target carries when `p.all_hidden()` is true (feeding a shifted draft!).
 //! - **`ShiftedOwnKv` NextN MTP draft head** (`draft_forward`, `qwen35.cpp:521-696`):
 //!   `concat_last(rms("nextn.enorm", embed), rms("nextn.hnorm", h_prev))` -> `nextn.eh_proj` ->
 //!   `gated_full` on **private draft KV layer 0** (physical weights in block `trunk_layers`) ->
-//!   SwiGLU -> shared head norm -> optional logits (omitted on headless draft catch-up!) + `d2t`
-//!   reduced-vocabulary scatter.
+//!   SwiGLU -> shared head norm -> optional logits (omitted on headless draft catch-up!).
+//! - **With experts** (`cozy.qwen3_5_moe.lm/1`, `src/models/qwen35moe.cpp`): the same trunk and head, each layer's SwiGLU replaced by
+//!   the mixture that Qwen4 has (`common::moe_ffn`).
 //!
 //! Strictly `#![forbid(unsafe_code)]` and depends only on `strassen::prelude::*` + `serde`.
 
@@ -29,9 +30,9 @@ use strassen::llm::prelude::*;
 use strassen::prelude::*;
 
 use crate::common::{
-    default_conv_kernel, default_eps, default_full_attention_interval, default_mrope_11_11_10,
-    default_rope_theta_10m, default_true, embed_3d, final_norm_with_taps, first_weight_stem,
-    hf_text_obj, opt_f32, opt_usize, parse_hf_json_root, parse_max_position_embeddings,
+    MoeConfig, default_conv_kernel, default_eps, default_full_attention_interval,
+    default_mrope_11_11_10, default_rope_theta_10m, default_true, embed_3d, final_norm_with_taps, first_weight_stem,
+    hf_text_obj, moe_ffn, opt_bool, opt_f32, opt_usize, parse_hf_json_root, parse_max_position_embeddings,
     parse_mrope_sections, parse_mtp_draft_flag, parse_partial_rotary_dim, parse_rope_theta,
     parse_tie_word_embeddings, post_attn_norm_key, req_usize, resolve_lm_head_key, rms_norm_qwen,
     rope_is_interleaved, says_gguf_values, swiglu,
@@ -87,6 +88,9 @@ pub struct Qwen35Config {
     #[serde(default = "default_rope_theta_10m")]
     pub rope_theta: f32,
     pub intermediate_size: usize,
+    /// Every layer's experts, in place of its SwiGLU; `None` in the plain model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe: Option<MoeConfig>,
     #[serde(default = "default_eps")]
     pub rms_norm_eps: f32,
     /// Whether trunk/NextN RMSNorm weights use zero-centered `(1 + w)` scaling (`false` for
@@ -164,7 +168,11 @@ impl Qwen35Config {
             partial_rotary_dim: parse_partial_rotary_dim(text_obj, head_dim),
             mrope_sections: parse_mrope_sections(text_obj, default_mrope_11_11_10()),
             rope_theta: parse_rope_theta(text_obj, root_obj, 10_000_000.0),
-            intermediate_size: req_usize(text_obj, "intermediate_size", OP)?,
+            // Transformers' own config of the model with experts has none.
+            intermediate_size: opt_usize(text_obj, "intermediate_size")
+                .or_else(|| opt_usize(text_obj, "moe_intermediate_size"))
+                .map_or_else(|| req_usize(text_obj, "intermediate_size", OP), Ok)?,
+            moe: None,
             rms_norm_eps: opt_f32(text_obj, "rms_norm_eps").unwrap_or(1e-6),
             zero_centered_rmsnorm: !gguf_values,
             gdn_repeat_interleave: !gguf_values,
@@ -185,6 +193,24 @@ impl Qwen35Config {
         Ok(cfg)
     }
 
+    /// [`Self::from_hf_config_json`] of the model with experts. Only its architecture says so: plain models state a count of experts too.
+    pub fn from_hf_moe_config_json(bytes: &[u8]) -> AuthorResult<Self> {
+        const OP: &str = "qwen3_5::Qwen35Config::from_hf_moe_config_json";
+        let root = parse_hf_json_root(bytes, OP)?;
+        let text = hf_text_obj(root.as_object().expect("validated object"), false);
+        let hidden = req_usize(text, "moe_intermediate_size", OP)?;
+        let moe = MoeConfig {
+            experts: req_usize(text, "num_experts", OP)?,
+            top_k: req_usize(text, "num_experts_per_tok", OP)?,
+            hidden,
+            shared_hidden: opt_usize(text, "shared_expert_intermediate_size").unwrap_or(hidden),
+            renorm: opt_bool(text, "norm_topk_prob").unwrap_or(true),
+        };
+        let cfg = Self { moe: Some(moe), ..Self::from_hf_config_json(bytes)? };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     /// Validate all structural invariants of Qwen3.5 before recording.
     pub fn validate(&self) -> AuthorResult<()> {
         if self.vocab_size == 0
@@ -198,6 +224,14 @@ impl Qwen35Config {
             return Err(AuthorError::InvalidOp {
                 op: "Qwen35Config::validate".into(),
                 detail: "all core Qwen35Config dimensions must be > 0".into(),
+            });
+        }
+        if let Some(m) = &self.moe
+            && (m.hidden == 0 || m.top_k == 0 || m.top_k > m.experts)
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "Qwen35Config::validate".into(),
+                detail: format!("{} of {} experts of width {}", m.top_k, m.experts, m.hidden),
             });
         }
         if !self.heads.is_multiple_of(self.kv_heads) {
@@ -648,6 +682,23 @@ pub(crate) fn gated_full_attn_with_select<'g>(
     b.linear_opt_bias("attn_output", flat, c.hidden_size)
 }
 
+/// A layer's SwiGLU, or its experts.
+fn ffn<'g>(b: &Ops<'g>, x: Value<'g>, c: &Qwen35Config) -> AuthorResult<Value<'g>> {
+    match &c.moe {
+        Some(moe) => {
+            let shared = ["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", "ffn_gate_inp_shexp.weight"];
+            if let Some(lacks) = shared.iter().find(|key| moe.shared_hidden > 0 && !b.has_weight(key)) {
+                return Err(AuthorError::InvalidOp {
+                    op: "qwen3_5::ffn".into(),
+                    detail: format!("the config has a shared expert, but a layer lacks {lacks}"),
+                });
+            }
+            moe_ffn(b, x, c.hidden_size, moe)
+        }
+        None => swiglu(b, x, c.intermediate_size, c.hidden_size),
+    }
+}
+
 /// Select carry rows returned on `LmOut::hidden`:
 /// - When `p.all_hidden()` is true (e.g. target feeding a shifted draft on prefill/verify):
 ///   preserve ALL valid hidden rows (`h`).
@@ -664,94 +715,6 @@ fn carry_rows<'g>(
     } else {
         o.gather_rows(h, p.outputs(), seq_axis)
     }
-}
-
-/// Project output logits ONLY when `p.needs_logits()` is true.
-fn requested_projection<'g>(
-    o: &Ops<'g>,
-    p: &Pos<'g>,
-    h: Value<'g>,
-    seq_axis: usize,
-    head_name: &str,
-    tie_word_embeddings: bool,
-    out_vocab: usize,
-) -> AuthorResult<Option<Value<'g>>> {
-    if !p.needs_logits() {
-        return Ok(None);
-    }
-    let selected = o.gather_rows(h, p.outputs(), seq_axis)?;
-    let head_key = resolve_lm_head_key(o, head_name, tie_word_embeddings);
-    Ok(Some(o.linear(head_key, selected, out_vocab)?))
-}
-
-/// Scatter reduced-vocabulary draft logits to target vocabulary IDs via `d2t`, or pass through
-/// unchanged when the draft head already covers the full target vocabulary.
-fn scatter_d2t_or_identity<'g>(
-    o: &Ops<'g>,
-    draft_logits: Value<'g>,
-    c: &Qwen35Config,
-) -> AuthorResult<Value<'g>> {
-    if !c.uses_d2t_scatter() {
-        return Ok(draft_logits);
-    }
-    let _ = o.desc(draft_logits)?;
-    Err(AuthorError::Unsupported {
-        op: "qwen3_5::scatter_d2t".into(),
-        detail: format!(
-            "reduced-vocabulary NextN d2t scatter (draft_vocab={} -> vocab={}) requires on-device scatter_rows with -inf mask; host reference available via scatter_d2t_logits_f32",
-            c.draft_vocab_size(),
-            c.vocab_size
-        ),
-    })
-}
-
-/// Pure host reference implementation of `d2t` draft-to-target logit scatter (`qwen35.cpp` /
-/// `LLM-API-REVIEW-CODEX.md` [F]): initializes target logits to `-inf` and scatters each draft
-/// logit `i` to `target_id = i + d2t[i]` (when `is_delta == true`) or `d2t[i]` (when `false`).
-pub fn scatter_d2t_logits_f32(
-    draft_logits: &[f32],
-    d2t: &[i32],
-    rows: usize,
-    target_vocab_size: usize,
-    is_delta: bool,
-) -> AuthorResult<Vec<f32>> {
-    let draft_vocab = d2t.len();
-    if draft_vocab == 0 || target_vocab_size == 0 || draft_logits.len() != rows * draft_vocab {
-        return Err(AuthorError::InvalidShape {
-            op: "qwen3_5::scatter_d2t_logits_f32".into(),
-            detail: format!(
-                "invalid dims draft_logits={} rows={rows} draft_vocab={draft_vocab} target_vocab={target_vocab_size}",
-                draft_logits.len()
-            ),
-        });
-    }
-    let mut target_ids = Vec::with_capacity(draft_vocab);
-    for (i, &entry) in d2t.iter().enumerate() {
-        let tid = if is_delta {
-            (i as i64) + i64::from(entry)
-        } else {
-            i64::from(entry)
-        };
-        if tid < 0 || (tid as usize) >= target_vocab_size {
-            return Err(AuthorError::InvalidOp {
-                op: "qwen3_5::scatter_d2t_logits_f32".into(),
-                detail: format!(
-                    "d2t[{i}]={entry} maps to out-of-range target_id={tid} (target_vocab={target_vocab_size})"
-                ),
-            });
-        }
-        target_ids.push(tid as usize);
-    }
-
-    let mut out = vec![f32::NEG_INFINITY; rows * target_vocab_size];
-    for r in 0..rows {
-        let src = &draft_logits[r * draft_vocab..(r + 1) * draft_vocab];
-        let dst = &mut out[r * target_vocab_size..(r + 1) * target_vocab_size];
-        for (i, &val) in src.iter().enumerate() {
-            dst[target_ids[i]] = val;
-        }
-    }
-    Ok(out)
 }
 
 // ============================================================================
@@ -787,7 +750,7 @@ pub fn forward<'g>(
                 c.rms_norm_eps,
                 c.zero_centered_rmsnorm,
             )?;
-            let mlp = swiglu(b, fn_in, c.intermediate_size, c.hidden_size)?;
+            let mlp = ffn(b, fn_in, &c)?;
             b.add(u, mlp)
         })?;
         x = o.tap_layer("l_out", Some(i), x);
@@ -876,7 +839,7 @@ pub fn draft_forward<'g>(
                 c.rms_norm_eps,
                 c.zero_centered_rmsnorm,
             )?;
-            b.add(u, swiglu(b, ffn_in, c.intermediate_size, c.hidden_size)?)
+            b.add(u, ffn(b, ffn_in, &c)?)
         };
 
     let norm = |b: &Ops<'g>, key: &str, y| rms_norm_qwen(b, key, y, c.rms_norm_eps, c.zero_centered_rmsnorm);
@@ -900,17 +863,19 @@ pub fn draft_forward<'g>(
     };
 
     let logits = if p.needs_logits() {
-        let z = requested_projection(
-            o,
-            p,
-            h,
-            seq_axis,
-            c.shared_head_or_target(),
-            c.tie_word_embeddings,
-            c.draft_vocab_size(),
-        )?
-        .expect("needs_logits() is true");
-        Some(scatter_d2t_or_identity(o, z, &c)?)
+        if c.uses_d2t_scatter() {
+            return Err(AuthorError::Unsupported {
+                op: "qwen3_5::draft_forward".into(),
+                detail: format!(
+                    "reduced-vocabulary NextN d2t scatter (draft_vocab={} -> vocab={}) requires on-device scatter_rows with -inf mask",
+                    c.draft_vocab_size(),
+                    c.vocab_size
+                ),
+            });
+        }
+        let selected = o.gather_rows(h, p.outputs(), seq_axis)?;
+        let head_key = resolve_lm_head_key(o, c.shared_head_or_target(), c.tie_word_embeddings);
+        Some(o.linear(head_key, selected, c.draft_vocab_size())?)
     } else {
         None
     };
@@ -969,6 +934,7 @@ mod tests {
             mrope_sections: [11, 11, 10, 0],
             rope_theta: 10_000_000.0,
             intermediate_size: 6144,
+            moe: None,
             rms_norm_eps: 1e-6,
             zero_centered_rmsnorm: false,
             gdn_repeat_interleave: false,
@@ -1018,28 +984,6 @@ mod tests {
     }
 
     #[test]
-    fn d2t_scatter_maps_reduced_draft_vocab_and_masks_excluded_ids_with_neg_inf() {
-        // Delta encoding (`target = i + d2t[i]`):
-        // draft 0 -> 0 + 1 = 1, draft 1 -> 1 + 2 = 3, draft 2 -> 2 + 4 = 6 (target_vocab = 8).
-        let draft_logits = [1.25_f32, -0.5, 3.75];
-        let d2t = [1i32, 2, 4];
-        let full = scatter_d2t_logits_f32(&draft_logits, &d2t, 1, 8, true).unwrap();
-        assert_eq!(full.len(), 8);
-        for &masked_idx in &[0usize, 2, 4, 5, 7] {
-            assert!(
-                full[masked_idx].is_infinite() && full[masked_idx].is_sign_negative(),
-                "excluded target vocab id {masked_idx} must be -inf"
-            );
-        }
-        assert_eq!(full[1], 1.25);
-        assert_eq!(full[3], -0.5);
-        assert_eq!(full[6], 3.75);
-
-        // Out-of-range d2t target id is refused loudly.
-        assert!(scatter_d2t_logits_f32(&draft_logits, &[1, 2, 10], 1, 8, true).is_err());
-    }
-
-    #[test]
     fn qwen3_5_hf_config_json_parses_real_0_8b_and_9b_schemas() {
         let raw = br#"{
             "tie_word_embeddings": true,
@@ -1074,6 +1018,22 @@ mod tests {
         assert!(cfg.has_mtp_draft);
         assert!(cfg.is_recurrent(0));
         assert!(!cfg.is_recurrent(3));
+    }
+
+    /// Qwen3.6 35B-A3B's own config.
+    #[test]
+    fn experts_are_read_only_where_the_architecture_has_them() {
+        let raw = br#"{"model_type": "qwen3_5_moe", "text_config": {
+            "vocab_size": 248320, "hidden_size": 2048, "num_hidden_layers": 40, "full_attention_interval": 4,
+            "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256, "rms_norm_eps": 1e-6,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 32, "linear_key_head_dim": 128, "mtp_num_hidden_layers": 1,
+            "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512}}"#;
+        let moe = Qwen35Config::from_hf_moe_config_json(raw).unwrap();
+        assert_eq!(moe.moe, Some(MoeConfig { experts: 256, top_k: 8, hidden: 512, shared_hidden: 512, renorm: true }));
+        assert!(moe.has_mtp_draft && moe.gdn_repeat_interleave);
+        let plain = Qwen35Config::from_hf_config_json(raw).unwrap();
+        assert_eq!(plain.moe, None);
+        assert!(!serde_json::to_string(&plain).unwrap().contains("moe"));
     }
 
     #[test]

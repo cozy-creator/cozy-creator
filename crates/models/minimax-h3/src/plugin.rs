@@ -32,7 +32,7 @@ use crate::plugin_video_exec::{
     H3_VIDEO_META_RESOURCE_KEY, H3VideoSessionMeta, LATENT_UPSCALER_SLOT, TE_SLOT,
     VAE_DECODER_SLOT, VAE_ENCODER_SLOT, emit_minimax_h3_video_on_request,
     ensure_h3_turbo_overlay_present, execute_minimax_h3_on_request,
-    execute_minimax_h3_upscale_on_request, execute_orbit_on_request, mount_h3_video_slots,
+    execute_minimax_h3_upscale_on_request, execute_orbit_on_request, mount_h3_latent_upscaler, mount_h3_video_slots,
     resolve_h3_plate_lora_from_weights, resolve_h3_request_adapters, resolve_minimax_h3_vaes,
     resolve_orbit_orb360_lora_from_weights, select_minimax_h3_checkpoints_from_weights,
 };
@@ -163,7 +163,6 @@ const H3_COMPANION_SLOTS: &[CompanionSlotSpec] = &[CompanionSlotSpec {
     component_name: "upscaler",
     fallback_slots: &["latent_upsampler"],
     unbound_leaves: &["latent_upscaler", "latent_upsampler"],
-    include_in_warm_key: false,
 }];
 
 fn resolve_h3_entrypoint_alias(application: &str, entrypoint: &str) -> Option<&'static str> {
@@ -316,11 +315,11 @@ fn h3_video_mount_plan(
         let (trunk_name, effective_trunk) = resolve_effective_trunk(primary_ck, requested_trunk);
         let (vae_sha, vae_comp_name, audio_sha) = match resolve_minimax_h3_vaes(&checkpoints, false) {
             Ok((vck, vcomp, ack)) => (
-                vck.id().sha256.clone(),
+                vck.base_sha256().to_owned(),
                 vcomp,
-                ack.map_or_else(|| "none".to_owned(), |c| c.id().sha256.clone()),
+                ack.map_or_else(|| "none".to_owned(), |c| c.base_sha256().to_owned()),
             ),
-            Err(_) => (primary_ck.id().sha256.clone(), "missing", "none".to_owned()),
+            Err(_) => (primary_ck.base_sha256().to_owned(), "missing", "none".to_owned()),
         };
         let req_str = match requested_trunk {
             MinimaxH3Variant::Ref2va => "Ref2va",
@@ -328,7 +327,7 @@ fn h3_video_mount_plan(
             MinimaxH3Variant::Custom => "Custom",
         };
         let mut key = WarmSessionKeySpec::new()
-            .with_primary_sha(primary_ck.id().sha256.clone())
+            .with_primary_sha(primary_ck.base_sha256())
             .with_vae_tag(vae_sha)
             .with_flag("video_vae_comp", vae_comp_name)
             .with_flag("audio_vae", audio_sha.clone())
@@ -367,6 +366,12 @@ fn h3_video_mount_plan(
                     )
                 }),
             },
+        }, EntrypointSlotMount {
+            slot_name: LATENT_UPSCALER_SLOT.into(),
+            weight_slot: LATENT_UPSCALER_SLOT.into(),
+            fallback_weight_slots: Vec::new(),
+            required: false,
+            kind: SlotMountKind::Custom { mount: Arc::new(|_, store, w, _, resources| mount_h3_latent_upscaler(store, w, resources)) },
         }],
         extra_slot_configs: BTreeMap::new(),
         extra_resources: BTreeMap::new(),

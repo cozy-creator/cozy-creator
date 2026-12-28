@@ -339,6 +339,8 @@ pub(crate) struct Job {
     pub cost: Option<Arc<::needs::Cost>>,
     /// Machines already holding remote artifact inputs referenced by this job (`REMOTE_ARTIFACTS_V1`).
     pub preferred_machines: Vec<String>,
+    /// Why its package won't do it (`request_refused`): on every machine, so none is offered (cr-760).
+    pub refused: Option<v1::Reason>,
     /// Its prompt's rewrite, once that was refused for want of room (`rewrite_without_room`).
     pub rewrite: Option<Rewrite>,
     /// What divides its words over its `goes`, on its own machine before the first (`goes::DIVIDER`): its name, and the models it reads.
@@ -395,6 +397,20 @@ pub(crate) struct Offer {
     pub colocation_hits: u32,
 }
 
+/// `models` as a person can remove them: least recently used first, and last those Cozy never removes by itself (`api::builtins::stays`).
+pub(crate) fn removable<'a>(models: impl Iterator<Item = &'a v1::Model>) -> Vec<Removable> {
+    let mut models: Vec<Removable> = models
+        .map(|model| Removable { model: model.model.clone(), label: crate::display_label::human_model_label("", &model.model, None), bytes: model.unique_bytes, size: room::bytes(model.unique_bytes), used_ms: model.used_ms })
+        .collect();
+    models.sort_by_key(|model| (api::builtins::stays(&model.model), model.used_ms, std::cmp::Reverse(model.bytes)));
+    // Two of one name go by their repositories': FLUX.3 Klein, and the one it was distilled from.
+    let labels: Vec<String> = models.iter().map(|model| model.label.clone()).collect();
+    for model in models.iter_mut().filter(|model| labels.iter().filter(|label| **label == model.label).count() > 1) {
+        model.label = model.model.rsplit('/').next().unwrap_or(&model.model).to_owned();
+    }
+    models
+}
+
 /// A disk without room for a job's weights: what it holds, and what a person can remove from it (cl-1762).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Roomless {
@@ -434,15 +450,7 @@ impl Roomless {
         // One that frees less than a twentieth of what's lacking, often only its header, helps nobody; one that's just coming is wanted.
         let coming = |name: &str| frame.activity.iter().any(|one| one.kind == "download" && one.subject.eq_ignore_ascii_case(name));
         let goes = |model: &&v1::Model| model.unique_bytes > short / 20 && !model.model.starts_with("local/") && !coming(&model.model);
-        held.models = frame.models.iter().filter(goes)
-            .map(|model| Removable { model: model.model.clone(), label: crate::display_label::human_model_label("", &model.model, None), bytes: model.unique_bytes, size: room::bytes(model.unique_bytes), used_ms: model.used_ms })
-            .collect();
-        held.models.sort_by_key(|model| (api::builtins::stays(&model.model), model.used_ms, std::cmp::Reverse(model.bytes)));
-        // Two of one name go by their repositories': FLUX.3 Klein, and the one it was distilled from.
-        let labels: Vec<String> = held.models.iter().map(|model| model.label.clone()).collect();
-        for model in held.models.iter_mut().filter(|model| labels.iter().filter(|label| **label == model.label).count() > 1) {
-            model.label = model.model.rsplit('/').next().unwrap_or(&model.model).to_owned();
-        }
+        held.models = removable(frame.models.iter().filter(goes));
         held.keep(reads.iter().map(|read| read.model.as_str()));
         Some(held)
     }
@@ -468,9 +476,15 @@ impl Roomless {
 }
 
 impl Offer {
-    /// Its machine has no GPU, and nothing measured says its job runs without one (`api::estimate::NO_GPU`, cl-1279).
+    /// Its machine has no GPU, or none that Cozy can use, and nothing measured says its job runs without one (`api::estimate::NO_GPU`,
+    /// cl-1279).
     pub(crate) fn no_gpu(&self) -> bool {
-        self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::NO_GPU)
+        self.gpu_unusable() || self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::NO_GPU)
+    }
+
+    /// Its machine has a GPU that Cozy can't use, as with too old a driver (`api::estimate::GPU_UNUSABLE`).
+    pub(crate) fn gpu_unusable(&self) -> bool {
+        self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::GPU_UNUSABLE)
     }
 
     /// Its machine has fewer GPUs in service than explicitly requested (`api::estimate::INSUFFICIENT_GPUS`).
@@ -495,6 +509,7 @@ impl Offer {
         match () {
             _ if self.memory_small() => "more memory",
             _ if self.insufficient_gpus() => "more GPUs",
+            _ if self.gpu_unusable() => "a working GPU",
             _ => "a GPU",
         }
     }
@@ -946,6 +961,20 @@ fn most_urgent(store: &crate::store::Store, machine: &str) -> v1::Priority {
     if store.machine(machine).ok().flatten().is_some_and(guest) { v1::Priority::Normal } else { v1::Priority::Interactive }
 }
 
+/// Why the built-in `package` won't do `request`, as `function`'s worker would say it once everything is downloaded (cr-760).
+pub(crate) fn request_refused(package: &str, function: &str, attention_kernel: &str, request: &serde_json::Value, files: &[v1::InputFile]) -> Option<v1::Reason> {
+    let message = engine::request_refused(package, function, attention_kernel, request, files)?;
+    Some(v1::Reason { code: "invalid_request".into(), message, origin: "request".into(), ..Default::default() })
+}
+
+/// None of `offers` takes a job that its package refused, and nothing would be downloaded for it.
+pub(crate) fn refuse(offers: &mut [Offer], refused: Option<&v1::Reason>) {
+    for offer in offers.iter_mut().filter(|_| refused.is_some()) {
+        (offer.fits, offer.refusal) = (false, refused.cloned());
+        (offer.start_at_ms, offer.finish_at_ms, offer.fetch_bytes, offer.short_bytes, offer.roomless) = (None, None, 0, 0, None);
+    }
+}
+
 /// Each job quoted on each of `machines` as `pictured`.
 async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Result<Picture, String>], now: i64) -> (Vec<Vec<Offer>>, Vec<String>) {
     // What each job's function read of its models on any of them (cl-967).
@@ -994,6 +1023,7 @@ async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Resu
     }
     for (job, offers) in jobs.iter().zip(&mut offers) {
         offers.sort_by_key(|offer| job.on.iter().position(|on| *on == offer.machine));
+        refuse(offers, job.refused.as_ref());
     }
     (offers, said)
 }
@@ -1289,10 +1319,14 @@ pub(crate) fn divided_on(job: &Job, (divider, models): &(String, Vec<v1::ModelRe
 }
 
 /// What a job says that only a machine with no GPU could take, where nothing measured says it runs without one (cl-1279), once: why,
-/// and a rental.
-pub(crate) fn no_gpu_line(offer: &Offer, verb: &str) -> String {
-    let here = if offer.machine.is_local() { "This computer".to_owned() } else { offer.machine.to_string() };
-    format!("{here} has no GPU, and nothing measured says this runs without one: {verb} it on a new rental.")
+/// and a rental. For a GPU that Cozy can't use, why alone: a new driver costs nothing.
+fn no_gpu_line(offer: &Offer, verb: &str) -> String {
+    let why = no_gpu_why(offer);
+    if offer.gpu_unusable() { format!("{why}.") } else { format!("{why}: {verb} it on a new rental.") }
+}
+
+pub(crate) fn no_gpu_why(offer: &Offer) -> String {
+    refused_line(offer, "has no GPU, and this needs one")
 }
 
 /// Why a rewrite made ahead isn't sent to `on`, by its quote (none: the machine gave none, or the Hub didn't say how large its model is):
@@ -1341,7 +1375,10 @@ pub(crate) fn unable_line(offer: &Offer, verb: &str) -> String {
 /// `unable_line` as a refusal, for what isn't held to wait: nothing of it downloaded anywhere. None: each of `offers` can run it.
 pub(crate) fn cant(offers: &[Offer]) -> Option<Error> {
     let offer = unable(offers)?;
-    Some(if offer.no_gpu() {
+    Some(if offer.gpu_unusable() {
+        Error::new(Kind::Unavailable, "machine_gpu_unusable", no_gpu_line(offer, "run")).remedy("After a driver update, restart the computer.")
+            .next(format!("cozy machine show {}", offer.machine))
+    } else if offer.no_gpu() {
         Error::new(Kind::Unavailable, "machine_no_gpu", no_gpu_line(offer, "run")).remedy("Run it on a machine with a GPU, or rent one with --on new:<card>.")
             .next("cozy machine rent")
     } else if offer.insufficient_gpus() {
@@ -1591,6 +1628,20 @@ pub(crate) mod tests {
         assert!(line.contains("lower --gpus"));
         let err = cant(&[refused]).expect("cant error");
         assert_eq!(err.code, api::estimate::INSUFFICIENT_GPUS);
+    }
+
+    /// cr-760: no machine is offered for it, nothing would be downloaded, and it doesn't wait for another machine.
+    #[test]
+    fn a_job_that_its_package_wont_do_is_refused_by_every_offer() {
+        let no = v1::Reason { code: "invalid_request".into(), message: "up to 12 seconds".into(), origin: "request".into(), ..Default::default() };
+        let mut offers = [Offer { fetch_bytes: 38 << 30, ..offer("keena") }, Offer { short_bytes: 5 << 30, fits: false, ..offer("zodd") }];
+        refuse(&mut offers, None);
+        assert!(offers[0].fits && offers[0].fetch_bytes > 0);
+        refuse(&mut offers, Some(&no));
+        for offer in &offers {
+            assert_eq!((offer.fits, offer.fetch_bytes, offer.refusal.as_ref(), offer.unable()), (false, 0, Some(&no), false), "{}", offer.machine);
+        }
+        assert!(soonest(&offers, 0).is_none() && cant(&offers).is_none());
     }
 
     /// cl-1585: said as its machine says it, with what to do, and never as a disk that lacks 0 bytes.

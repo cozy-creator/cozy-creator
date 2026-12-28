@@ -57,8 +57,30 @@ pub(crate) struct Access {
 pub(crate) enum Denied {
     /// For good: the run fails with this.
     Refused(Reason),
-    /// The Hub did not answer: try again.
+    /// The Hub or the machine did not answer: try again.
     Unreachable(String),
+    /// No connection to the Hub came about: try again, but for what this computer runs of what it holds (`Machines::access_here`).
+    NoConnection(String),
+}
+
+impl Denied {
+    /// `error`, a call's to the Hub at `origin`.
+    fn by_hub(origin: &Origin, error: ::api::hub::Error) -> Self {
+        let connected = !matches!(error, ::api::hub::Error::Unreached(_));
+        let error = hub_refusal(origin, error);
+        match error.kind {
+            Kind::Unavailable if connected => Self::Unreachable(error.into_message()),
+            Kind::Unavailable => Self::NoConnection(error.into_message()),
+            _ => refused(error),
+        }
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Refused(reason) => reason.message,
+            Self::Unreachable(message) | Self::NoConnection(message) => message,
+        }
+    }
 }
 
 /// What a Hub says of this computer's account there, read once per device key: a login as
@@ -117,14 +139,55 @@ struct ReleaseRead {
     checkpoints: Vec<String>,
 }
 
+/// The models `spec` names, those of its warm set too.
+fn choices(spec: &v1::RunSpec) -> impl Iterator<Item = &v1::ModelChoice> {
+    let warm = spec.set.iter().flat_map(|set| &set.items).flat_map(|item| &item.models);
+    spec.models.iter().chain(warm)
+}
+
+/// The words in `value` that may name a model or a LoRA, as a call takes them from its request: `[slot=]<ref>[:components][,strength]`.
+/// Words with a space in them are text.
+fn references(value: &serde_json::Value, found: &mut Vec<String>) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            let slot = |name: &str| name.trim().bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+            let text = text.split_once('=').filter(|(name, _)| slot(name)).map_or(text, |(_, rest)| rest.trim());
+            let text = text.rsplit_once(',').filter(|(_, strength)| strength.trim().parse::<f64>().is_ok()).map_or(text, |(rest, _)| rest.trim());
+            if !text.contains(char::is_whitespace) {
+                found.push(::api::model_ref::components(text).0.to_owned());
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| references(item, found)),
+        Value::Object(fields) => fields.values().for_each(|field| references(field, found)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Of `tokens`, those of the sites that `spec` names a model or a LoRA at, in its choices or its request (a rewrite's `checkpoint`
+/// and `loras`). None: it names none there.
+fn for_its_sources(tokens: &v1::ProviderAccess, spec: &v1::RunSpec) -> Option<v1::ProviderAccess> {
+    use tensorfs::hf_remote::{Spec, parse};
+    let mut given = v1::ProviderAccess::default();
+    let mut asked = vec![];
+    if let Some(request) = spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()) {
+        references(&request, &mut asked);
+    }
+    let sources = choices(spec).flat_map(|choice| std::iter::once(&choice.source).chain(choice.adapters.iter().map(|adapter| &adapter.source)));
+    for source in sources.chain(&asked) {
+        match parse(source) {
+            Ok(Spec::Hf { .. } | Spec::HfDataset { .. }) => given.huggingface.clone_from(&tokens.huggingface),
+            Ok(Spec::Civitai { .. }) => given.civitai.clone_from(&tokens.civitai),
+            Ok(Spec::Url(_) | Spec::Local(_)) | Err(_) => {}
+        }
+    }
+    (given != v1::ProviderAccess::default()).then_some(given)
+}
+
 impl Needs {
     fn add(&mut self, spec: &v1::RunSpec) {
-        let warm = spec
-            .set
-            .iter()
-            .flat_map(|set| &set.items)
-            .flat_map(|item| &item.models);
-        for choice in spec.models.iter().chain(warm) {
+        for choice in choices(spec) {
             self.named_release(
                 &choice.model,
                 &choice.release,
@@ -191,14 +254,7 @@ impl Needs {
         for (model, release) in &self.named_releases {
             requested.entry(model).or_default().push(release);
         }
-        let failure = |error| {
-            let error = hub_refusal(origin, error);
-            if error.kind == Kind::Unavailable {
-                Denied::Unreachable(error.into_message())
-            } else {
-                refused(error)
-            }
-        };
+        let failure = |error| Denied::by_hub(origin, error);
         let known = |model: &str, version: &str| {
             let key = (origin.to_string(), model.to_owned(), version.to_owned());
             lock(&PUBLIC).get(&key).is_some_and(|said| said.elapsed() < PUBLIC_FOR)
@@ -274,9 +330,9 @@ enum CapabilityTarget {
 impl Machines {
     /// The Hub access and provider tokens the send of `run` as `spec` carries.
     pub(crate) async fn access(&self, run: &RunRow, spec: &v1::RunSpec) -> Result<Access, Denied> {
-        // The tokens are this account's own: only its own machines are given them.
+        // The tokens are this account's own: only its own machines are given them, and only with a run that fetches from their sites.
         let own = run.machine.as_deref().is_some_and(|machine| matches!(self.capability_target(machine), CapabilityTarget::Own));
-        let providers = self.providers.clone().filter(|_| own);
+        let providers = self.providers.as_ref().filter(|_| own).and_then(|tokens| for_its_sources(tokens, spec));
         let origin = match &run.hub {
             Some(hub) => Some(self.hubs.resolve(hub).await),
             None => None,
@@ -290,6 +346,11 @@ impl Machines {
                 ..Default::default()
             });
         };
+        if run.machine.as_deref() == Some("local") && spec.tensorfs.is_none() {
+            let mut needs = self.needs(&origin, "local", Some(run));
+            needs.add(spec);
+            return Ok(Access { hub: Some(self.access_here(&origin, needs, !destination(spec).is_empty()).await?), providers });
+        }
         let facts = self.hubs.facts(&origin).await?;
         // An explicit endpoint's own TensorFS options get none.
         let capability = match (spec.tensorfs.is_none(), &run.machine) {
@@ -306,6 +367,26 @@ impl Machines {
         })
     }
 
+    /// The Hub access of what this computer's own machine is sent, which may have no network: only what publishes waits for a connection.
+    /// Without one the machine is sent no sign-in, runs what it holds that's public, and says what else is missing. A Hub that's reached
+    /// but busy is waited for: only it can say what a sign-in reads.
+    async fn access_here(&self, origin: &Origin, needs: Needs, publishes: bool) -> Result<v1::HubAccess, Denied> {
+        let signed = async {
+            let facts = self.hubs.facts(origin).await?;
+            let capability = self.sign_capability(origin, &facts, "local", needs).await?;
+            Ok(v1::HubAccess { origin: facts.reads, ca_der: facts.ca_der, capability })
+        };
+        match signed.await {
+            Err(Denied::NoConnection(why)) if !publishes => {
+                tracing::info!("what runs here goes without a sign-in: {why}");
+                let facts = lock(&self.hubs.facts).get(origin).cloned();
+                let (origin, ca_der) = facts.map_or_else(|| (origin.to_string(), vec![]), |facts| (facts.reads, facts.ca_der));
+                Ok(v1::HubAccess { origin, ca_der, ..Default::default() })
+            }
+            signed => signed,
+        }
+    }
+
     /// The Hub access a machine's list (`PUT /v1/upcoming`, `/v1/prepare`) of `specs` at `hub` carries: what this computer's
     /// unsettled runs there and they read, signed for its workload key; signed out, the Hub's origin alone, as a run's.
     pub(crate) async fn list_access(&self, hub: &str, machine: &str, specs: &[v1::RunSpec]) -> Result<Option<v1::HubAccess>, String> {
@@ -316,14 +397,14 @@ impl Machines {
         if self.hubs.client(&origin).is_err() {
             return Ok(Some(v1::HubAccess { origin: origin.to_string(), ..Default::default() }));
         }
-        let denied = |denied: Denied| match denied {
-            Denied::Refused(reason) => reason.message,
-            Denied::Unreachable(message) => message,
-        };
-        let facts = self.hubs.facts(&origin).await.map_err(denied)?;
         let mut needs = self.needs(&origin, machine, None);
         specs.iter().for_each(|spec| needs.add(spec));
-        let capability = self.sign_capability(&origin, &facts, machine, needs).await.map_err(denied)?;
+        if machine == "local" {
+            let publishes = specs.iter().any(|spec| !destination(spec).is_empty());
+            return self.access_here(&origin, needs, publishes).await.map(Some).map_err(Denied::message);
+        }
+        let facts = self.hubs.facts(&origin).await.map_err(Denied::message)?;
+        let capability = self.sign_capability(&origin, &facts, machine, needs).await.map_err(Denied::message)?;
         Ok(Some(v1::HubAccess { origin: facts.reads, ca_der: facts.ca_der, capability }))
     }
 
@@ -487,17 +568,7 @@ impl Hubs {
     /// This computer's account at `origin` and where machines read it: read once per device
     /// key, so a login, logout or account switch is seen at the next run with no Hub read.
     pub(crate) async fn facts(&self, origin: &Origin) -> Result<Facts, Denied> {
-        self.facts_of(origin)
-            .await
-            .map_err(|error| match error.kind {
-                Kind::Unavailable => Denied::Unreachable(error.into_message()),
-                _ => refused(error),
-            })
-    }
-
-    /// `facts`, refused in the Hub's own words.
-    async fn facts_of(&self, origin: &Origin) -> Result<Facts, Error> {
-        let client = self.client(origin)?;
+        let client = self.client(origin).map_err(refused)?;
         let Credential::User(session) = client.credential() else {
             unreachable!("a signed-in client speaks as its user")
         };
@@ -508,7 +579,7 @@ impl Hubs {
         {
             return Ok(facts.clone());
         }
-        let hub = |error| hub_refusal(origin, error);
+        let hub = |error| Denied::by_hub(origin, error);
         let account = client.get_current_account().await.map_err(hub)?;
         let environment = client
             .get_execution_environment()
@@ -657,7 +728,7 @@ mod provider_tests {
     use ::api::calcifer::{Kind as RunKind, MachineKind, MachineState};
 
     #[tokio::test]
-    async fn provider_tokens_go_to_the_accounts_own_machines_alone() {
+    async fn credentials_go_only_with_the_runs_that_need_them() {
         let dir = tempfile::tempdir().unwrap();
         let home = platform::paths::Home::under(dir.path());
         home.open().unwrap();
@@ -674,13 +745,43 @@ mod provider_tests {
                 })
                 .unwrap();
         }
-        // A run on no machine yet is given none.
-        for (at, (machine, given)) in [(Some("rented"), true), (Some("friend"), false), (None, false)].into_iter().enumerate() {
+        let model = |source: &str| v1::RunSpec { models: vec![v1::ModelChoice { source: source.into(), ..Default::default() }], ..Default::default() };
+        let adapters = |sources: &[&str]| {
+            let adapters = sources.iter().map(|source| v1::Adapter { source: (*source).into(), ..Default::default() }).collect();
+            v1::RunSpec { models: vec![v1::ModelChoice { model: "author/model".into(), release: "1.0".into(), adapters, ..Default::default() }], ..Default::default() }
+        };
+        let warm = |spec: v1::RunSpec| {
+            let set = v1::WarmSet { items: vec![v1::WarmItem { models: spec.models, ..Default::default() }] };
+            v1::RunSpec { kind: v1::RunKind::Warm, set: Some(set), ..Default::default() }
+        };
+        let request = |payload: serde_json::Value| v1::RunSpec { payload: Some(v1::Json::parse(payload.to_string()).unwrap()), ..Default::default() };
+        let (hf, civitai) = (("hf_test", ""), ("", "civitai_test"));
+        for (at, (machine, spec, given)) in [
+            (Some("rented"), v1::RunSpec::default(), None),
+            (Some("rented"), adapters(&[]), None),
+            (Some("rented"), model("https://example.com/huggingface.co/a.safetensors"), None),
+            (Some("rented"), model("object://sha256:00/a.safetensors"), None),
+            (Some("rented"), model("hf://author/gated"), Some(hf)),
+            (Some("rented"), model("https://huggingface.co/author/gated"), Some(hf)),
+            (Some("rented"), adapters(&["civitai://123"]), Some(civitai)),
+            (Some("rented"), adapters(&["hf://author/gated/a.safetensors", "civitai://123"]), Some(("hf_test", "civitai_test"))),
+            (Some("rented"), warm(adapters(&["civitai://123"])), Some(civitai)),
+            (Some("rented"), request(json!({"prompt": "a fox", "checkpoint": "hf://author/gated"})), Some(hf)),
+            (Some("rented"), request(json!({"prompt": "a fox", "checkpoint": "civitai://123:text_encoder"})), Some(civitai)),
+            (Some("rented"), request(json!({"prompt": "a fox", "loras": ["author/lora@1.0", "model=civitai://123,0.8"]})), Some(civitai)),
+            (Some("rented"), request(json!({"prompt": "a fox", "loras": ["hf://author/gated/a.safetensors, 0.5"]})), Some(hf)),
+            (Some("rented"), request(json!({"prompt": "a poster that says https://huggingface.co/author/gated", "checkpoint": "author/model@1.0"})), None),
+            (Some("rented"), request(json!({"prompt": {"text": "hf://author/gated in neon", "references": []}, "seed": 7})), None),
+            (Some("friend"), request(json!({"checkpoint": "hf://author/gated"})), None),
+            (Some("friend"), model("hf://author/gated"), None),
+            // On no machine yet.
+            (None, model("hf://author/gated"), None),
+        ].into_iter().enumerate() {
             let key = format!("providers-{at}");
             let (mut run, _) = store
                 .submit(&key, &key, NewRun {
                     project: None, id: ::api::ids::RunId::mint([at as u8 + 1; 12]), kind: RunKind::Call, target: "qwen4/ask".into(),
-                    hub: None, machine: machine.map(str::to_owned), pinned: false, spec: v1::RunSpec::default(),
+                    hub: None, machine: machine.map(str::to_owned), pinned: false, spec: spec.clone(),
                     out_dir: dir.path().to_owned(), warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![],
                     batch: String::new(), job: None, task: Task::None,
                 })
@@ -688,8 +789,64 @@ mod provider_tests {
             // Tokens an earlier send left in the request don't travel either.
             run.spec.providers = Some(v1::ProviderAccess::default());
             let sent = calcifer.sent_spec(&run, "").await.unwrap_or_else(|_| panic!("{machine:?}: denied"));
-            assert_eq!(sent.providers.is_some(), given, "{machine:?}");
+            let sent = sent.providers.as_ref().map(|sent| (sent.huggingface.as_str(), sent.civitai.as_str()));
+            assert_eq!(sent, given, "{machine:?}: {:?} {:?}", spec.models, spec.payload);
         }
+    }
+}
+
+#[cfg(test)]
+mod here_tests {
+    use super::*;
+
+    /// Signed in, with no network: a run here waited for its account's facts for as long as there was none. A Hub that answers that
+    /// it's busy is waited for as before, or a private model's run would go without the sign-in that reads it.
+    #[tokio::test]
+    async fn a_run_on_this_computer_waits_for_no_network() {
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy = format!("http://{}", listen.local_addr().unwrap());
+        let answer = || async { (axum::http::StatusCode::SERVICE_UNAVAILABLE, "deploying") };
+        let serving = tokio::spawn(async move { axum::serve(listen, axum::Router::new().fallback(answer)).await.unwrap() });
+        let access = |hub: String, publishes| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let home = platform::paths::Home::under(dir.path());
+            home.open().unwrap();
+            let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+            let hub = Origin::parse(&hub).unwrap();
+            crate::runs::tests::signed_in(&home, &hub);
+            let config = ::api::config::Config { hub_url: hub.clone(), ..Default::default() };
+            let machines = Machines::start_with_resume(calcifer, home, dir.path(), &config, false);
+            let mut needs = Needs::default();
+            let model = v1::ModelChoice { model: "author/model".into(), release: "1.0.0".into(), ..Default::default() };
+            needs.add(&v1::RunSpec { models: vec![model], ..Default::default() });
+            machines.access_here(&hub, needs, publishes).await
+        };
+        let none = "https://nobody-at-home.invalid";
+        let sent = access(none.into(), false).await.unwrap_or_else(|denied| panic!("{}", denied.message()));
+        assert_eq!((sent.origin.as_str(), sent.capability.as_str()), (none, ""));
+        assert!(matches!(access(none.into(), true).await, Err(Denied::NoConnection(_))), "a publish waits");
+        assert!(matches!(access(busy, false).await, Err(Denied::Unreachable(_))));
+        serving.abort();
+    }
+
+    /// Another call that just found no network doesn't hold up the end of a rental, which bills until its Hub hears of it.
+    #[tokio::test]
+    async fn the_end_of_a_rental_is_asked_for_right_after_a_failed_connection() {
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+        let answer = || async { axum::http::StatusCode::SERVICE_UNAVAILABLE };
+        let serving = tokio::spawn(async move { axum::serve(listen, axum::Router::new().fallback(answer)).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        crate::runs::tests::signed_in(&home, &hub);
+        let hubs = Hubs::new(&home, hub.clone());
+        tensorfs::fetch::unreached(hub.as_str(), true);
+        let others = hubs.client(&hub).unwrap().release_rental("rental-1", false).await;
+        assert!(matches!(others, Err(::api::hub::Error::Unreached(_))));
+        let ends = hubs.insisting(&hub).unwrap().release_rental("rental-1", false).await;
+        assert!(matches!(ends, Err(::api::hub::Error::Hub { status: 503, .. })));
+        serving.abort();
     }
 }
 

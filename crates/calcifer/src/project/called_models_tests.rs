@@ -5,7 +5,7 @@ use api::{calcifer::On, canonical_prompt::EnhancerMode, machine as v1};
 use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Map, Value, json};
 
-use crate::{api::Api, enhance::PromptFor, store::RunJournal as _};
+use crate::{api::Api, enhance::PromptFor, store::{RunFilter, RunJournal as _}};
 use super::{Project, assets, chat_fit_tests, files_room_tests::rental, fit, host::Host, migrate_tests::build_test_api, plain_tests::{self, deep}};
 
 const QWEN4: &str = "openuncensored/qwen4-35b-a3b-uncensored";
@@ -208,6 +208,34 @@ fn a_render_waits_for_room_for_its_rewriter() {
     });
 }
 
+/// cr-760: what its package won't make on any machine ends with the package's words. It waits neither for room, which there isn't, nor for
+/// another machine, and nothing is sent.
+#[test]
+fn a_render_that_its_package_wont_make_ends_with_its_words() {
+    deep(async {
+        crate::runs::tests::ltx_makes_no_20_seconds();
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        fit::weighs(&api.machines.hubs.default_origin(), "lightricks/ltx-2.5@0.2.0", 38 * GB);
+        let made = json!({"name": "Long", "exact": true, "tool": "ltx-2.5/generate", "fields": {"prompt": "Rain on a tin roof.", "resolution": "1080p", "duration_s": 20}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        renders(&api, &project, json!({"names": ["Long"], "on": []})).await;
+        let ends = async {
+            loop {
+                if let Some(error) = project.jobs.board().ended.and_then(|ended| ended.error) { break error.message.clone() }
+                assert_eq!(held(&project), [""; 0], "it waits");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let said = soon(ends).await;
+        assert!(said.contains("up to 12 seconds"), "{said}");
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        assert!(store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.is_empty(), "something was sent");
+        api.down().await.unwrap();
+    });
+}
+
 /// Told to go with its prompt as it was written, it goes with no more room than before, and its record says so. The next render of its box
 /// asks for a rewrite again.
 #[test]
@@ -351,8 +379,8 @@ fn a_render_whose_rental_never_came_waits_as_before() {
         drop(unnoted);
         let line = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Boat").and_then(|row| Some(row.no_machine?.line));
         until("it waits too", &|| held(&project).len() == 2 && line().is_some()).await;
-        assert_eq!(line().unwrap(), "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider. This computer has no GPU, and nothing measured says \
-            this runs without one: render it on a new rental.");
+        assert_eq!(line().unwrap(), "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider. This computer has no GPU, and this needs one: \
+            render it on a new rental.");
         free(&api, 60);
         until("it's sent once there's room", &|| went("minimax-h3", "rental")).await;
         assert!(missed("Shot").is_none());
@@ -730,7 +758,7 @@ fn a_long_shot_waits_for_room_for_what_divides_it() {
 const REWRITER_WAITS: &str = "Qwen4, which rewrites the prompt, needs 37 GB, and rental has room for 10 GB.";
 
 /// A project and a rental with room for 10 GB. H3 needs 6 GB there, P-H3-Image as well, and Qwen4 37.
-async fn room_for_10(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
+pub(super) async fn room_for_10(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
     let (api, project, _) = plain_tests::stage(root).await;
     rental(&api, "rental", 1, Some(1 << 40));
     let hub = api.machines.hubs.default_origin();
@@ -765,12 +793,12 @@ async fn waits_for_its_rewriter(root: &std::path::Path) -> (Arc<Api>, Arc<Projec
 }
 
 /// Why each box that waits for room does.
-fn held(project: &Project) -> Vec<String> {
+pub(super) fn held(project: &Project) -> Vec<String> {
     project.walker.lock().unwrap().unable.values().map(|held| crate::placement::no_room_why(&held.offer).0).collect()
 }
 
 /// The rental has `free` GB of its disk free, and 50 of them stay free.
-fn free(api: &Api, free: u64) {
+pub(super) fn free(api: &Api, free: u64) {
     free_on(api, "rental", free);
 }
 
@@ -782,16 +810,16 @@ fn free_on(api: &Api, name: &str, free: u64) {
     api.calcifer.machine_changed();
 }
 
-async fn makes(api: &Arc<Api>, project: &Project, name: &str, tool: &str) {
+pub(super) async fn makes(api: &Arc<Api>, project: &Project, name: &str, tool: &str) {
     let made = json!({"name": name, "exact": true, "tool": tool, "fields": {"prompt": "A lit street at night."}});
     let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
 }
 
-async fn renders(api: &Arc<Api>, project: &Project, ask: Value) {
+pub(super) async fn renders(api: &Arc<Api>, project: &Project, ask: Value) {
     super::render(api, &project.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
 }
 
-async fn soon<T>(what: impl Future<Output = T>) -> T {
+pub(super) async fn soon<T>(what: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(300), what).await.expect("it still waits")
 }
 

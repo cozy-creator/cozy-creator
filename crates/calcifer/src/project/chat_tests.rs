@@ -234,10 +234,10 @@ async fn a_stopped_answer_is_no_finished_one() {
     let lock = project.folder.lock().unwrap();
     let held = lock.asset("chat").unwrap();
     assert!(held.version(1).unwrap().stopped());
-    assert!(held.made_of("inputs-Hi", None, None).is_none());
+    assert!(lock.made_of("chat", "inputs-Hi", None, None).is_none());
     drop(lock);
     land(&walk, &project, turn(4, 4, None, "Hi"), "Hello again.");
-    assert_eq!(project.folder.lock().unwrap().asset("chat").unwrap().made_of("inputs-Hi", None, None).map(|version| version.number), Some(4));
+    assert_eq!(project.folder.lock().unwrap().made_of("chat", "inputs-Hi", None, None).map(|version| version.number), Some(4));
 }
 
 /// An answer whose machine died partway keeps the words it got to beside why it ended, and its chat goes on from them. It never stands
@@ -639,7 +639,7 @@ async fn a_question_noted_as_sent_without_a_run_is_owed_again() {
     super::owe_unsent(&store).unwrap();
     let walk = project.folder.walk_now().unwrap();
     assert_eq!(walk.pending.keys().collect::<Vec<_>>(), [&keys[0].0]);
-    let owed: Vec<_> = walk.walk.asks.iter().map(|ask| (ask.takes.clone(), ask.sent.len())).collect();
+    let owed: Vec<_> = walk.walk.asks.iter().map(|ask| (ask.takes.to_vec(), ask.sent.len())).collect();
     assert_eq!(owed, [(vec![], 1), (vec![keys[1].1.clone()], 0)]);
 
     // The recorded one has its number again (cl-1513), so a cancel reaches it.

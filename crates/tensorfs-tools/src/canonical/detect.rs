@@ -49,13 +49,13 @@ const CLASSES: [(&str, &str); 26] = [
     ("QwenImageTransformer2DModel", "cozy.qwen_image.dit/1"),
 ];
 
-/// A language model's name, and the one it has with experts: that's another architecture, which the first one's loader can't run.
+/// A language model's name, and the one it has with experts: that's another architecture.
 const WITH_EXPERTS: [(&str, &str); 5] = [
     (COZY_ARCH_GEMMA4_LM, "cozy.gemma4_moe.lm/1"),
     ("cozy.mistral3.lm/1", "cozy.mistral3_moe.lm/1"),
     (COZY_ARCH_QWEN3_LM, "cozy.qwen3_moe.lm/1"),
     (COZY_ARCH_QWEN3_VL_LM, "cozy.qwen3_vl_moe.lm/1"),
-    (COZY_ARCH_QWEN3_5_LM, "cozy.qwen3_5_moe.lm/1"),
+    (COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN3_5_MOE_LM),
 ];
 
 /// The architecture whose tensors are named and whose config is written as `arch`'s are: with experts, the one without.

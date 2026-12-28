@@ -805,7 +805,9 @@ dependencies = [
  "mimalloc",
  "platform",
  "project-mount",
+ "serde_json",
  "strassen-kernels",
+ "tempfile",
 ]
 
 [[package]]

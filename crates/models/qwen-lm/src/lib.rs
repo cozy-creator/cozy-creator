@@ -22,7 +22,7 @@ pub mod qwen3_vl;
 pub mod qwen4;
 
 pub use arch::{
-    ARCHITECTURES, QWEN3_5_ARCH, QWEN3_ARCH, QWEN3_VL_ARCH, QWEN4_ARCH, Qwen35ArchSpec,
+    ARCHITECTURES, QWEN3_5_ARCH, QWEN3_5_MOE_ARCH, QWEN3_ARCH, QWEN3_VL_ARCH, QWEN4_ARCH, Qwen35ArchSpec,
     Qwen3ArchSpec, Qwen3VlArchSpec, Qwen4ArchSpec, architectures, register_architectures,
     register_global_architectures,
 };

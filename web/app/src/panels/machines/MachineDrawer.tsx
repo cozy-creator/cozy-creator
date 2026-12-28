@@ -10,7 +10,7 @@ import { Copyable } from "../../ui/Copyable"
 import { Failure, KV, Section, useAsk, useNow } from "../common"
 import { DrawerFrame } from "../Drawer"
 import { span } from "../format"
-import { Disk } from "./Disk"
+import { Disk, FullDisk } from "./Disk"
 import { End } from "./End"
 import { Gpus } from "./Gpus"
 import { Models, Packages } from "./Installed"
@@ -236,6 +236,7 @@ export function MachineDrawer() {
       )}
       {brokenWords(machine) && <p className="warn">{brokenWords(machine)}</p>}
       {machine.unreachable && !ended && <p className="muted">It didn't respond just now ({machine.unreachable}), so this is from its last report.</p>}
+      {machine.disk_full && <FullDisk machine={machine} full={machine.disk_full} />}
       {!ended && <Doing machine={machine} now={now} />}
       <div className="machine-actions">
         <KeepRunning machine={machine} />

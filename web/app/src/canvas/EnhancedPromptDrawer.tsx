@@ -2,9 +2,11 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import { AsWritten, useRewriterSetting } from "../panels/common"
 import { Icon } from "../ui/Icon"
-import { isAuxiliaryModelSlot, PRIMARY_MODEL_SLOTS, slotLeaf, stripRelease } from "./autoRoute"
+import { useSignal } from "../ui/signal"
+import { isAuxiliaryModelSlot, lookupTool, PRIMARY_MODEL_SLOTS, slotLeaf, stripRelease } from "./autoRoute"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
+import { formatInferredParamChips } from "./inferredParams"
 
 const IDLE_ENHANCE_MS = 1800
 
@@ -18,6 +20,7 @@ export interface EnhancedEntry {
   checkpoint?: string | null
   reused?: boolean | null
   timing_ms?: number | null
+  inferred_params?: Record<string, unknown> | null
 }
 
 function readEnhancedMap(raw: unknown): Record<string, EnhancedEntry> {
@@ -144,6 +147,7 @@ export function EnhancedPromptDrawer({
 }) {
   const store = useCanvasStore()
   const { client } = useConnection()
+  const tools = useSignal(store.tools)
   const panelId = useId()
 
   // The box's own choice as a render reads it (`EnhancerMode::parse_lenient`), else Settings'.
@@ -171,6 +175,11 @@ export function EnhancedPromptDrawer({
   // Only the active model's rewrite written from what the box says now, by the rewriter it asks for, is sent. One saved without a length and sound stands for any (`basis_holds`).
   const activeRaw = lookupEnhancedForModelKey(enhancedMap, activeModelKey)
   const entry = selectActiveEnhancedEntry(enhancedMap, activeModelKey, basis, enhancerMode)
+  const toolObj = lookupTool(tools, tool, view.asset?.kind)
+  const inferredChips = useMemo(
+    () => formatInferredParamChips(entry?.inferred_params, toolObj?.fields),
+    [entry?.inferred_params, toolObj?.fields],
+  )
   const rewrite = entry?.prompt ?? ""
   const waits = !off && readsUnmade(view.asset)
   const outdated = !rewrite && Boolean(activeRaw?.prompt)
@@ -300,6 +309,15 @@ export function EnhancedPromptDrawer({
       </button>
       {open && (
         <div id={panelId} className="enhanced-drawer-body">
+          {inferredChips.length > 0 && (
+            <div className="inferred-params-chips" role="list" aria-label="Inferred parameters" data-inferred-params="true">
+              {inferredChips.map((chip) => (
+                <span key={chip.key} role="listitem" className="inferred-param-chip" data-inferred-param={chip.key} title={chip.title}>
+                  {chip.label}
+                </span>
+              ))}
+            </div>
+          )}
           {rewrite ? (
             <p className="enhanced-drawer-text">{rewrite}</p>
           ) : (

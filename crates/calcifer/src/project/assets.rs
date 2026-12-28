@@ -211,8 +211,10 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
             super::video_timeline::check(folder, said.as_deref(), value, None)?;
         }
         folder.edit(|written| written.added(&name, &asked.tool, &fields).map(drop))?;
-        let etag = folder.reading_boxes(|written| written.get(&name).map(Boxed::etag))?.ok_or_else(|| own_lines(&name))?;
-        Ok(AssetMade { name, etag, kept })
+        let (box_id, etag) = folder
+            .reading_boxes(|written| written.get(&name).map(|held| (held.id.clone(), held.etag())))?
+            .ok_or_else(|| own_lines(&name))?;
+        Ok(AssetMade { name, id: box_id, etag, kept })
     })
 }
 
@@ -313,8 +315,10 @@ pub(super) async fn copy(
             Ok(())
         }))?;
         let made = pairs.iter().map(|(_, name, _)| -> Result<AssetMade, Error> {
-            let etag = folder.reading_boxes(|written| written.get(name).map(Boxed::etag))?.ok_or_else(|| own_lines(name))?;
-            Ok(AssetMade { name: name.clone(), etag, kept: BTreeMap::new() })
+            let (box_id, etag) = folder
+                .reading_boxes(|written| written.get(name).map(|held| (held.id.clone(), held.etag())))?
+                .ok_or_else(|| own_lines(name))?;
+            Ok(AssetMade { name: name.clone(), id: box_id, etag, kept: BTreeMap::new() })
         });
         let copied = Copied { made: made.collect::<Result<_, _>>()?, kept };
         // Its answer is kept with it, in its transaction (cl-885).
@@ -404,6 +408,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
         let versions = (lock.asset(&asset.name).into_iter().flat_map(|held| &held.versions))
             .map(|version| VersionRow {
                 number: version.number,
+                created_at_ms: version.created_at_ms,
                 files: listed(lock, &version.files).into_iter().map(|(output, mut file)| {
                     file.metadata = version.metadata.get(&output).cloned().unwrap_or_default();
                     (output, file)
@@ -873,14 +878,17 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
     let gone = folder.act(|| {
         // Its name and what it holds approved, from its box alone: a Doc of the whole project took a delete of one of 5,000 boxes 287 ms.
         let held = folder.reading_boxes(|written| written.get(name).map(|held| (held.name.clone(), held.id.clone(), held.get("approved").cloned(), super::media_refs::of_box(held))))?;
-        let (name, box_id, approved, media) = held.ok_or_else(unknown)?;
+        let (name, box_id, approved, mut media) = held.ok_or_else(unknown)?;
+        // A photo taken out of it earlier goes with it too, or one that a take of it was made with.
+        media.extend(super::history::past_files(folder, &box_id, &name));
+        media.extend(folder.reading_lock(|lock| lock.asset(&name).into_iter().flat_map(folder::Asset::on_record).flat_map(super::media_refs::of_take).collect::<Vec<_>>())?);
         let pin = folder.reading_lock(|lock| format::approved_file(approved.as_ref(), lock))?;
         let at = canvas::row(folder, &name)?;
         folder.edit(|written| written.removed(&name).map(drop))?;
         // Gone from the project, it's made no further. What it has made by then is the deleted box's (`list_deleted`).
         cancelled(api, project, std::slice::from_ref(&name), &[], &deleted_why).map_err(|Refusal(why)| why)?;
         // What it holds, set aside for Undo: a box that never made anything holds nothing.
-        if pin.is_some() || !media.is_empty() || folder.reading_lock(|lock| lock.asset(&name).is_some())? {
+        if pin.is_some() || !media.is_empty() || folder.reading_lock(|lock| lock.asset(&name).is_some() || lock.deleted_box(&name, &box_id).is_some())? {
             folder.update_lock(|lock| lock.set_aside(&name, &box_id, pin, media))?;
         }
         canvas::removed(folder, id, &name)?;
