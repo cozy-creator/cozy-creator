@@ -5,6 +5,7 @@ import { ApiError, type Client, type CropAssetResponse, saveKey, type Write, typ
 import { type Action, type Doing, FILE_NOT_SAVED, type Heard, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
 import { newerRun, seqAt } from "../api/queries"
 import { isProjectRetired, projectRetired } from "../api/transport"
+import { tookBack } from "../api/moving"
 import { raceAbort } from "../api/upload"
 import type {
   Ahead,
@@ -414,8 +415,6 @@ const saysAny = (body: AssetPatch) => Object.keys({ ...body.fields, ...body.type
 
 /** A render its person canceled before it was sent: nothing went wrong. */
 const CANCELED = new ApiError(409, { kind: "conflict", code: "canceled", message: "Canceled before it was sent" })
-/** An upload its person took back: nothing went wrong. */
-const tookBack = (error: unknown) => error instanceof DOMException && error.name === "AbortError"
 /** How often a file goes again because Calcifer, started anew say, had let it go before its box was made. */
 const UPLOADS_AGAIN = 3
 /** What was held of a file went since it was looked for: moved by another import, or dropped after a day. */

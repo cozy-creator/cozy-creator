@@ -17,6 +17,9 @@ export function stopMoving(id: string): boolean {
   return Boolean(stop)
 }
 
+/** An upload its person took back: nothing went wrong. */
+export const tookBack = (error: unknown) => error instanceof DOMException && error.name === "AbortError"
+
 const put = (id: string, change: Partial<Operation>) => moving.set(moving.get().map((row) => (row.id === id ? { ...row, ...change } : row)))
 
 /** How far the file is: read, which names it, then sent; `done` is a share of it. */

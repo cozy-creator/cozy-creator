@@ -137,14 +137,16 @@ impl<C: Deref<Target = Calcifer>> Listed<C> {
         self.calcifer.machine_changed();
     }
 
-    /// From now on it can be stopped (`Calcifer::stop_operation`), which ends the wait returned.
-    pub(crate) fn stopped(&self) -> impl Future<Output = ()> + use<C> {
+    /// It can be stopped (`Calcifer::stop_operation`) for as long as what this returns is waited for, which ends then.
+    pub(crate) fn stopped(&self) -> impl Future<Output = ()> + use<C> where C: Clone {
         let stop = lock(&self.calcifer.doings.going).get_mut(&self.id).map(|one| {
             one.operation.stops = true;
             one.stop.clone()
         });
         self.calcifer.machine_changed();
+        let waited = Waited { calcifer: self.calcifer.clone(), id: self.id };
         async move {
+            let _waited = waited;
             match stop {
                 Some(stop) => stop.notified().await,
                 None => std::future::pending().await,
@@ -156,6 +158,21 @@ impl<C: Deref<Target = Calcifer>> Listed<C> {
     pub(crate) fn stage(&self, stage: &str) {
         if let Some(one) = lock(&self.calcifer.doings.going).get_mut(&self.id) {
             one.operation.stage = stage.to_owned();
+        }
+        self.calcifer.machine_changed();
+    }
+}
+
+/// Somebody waits for operation `id` to be stopped, until this is dropped.
+struct Waited<C: Deref<Target = Calcifer>> {
+    calcifer: C,
+    id: u64,
+}
+
+impl<C: Deref<Target = Calcifer>> Drop for Waited<C> {
+    fn drop(&mut self) {
+        if let Some(one) = lock(&self.calcifer.doings.going).get_mut(&self.id) {
+            one.operation.stops = false;
         }
         self.calcifer.machine_changed();
     }
@@ -199,6 +216,11 @@ mod tests {
             assert!(!serde_json::to_string(&theirs).unwrap().contains("alpha"));
         }
         assert!(calcifer.operations_with("local", &["alpha".into()]).is_empty());
+        let stopped = listed.stopped();
+        let now = || calcifer.operations_with("pod", &["alpha".into()]).remove(0);
+        assert_eq!((now().stops, calcifer.stop_operation(&now().id)), (true, Some(true)));
+        drop(stopped);
+        assert_eq!((now().stops, calcifer.stop_operation(&now().id)), (false, Some(false)), "nobody waits to be told any more");
         drop(listed);
         assert!(calcifer.operations_with("pod", &["alpha".into()]).is_empty());
     }

@@ -3462,10 +3462,11 @@ impl Folder {
 
     /// The `http(s)` URL `source`, streamed directly into a `.part` file under `files/` with incremental SHA-256,
     /// its type read from its bytes, and recorded in the lock.
-    /// Err: why not. A client's own file comes held (`PUT /v1/files`), never by its path.
-    pub(crate) async fn import(&self, source: &str, told: Told<'_>) -> Result<Kept, String> {
+    /// Err: why not, or None if `stopped` ended first: that ends only the download, so once all of it is here it's kept as any other.
+    /// A client's own file comes held (`PUT /v1/files`), never by its path.
+    pub(crate) async fn import(&self, source: &str, told: Told<'_>, stopped: impl Future<Output = ()>) -> Result<Kept, Option<String>> {
         if !is_url(source) {
-            return Err("it isn't an uploaded file's sha256:<hex>, a file in this project, or an http(s) link".into());
+            return Err(Some("it isn't an uploaded file's sha256:<hex>, a file in this project, or an http(s) link".into()));
         }
         let files_dir = self.dir.join(FILES);
         let temp = tokio::task::spawn_blocking(move || -> std::io::Result<tempfile::NamedTempFile> {
@@ -3475,7 +3476,11 @@ impl Folder {
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-        let fetched = fetch_url_to_file(source, temp, told).await?;
+        let fetched = tokio::select! {
+            fetched = fetch_url_to_file(source, temp, told) => fetched?,
+            // What came goes with its file under way (`NamedTempFile`).
+            () = stopped => return Err(None),
+        };
         let folder = Self {
             dir: self.dir.clone(),
             tools: self.tools.clone(),
@@ -3491,6 +3496,7 @@ impl Folder {
         })
         .await
         .map_err(|e| e.to_string())?
+        .map_err(Some)
     }
 
     /// An import's bytes at `path`, written by `write` unless the project has them under any name, named in the lock.
