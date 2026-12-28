@@ -443,7 +443,7 @@ pub fn field_schema(field: &ToolField) -> Value {
     if let Some(description) = &field.description {
         said["description"] = json!(said["description"].as_str().map_or_else(|| description.clone(), |ours| format!("{description} {ours}.")));
     }
-    if let Some(default) = &field.default {
+    if let Some(default) = field.default.as_ref().filter(|_| !field.inferable) {
         said["default"] = default.clone();
     }
     said
@@ -747,10 +747,11 @@ mod tests {
         let said = field.description.clone().expect("the package describes it");
         let lines = explain_tool(&tool, &[]).unwrap();
         let at = lines.iter().position(|line| line.starts_with("hear_source_audio ")).unwrap();
-        assert_eq!((lines[at].ends_with("true or false, default true"), lines[at + 1].trim_start()), (true, said.as_str()), "{lines:#?}");
+        assert_eq!((lines[at].ends_with("true or false, chosen from the prompt if unset (true if that's sent as written)"), lines[at + 1].trim_start()), (true, said.as_str()), "{lines:#?}");
         assert_eq!(explain_tool(&tool, &["hear_source_audio"]).unwrap()[1..], [said.clone()]);
         let schema = block_schema(&tool);
         assert_eq!(schema["properties"]["hear_source_audio"]["description"], json!(said));
+        assert_eq!((schema["properties"]["hear_source_audio"].get("default"), &schema["properties"]["turbo"]["default"]), (None, &json!(true)));
         assert!(schema["properties"]["turbo"].get("description").is_none());
         assert_eq!(explain_tool(&tool, &["turbo"]).unwrap().len(), 1);
         let seed = ToolField { ty: FieldType::Seed, description: Some("Which noise it starts from.".into()), ..ToolField::default() };
