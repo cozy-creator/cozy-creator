@@ -126,7 +126,7 @@ impl PinnedPicture {
         }
     }
 
-    /// `keyframes` by their times in a video that really has `frames`, the first `carried` of them from the take it goes on from. Each by
+    /// `keyframes` by their times in a video that really shows `frames`, the first `carried` of them from the take it goes on from. Each by
     /// its number, also one at an end: that a request has any means Ref2VA, and `GENERATE_CALLS` brings its model by that alone.
     fn at_times(keyframes: &[H3KeyframeInput], frames: u32, carried: u32) -> ModelResult<Vec<Self>> {
         let last = frames.saturating_sub(1 + carried);
@@ -891,10 +891,13 @@ fn build_standard_h3_request(mut plan: StandardH3Plan<'_>) -> ModelResult<Minima
         &mut warnings,
     )?;
     let carried = plan.pickup.as_ref().map_or(0, |pickup| pickup.frames_at_its_start(plan.continuation.is_some()));
-    // A clip that's edited says how long the video is.
+    // A clip that's edited says how long the video is: made to H3's next length, and shown as far as the clip goes.
     let clip = guide_video.as_ref().filter(|_| plan.retake.is_none());
-    let frames = clip.map_or(num_frames, |clip| H3GuideWindow::resolve(num_frames, clip.video_frames_at_24fps(), false).target_frames);
-    plan.keyframes.extend(PinnedPicture::at_times(plan.timed_keyframes, frames, carried)?);
+    let (frames, shown) = clip.map_or((num_frames, num_frames), |clip| {
+        let window = H3GuideWindow::resolve(num_frames, clip.video_frames_at_24fps(), false);
+        (window.target_frames, window.guide_frames)
+    });
+    plan.keyframes.extend(PinnedPicture::at_times(plan.timed_keyframes, shown, carried)?);
     if (1..plan.keyframes.len()).any(|n| plan.keyframes[..n].iter().any(|earlier| earlier.frame(frames) == plan.keyframes[n].frame(frames))) {
         return Err(ModelError::InvalidInput("two pictures are pinned to the same moment: `keyframes`, `first_frame` and `last_frame` count together".into()));
     }
@@ -2926,7 +2929,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let clip = dir.path().join("clip.mp4");
         let mut writer = Mp4StreamWriter::start(Mp4StreamWriterConfig::new(&clip, 64, 64).with_fps(24), None).unwrap();
-        writer.push_rgb8_chunk(&vec![90; 64 * 64 * 3 * 124], 124).unwrap();
+        writer.push_rgb8_chunk(&vec![90; 64 * 64 * 3 * 96], 96).unwrap();
         writer.finish().unwrap();
         let asked = |mut wire: serde_json::Value, at_s: f64| {
             wire["keyframes"] = json!([{ "image": "door_img", "at_s": at_s }]);
@@ -2941,10 +2944,10 @@ mod tests {
                 Err(refused) => Err(refused.to_string()),
             }
         };
-        // Ten seconds are asked for, and the clip has 124 frames.
+        // Ten seconds are asked for, and the clip has 96 frames. H3 makes 124 of it, and the rest is cut off.
         let edit = json!({ "prompt": { "text": "The door of <Plate> is red.", "references": [{ "key": "Plate", "type": "video", "file": "clip", "role": "edit" }] }, "duration_s": 10 });
-        assert_eq!(asked(edit.clone(), 5.0).unwrap(), KeyframeAnchor::At(120));
-        assert!(asked(edit, 8.0).unwrap_err().contains("past the video's last picture, at 5.12 s"));
+        assert_eq!(asked(edit.clone(), 3.5).unwrap(), KeyframeAnchor::At(84));
+        assert!(asked(edit, 4.5).unwrap_err().contains("past the video's last picture, at 3.96 s"));
         // 56 are to be carried in: before frame 30 there are 22 that H3 can take, before 60 all of them.
         let pickup = |out_frame: u32| json!({ "prompt": "She goes on.", "duration_s": 5, "carried_frames": 56, "pickup": { "take": { "type": "video", "file": "clip", "own": true }, "out_frame": out_frame } });
         assert_eq!(asked(pickup(30), 2.0).unwrap(), KeyframeAnchor::At(22 + 48));
