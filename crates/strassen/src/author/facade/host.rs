@@ -411,6 +411,9 @@ pub(crate) trait RequestHost {
         &mut self,
         query: &LlmPrefixQuery,
     ) -> AuthorResult<Option<(usize, ModelState<HandleRecord>)>>;
+    /// Says that a message which went on from a saved prefix will be saved at `end` tokens itself. As long as somebody has the
+    /// result, the prefixes before that are the first to go where RAM is short, once the message no longer reads them.
+    fn llm_prefix_saved_at(&mut self, message: LlmPrefixQuery, end: usize) -> Arc<()>;
     fn llm_prefix_store(
         &mut self,
         prefixes: Vec<(CachedPrefixEntry, ModelState<u64>)>,

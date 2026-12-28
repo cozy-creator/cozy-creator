@@ -2077,6 +2077,17 @@ impl LiveExecBackend {
         cap
     }
 
+    /// Whether the experts of `layers`, some of which gave their RAM back, may return there.
+    pub(crate) fn experts_may_return(&self, layers: &[ExpertLayer]) -> bool {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let missing = self.ram_missing_for(layers) as usize;
+            return experts::room_in_ram(missing).is_ok() && varena::global_pinned_host_budget().may_return(missing);
+        }
+        let _ = layers;
+        false
+    }
+
     /// Whether the experts of `layers` can be page-locked.
     pub(crate) fn has_ram_for_experts(&self, layers: &[ExpertLayer]) -> bool {
         #[cfg(feature = "cuda")]
@@ -2119,16 +2130,29 @@ impl LiveExecBackend {
         false
     }
 
+    /// What experts take of RAM.
+    pub(crate) fn expert_bytes_in_ram(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            return experts::in_ram(state).map(|(_, all)| all.bytes()).sum();
+        }
+        0
+    }
+
+    /// Experts that are in RAM only to come back sooner leave it.
+    pub(crate) fn drop_waiting_experts(&mut self) {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_mut().filter(|_| self.experts_streamed) {
+            state.experts_in_ram.clear();
+        }
+    }
+
     /// The page-locked RAM that experts have, and what they could still get.
     pub(crate) fn ram_for_experts(&self) -> u64 {
         let budget = varena::global_pinned_host_budget();
         let free = varena::ledger::host::admission(&varena::ledger::host::budget()).max(0) as u64;
         let free = free.min(budget.remaining_bytes() as u64);
-        #[cfg(feature = "cuda")]
-        if let Some(state) = &self.cuda_state {
-            return free + experts::in_ram(state).map(|(_, all)| all.bytes()).sum::<u64>();
-        }
-        free
+        free + self.expert_bytes_in_ram()
     }
 
     /// Whether the experts of a layer are kept in RAM besides the card.
@@ -2424,6 +2448,13 @@ impl LiveExecBackend {
         let remaining = self.tensor_store.release_saved(handle)?;
         self.sync_tensor_store_stats();
         Ok(remaining)
+    }
+
+    /// See [`DeviceTensorStore::forget_saved`].
+    pub(crate) fn forget_saved(&mut self, bytes: u64, from_latest: u64) -> u64 {
+        let freed = self.tensor_store.forget_saved(bytes, from_latest);
+        self.sync_tensor_store_stats();
+        freed
     }
 
     pub fn invalidate_tensor_generation(&mut self) -> u64 {

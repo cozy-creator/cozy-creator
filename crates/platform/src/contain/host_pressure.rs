@@ -53,7 +53,7 @@ impl Growth {
 }
 
 #[cfg_attr(target_os = "linux", path = "host_pressure_linux.rs")]
-#[cfg_attr(not(target_os = "linux"), path = "host_pressure_unsupported.rs")]
+#[cfg_attr(not(target_os = "linux"), path = "host_pressure_other.rs")]
 mod trigger;
 
 pub use trigger::{Nudge, Pressure};

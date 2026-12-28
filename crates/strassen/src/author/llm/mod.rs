@@ -50,7 +50,7 @@ pub use prefix_cache::LlmRuntimeStats;
 #[allow(unused_imports)]
 pub(crate) use prefix_cache::{
     CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery, LlmStatEvent, PrefixCandidate,
-    PrefixMediaSpan, validate_reusable_prefix,
+    PrefixMediaSpan, SavedLater, validate_reusable_prefix,
 };
 pub use record::{Kv, Pos, Toks};
 pub(crate) use record::{Head, Keep, Kept, ModelState, State, StateKey};
