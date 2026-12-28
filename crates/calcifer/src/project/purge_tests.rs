@@ -129,7 +129,7 @@ async fn a_take_of_a_box_deleted_twice_has_the_time_of_the_second() {
         let picture = root.path().join("first.png");
         std::fs::write(&picture, "a first boat").unwrap();
         let sha256 = folder.keep(&picture).unwrap();
-        folder.update_lock(|lock| lock.joined_import("Boat", "image", folder::Files::from([("image".to_owned(), sha256.clone())]))).unwrap();
+        folder.update_lock(|lock| drop(lock.joined_import("Boat", "image", folder::Files::from([("image".to_owned(), sha256.clone())])))).unwrap();
         let boxed = folder.written().unwrap().get("Boat").unwrap().clone();
         let deletes = || drop(assets::deleted(&api, &project, &project.id, "Boat").map_err(|refused| refused.0).unwrap());
         deletes();
