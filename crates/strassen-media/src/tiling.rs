@@ -2498,9 +2498,63 @@ pub fn select_active_tiles_from_latent_diff(
         });
     }
 
-    // Pass 3a: 8-connected hysteresis expansion from strong cores across soft cast-shadow tails.
+    // Pass 2b: Despeckle isolated 1-2 cell stochastic VAE posterior noise outliers before
+    // hysteresis & 224 px halo dilation. Keep any cell with >= 2 active 8-neighbors (any >= 2x2
+    // edit patch) OR a genuinely strong spike (`> eff_core_threshold + 0.65`, preserving real
+    // 1-cell specular highlights/dots while stopping random background specks from inflating 10x).
+    let strong_singleton_threshold = eff_core_threshold + 0.65;
+    let mut despeckled = vec![false; total_cells];
+    let mut despeckled_cells = 0usize;
+    for y in 0..h_lat {
+        let y_lo = y.saturating_sub(1);
+        let y_hi = (y + 1).min(h_lat - 1);
+        for x in 0..w_lat {
+            let idx = y * w_lat + x;
+            if !raw_active[idx] {
+                continue;
+            }
+            if energy[idx] > strong_singleton_threshold {
+                despeckled[idx] = true;
+                despeckled_cells += 1;
+                continue;
+            }
+            let x_lo = x.saturating_sub(1);
+            let x_hi = (x + 1).min(w_lat - 1);
+            let mut active_nb = 0usize;
+            for ny in y_lo..=y_hi {
+                for nx in x_lo..=x_hi {
+                    if (ny != y || nx != x) && raw_active[ny * w_lat + nx] {
+                        active_nb += 1;
+                    }
+                }
+            }
+            if active_nb >= 2 {
+                despeckled[idx] = true;
+                despeckled_cells += 1;
+            }
+        }
+    }
+    if despeckled_cells == 0 {
+        return Ok(RoiTileSelection::AllTiles {
+            reason: RoiBypassReason::SubtleBelowThreshold,
+            stats: make_stats(
+                total_tiles,
+                0,
+                0,
+                global_mean_shift,
+                max_channel_mean_shift,
+                p50_energy,
+                p25_energy,
+                p50_energy,
+                p90_energy,
+                max_cell_energy,
+            ),
+        });
+    }
+
+    // Pass 3a: 8-connected hysteresis expansion from despeckled cores across soft cast-shadow tails.
     let (hysteresis_active, hysteresis_cells) =
-        hysteresis_expand_2d(&raw_active, &energy, h_lat, w_lat, eff_subtle_threshold);
+        hysteresis_expand_2d(&despeckled, &energy, h_lat, w_lat, eff_subtle_threshold);
     if (hysteresis_cells as f64 / total_cells as f64) > cfg.max_active_cell_fraction {
         return Ok(RoiTileSelection::AllTiles {
             reason: RoiBypassReason::ActiveCellFractionExceeded,
