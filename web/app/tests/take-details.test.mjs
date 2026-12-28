@@ -460,6 +460,7 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
       checkpoint: null,
       loras: [{ model: "acme/film-grain@1", strength: 0.7 }],
     },
+    inferredParams: [],
   }
 
   function renderView(uiState, details = sampleDetails) {
@@ -589,5 +590,84 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
       scope,
     })
     assert.equal(openedDetails.panel, "details")
+  })
+
+  it("extracts and renders read-only inferred_params chips in Expanded prompt and Take details (cl-1844)", () => {
+    const videoTools = new Map([
+      [
+        "_/minimax-h3/generate",
+        {
+          id: "_/minimax-h3/generate",
+          package: "_/minimax-h3",
+          package_title: "MiniMax H3",
+          function: "generate",
+          release: "0.3.0",
+          name: "shot",
+          label: "Generate",
+          makes: "video",
+          fields: [
+            { field: "prompt", type: "prompt", label: "Prompt" },
+            { field: "duration_s", type: "number", label: "Duration", hidden: true, default: 5 },
+            { field: "generate_audio", type: "toggle", label: "Generate audio", hidden: true, default: true },
+            { field: "hear_source_audio", type: "toggle", label: "Hear source audio", hidden: true, default: false },
+          ],
+        },
+      ],
+    ])
+    const extracted = extractTakeDetails(
+      {
+        number: 3,
+        state: "done",
+        origin: "generated",
+        tool: "_/minimax-h3/generate",
+        inferred_params: {
+          duration_s: 10,
+          generate_audio: false,
+          hear_source_audio: true,
+        },
+        fields: {
+          prompt: "Dancer syncing to <Audio 1>",
+          enhanced: {
+            "minimax-h3/generate": {
+              prompt: "[Shot 1] At 00:00.000, dancer moves in rhythm with <Audio 1>.",
+              active: true,
+              rewriter: "qwen4",
+              rewriter_label: "Qwen-4",
+            },
+          },
+        },
+      },
+      videoTools,
+    )
+    assert.ok(extracted)
+    assert.deepEqual(
+      extracted.inferredParams.map((chip) => chip.label),
+      ["10 s", "Audio off", "Source audio"],
+    )
+
+    const scope = "shot:3"
+    const expanded = reduceTakeDetailsUiState(createTakeDetailsUiState(scope), {
+      type: "toggle",
+      panel: "expanded",
+      scope,
+    })
+    const expandedHtml = renderView(expanded, extracted)
+    assert.match(expandedHtml, /data-inferred-params="true"/)
+    assert.match(expandedHtml, />10 s</)
+    assert.match(expandedHtml, />Audio off</)
+    assert.match(expandedHtml, />Source audio</)
+    assert.doesNotMatch(expandedHtml, /<input|<select/)
+
+    const detailsOpen = reduceTakeDetailsUiState(createTakeDetailsUiState(scope), {
+      type: "toggle",
+      panel: "details",
+      scope,
+    })
+    const detailsHtml = renderView(detailsOpen, extracted)
+    assert.match(detailsHtml, /data-detail-row="inferred-params"/)
+    assert.match(detailsHtml, />10 s</)
+    assert.match(detailsHtml, />Audio off</)
+    assert.match(detailsHtml, />Source audio</)
+    assert.doesNotMatch(detailsHtml, /<input|<select/)
   })
 })

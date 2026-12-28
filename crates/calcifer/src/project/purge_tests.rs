@@ -86,7 +86,7 @@ async fn a_deleted_box_waits_only_for_a_render_that_uses_it() {
     folder.act(|| {
         folder.keep_snapshot(&digest, &snapshot)?;
         folder.update_walk(|walk| {
-            walk.walk.asks.push(folder::Ask { id: "waits".into(), digest: digest.clone(), takes: vec![take.clone()], ..Default::default() });
+            walk.walk.asks.push(folder::Ask { id: "waits".into(), digest: digest.clone(), takes: vec![take.clone()].into(), ..Default::default() });
             walk.walk.runs.insert(42, None);
         })
     }).unwrap();

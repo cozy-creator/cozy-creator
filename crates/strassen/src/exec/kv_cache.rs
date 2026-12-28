@@ -4411,7 +4411,7 @@ mod tests {
 
         // Idle models aren't asked if that was enough.
         static IDLE_ASKED: AtomicUsize = AtomicUsize::new(0);
-        budget.asks_idle(|_| {
+        budget.asks_idle(|_, _| {
             IDLE_ASKED.fetch_add(1, Ordering::Relaxed);
         });
 

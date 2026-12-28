@@ -863,6 +863,12 @@ export type DevBuild = { sha256: Digest, name: string, version?: string | null, 
 export type Digest = string;
 
 /**
+ * This computer's disk with too little room for its machine to start: what a person reads, and the models they can remove
+ * (`POST /v1/machines/local/models/remove`), least recently used first. None on another disk is listed.
+ */
+export type DiskFull = { line: string, models: Array<Removable>, };
+
+/**
  * What a take of a box would be made of. The `active` one is what the box itself says now: its own `fields` are from when it was last left.
  * Also what `PUT /v1/projects/{id}/assets/{name}/drafts/{draft}` takes, where the address has its `id`.
  */
@@ -1694,6 +1700,10 @@ held?: string | null,
  */
 unheld?: string | null,
 /**
+ * On `local`, while its machine doesn't run: its disk is full (cl-1857).
+ */
+disk_full?: DiskFull | null,
+/**
  * What Calcifer itself does with it (cl-1761), beside what the machine does (`status.activity`): said without a status too.
  */
 operations?: Array<Operation>, };
@@ -2318,7 +2328,7 @@ export type NoMachine = {
  */
 needs: string,
 /**
- * Why, once: `This computer has no GPU, and nothing measured says this runs without one: render it on a new rental.`
+ * Why, once: `This computer has no GPU, and this needs one: render it on a new rental.`
  */
 line: string, };
 
@@ -3978,7 +3988,11 @@ export type TakeNow = { id: string,
 /**
  * The number it lands with. None: this computer makes it, and numbers it as it lands.
  */
-number?: number | null, queued?: boolean, run?: number | null,
+number?: number | null,
+/**
+ * When this take was asked, in epoch milliseconds.
+ */
+created_at_ms?: number | null, queued?: boolean, run?: number | null,
 /**
  * A chat's: the question it answers.
  */
@@ -4543,6 +4557,10 @@ kept?: Array<string>, };
  */
 export type Version = { number: number,
 /**
+ * When this version was asked or created, in epoch milliseconds.
+ */
+created_at_ms?: number | null,
+/**
  * By output name.
  */
 files: { [key in string]: ProjectFile }, made_by?: string | null,
@@ -4619,7 +4637,11 @@ export type VersionPrefix = { number: number,
 /**
  * Its id: the take's that made it, from the render that asked for it on.
  */
-id?: string, prefix: string,
+id?: string,
+/**
+ * When this take was asked or created, in epoch milliseconds.
+ */
+created_at_ms?: number | null, prefix: string,
 /**
  * The take it picked up from.
  */

@@ -18,7 +18,16 @@ pub(super) fn computer(at: &FsPath) -> Arc<Api> {
 }
 
 pub(super) async fn off(api: &Arc<Api>) {
-    assert!(api.machines.local_stopped_if(api.machines.local.host_generation()).await);
+    // Its machine may start or stop by itself between the question which one it is and the stop's turn: then it's asked again.
+    loop {
+        let start = api.machines.local.start.lock().unwrap().clone();
+        if let Some(start) = start {
+            let _ = start.await;
+        }
+        if api.machines.local_stopped_if(api.machines.local.host_generation()).await {
+            break;
+        }
+    }
     api.machines.close();
     api.calcifer.close();
 }

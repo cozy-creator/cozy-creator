@@ -9,7 +9,7 @@
 .focus-card.edits > .image-controls {
   grid-row: 3;
 }
-/* Any other video in Focus (cl-965): the same transport and track, its segments on it, Redo above them. */
+/* Any other video in Focus (cl-965): the same transport and track, with its segments on it. */
 .card.focus-card.plays {
   grid-template-rows: minmax(0, 1fr) auto auto;
 }
@@ -22,11 +22,6 @@
 }
 .focus-card.plays > .here-under {
   grid-row: 4;
-}
-/* A tool that redoes from a seam: its take's bar is as tall with its Redo as without (its 40px, the padding and the line), so the player
-   above it never moves as the playhead crosses a seam, or as a take lands where its render played (Paul, 11-12). */
-.tl-take .tl-bar.redoes {
-  min-height: 53px;
 }
 .tl-take .tl-bar .continues {
   overflow: hidden;

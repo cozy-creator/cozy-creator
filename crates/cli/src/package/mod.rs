@@ -12,6 +12,7 @@ use crate::{Context, output, run::Placement};
 use api::target::Published;
 
 pub(crate) mod author;
+mod built_in;
 mod catalog;
 mod browse;
 mod machine;
@@ -24,7 +25,7 @@ pub(crate) struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Search the Hub's packages, or list installed packages with --on.
+    /// List the built-in packages and search the Hub's, or list installed packages with --on.
     #[command(alias = "list")]
     Ls {
         /// Search words.
@@ -39,7 +40,7 @@ enum Command {
         #[arg(long, value_name = "MACHINE")]
         on: Option<String>,
     },
-    /// Show a package's releases and details from the Hub.
+    /// Show a built-in package's functions, or a package's releases from the Hub.
     Show {
         /// `[org/]name[@release]`.
         package: String,
@@ -98,9 +99,12 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     match args.command {
         Command::Ls { query, limit, offset, on } => match on {
             Some(on) => machine::list(ctx, (on != "all").then(|| on.into()), &query).await,
-            None => catalog::search(ctx, &query.join(" "), output::at_most("--limit", limit, 200), offset).await,
+            None => catalog::search(ctx, &query, output::at_most("--limit", limit, 200), offset).await,
         },
-        Command::Show { package } => catalog::show(ctx, &PackageRef::parse(&package)?).await,
+        Command::Show { package } => match built_in::named(&package) {
+            Some(built_in) => Ok(built_in::show(ctx, &built_in)),
+            None => catalog::show(ctx, &PackageRef::parse(&package)?).await,
+        },
         // A public repository's URL: Calcifer fetches it at a commit and installs it as local code (cl-1127).
         Command::Install { package, placement } if api::target::Git::parse(&package).is_some() => {
             machine::install(ctx, package.trim().to_owned(), None, None, placement.on()?, None).await

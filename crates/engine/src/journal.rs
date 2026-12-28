@@ -100,6 +100,12 @@ pub(crate) struct InputFile {
     pub order: u32,
 }
 
+impl From<api::machine::InputFile> for InputFile {
+    fn from(file: api::machine::InputFile) -> Self {
+        Self { input_id: file.field, digest: file.digest, length: file.length, media_type: file.media_type, order: file.order }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub(crate) struct SubmissionContext {

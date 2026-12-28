@@ -2,13 +2,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { AS_WRITTEN } from "../ui/errorCopy"
 import { useCallback, useState } from "react"
 import type { NoRoom, Rented } from "../api/calcifer"
-import { ApiError } from "../api/client"
 import { projectQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
-import { Failure } from "../panels/common"
-import { ago, shown } from "../panels/format"
 import { Order } from "../panels/machines/Rent"
 import { order, place } from "../panels/machines/order"
+import { useRemovable } from "../panels/machines/removable"
 import { called, cards, stableName } from "../panels/machines/words"
 import type { Project } from "../types"
 import { say } from "../ui/notes"
@@ -16,39 +14,16 @@ import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
 import { type Card, NewRental } from "./RenderOnNew"
 
-/** The models shown before the rest is asked for. */
-const FEW = 3
-
 const pinned = (project: Project) => project.machines ?? []
 
 /** A render its machine's disk has no room for (cl-1175, cl-1762): how much it lacks and why, and the two ways out, each a click: a model
  *  to remove, least recently used first, and a machine rented for it; if only its prompt's rewriter has none, also without that. It goes on
  *  by itself once there's room, or a machine that can run it. */
 export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
-  const { client } = useConnection()
   const store = useCanvasStore()
-  const [all, setAll] = useState(false)
   const { missed } = held
   const [renting, setRenting] = useState(Boolean(missed))
-  const [removing, setRemoving] = useState<string | null>(null)
-  const [gone, setGone] = useState<string[]>([])
-  const [error, setError] = useState<unknown>(null)
-  const [used, setUsed] = useState<string | null>(null)
-  const models = (held.models ?? []).filter((model) => !gone.includes(model.repository))
-  const few = all ? models : models.slice(0, FEW)
-  const remove = async (model: string) => {
-    setRemoving(model)
-    setError(null)
-    setUsed(null)
-    try {
-      await client.removeModel(held.machine, model)
-      setGone((gone) => [...gone, model])
-    } catch (error) {
-      if (error instanceof ApiError && error.body.cause === "model_in_use") setUsed(model)
-      else setError(error)
-    }
-    setRemoving(null)
-  }
+  const { models, rows } = useRemovable(held.machine, held.models)
   if (renting) {
     return (
       <div className="status no-room canvas-control" role="group" aria-label="Render on a new rental">
@@ -83,36 +58,7 @@ export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
           )}
         </div>
       </div>
-      {models.length > 0 && (
-        <div>
-          <Failure error={error} lead="Couldn't remove it" />
-          <ul className="rows held">
-            {few.map((model) => (
-              <li className="heldrow" key={model.repository} data-model={model.repository}>
-                <span className="nm" title={shown(model.repository)}>
-                  {model.label}
-                </span>
-                {used === model.repository ? (
-                  <span className="what ood" role="alert">
-                    in use, try again later
-                  </span>
-                ) : (
-                  <span className="what">{model.used_ms ? `used ${ago(Date.now() - model.used_ms)}` : ""}</span>
-                )}
-                <span className="size">{model.size}</span>
-                <button type="button" className="tb canvas-control" disabled={removing !== null} onClick={() => void remove(model.repository)}>
-                  {removing === model.repository ? "Removing…" : "Remove"}
-                </button>
-              </li>
-            ))}
-          </ul>
-          {models.length > few.length && (
-            <button type="button" className="act canvas-control" onClick={() => setAll(true)}>
-              {models.length - few.length} more
-            </button>
-          )}
-        </div>
-      )}
+      {rows}
     </div>
   )
 }

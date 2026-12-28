@@ -131,6 +131,7 @@ export interface EnhanceAssetResponse {
   reused?: boolean
   timing_ms?: number
   note?: string
+  inferred_params?: Record<string, JsonValue>
 }
 
 /** Normalized `[0..1]` source-image crop payload for `POST /v1/projects/{id}/assets/{name}/crop`. */
@@ -160,6 +161,7 @@ export interface NodeTakeSnapshot {
   run_id?: string
   tool?: string
   routed?: AutoRouteProvenance | null
+  inferred_params?: Record<string, JsonValue> | null
   seed?: number
   fields?: Record<string, JsonValue> | null
   error?: ErrorBody | null

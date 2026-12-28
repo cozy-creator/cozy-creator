@@ -12,7 +12,7 @@ import { NoRoomNotice } from "../NoRoom"
 import { ratioWords } from "../ratios"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "../RenderOnNew"
 import { SlowNotice } from "../RenderTime"
-import { ContinueFrom, Segments } from "../Segments"
+import { Segments } from "../Segments"
 import { activeTakeOf, ratioOf, shownOf, valuesOf } from "../shown"
 import { isRenderAsked, type NodeRecord } from "../state"
 import { TakeDetails } from "../TakeDetails"
@@ -266,7 +266,6 @@ export function FocusFooter({ name, view, vm }: { name: string; view: NodeRecord
               <>
                 {/* Slow here, opened from Render's row: first under the frame (cl-1004). */}
                 <SlowNotice name={name} view={view} />
-                {vm.showContinueFrom && <ContinueFrom name={name} view={view} />}
                 {vm.showBar && <Bar view={view} name={name} />}
                 {/* Looking at a take an image tool made, hide its tool and words: they belong to the next take. */}
                 {/* With no tool, a picture or a video asks nothing and has nothing to render (Paul, 11-12). */}

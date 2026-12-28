@@ -410,13 +410,16 @@ impl Goes {
         Some((&field[..before], list[..digits].parse().ok()?, &list[digits..]))
     }
 
-    /// Whether the go in hand, told `words`, is shown `reference`: one it names, or that no go names, and every sound.
-    fn shows(&self, reference: &Value, words: &str) -> bool {
+    /// Whether the go in hand, told `words`, is shown `reference`: one it names, or that no go
+    /// names, every audio reference, and any `"video"` reference supplying shot audio.
+    fn shows(&self, reference: &Value, words: &str, has_explicit_audio: bool) -> bool {
         let (Some(divided), Some(key)) = (&self.divided, reference.get("key").and_then(Value::as_str)) else { return true };
         let same = &divided.same;
         let mut told = same.people.iter().chain([&same.look, &same.place, &same.light, &same.camera]).chain(divided.segments.iter().flat_map(|segment| [&segment.happens, &segment.ends]));
         let anywhere = told.any(|text| speaks_of(&[text.as_str()], key));
-        reference.get("type").and_then(Value::as_str) == Some("audio") || !anywhere || speaks_of(&[words], key)
+        let keeps_audio = reference.get("type").and_then(Value::as_str) == Some("audio")
+            || video_supplies_audio(&self.asked, has_explicit_audio, reference);
+        keeps_audio || !anywhere || speaks_of(&[words], key)
     }
 
     /// `who` of `Same::people` with the name of the still that shows them: "the pianist, <pianist>: a tall woman".
@@ -482,11 +485,23 @@ impl Goes {
             Some(Value::Object(prompt)) => {
                 prompt.insert("text".into(), json!(words));
                 if let Some(Value::Array(references)) = prompt.get_mut("references") {
+                    let has_explicit_audio = references.iter().any(is_soundtrack_audio);
                     // A sound of the shot's is the whole film's: it goes on where the last go left it.
-                    for sound in references.iter_mut().filter(|reference| last.is_some() && heard(reference)).filter_map(Value::as_object_mut) {
-                        sound.entry(BEGAN).or_insert(json!(0.0));
+                    let is_heard: Vec<bool> = references
+                        .iter()
+                        .map(|reference| last.is_some() && heard_in(&self.asked, references, reference))
+                        .collect();
+                    for (sound, mark) in references.iter_mut().zip(is_heard) {
+                        if mark
+                            && let Some(obj) = sound.as_object_mut()
+                        {
+                            obj.entry(BEGAN).or_insert(json!(0.0));
+                        }
                     }
-                    shown = references.iter().map(|reference| self.shows(reference, &words)).collect();
+                    shown = references
+                        .iter()
+                        .map(|reference| self.shows(reference, &words, has_explicit_audio))
+                        .collect();
                     let mut shown = shown.iter();
                     references.retain(|_| shown.next() == Some(&true));
                     for (one, still) in self.shown() {
@@ -604,9 +619,63 @@ impl Goes {
     }
 }
 
-/// Whether `reference` may have a sound.
-pub fn heard(reference: &Value) -> bool {
-    matches!(reference.get("type").and_then(Value::as_str), Some("audio" | "video"))
+fn has_voice_owner(reference: &Value) -> bool {
+    reference
+        .get("voice_owner")
+        .and_then(Value::as_str)
+        .is_some_and(|owner| !owner.trim().is_empty())
+}
+
+fn is_soundtrack_audio(reference: &Value) -> bool {
+    reference.get("type").and_then(Value::as_str) == Some("audio") && !has_voice_owner(reference)
+}
+
+fn allow_any_audio(payload: &Map<String, Value>) -> bool {
+    let is_edit = payload.get("plate").is_some_and(|v| !v.is_null());
+    let hear_source = payload
+        .get("hear_source_audio")
+        .and_then(Value::as_bool)
+        .unwrap_or(is_edit);
+    let generate_audio = payload
+        .get("generate_audio")
+        .and_then(Value::as_bool)
+        .unwrap_or(!is_edit);
+    hear_source || generate_audio
+}
+
+fn video_supplies_audio(
+    payload: &Map<String, Value>,
+    has_explicit_audio: bool,
+    reference: &Value,
+) -> bool {
+    if !allow_any_audio(payload) || reference.get("type").and_then(Value::as_str) != Some("video") {
+        return false;
+    }
+    if reference.get("use_audio").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let hear_source = payload.get("hear_source_audio").and_then(Value::as_bool) == Some(true);
+    hear_source && !has_explicit_audio
+}
+
+/// Whether `reference` is heard as the shot's soundtrack in `payload` (given all prompt
+/// `references`). Aligns with MiniMax-H3's 4-quadrant audio contract:
+/// - Muted requests (`!allow_any_audio(payload)`, e.g. Q3 `hear_source_audio=false && generate_audio=false`) hear nothing.
+/// - `"audio"` references are heard unless they only lend a character voice (`voice_owner`).
+/// - `"video"` references ignore `voice_owner` and are heard when `use_audio == true` or
+///   `hear_source_audio == true` with no explicit soundtrack `"audio"` reference.
+pub fn heard_in(payload: &Map<String, Value>, references: &[Value], reference: &Value) -> bool {
+    if !allow_any_audio(payload) {
+        return false;
+    }
+    match reference.get("type").and_then(Value::as_str) {
+        Some("audio") => !has_voice_owner(reference),
+        Some("video") => {
+            let has_explicit_audio = references.iter().any(is_soundtrack_audio);
+            video_supplies_audio(payload, has_explicit_audio, reference)
+        }
+        _ => false,
+    }
 }
 
 /// The name and the looks in an entry of `Same::people`: "the baker: a stout man …", "<Amy>".

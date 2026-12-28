@@ -1777,7 +1777,11 @@ impl Calcifer {
             task,
         };
         let (me, key, given, held, digest) = (self.clone(), key.to_owned(), submit.inputs, submit.held, digest.to_owned());
+        // Recorded once the project is stopped, it would be there only after the next one to open it had looked, and had sent it anew (cl-1856).
+        let asked_in = new.project.as_deref().map(|project| self.opened(project).ok_or_else(|| StoreError::Locked("project_not_open".into()))).transpose()?;
+        let step = asked_in.as_ref().map(project::RunOwner::step).transpose()?;
         let (row, fresh) = tokio::task::spawn_blocking(move || {
+            let _step = step;
             // Copied first; then, against a settled run's deletion of the same objects, checked
             // again and recorded under one guard.
             let input_root = match new.project.as_deref() { Some(project)=>me.project_store(project)?.input_root()?, None=>me.inputs.clone() };
@@ -1789,6 +1793,7 @@ impl Calcifer {
             };
             let _staging = lock(&me.staging);
             let inputs = stage(&input_root, &new.spec, &given, &held)?;
+            asked_in.as_ref().map(project::RunOwner::step).transpose()?;
             Ok::<_, Error>(me.submit_routed(&journal, &key, &digest, NewRun { inputs, ..new })?)
         })
         .await

@@ -18,7 +18,7 @@ export interface DraftTake {
   readonly tool: string | null
   /** Deep-cloned snapshot of editable fields (prompt, parameters, models, lora, etc.). */
   readonly fields: Readonly<Record<string, unknown>>
-  /** Creation timestamp in epoch milliseconds. */
+  /** Creation timestamp in epoch milliseconds. Its editor is known by it: the id changes once if it's written on after a cancel. */
   readonly createdAt: number
 }
 
@@ -132,6 +132,12 @@ export function saysSame(draft: DraftSeed, seed: DraftSeed): boolean {
   return draft.tool === seed.tool && deepEqualDraftValue(draft.fields, snapshotDraftFields(seed.fields))
 }
 
+/** As `saysSame`, whatever Calcifer rewrote the prompt to: it writes that into the box while a take is on its way. */
+export function asksSame(draft: DraftSeed, seed: DraftSeed): boolean {
+  const asked = ({ tool, fields }: DraftSeed): DraftSeed => ({ tool, fields: { ...fields, enhanced: undefined } })
+  return saysSame(asked(draft), asked(seed))
+}
+
 export function newDraftId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return `draft-${crypto.randomUUID()}`
@@ -152,15 +158,16 @@ export function ensureActiveDraft(
     if (active) return { state, draft: active, created: false }
   }
   // None of them is what the box says now, unless its words are the same: making another active would lose that one's.
-  const same = state.drafts.find((draft) => saysSame(draft, seed))
+  const same = state.drafts.find((draft) => saysSame(draft, seed)) ?? state.drafts.find((draft) => asksSame(draft, seed))
   if (same) return { state: { ...state, activeDraftId: same.id }, draft: same, created: false }
   const created = createDraftTake(state, seed, createId, now, minNumber)
   return { ...created, created: true }
 }
 
 /**
- * Prepends a new independent draft take slot inheriting `source`, assigned the next unified
- * `vN` take number (`max(state.nextNumber, maxExistingDraft + 1, minNumber + 1)`), and selects it as active.
+ * Prepends a new independent draft take slot inheriting `source`, assigned the next draft
+ * number (`max(1, maxExistingDraft + 1, minNumber + 1)`) without ratcheting past discarded
+ * drafts, and selects it as active.
  */
 export function createDraftTake(
   state: NodeDraftState,
@@ -171,13 +178,14 @@ export function createDraftTake(
 ): { state: NodeDraftState; draft: DraftTake } {
   const maxExisting = state.drafts.reduce((max, draft) => Math.max(max, draft.number), 0)
   const floor = Number.isFinite(minNumber) && minNumber > 0 ? Math.floor(minNumber) : 0
-  const number = Math.max(1, state.nextNumber, maxExisting + 1, floor + 1)
+  const number = Math.max(1, maxExisting + 1, floor + 1)
+  const createdAt = Number.isFinite(now) ? Math.trunc(now) : 0
   const draft: DraftTake = {
     id: createId(),
     number,
     tool: source.tool ?? null,
     fields: snapshotDraftFields(source.fields),
-    createdAt: now,
+    createdAt,
   }
   return {
     draft,
@@ -258,9 +266,12 @@ export function removeDraftTake(
     }
   }
 
+  // Recompute `nextNumber` from remaining drafts so discarding a draft never inflates later drafts (`cl-1854`).
+  const nextNumber = remaining.reduce((max, draft) => Math.max(max, draft.number), 0) + 1
+
   if (!wasActive) {
     return {
-      state: { ...state, drafts: remaining },
+      state: { ...state, drafts: remaining, nextNumber },
       removed,
       wasActive: false,
       nextDraft: null,
@@ -269,7 +280,7 @@ export function removeDraftTake(
 
   if (options.clearActiveOnRemove) {
     return {
-      state: { ...state, drafts: remaining, activeDraftId: null },
+      state: { ...state, drafts: remaining, nextNumber, activeDraftId: null },
       removed,
       wasActive: true,
       nextDraft: null,
@@ -278,10 +289,31 @@ export function removeDraftTake(
 
   const nextDraft = remaining[Math.min(index, remaining.length - 1)]
   return {
-    state: { ...state, drafts: remaining, activeDraftId: nextDraft.id },
+    state: { ...state, drafts: remaining, nextNumber, activeDraftId: nextDraft.id },
     removed,
     wasActive: true,
     nextDraft,
+  }
+}
+
+/**
+ * A draft sent to render is kept under its take's id, among `sent`: while that take is on its way (`going`) it's no draft, and once it's there
+ * (`landed`, a failed one too) it's gone. Whose take is neither was canceled or never came, and is a draft again: `back`.
+ */
+export function settleSent(state: NodeDraftState, sent: readonly DraftTake[], going: ReadonlySet<string>, landed: ReadonlySet<string>): { state: NodeDraftState; sent: DraftTake[]; back: DraftTake[] } {
+  const isOne = (draft: DraftTake) => !going.has(draft.id) && !landed.has(draft.id)
+  const stay = state.drafts.filter(isOne)
+  const back = sent.filter((draft) => isOne(draft) && !stay.some((one) => one.id === draft.id))
+  if (!back.length && stay.length === state.drafts.length && !sent.some((draft) => !going.has(draft.id))) return { state, sent: [...sent], back }
+  const drafts = [...stay, ...back].sort((a, b) => (b.createdAt - a.createdAt) || (b.number - a.number))
+  return {
+    state: {
+      drafts,
+      nextNumber: drafts.reduce((max, draft) => Math.max(max, draft.number), 0) + 1,
+      activeDraftId: stay.some((draft) => draft.id === state.activeDraftId) ? state.activeDraftId : null,
+    },
+    sent: [...sent, ...state.drafts].filter((draft, at, all) => going.has(draft.id) && all.findIndex((one) => one.id === draft.id) === at),
+    back,
   }
 }
 
@@ -355,11 +387,9 @@ function sanitizeNodeDraftState(raw: unknown): NodeDraftState | null {
     drafts.push({ id, number, tool, fields, createdAt })
   }
   if (!drafts.length) return null
+  drafts.sort((a, b) => (b.createdAt - a.createdAt) || (b.number - a.number))
   const maxNumber = drafts.reduce((max, draft) => Math.max(max, draft.number), 0)
-  const nextNumber =
-    typeof raw.nextNumber === "number" && Number.isInteger(raw.nextNumber) && raw.nextNumber > maxNumber
-      ? raw.nextNumber
-      : maxNumber + 1
+  const nextNumber = maxNumber + 1
   const activeDraftId =
     typeof raw.activeDraftId === "string" && seenIds.has(raw.activeDraftId) ? raw.activeDraftId : null
   return { drafts, nextNumber, activeDraftId }

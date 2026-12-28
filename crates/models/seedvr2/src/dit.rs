@@ -376,25 +376,14 @@ pub(crate) struct DeviceWindowPlan<'r> {
     total_windows: usize,
 }
 
-fn i32_host_tensor(vals: &[i32]) -> AuthorResult<HostTensor> {
-    let mut bytes = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    HostTensor::from_raw(
-        TensorDesc::new(vec![vals.len()], DType::I32, Layout::Contiguous),
-        bytes,
-    )
-}
-
 pub(crate) async fn upload_window_plan<'r>(
     req: &mut Request<'r>,
     plan: &WindowPlan,
     head_dim: usize,
 ) -> AuthorResult<DeviceWindowPlan<'r>> {
     let l = plan.fwd_rows.len();
-    let fwd_rows = req.import(i32_host_tensor(&plan.fwd_rows)?).await?;
-    let inv_rows = req.import(i32_host_tensor(&plan.inv_rows)?).await?;
+    let fwd_rows = req.import(HostTensor::from_i32(&plan.fwd_rows, [l])?).await?;
+    let inv_rows = req.import(HostTensor::from_i32(&plan.inv_rows, [l])?).await?;
     let cos = req
         .import(HostTensor::from_f32(&plan.cos_f32, [l, head_dim / 2])?)
         .await?;

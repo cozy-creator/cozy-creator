@@ -4542,8 +4542,8 @@ mod tests {
         refuse_next_prepare: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         fail_next_invoke_quiescent: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         cancel_next_invoke_quiescent: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
-        /// The GPUs of a run answer once each has its call, as real ones meet in their exchange. Without it one that ends the run at once
-        /// has the call to the others never sent (cl-1599), and what they were to answer stays for the next run.
+        /// The GPUs of a run answer a load or an invoke once each has its own, as real ones meet in their exchange. Without it one that
+        /// ends the run at once has the call to the others never sent (cl-1599), and what they were to answer stays for the next run.
         answer_together: Arc<Mutex<Option<Arc<std::sync::Barrier>>>>,
         /// How its next invoke ends for want of memory.
         short_on_next_invoke: Arc<Mutex<BTreeMap<PhysicalGpuId, Frame>>>,
@@ -4737,6 +4737,12 @@ mod tests {
             std::thread::spawn(move || {
                 let send_frame = |f: &Frame| serde_json::to_vec(f).ok().is_some_and(|b| seam::write_body(&mut pw_cmd.lock().unwrap(), &b).is_ok());
                 let mut worker_leases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                let together = || {
+                    let others = together_cmd.lock().unwrap().clone();
+                    if let Some(others) = others {
+                        others.wait();
+                    }
+                };
                 while let Ok(cmd) = cmd_rx.recv() {
                     let mut operation = String::new();
                     let reply: Option<Frame> = match cmd {
@@ -4761,6 +4767,7 @@ mod tests {
                                 let _ = pw_cmd.lock().unwrap().shutdown(std::net::Shutdown::Both);
                                 break;
                             }
+                            together();
                             if refuse_load_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "load".into(), ok: false, quiescent: true, code: "load_refused".into(), detail: "injected_load_refusal".into(), ..Frame::default() })
                             } else {
@@ -4843,10 +4850,7 @@ mod tests {
                                     _ => break,
                                 }
                             }
-                            let together = together_cmd.lock().unwrap().clone();
-                            if let Some(together) = together {
-                                together.wait();
-                            }
+                            together();
                             let short = short_inv_cmd.lock().unwrap().remove(&g_cmd);
                             if fail_inv_p_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: false, quiescent: false, poisoned: "injected_cuda_poison".into(), code: "cuda_context_poisoned".into(), detail: "injected_cuda_poison".into(), ..Frame::default() })
@@ -6018,8 +6022,11 @@ mod tests {
         let gang = vec![gpu_id(0), gpu_id(1)];
 
         // 1. Partial gang failure: rank 0 succeeds Load, rank 1 fails Load -> rank 1 released immediately, rank 0 keeps 1 bounded lease.
+        // Rank 0 has its call by then: one that's told before that rank 1 refused loads nothing, and holds no lease.
+        *spawner.answer_together.lock().unwrap() = Some(Arc::new(std::sync::Barrier::new(2)));
         spawner.refuse_next_load.lock().unwrap().insert(gpu_id(1));
         assert!(submit_c2_job(&sched, 1, 2, gang.clone(), make_leased_payload("partial", "h3", digests_ab.clone(), BTreeSet::new(), true), false).is_err());
+        *spawner.answer_together.lock().unwrap() = None;
         let o0 = WorkerLeaseOwner::Permanent { gpu: gpu_id(0), incarnation: 1 };
         let o1 = WorkerLeaseOwner::Permanent { gpu: gpu_id(1), incarnation: 1 };
         assert_eq!((sched.worker_leases().owner_lease_ids(&o0).len(), sched.worker_leases().owner_lease_ids(&o1).len()), (1, 0));
