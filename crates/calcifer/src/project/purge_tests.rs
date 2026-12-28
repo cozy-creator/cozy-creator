@@ -201,3 +201,40 @@ async fn a_photo_taken_out_earlier_goes_as_its_boxs_time_ends() {
         }
     }
 }
+
+/// Performer's time is over, and Undo brings it back without its picture. It gets a photo, which then only its past or a draft of it names. Other had
+/// that once too, and as Other's time ends, the photo stays for Performer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_that_came_back_after_its_time_keeps_its_photo() {
+    for by in ["an edit", "a draft"] {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let (folder, id) = (&project.folder, project.id.as_str());
+        let photo = root.path().join("photo.jpg");
+        std::fs::write(&photo, "a face, before").unwrap();
+        let sha256 = folder.keep(&photo).unwrap();
+        let at = folder.path(&folder.lock().unwrap().files[&sha256].path).unwrap();
+        let looks = json!([{"id": "default", "name": "Default", "prompt": "", "takes": []}]);
+        let with = json!({"character": {"raws": ["<Gone.1>"], "rawPins": [{"sha256": sha256}], "looks": looks}});
+        let without = json!({"fields": {"character": {"raws": [], "rawPins": [], "looks": looks}}});
+        let ends = || drop(purge::purge(folder, now_ms() + purge::window_ms() + 1, &[]).unwrap());
+        asked(&api, id, vec![("DELETE", "assets/Performer".to_owned(), Value::Null)]).await;
+        ends();
+        let mut steps = vec![("POST", "history/undo".to_owned(), json!({}))];
+        match by {
+            "an edit" => steps.extend([
+                ("PATCH", "assets/Performer".to_owned(), json!({"fields": with})),
+                ("PATCH", "assets/Performer".to_owned(), without.clone()),
+            ]),
+            _ => steps.push(("PUT", "assets/Performer/drafts/a".to_owned(), json!({"number": 1, "at_ms": 1, "active": false, "tool": "fixture/video", "fields": with}))),
+        }
+        steps.extend([
+            ("POST", "assets".to_owned(), json!({"name": "Other", "exact": true, "kind": "image", "fields": with})),
+            ("PATCH", "assets/Other".to_owned(), without),
+            ("DELETE", "assets/Other".to_owned(), Value::Null),
+        ]);
+        asked(&api, id, steps).await;
+        ends();
+        assert!(at.exists(), "{by} of Performer still names it");
+    }
+}

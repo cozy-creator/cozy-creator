@@ -256,3 +256,22 @@ async fn a_take_that_a_waiting_render_reads_stays() {
     page.ask("DELETE", &format!("deleted/{}", item.id), Value::Null).await;
     assert!(page.purged(&file));
 }
+
+/// Its time was over and its picture gone as Undo brought the box back. Deleted again, with nothing made since, it's listed again and comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_that_came_back_without_its_files_is_listed_as_it_goes_again() {
+    let root = tempfile::tempdir().unwrap();
+    let (page, face) = Page::open(root.path()).await;
+    let file = page.file(&face);
+    page.ask("DELETE", "assets/Performer", Value::Null).await;
+    let folder = &page.project.folder;
+    let id = folder.lock().unwrap().deleted_box("Performer", "").unwrap().id.clone();
+    folder.update_lock(|lock| lock.end("Performer", &id, now_ms() - purge::window_ms() - 1)).unwrap();
+    assert!(page.purged(&file));
+    page.ask("POST", "history/undo", json!({})).await;
+    page.ask("DELETE", "assets/Performer", Value::Null).await;
+    let listed = page.deleted().await.items;
+    assert_eq!(listed.iter().map(|item| (item.name.as_str(), item.takes)).collect::<Vec<_>>(), [("Performer", 0)]);
+    page.restore(&listed[0].id).await;
+    assert!(page.sees("Performer").is_some());
+}

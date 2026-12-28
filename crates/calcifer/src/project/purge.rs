@@ -298,7 +298,9 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
         let made: BTreeSet<&String> = gone.iter().flat_map(|key| lock.assets[key].on_record()).flat_map(super::folder::Version::kept).collect();
         if gone.iter().any(|key| !lock.assets[key].held_media.is_empty()) {
             let (over, stay): (Vec<_>, Vec<_>) = lock.assets.iter().partition(|(key, held)| set_aside(key) && held.lapsed(now));
-            let boxes: Vec<(String, String)> = over.into_iter().map(|(_, held)| (held.id.clone(), held.name.clone())).collect();
+            // Undo can have brought one back since, without its files and beside this row: what it names counts again.
+            let back = |held: &super::folder::Asset| if held.id.is_empty() { doc.find(&held.name).is_some() } else { doc.assets.iter().any(|asset| asset.id == held.id) };
+            let boxes: Vec<(String, String)> = over.into_iter().filter(|(_, held)| !back(held)).map(|(_, held)| (held.id.clone(), held.name.clone())).collect();
             let takes = stay.into_iter().flat_map(|(_, held)| held.on_record()).chain(lock.pending.values().map(|pending| &pending.version));
             let named = history::named_beside(folder, &boxes, takes)?;
             freed.retain(|sha256| made.contains(sha256) || !gone.iter().any(|key| lock.assets[key].held_media.contains(sha256)) || named.as_ref().is_some_and(|named| !named.has(sha256)));
