@@ -911,6 +911,18 @@ function HeldLine({ field, value }: { field: string; value: unknown }) {
   )
 }
 
+/** Clears hidden-inferable manual override fields back to `null` (Auto) via a normal undoable edit step. */
+export function resetHiddenOverrides(
+  store: Pick<CanvasStore, "setFields">,
+  name: string,
+  overrides: readonly { readonly key: string }[],
+) {
+  return store.setFields(
+    name,
+    Object.fromEntries(overrides.map((item) => [item.key, null])),
+  )
+}
+
 /** What a box asks and holds in Focus, under its frame (what it's written in is in the frame, InFrame), the same for a picture and a video
  *  (cl-938): every field at once, nothing under More or Advanced (cl-934). What's only a thing to set is grouped, named. */
 export function AssetEdit({ name, view, editing, asked, children }: { name: string; view: NodeRecord; editing: boolean; /** The field written elsewhere: a chat's composer. */ asked?: ToolField; children?: ReactNode }) {
@@ -925,12 +937,8 @@ export function AssetEdit({ name, view, editing, asked, children }: { name: stri
   const { beyond, folded, parameters, shown, hasContent } = partitionAssetEditFields(view, fields, inFrame, values, editing)
   const hiddenOverrides = editing ? collectHiddenInferableOverrides(fields, values) : []
   if (!hasContent && hiddenOverrides.length === 0 && !children) return null
-  const resetHiddenOverrides = () => {
-    void store.setFields(
-      name,
-      Object.fromEntries(hiddenOverrides.map((item) => [item.key, null])),
-      `Reset manual overrides on ${name} to Auto`,
-    )
+  const onResetHiddenOverrides = () => {
+    void resetHiddenOverrides(store, name, hiddenOverrides)
   }
   const row = (field: ToolField) => {
     const control = <ControlRow key={field.field} name={name} field={field} view={view} focus={store.focusing === name && field === first} named={folded.includes(field)} />
@@ -949,7 +957,7 @@ export function AssetEdit({ name, view, editing, asked, children }: { name: stri
           <button
             type="button"
             className="manual-overrides-reset canvas-control"
-            onClick={resetHiddenOverrides}
+            onClick={onResetHiddenOverrides}
           >
             Reset to Auto
           </button>

@@ -2,10 +2,11 @@ import assert from "node:assert/strict"
 import { existsSync, readFileSync } from "node:fs"
 import { registerHooks } from "node:module"
 import { dirname, resolve } from "node:path"
-import { describe, it } from "node:test"
+import { after, before, describe, it } from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 import ts from "typescript"
+import { createServer } from "vite"
 
 if (typeof globalThis.document === "undefined") {
   globalThis.document = {
@@ -18,6 +19,17 @@ if (typeof globalThis.window === "undefined") {
   globalThis.window = {
     addEventListener() {},
     removeEventListener() {},
+  }
+}
+for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement"]) {
+  globalThis[kind] ??= class {}
+}
+for (const kind of ["localStorage", "sessionStorage"]) {
+  if (!(kind in globalThis)) {
+    Object.defineProperty(globalThis, kind, {
+      value: { getItem: () => null, setItem() {}, removeItem() {} },
+      configurable: true,
+    })
   }
 }
 
@@ -318,5 +330,158 @@ describe("cl-1844: toolchange never copies hidden fields across tool switches", 
     const toLtx = goingOn(h3Asset, h3Asset.fields, H3_GENERATE, LTX_GENERATE)
     assert.equal(toLtx.fields.duration_s, null)
     assert.equal("duration_s" in (toLtx.row.fields ?? {}), false)
+  })
+})
+
+describe("cl-1844: Reset to Auto records an undoable ASCII-UUID step and handles non-ASCII node names", () => {
+  let vite
+  let CanvasStore
+  let resetHiddenOverrides
+
+  before(async () => {
+    vite = await createServer({
+      root: fileURLToPath(new URL("..", import.meta.url)),
+      configFile: false,
+      appType: "custom",
+      logLevel: "error",
+      server: { middlewareMode: true, ws: false },
+    })
+    ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
+    ;({ resetHiddenOverrides } = await vite.ssrLoadModule("/src/canvas/AssetEdit.tsx"))
+  })
+
+  after(() => vite?.close())
+
+  const tick = () => new Promise((done) => setImmediate(done))
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+  it("allocates a fresh ASCII UUID Cozy-Edit header, records an Undo step, and restores overrides on Undo (even for non-ASCII & comma node names)", async () => {
+    const nodeName = "café_日本語_shot,1"
+    const queue = []
+    const patched = []
+    const undone = []
+
+    const client = {
+      patchAsset: (_project, name, body, write) =>
+        new Promise((resolve) => {
+          patched.push({ name, body: structuredClone(body), write: { ...write } })
+          resolve({
+            name,
+            etag: `e${patched.length + 1}`,
+            was: `e${patched.length}`,
+            heads: [`h${patched.length + 1}`],
+            fields: { prompt: "Rain on neon streets", quality: "standard", turbo: true },
+          })
+        }),
+      undo: (_project, target, write) =>
+        new Promise((resolve) => {
+          undone.push({ target: structuredClone(target), write: { ...write } })
+          resolve({ lost: [] })
+        }),
+      history: async () => ({ entries: [], undo: null, redo: null }),
+    }
+
+    const store = new CanvasStore(client, { add: (action) => queue.push(action), edits: () => [] }, "p")
+    store.attach(new Proxy({}, { get: () => () => undefined }))
+    store.ports = { ...store.ports, readAgain() {}, onFirstRead() {} }
+    store.applyCanvas({ [nodeName]: { x: 0, y: 0 } })
+    const initialFields = {
+      prompt: "Rain on neon streets",
+      quality: "standard",
+      turbo: true,
+      duration_s: 12,
+      generate_audio: false,
+      hear_source_audio: true,
+    }
+    store.applyState({
+      id: "p",
+      name: "p",
+      assets: [
+        {
+          name: nodeName,
+          kind: "video",
+          tool: H3_GENERATE.id,
+          etag: "e1",
+          versions: 0,
+          prefixes: [],
+          takes: [],
+          making: [],
+          fields: initialFields,
+        },
+      ],
+      queue: [],
+      entities: [],
+      heads: ["h1"],
+      seq: 1,
+    })
+
+    const overrides = collectHiddenInferableOverrides(H3_GENERATE.fields, initialFields)
+    assert.deepEqual(
+      overrides.map((o) => o.key),
+      ["duration_s", "generate_audio", "hear_source_audio"],
+    )
+
+    // Trigger the exact Reset to Auto handler used by AssetEdit.tsx.
+    void resetHiddenOverrides(store, nodeName, overrides)
+
+    // 1. Outbox write received a fresh UUID edit ID (ASCII / ISO-8859-1 safe, no commas, never the node name).
+    assert.equal(queue.length, 1)
+    const firstWrite = queue.shift()
+    const firstEdit = firstWrite.edit
+    assert.match(firstEdit, UUID_RE)
+    assert.equal(/[^\x20-\x7e]/.test(firstEdit), false)
+    assert.equal(firstEdit.includes(","), false)
+
+    // 2. PageHistory recorded an optimistic Undo step (would be missing if a 3rd arg bypassed writeStep).
+    const nextUndo = store.history.nextUndo()
+    assert.ok(nextUndo, "Reset to Auto must record a PageHistory Undo step")
+    assert.equal(nextUndo.target.edit, firstEdit)
+
+    // 3. Local values immediately clear all hidden overrides while preserving visible fields.
+    assert.equal(store.valueOf(nodeName, "duration_s"), null)
+    assert.equal(store.valueOf(nodeName, "generate_audio"), null)
+    assert.equal(store.valueOf(nodeName, "hear_source_audio"), null)
+    assert.equal(store.valueOf(nodeName, "quality"), "standard")
+    assert.equal(store.valueOf(nodeName, "turbo"), true)
+    assert.deepEqual(
+      collectHiddenInferableOverrides(H3_GENERATE.fields, {
+        duration_s: store.valueOf(nodeName, "duration_s"),
+        generate_audio: store.valueOf(nodeName, "generate_audio"),
+        hear_source_audio: store.valueOf(nodeName, "hear_source_audio"),
+      }),
+      [],
+    )
+
+    // 4. Flush the write to the mock API client and verify Cozy-Edit (`write.edit`) is that exact ASCII UUID.
+    const writeRes = await firstWrite.send(nodeName, { once: "k1", action: "a1", edit: firstEdit })
+    firstWrite.done(writeRes, 1)
+    await tick()
+    assert.equal(patched.length, 1)
+    assert.deepEqual(patched[0].body.fields, {
+      duration_s: null,
+      generate_audio: null,
+      hear_source_audio: null,
+    })
+    assert.equal(patched[0].write.edit, firstEdit)
+
+    // 5. Pressing Undo optimistically restores every cleared override and targets the exact edit UUID.
+    store.undo()
+    assert.equal(store.valueOf(nodeName, "duration_s"), 12)
+    assert.equal(store.valueOf(nodeName, "generate_audio"), false)
+    assert.equal(store.valueOf(nodeName, "hear_source_audio"), true)
+    assert.equal(queue.length, 1)
+    const undoAction = queue.shift()
+    const undoRes = await undoAction.send("u1", "a2", 2)
+    undoAction.done(undoRes, 2)
+    await tick()
+    assert.equal(undone.length, 1)
+    assert.deepEqual(undone[0].target, { edit: firstEdit })
+
+    // 6. A second Reset to Auto allocates a distinct UUID (never colliding with earlier history entries).
+    void resetHiddenOverrides(store, nodeName, overrides)
+    assert.equal(queue.length, 1)
+    const secondEdit = queue.shift().edit
+    assert.match(secondEdit, UUID_RE)
+    assert.notEqual(secondEdit, firstEdit)
   })
 })
