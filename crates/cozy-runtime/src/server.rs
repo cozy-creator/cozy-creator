@@ -1917,7 +1917,7 @@ impl ExecutorSession {
                 },
                 ..Frame::default()
             };
-            write_frame(writer, &frame)?;
+            write_frame(&mut *writer, &frame)?;
             self.emit_residency_report(writer, true)?;
         }
         Ok(())
