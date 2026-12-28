@@ -414,6 +414,12 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
                 wasm: Some(installed),
             });
         }
+        // Of a person's own there's no other version anywhere.
+        if let (Some(asked), Some(has)) = (&release, api.packages.own_version(&installed.package)) {
+            let own = &installed.package;
+            return Err(Error::not_found("release_not_found", format!("{own} is here in version {has}, which you installed from a file, not in {asked}."))
+                .remedy(format!("Use {own}@{has}, or install that version's file.")));
+        }
     }
     if let Some(builtin) = api::builtins::find(&package) {
         return Ok(Resolved::builtin(builtin, function, release));

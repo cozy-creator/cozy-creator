@@ -79,6 +79,10 @@ pub(super) async fn info(
     let Query(ask) = query?;
     let hub = origin(&api, ask.hub.as_deref())?;
     let package = format!("{org}/{name}");
+    // One of the person's own is known here alone.
+    if let Some(release) = api.packages.own_version(&package) {
+        return Ok(Json(PackageDetail { package, latest_release: Some(release.clone()), releases: vec![PackageRelease { release, yanked: false, published: None }] }));
+    }
     let card = (reader(&api, &hub)?.get_package(&org, &name).await)
         .map_err(|e| missing(refusal(&hub, e).0, &package, &name, &hub))?;
     let releases: Vec<PackageRelease> = (card.releases.into_iter())

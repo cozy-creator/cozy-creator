@@ -38,6 +38,8 @@ pub(crate) mod purge;
 #[path = "retired_storage_tests.rs"]
 mod retired_storage_tests;
 #[cfg(test)]
+mod film_tests;
+#[cfg(test)]
 mod plain_tests;
 #[cfg(test)]
 mod rewrite_tests;
@@ -5187,7 +5189,7 @@ async fn approve(
         keyed::answering(StatusCode::OK, &approved);
         Ok(approved)
     }).map_err(Refusal)?;
-    let warnings = settle(&api, &project).await;
+    let warnings = settle(&api, &project, &[&name]).await;
     let etag = folder.reading_boxes(|written| written.get(&name).map(written::Boxed::etag)).map_err(Refusal)?;
     Ok(Json(Approved { warnings, etag, ..approved }))
 }
@@ -5240,14 +5242,14 @@ async fn unpin(
         keyed::answering(StatusCode::OK, &Unpinned { name: name.clone(), version, warnings: vec![], etag });
         Ok(())
     }).map_err(Refusal)?;
-    let warnings = settle(&api, &project).await;
+    let warnings = settle(&api, &project, &[&name]).await;
     let etag = folder.reading_boxes(|written| written.get(&name).map(written::Boxed::etag)).map_err(Refusal)?;
     Ok(Json(Unpinned { name, version, warnings, etag }))
 }
 
-/// What an approval moves at the root: each cut's film and timeline, as it stands now. Nothing is made again (cl-1192): a box is rendered
-/// by name. What fails is answered.
-async fn settle(api: &Arc<Api>, project: &Arc<Project>) -> Vec<String> {
+/// What an approval of `names` moves at the root: the film and timeline of each that's a cut, as it stands now. It changes no other box's, and
+/// looking at one reads the whole film (cl-1883). Nothing is made again (cl-1192): a box is rendered by name. What fails is answered.
+async fn settle(api: &Arc<Api>, project: &Arc<Project>, names: &[&str]) -> Vec<String> {
     let walker = Walk::new(api, project);
     let read = || -> Result<_, Error> {
         let (doc, lock) = (Doc::load(walker.folder())?, walker.folder().lock()?);
@@ -5258,7 +5260,7 @@ async fn settle(api: &Arc<Api>, project: &Arc<Project>) -> Vec<String> {
         Ok(read) => read,
         Err(error) => return vec![error.into_message()],
     };
-    for i in (0..doc.assets.len()).filter(|&i| doc.tool(i) == Some(Tool::Cut)) {
+    for i in names.iter().filter_map(|name| doc.find(name)).filter(|&i| doc.tool(i) == Some(Tool::Cut)) {
         walker.film_follows(&doc, &stand, &lock, i).await;
     }
     if lock.files.values().any(folder::File::unmeasured) {
