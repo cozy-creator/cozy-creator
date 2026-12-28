@@ -41,6 +41,7 @@ use crate::edit_preserve::{
     edge_map, euclidean_distance_transform_sq, gaussian_blur_chw, linear_to_srgb, match_edges,
     mean_rgb_gray, srgb_to_linear,
 };
+use crate::latent_roi::{LatentRoiGate, PixelRoiProjection};
 #[cfg(feature = "ffmpeg")]
 use crate::mux::{
     Mp4FrameStreamReader, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, TempDirGuard,
@@ -139,7 +140,7 @@ pub enum VideoSourceAlignment {
 }
 
 /// Configuration for Phase 1 non-destructive layered VFX video compositing.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VideoCompositeConfig {
     /// Longest measurement grid side in pixels (clamped `>= 32`).
     pub measure_side: usize,
@@ -180,6 +181,11 @@ pub struct VideoCompositeConfig {
     pub blur_sigma: f32,
     /// Bounded per-stream working chunk size in bytes for Pass 2 (default `64 MiB`).
     pub max_chunk_bytes: usize,
+    /// Optional per-frame latent-space outer ROI gates (`cr-766`), indexed by generated video
+    /// frame (`0..num_frames`). Pixels strictly outside a frame's projected dilated gate are
+    /// guaranteed untouched (`α ≡ 0.0`), suppressing background grain flicker and skipping
+    /// unnecessary Pass 2 upscaling and shading.
+    pub outer_roi_gates: Option<Vec<LatentRoiGate>>,
 }
 
 impl Default for VideoCompositeConfig {
@@ -211,15 +217,40 @@ impl VideoCompositeConfig {
             grow_fraction: VIDEO_COMPOSITE_GROW_FRACTION,
             blur_sigma: VIDEO_COMPOSITE_BLUR_SIGMA,
             max_chunk_bytes: VIDEO_COMPOSITE_MAX_CHUNK_BYTES,
+            outer_roi_gates: None,
         }
     }
 
     /// Forced compositing (`On` mode) bypassing global-edit / relight / framing auto-bypass gates.
     pub const fn forced() -> Self {
         Self {
+            measure_side: VIDEO_COMPOSITE_MEASURE_SIDE,
             auto_bypass: false,
-            ..Self::auto()
+            source_alignment: VideoSourceAlignment::CoverCrop,
+            temporal_mask_radius: VIDEO_COMPOSITE_TEMPORAL_MASK_RADIUS,
+            color_ema_radius: VIDEO_COMPOSITE_COLOR_EMA_RADIUS,
+            changed_delta_e: VIDEO_COMPOSITE_CHANGED_DELTA_E,
+            still_delta_e: VIDEO_COMPOSITE_STILL_DELTA_E,
+            global_changed_fraction: VIDEO_COMPOSITE_GLOBAL_CHANGED_FRACTION,
+            max_edited_matte_fraction: VIDEO_COMPOSITE_MAX_EDITED_MATTE_FRACTION,
+            min_still_fraction: VIDEO_COMPOSITE_MIN_STILL_FRACTION,
+            global_relight_delta_e: VIDEO_COMPOSITE_GLOBAL_RELIGHT_DELTA_E,
+            global_relight_chroma: VIDEO_COMPOSITE_GLOBAL_RELIGHT_CHROMA,
+            max_still_half_residual_de: VIDEO_COMPOSITE_MAX_STILL_HALF_RESIDUAL_DE,
+            min_edge_corr: VIDEO_COMPOSITE_MIN_EDGE_CORR,
+            ratio_tolerance: VIDEO_COMPOSITE_RATIO_TOLERANCE,
+            max_upscale_to_gen: VIDEO_COMPOSITE_MAX_UPSCALE_TO_GEN,
+            grow_fraction: VIDEO_COMPOSITE_GROW_FRACTION,
+            blur_sigma: VIDEO_COMPOSITE_BLUR_SIGMA,
+            max_chunk_bytes: VIDEO_COMPOSITE_MAX_CHUNK_BYTES,
+            outer_roi_gates: None,
         }
+    }
+
+    /// Attach per-frame latent-space outer ROI gates (`cr-766`) to this video composite config.
+    pub fn with_outer_roi_gates(mut self, gates: Vec<LatentRoiGate>) -> Self {
+        self.outer_roi_gates = Some(gates);
+        self
     }
 }
 
@@ -463,6 +494,35 @@ fn check_pre_guards(geom: &CompositeGeometry, cfg: &VideoCompositeConfig) -> Opt
     None
 }
 
+fn validate_outer_roi_gates(cfg: &VideoCompositeConfig) -> Result<()> {
+    if let Some(gates) = cfg.outer_roi_gates.as_deref() {
+        for gate in gates {
+            gate.validate()?;
+        }
+    }
+    Ok(())
+}
+
+fn check_outer_roi_global_bypass(
+    cfg: &VideoCompositeConfig,
+    num_frames: usize,
+) -> Option<String> {
+    if !cfg.auto_bypass || num_frames == 0 {
+        return None;
+    }
+    let gates = cfg.outer_roi_gates.as_deref()?;
+    let checked = gates.len().min(num_frames);
+    if checked == 0 {
+        return None;
+    }
+    let bypassed = gates[..checked].iter().filter(|g| g.global_bypass).count();
+    if bypassed * 2 > checked {
+        Some("most frames changed across the whole picture in latent space".into())
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct FrameGrade {
     gain: [f32; 3],
@@ -513,6 +573,7 @@ struct PerFrameRaw {
     raw_soft: Vec<f32>,
     cleaned_core: Vec<bool>,
     de_corr: Vec<f32>,
+    outer_gate: Option<PixelRoiProjection>,
     stats: FrameStats,
 }
 
@@ -764,6 +825,7 @@ fn analyze_measurement_frame(
     mw: usize,
     mh: usize,
     cfg: &VideoCompositeConfig,
+    outer_gate: Option<PixelRoiProjection>,
 ) -> Result<PerFrameRaw> {
     let hw = mw * mh;
     let orig_chw = rgb8_to_chw_f32(&orig_rgb, mw, mh);
@@ -835,7 +897,11 @@ fn analyze_measurement_frame(
         let db = corr_lab[2 * hw + i] - orig_lab[2 * hw + i];
         let de = (dl * dl + da * da + db * db).sqrt();
         de_corr[i] = de;
-        if de > cfg.changed_delta_e {
+        if de > cfg.changed_delta_e
+            && outer_gate
+                .as_ref()
+                .is_none_or(|og| og.contains_pixel(i % mw, i / mw))
+        {
             changed_count += 1;
         }
         if de < cfg.still_delta_e {
@@ -900,6 +966,12 @@ fn analyze_measurement_frame(
     let mut raw_soft = vec![0.0_f32; hw];
     let mut raw_core = vec![false; hw];
     for i in 0..hw {
+        if outer_gate
+            .as_ref()
+            .is_some_and(|og| !og.contains_pixel(i % mw, i / mw))
+        {
+            continue;
+        }
         let d = de_corr[i];
         raw_soft[i] = smoothstep01((d - low_de) * inv_span);
         raw_core[i] = d > cfg.changed_delta_e;
@@ -917,6 +989,7 @@ fn analyze_measurement_frame(
         raw_soft,
         cleaned_core,
         de_corr,
+        outer_gate,
         stats: FrameStats {
             changed_fraction: changed_count as f64 / hw as f64,
             still_fraction: still_count as f64 / hw as f64,
@@ -1099,6 +1172,24 @@ fn finalize_window_frame(
             }
         }
     }
+    if let Some(ref og) = cur.outer_gate {
+        alpha_sum = 0.0;
+        for y in 0..mh {
+            let row = y * mw;
+            if !og.row_is_active(y) {
+                alpha_u8[row..row + mw].fill(0);
+                continue;
+            }
+            for x in 0..mw {
+                let i = row + x;
+                if !og.contains_pixel(x, y) {
+                    alpha_u8[i] = 0;
+                } else {
+                    alpha_sum += f64::from(alpha_u8[i]) / 255.0;
+                }
+            }
+        }
+    }
     let edited_frac = alpha_sum / hw as f64;
 
     // 4. Guarded & bounded annular CIE-Lab boundary-ring color match immediately outside the
@@ -1234,11 +1325,15 @@ struct Pass1Result {
 struct Pass1Runner {
     mw: usize,
     mh: usize,
+    ref_w: usize,
+    ref_h: usize,
     cfg: VideoCompositeConfig,
     win_radius: usize,
     window: VecDeque<PerFrameRaw>,
     /// Index inside `window` of the next frame waiting to be finalized.
     next_to_finalize: usize,
+    /// Global video frame index of the next frame pushed into `window`.
+    next_push_idx: usize,
     alpha_maps: Vec<Vec<u8>>,
     grades: Vec<FrameGrade>,
     raw_rings: Vec<Option<[f32; 3]>>,
@@ -1248,6 +1343,16 @@ struct Pass1Runner {
 
 impl Pass1Runner {
     fn new(mw: usize, mh: usize, cfg: VideoCompositeConfig) -> Self {
+        Self::with_ref_dims(mw, mh, mw, mh, cfg)
+    }
+
+    fn with_ref_dims(
+        mw: usize,
+        mh: usize,
+        ref_w: usize,
+        ref_h: usize,
+        cfg: VideoCompositeConfig,
+    ) -> Self {
         let win_radius = cfg.temporal_mask_radius.max(cfg.color_ema_radius);
         let cap = PASS1_BATCH_FRAMES
             .saturating_add(win_radius.saturating_mul(2))
@@ -1256,10 +1361,13 @@ impl Pass1Runner {
         Self {
             mw,
             mh,
+            ref_w,
+            ref_h,
             cfg,
             win_radius,
             window: VecDeque::with_capacity(cap),
             next_to_finalize: 0,
+            next_push_idx: 0,
             alpha_maps: Vec::new(),
             grades: Vec::new(),
             raw_rings: Vec::new(),
@@ -1274,11 +1382,26 @@ impl Pass1Runner {
         }
         let mw = self.mw;
         let mh = self.mh;
-        let cfg = self.cfg;
-        let analyzed: Result<Vec<PerFrameRaw>> = pairs
-            .into_par_iter()
-            .map(|(orig_rgb, gen_rgb)| analyze_measurement_frame(orig_rgb, gen_rgb, mw, mh, &cfg))
-            .collect();
+        let ref_w = self.ref_w;
+        let ref_h = self.ref_h;
+        let base_idx = self.next_push_idx;
+        self.next_push_idx += pairs.len();
+        let analyzed: Result<Vec<PerFrameRaw>> = {
+            let cfg = &self.cfg;
+            pairs
+                .into_par_iter()
+                .enumerate()
+                .map(|(off, (orig_rgb, gen_rgb))| {
+                    let outer_gate = cfg
+                        .outer_roi_gates
+                        .as_deref()
+                        .and_then(|gs| gs.get(base_idx + off))
+                        .filter(|g| !g.global_bypass && !g.is_all_active())
+                        .map(|g| g.project_to_scaled_grid(mw, mh, ref_w, ref_h));
+                    analyze_measurement_frame(orig_rgb, gen_rgb, mw, mh, cfg, outer_gate)
+                })
+                .collect()
+        };
         for item in analyzed? {
             self.stats.push(item.stats);
             self.window.push_back(item);
@@ -1299,11 +1422,11 @@ impl Pass1Runner {
         let slice = self.window.make_contiguous();
         let mw = self.mw;
         let mh = self.mh;
-        let cfg = self.cfg;
+        let cfg = &self.cfg;
         let results: Vec<(Vec<u8>, FrameGrade, Option<[f32; 3]>, f64)> = (self.next_to_finalize
             ..ready_end)
             .into_par_iter()
-            .map(|center| finalize_window_frame(slice, center, mw, mh, &cfg))
+            .map(|center| finalize_window_frame(slice, center, mw, mh, cfg))
             .collect();
         for (alpha, grade, ring, efrac) in results {
             self.alpha_maps.push(alpha);
@@ -1503,8 +1626,8 @@ fn composite_single_frame_native(
         let a_row0 = &alpha_small[my0 * mw..(my0 + 1) * mw];
         let a_row1 = &alpha_small[my1 * mw..(my1 + 1) * mw];
 
-        // Fast path: untouched top/bottom CoverCrop strip copies native row verbatim.
-        if !in_y && a_row0.iter().all(|&v| v == 0) && a_row1.iter().all(|&v| v == 0) {
+        // Fast path: any untouched row copies native source verbatim (`memcpy`).
+        if a_row0.iter().all(|&v| v == 0) && a_row1.iter().all(|&v| v == 0) {
             out_row.copy_from_slice(orig_row);
             continue;
         }
@@ -1715,7 +1838,10 @@ pub fn composite_video_rgb8_frames(
         ));
     }
 
-    if let Some(reason) = check_pre_guards(&geom, cfg) {
+    validate_outer_roi_gates(cfg)?;
+    if let Some(reason) = check_pre_guards(&geom, cfg)
+        .or_else(|| check_outer_roi_global_bypass(cfg, num_frames))
+    {
         return Ok((
             None,
             VideoCompositeReport {
@@ -1742,7 +1868,8 @@ pub fn composite_video_rgb8_frames(
     }
 
     // Pass 1: sliding-window measurement analysis in bounded batches.
-    let mut pass1 = Pass1Runner::new(geom.mw, geom.mh, *cfg);
+    let mut pass1 =
+        Pass1Runner::with_ref_dims(geom.mw, geom.mh, geom.gen_w, geom.gen_h, cfg.clone());
     for chunk_start in (0..num_frames).step_by(PASS1_BATCH_FRAMES) {
         let chunk_end = (chunk_start + PASS1_BATCH_FRAMES).min(num_frames);
         let batch: Result<Vec<(Vec<u8>, Vec<u8>)>> = (chunk_start..chunk_end)
@@ -1809,6 +1936,9 @@ pub fn composite_video_rgb8_frames(
         let chunk_out: Result<Vec<Vec<u8>>> = (chunk_start..chunk_end)
             .into_par_iter()
             .map(|t| {
+                if p1.alpha_maps[t].iter().all(|&a| a == 0) {
+                    return Ok(orig_frames[t].to_vec());
+                }
                 let upscaled = if needs_upscale {
                     Some(resize_lanczos3_rgb8(
                         gen_frames[t],
@@ -1993,7 +2123,10 @@ pub fn composite_video_files(
         )));
     }
 
-    if let Some(reason) = check_pre_guards(&geom, cfg) {
+    validate_outer_roi_gates(cfg)?;
+    if let Some(reason) = check_pre_guards(&geom, cfg)
+        .or_else(|| check_outer_roi_global_bypass(cfg, expected_gen_frames))
+    {
         return Ok(VideoCompositeReport {
             bypassed: true,
             bypass_reason: Some(reason),
@@ -2051,7 +2184,8 @@ pub fn composite_video_files(
             Some("area+accurate_rnd+full_chroma_int"),
         )?;
         let mut orig_stream = ResampledSourceStream::new(orig_reader, shown.clone());
-        let mut pass1 = Pass1Runner::new(geom.mw, geom.mh, *cfg);
+        let mut pass1 =
+            Pass1Runner::with_ref_dims(geom.mw, geom.mh, geom.gen_w, geom.gen_h, cfg.clone());
         let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(PASS1_BATCH_FRAMES);
         let mut gen_buf = Vec::new();
         let mut tick = 0usize;
@@ -3624,5 +3758,117 @@ mod tests {
             Some("tv"),
             "composited MP4 must inherit Limited (tv) color range from source plate"
         );
+    }
+
+    #[test]
+    fn outer_roi_gates_suppress_background_speckles_and_honor_majority_global_bypass() {
+        let (w, h) = (256usize, 144usize);
+        let (gh, gw) = (9usize, 16usize); // 16 px/cell
+        let n_frames = 4usize;
+
+        let orig_owned: Vec<Vec<u8>> = (0..n_frames)
+            .map(|t| make_textured_scene_frame(w, h, t))
+            .collect();
+        let mut gen_owned: Vec<Vec<u8>> = Vec::with_capacity(n_frames);
+        let mut gates: Vec<LatentRoiGate> = Vec::with_capacity(n_frames);
+
+        // Active center cells `[3..6, 6..10]` (`x in [96..160), y in [48..96)`) with `halo_px = 16`
+        // (1 cell) -> dilated box `[80..176) x [32..112)`.
+        let mut active = vec![false; gh * gw];
+        for gy in 3..6 {
+            for gx in 6..10 {
+                active[gy * gw + gx] = true;
+            }
+        }
+        let gate = LatentRoiGate::from_active_tokens(gh, gw, active, 16).unwrap();
+        let proj = gate.project_to_pixel_bbox_and_mask(w, h);
+        assert_eq!(proj.bbox(), Some((80, 32, 176, 112)));
+
+        for t in 0..n_frames {
+            let mut gen_frame = orig_owned[t].clone();
+            // Real localized crimson edit inside center `[112..144) x [56..88)`.
+            for y in 56..88 {
+                for x in 112..144 {
+                    let p = (y * w + x) * 3;
+                    gen_frame[p] = 230;
+                    gen_frame[p + 1] = 35;
+                    gen_frame[p + 2] = 40;
+                }
+            }
+            // Artificial flickering background noise/speckle blobs strictly outside the gate.
+            for y in 6..18 {
+                for x in 8..24 {
+                    let p = (y * w + x) * 3;
+                    gen_frame[p] = 245;
+                    gen_frame[p + 1] = 240;
+                    gen_frame[p + 2] = 25;
+                }
+            }
+            for y in (h - 20)..(h - 6) {
+                for x in (w - 28)..(w - 8) {
+                    let p = (y * w + x) * 3;
+                    gen_frame[p] = 30;
+                    gen_frame[p + 1] = 240;
+                    gen_frame[p + 2] = 240;
+                }
+            }
+            gen_owned.push(gen_frame);
+            gates.push(gate.clone());
+        }
+
+        let orig_refs: Vec<&[u8]> = orig_owned.iter().map(Vec::as_slice).collect();
+        let gen_refs: Vec<&[u8]> = gen_owned.iter().map(Vec::as_slice).collect();
+        let cfg = VideoCompositeConfig::auto().with_outer_roi_gates(gates);
+        let (out_opt, rep) = composite_video_rgb8_frames(
+            &orig_refs,
+            (w as u32, h as u32),
+            &gen_refs,
+            (w as u32, h as u32),
+            &cfg,
+        )
+        .unwrap();
+        assert!(!rep.bypassed, "localized gated clip should composite, got {rep:?}");
+        let out_frames = out_opt.expect("composited frames");
+
+        for t in 0..n_frames {
+            // Every pixel outside `proj` (including both artificial bright speckle blobs!) MUST be
+            // 100% bit-exact native source (`0` max diff).
+            for y in 0..h {
+                for x in 0..w {
+                    if !proj.contains_pixel(x, y) {
+                        let p = (y * w + x) * 3;
+                        assert_eq!(
+                            &out_frames[t][p..p + 3],
+                            &orig_owned[t][p..p + 3],
+                            "frame {t} pixel ({x},{y}) outside LatentRoiGate must be exact source"
+                        );
+                    }
+                }
+            }
+            // Center edited subject inside gate MUST remain crimson.
+            let c = (72 * w + 128) * 3;
+            assert!(
+                out_frames[t][c] > 200 && out_frames[t][c + 1] < 60,
+                "frame {t} edited center lost under outer_roi_gates: {:?}",
+                &out_frames[t][c..c + 3]
+            );
+        }
+
+        // Majority `global_bypass = true` gates bypass compositing cleanly in Auto mode.
+        let bypass_gate =
+            LatentRoiGate::from_active_tokens(gh, gw, vec![true; gh * gw], 16).unwrap();
+        assert!(bypass_gate.global_bypass);
+        let cfg_bypass = VideoCompositeConfig::auto()
+            .with_outer_roi_gates(vec![bypass_gate; n_frames]);
+        let (bypass_out, bypass_rep) = composite_video_rgb8_frames(
+            &orig_refs,
+            (w as u32, h as u32),
+            &gen_refs,
+            (w as u32, h as u32),
+            &cfg_bypass,
+        )
+        .unwrap();
+        assert!(bypass_rep.bypassed);
+        assert!(bypass_out.is_none());
     }
 }

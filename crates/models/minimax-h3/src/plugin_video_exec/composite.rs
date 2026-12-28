@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use cozy_model_catalog::models::minimax_h3::VideoCompositeMode;
+use strassen_media::latent_roi::LatentRoiGate;
 use strassen_media::mux::{Mp4Reader, Mp4StreamWriterConfig, transcode_mp4_video_copy_audio};
 use strassen_media::video_composite::{
     VideoCompositeConfig, VideoCompositeReport, VideoSourceAlignment, composite_video_files,
@@ -18,12 +19,25 @@ pub(super) fn left_out(why: &str) -> String {
 
 /// `edit` laid over `source`, or as H3 made it if that can't be done, and what its take says of it. A log line says nothing of a video: its
 /// numbers are in the report, which is the run's own.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn over_its_source(
     edit: PathBuf,
     source: &Path,
     mode: VideoCompositeMode,
     writer: &Mp4StreamWriterConfig,
     audio: Option<(&[f32], &[f32])>,
+) -> (PathBuf, VideoCompositeReport, Option<String>) {
+    over_its_source_with_gates(edit, source, mode, writer, audio, None)
+}
+
+/// Like [`over_its_source`] with optional per-frame latent outer ROI gates (`cr-766`).
+pub(super) fn over_its_source_with_gates(
+    edit: PathBuf,
+    source: &Path,
+    mode: VideoCompositeMode,
+    writer: &Mp4StreamWriterConfig,
+    audio: Option<(&[f32], &[f32])>,
+    outer_roi_gates: Option<Vec<LatentRoiGate>>,
 ) -> (PathBuf, VideoCompositeReport, Option<String>) {
     let how = match mode {
         VideoCompositeMode::Auto => VideoCompositeConfig::auto(),
@@ -35,7 +49,11 @@ pub(super) fn over_its_source(
         .map_or(VideoSourceAlignment::CoverCrop, |(src, ed)| {
             recommended_source_alignment((src.width, src.height), (ed.width, ed.height))
         });
-    let how = VideoCompositeConfig { source_alignment, ..how };
+    let how = VideoCompositeConfig {
+        source_alignment,
+        outer_roi_gates,
+        ..how
+    };
     let out = edit.with_file_name("minimax-h3-composited.mp4");
     match composite_video_files(source, &edit, &out, &how, Some(writer), audio) {
         Ok(report) if report.bypassed => {

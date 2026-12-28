@@ -27,6 +27,9 @@ use strassen_media::edit_frame::{
 };
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::image::rgba8_to_rgb8;
+use strassen_media::latent_roi::{
+    LatentRoiGate, LatentRoiGateConfig, latent_roi_halo_px_for_stride,
+};
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
@@ -46,8 +49,8 @@ use strassen_model::{
     PddPlan, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck, TextEncodeRefMedia,
     TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx, catalog_edit_frame,
     detect_outlier_qk_norm_layers, image_dit_package, maybe_apply_in_place_edit_snapback_rgba8,
-    plan_image_dit_geometry, resolve_prepared_or, vae_slot_mount,
-    validate_compressed_ref_grids_and_offset,
+    plan_image_dit_geometry, resolve_prepared_or, should_apply_in_place_edit_snapback,
+    vae_slot_mount, validate_compressed_ref_grids_and_offset,
 };
 
 use crate::model::{
@@ -1354,6 +1357,55 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
         }
     };
     req.tap("latent.final", &final_latent)?;
+    let interior_preserve_post = !layout.upscale
+        && is_pure_outpaint(
+            layout.edit_frame,
+            &layout.effective_prompt,
+            layout.references.len(),
+        );
+    let will_snapback = !layout.upscale
+        && !interior_preserve_post
+        && should_apply_in_place_edit_snapback(
+            layout.has_edit_target,
+            layout.upscale,
+            interior_preserve_post,
+            layout.edit_frame,
+            !layout.references.is_empty(),
+        );
+    let ref0_uncompressed = ref_compressed_coords
+        .as_ref()
+        .is_none_or(|v| v.first().is_none_or(Option::is_none));
+    let outer_roi_gate = if will_snapback
+        && ref_spatial_offsets.is_empty()
+        && ref0_uncompressed
+        && ref_grids.first() == Some(&(target_lat_h, target_lat_w))
+        && let Some(refs_dev) = ref_latents.as_ref()
+        && refs_dev.shape().len() == 3
+        && refs_dev.shape()[0] == 1
+        && refs_dev.shape()[1] >= target_len
+        && refs_dev.shape()[2] == packed_in_ch
+    {
+        let ref0_dev = if refs_dev.shape()[1] == target_len {
+            refs_dev.clone()
+        } else {
+            req.compute(refs_dev, |ops, r| ops.slice(r, 1, 0, target_len))
+                .await?
+        };
+        let z_out_f32 = req.readback(&final_latent).await?.to_f32()?;
+        let z_src_f32 = req.readback(&ref0_dev).await?.to_f32()?;
+        LatentRoiGate::from_latent_diff_hwc(
+            &z_out_f32,
+            &z_src_f32,
+            packed_in_ch,
+            target_lat_h as usize,
+            target_lat_w as usize,
+            latent_roi_halo_px_for_stride(vae_scale as usize),
+            &LatentRoiGateConfig::for_vae_stride(vae_scale as usize),
+        )
+        .ok()
+    } else {
+        None
+    };
     drop((prompt_embeds, ref_latents));
 
     // 6. Unified Qwen-Image VAE decode + optional masked edit preservation + WebP encode.
@@ -1370,12 +1422,6 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
     .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::vae_postprocess".into(), detail: e.to_string() })?;
     let (out_w, out_h) = (decoded.width, decoded.height);
     let mut rgba = decoded.into_rgba8();
-    let interior_preserve_post = !layout.upscale
-        && is_pure_outpaint(
-            layout.edit_frame,
-            &layout.effective_prompt,
-            layout.references.len(),
-        );
     if layout.upscale {
         // The model decodes transparency of its own; an upscale keeps its picture's outline.
         let picture = req.staged_image(&layout.references[0].artifact_id)?;
@@ -1424,6 +1470,7 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
                 edit_frame: layout.edit_frame,
                 primary_ref_artifact_id: layout.references.first().map(|r| r.artifact_id.as_str()),
                 model_label: "qwen-image-2",
+                outer_roi_gate: outer_roi_gate.as_ref(),
             },
         )
         .await?;

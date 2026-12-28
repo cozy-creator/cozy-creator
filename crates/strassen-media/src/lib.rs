@@ -32,6 +32,7 @@ pub mod edit_preserve;
 pub mod fit;
 pub mod image;
 pub mod image_ops;
+pub mod latent_roi;
 pub mod mask;
 pub mod mux;
 pub mod painted;
@@ -99,7 +100,12 @@ pub use edit_preserve::{
     KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig, Kept, SourceImage, blend_outpaint_mask_rgb8,
     is_transparent, keep_unchanged, keep_unchanged_with_config, paste_original_rgba8,
     preserve_unchanged_rgb8, preserve_unchanged_rgb8_masked, preserve_unchanged_rgba8_masked,
-    snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
+    snapback_localized_edit_rgb8, snapback_localized_edit_rgb8_with_gate,
+    snapback_localized_edit_rgba8, snapback_localized_edit_rgba8_with_gate,
+};
+pub use latent_roi::{
+    DEFAULT_LATENT_ROI_HALO_PX_8X, DEFAULT_LATENT_ROI_HALO_PX_16X, LatentRoiBypassReason,
+    LatentRoiGate, LatentRoiGateConfig, PixelRoiProjection, latent_roi_halo_px_for_stride,
 };
 pub use fit::{
     DeliveredFrameSlicer, FrameFit, FrameGrid, SizeRule, VideoCanvasRule, cap_reference_video_size,

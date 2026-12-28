@@ -29,6 +29,7 @@ use std::f64::consts::PI;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::latent_roi::{LatentRoiGate, PixelRoiProjection};
 use crate::{MediaError, Result};
 
 /// Maximum relative aspect-ratio difference before framing counts as changed (`keep.py::RATIO_TOLERANCE`).
@@ -135,12 +136,16 @@ pub struct Kept {
     pub shift: (f64, f64),
     /// Non-empty bypass reason when `keep_unchanged` left `decoded` untouched.
     pub skipped: Option<String>,
+    /// Active coarse latent cell fraction reported by [`KeepUnchangedConfig::outer_roi_gate`]
+    /// when a latent-guided outer gate was supplied (`cr-766`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latent_gate_active_fraction: Option<f32>,
 }
 
 /// Tunable configuration for [`keep_unchanged_with_config`] (`Default` preserves `keep.py`
 /// single-band exact-foreground semantics; [`KeepUnchangedConfig::snapback`] enables Ideogram 4.6
 /// CIE-Lab boundary-ring shade-matching + 2-band frequency blending for localized in-place edits).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct KeepUnchangedConfig {
     pub ratio_tolerance: f64,
     pub max_upscale: f64,
@@ -160,6 +165,10 @@ pub struct KeepUnchangedConfig {
     /// Enable lightweight 2-band frequency blending (wide low-frequency smoothstep + tight
     /// high-frequency cutover so outer feather bands never soften fine skin/fabric texture).
     pub two_band_blend: bool,
+    /// Optional latent-space outer ROI gate (`cr-766`): pixels strictly outside the projected
+    /// dilated gate are guaranteed untouched (`α ≡ 0.0`, direct native source copy), while
+    /// `global_bypass == true` bypasses Snapback immediately without pixel diffing.
+    pub outer_roi_gate: Option<LatentRoiGate>,
 }
 
 impl Default for KeepUnchangedConfig {
@@ -180,6 +189,7 @@ impl Default for KeepUnchangedConfig {
             blur_sigma: KEEP_BLUR_SIGMA,
             shade_match: false,
             two_band_blend: false,
+            outer_roi_gate: None,
         }
     }
 }
@@ -195,6 +205,19 @@ impl KeepUnchangedConfig {
             two_band_blend: true,
             ..Self::default()
         }
+    }
+
+    /// Attach a latent-space outer ROI gate (`cr-766`) to this Snapback configuration.
+    pub fn with_outer_roi_gate(mut self, gate: LatentRoiGate) -> Self {
+        self.outer_roi_gate = Some(gate);
+        self
+    }
+}
+
+fn outer_gate_bypass_reason(gate: &LatentRoiGate) -> String {
+    match gate.bypass_reason {
+        Some(r) => format!("latent outer ROI gate detected global edit ({})", r.as_str()),
+        None => "latent outer ROI gate detected global edit".into(),
     }
 }
 
@@ -249,6 +272,7 @@ enum KeepPlan {
         mask_high_full: Option<Vec<f32>>,
         low_diff_small: Option<(Vec<f32>, usize, usize)>,
         lab_shift: Option<[f32; 3]>,
+        full_gate: Option<PixelRoiProjection>,
         scale: f64,
         shift: (f64, f64),
         aligned_identity: bool,
@@ -285,6 +309,16 @@ fn compute_keep_plan(
     outpaint_mask: Option<&[u8]>,
     cfg: &KeepUnchangedConfig,
 ) -> Result<KeepPlan> {
+    if let Some(gate) = cfg.outer_roi_gate.as_ref() {
+        gate.validate()?;
+        if gate.global_bypass {
+            return Ok(KeepPlan::Bypass {
+                reason: outer_gate_bypass_reason(gate),
+                scale: 1.0,
+                shift: (0.0, 0.0),
+            });
+        }
+    }
     let hw = height * width;
     let valid_full_count = if let Some(mask) = outpaint_mask {
         if mask.len() != hw {
@@ -373,8 +407,34 @@ fn compute_keep_plan(
         )?
     };
 
+    // Fast path: empty latent outer ROI gate (`z_out == z_src`, 0 active cells) -> preserve 100%
+    // of original source pixels without FFT, blur, Lab, or EDT work (`cr-766`).
+    if cfg
+        .outer_roi_gate
+        .as_ref()
+        .is_some_and(LatentRoiGate::is_empty)
+    {
+        return Ok(KeepPlan::KeepAllSource {
+            source,
+            scale: 1.0,
+            shift: (0.0, 0.0),
+        });
+    }
+
     // 4. Downsample to measurement resolution (max side = cfg.measure_side).
     let (sh, sw) = measurement_dims(height, width, cfg.measure_side);
+    let meas_gate = cfg
+        .outer_roi_gate
+        .as_ref()
+        .filter(|g| !g.global_bypass && !g.is_all_active())
+        .map(|g| g.project_to_scaled_grid(sw, sh, width, height));
+    if meas_gate.as_ref().is_some_and(PixelRoiProjection::is_empty) {
+        return Ok(KeepPlan::KeepAllSource {
+            source,
+            scale: 1.0,
+            shift: (0.0, 0.0),
+        });
+    }
     let small_source = crate::resize::resize_area_chw_f32(&source, 3, height, width, sh, sw)?;
     let small_output = crate::resize::resize_area_chw_f32(output, 3, height, width, sh, sw)?;
     let shw = sh * sw;
@@ -593,7 +653,11 @@ fn compute_keep_plan(
         let db = lab_corr[2 * shw + at] - lab_source[2 * shw + at];
         let de = (dl * dl + da * da + db * db).sqrt();
         de_corr[i] = de;
-        if de > cfg.changed_delta_e {
+        if de > cfg.changed_delta_e
+            && meas_gate
+                .as_ref()
+                .is_none_or(|mg| mg.contains_pixel(i % sw, i / sw))
+        {
             core[i] = true;
             changed_count += 1;
         }
@@ -646,6 +710,20 @@ fn compute_keep_plan(
     } else {
         for i in 0..shw {
             alpha_low_small[i] = if core[i] { 1.0 } else { 0.0 };
+        }
+    }
+    if let Some(ref mg) = meas_gate {
+        for y in 0..sh {
+            if !mg.row_is_active(y) {
+                alpha_low_small[y * sw..(y + 1) * sw].fill(0.0);
+                continue;
+            }
+            let row = y * sw;
+            for x in 0..sw {
+                if !mg.contains_pixel(x, y) {
+                    alpha_low_small[row + x] = 0.0;
+                }
+            }
         }
     }
 
@@ -723,6 +801,20 @@ fn compute_keep_plan(
                 }
             }
         }
+        if let Some(ref mg) = meas_gate {
+            for y in 0..sh {
+                if !mg.row_is_active(y) {
+                    alpha_high_small[y * sw..(y + 1) * sw].fill(0.0);
+                    continue;
+                }
+                let row = y * sw;
+                for x in 0..sw {
+                    if !mg.contains_pixel(x, y) {
+                        alpha_high_small[row + x] = 0.0;
+                    }
+                }
+            }
+        }
         let mask_high = crate::resize::bilinear_interpolate_planes_f32(
             &alpha_high_small,
             1,
@@ -769,10 +861,16 @@ fn compute_keep_plan(
         false,
     )?;
 
+    let full_gate = cfg
+        .outer_roi_gate
+        .as_ref()
+        .filter(|g| !g.global_bypass && !g.is_all_active())
+        .map(|g| g.project_to_pixel_bbox_and_mask(width, height));
+
     let warped_full = if aligned_identity {
         None
     } else {
-        Some(warp_chw(
+        Some(warp_chw_roi(
             output,
             3,
             height,
@@ -782,16 +880,38 @@ fn compute_keep_plan(
             tx,
             ty,
             WarpMode::Bicubic,
+            full_gate.as_ref().and_then(PixelRoiProjection::bbox),
         ))
     };
     let mean_changed: f64 = if let Some(mask) = outpaint_mask {
-        mask_full
-            .iter()
-            .zip(mask.iter())
-            .filter(|&(_, &m)| m == 0)
-            .map(|(&v, _)| f64::from(v))
-            .sum::<f64>()
-            / valid_full_count as f64
+        let mut sum = 0.0_f64;
+        for y in 0..height {
+            if full_gate.as_ref().is_some_and(|fg| !fg.row_is_active(y)) {
+                continue;
+            }
+            let row = y * width;
+            for x in 0..width {
+                let i = row + x;
+                if mask[i] == 0 && full_gate.as_ref().is_none_or(|fg| fg.contains_pixel(x, y)) {
+                    sum += f64::from(mask_full[i].clamp(0.0, 1.0));
+                }
+            }
+        }
+        sum / valid_full_count as f64
+    } else if let Some(ref fg) = full_gate {
+        let mut sum = 0.0_f64;
+        for y in 0..height {
+            if !fg.row_is_active(y) {
+                continue;
+            }
+            let row = y * width;
+            for x in 0..width {
+                if fg.contains_pixel(x, y) {
+                    sum += f64::from(mask_full[row + x].clamp(0.0, 1.0));
+                }
+            }
+        }
+        sum / hw as f64
     } else {
         mask_full.iter().map(|&v| f64::from(v)).sum::<f64>() / hw as f64
     };
@@ -802,6 +922,7 @@ fn compute_keep_plan(
         mask_high_full,
         low_diff_small,
         lab_shift,
+        full_gate,
         scale,
         shift,
         aligned_identity,
@@ -841,6 +962,22 @@ pub fn keep_unchanged_with_config(
     }
 
     let hw = height * width;
+    let gate_frac = cfg.outer_roi_gate.as_ref().map(|g| g.active_fraction);
+    if let Some(gate) = cfg.outer_roi_gate.as_ref() {
+        gate.validate()?;
+        if gate.global_bypass {
+            return Ok((
+                decoded_chw.to_vec(),
+                Kept {
+                    fraction: 0.0,
+                    scale: 1.0,
+                    shift: (0.0, 0.0),
+                    skipped: Some(outer_gate_bypass_reason(gate)),
+                    latent_gate_active_fraction: gate_frac,
+                },
+            ));
+        }
+    }
     if channels > 3 {
         let dec_alpha = &decoded_chw[3 * hw..4 * hw];
         let alpha_under = dec_alpha
@@ -855,6 +992,7 @@ pub fn keep_unchanged_with_config(
                     scale: 1.0,
                     shift: (0.0, 0.0),
                     skipped: Some("the edit made the picture transparent".into()),
+                    latent_gate_active_fraction: gate_frac,
                 },
             ));
         }
@@ -877,6 +1015,7 @@ pub fn keep_unchanged_with_config(
                 scale,
                 shift,
                 skipped: Some(reason),
+                latent_gate_active_fraction: gate_frac,
             },
         )),
         KeepPlan::KeepAllSource {
@@ -901,6 +1040,7 @@ pub fn keep_unchanged_with_config(
                     scale,
                     shift,
                     skipped: None,
+                    latent_gate_active_fraction: gate_frac,
                 },
             ))
         }
@@ -911,6 +1051,7 @@ pub fn keep_unchanged_with_config(
             mask_high_full,
             low_diff_small,
             lab_shift,
+            full_gate,
             scale,
             shift,
             aligned_identity: _,
@@ -920,9 +1061,22 @@ pub fn keep_unchanged_with_config(
             let mut out_decoded = vec![0.0_f32; channels * hw];
             for y in 0..height {
                 let row = y * width;
+                if full_gate.as_ref().is_some_and(|fg| !fg.row_is_active(y)) {
+                    for x in 0..width {
+                        let i = row + x;
+                        out_decoded[i] = source[i] * 2.0 - 1.0;
+                        out_decoded[hw + i] = source[hw + i] * 2.0 - 1.0;
+                        out_decoded[2 * hw + i] = source[2 * hw + i] * 2.0 - 1.0;
+                    }
+                    continue;
+                }
                 for x in 0..width {
                     let i = row + x;
-                    let m_low = mask_full[i].clamp(0.0, 1.0);
+                    let m_low = if full_gate.as_ref().is_none_or(|fg| fg.contains_pixel(x, y)) {
+                        mask_full[i].clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     let blended = if m_low <= 0.0 {
                         [source[i], source[hw + i], source[2 * hw + i]]
                     } else {
@@ -959,6 +1113,7 @@ pub fn keep_unchanged_with_config(
                     scale,
                     shift,
                     skipped: None,
+                    latent_gate_active_fraction: gate_frac,
                 },
             ))
         }
@@ -1009,6 +1164,23 @@ fn preserve_unchanged_rgb8_inner(
         )));
     }
 
+    let gate_frac = cfg.outer_roi_gate.as_ref().map(|g| g.active_fraction);
+    if let Some(gate) = cfg.outer_roi_gate.as_ref() {
+        gate.validate()?;
+        if gate.global_bypass {
+            return Ok((
+                output_rgb.to_vec(),
+                Kept {
+                    fraction: 0.0,
+                    scale: 1.0,
+                    shift: (0.0, 0.0),
+                    skipped: Some(outer_gate_bypass_reason(gate)),
+                    latent_gate_active_fraction: gate_frac,
+                },
+            ));
+        }
+    }
+
     let mut output_chw = vec![0.0_f32; 3 * hw];
     for (i, px) in output_rgb.as_chunks::<3>().0.iter().enumerate() {
         output_chw[i] = f32::from(px[0]) / 255.0;
@@ -1028,6 +1200,7 @@ fn preserve_unchanged_rgb8_inner(
                 scale,
                 shift,
                 skipped: Some(reason),
+                latent_gate_active_fraction: gate_frac,
             },
         )),
         KeepPlan::KeepAllSource {
@@ -1064,6 +1237,7 @@ fn preserve_unchanged_rgb8_inner(
                     scale,
                     shift,
                     skipped: None,
+                    latent_gate_active_fraction: gate_frac,
                 },
             ))
         }
@@ -1074,6 +1248,7 @@ fn preserve_unchanged_rgb8_inner(
             mask_high_full,
             low_diff_small,
             lab_shift,
+            full_gate,
             scale,
             shift,
             aligned_identity,
@@ -1086,9 +1261,31 @@ fn preserve_unchanged_rgb8_inner(
                 .enumerate()
                 .for_each(|(y, dst_row)| {
                     let row = y * width;
+                    if full_gate.as_ref().is_some_and(|fg| !fg.row_is_active(y)) {
+                        if same_dims && picture.channels == 3 {
+                            dst_row.copy_from_slice(&picture.pixels[row * 3..(row + width) * 3]);
+                        } else {
+                            for x in 0..width {
+                                let i = row + x;
+                                let dst = &mut dst_row[x * 3..x * 3 + 3];
+                                if same_dims {
+                                    copy_source_pixel_rgb8(picture, i, dst);
+                                } else {
+                                    dst[0] = (source[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                                    dst[1] = (source[hw + i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                                    dst[2] = (source[2 * hw + i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                                }
+                            }
+                        }
+                        return;
+                    }
                     for x in 0..width {
                         let i = row + x;
-                        let m_low = mask_full[i].clamp(0.0, 1.0);
+                        let m_low = if full_gate.as_ref().is_none_or(|fg| fg.contains_pixel(x, y)) {
+                            mask_full[i].clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
                         let dst = &mut dst_row[x * 3..x * 3 + 3];
                         if m_low <= 0.0 {
                             if same_dims {
@@ -1134,6 +1331,7 @@ fn preserve_unchanged_rgb8_inner(
                     scale,
                     shift,
                     skipped: None,
+                    latent_gate_active_fraction: gate_frac,
                 },
             ))
         }
@@ -1232,6 +1430,22 @@ pub fn preserve_unchanged_rgba8_masked(
             output_rgba.len()
         )));
     }
+    let gate_frac = cfg.outer_roi_gate.as_ref().map(|g| g.active_fraction);
+    if let Some(gate) = cfg.outer_roi_gate.as_ref() {
+        gate.validate()?;
+        if gate.global_bypass {
+            return Ok((
+                output_rgba,
+                Kept {
+                    fraction: 0.0,
+                    scale: 1.0,
+                    shift: (0.0, 0.0),
+                    skipped: Some(outer_gate_bypass_reason(gate)),
+                    latent_gate_active_fraction: gate_frac,
+                },
+            ));
+        }
+    }
     let alpha_under = output_rgba
         .as_chunks::<4>()
         .0
@@ -1246,6 +1460,7 @@ pub fn preserve_unchanged_rgba8_masked(
                 scale: 1.0,
                 shift: (0.0, 0.0),
                 skipped: Some("the edit made the picture transparent".into()),
+                latent_gate_active_fraction: gate_frac,
             },
         ));
     }
@@ -1390,13 +1605,22 @@ pub fn snapback_localized_edit_rgb8(
     width: usize,
     height: usize,
 ) -> Result<(Vec<u8>, Kept)> {
-    preserve_unchanged_rgb8(
-        picture,
-        output_rgb,
-        width,
-        height,
-        &KeepUnchangedConfig::snapback(),
-    )
+    snapback_localized_edit_rgb8_with_gate(picture, output_rgb, width, height, None)
+}
+
+/// Like [`snapback_localized_edit_rgb8`] with an optional latent-space outer ROI gate (`cr-766`).
+pub fn snapback_localized_edit_rgb8_with_gate(
+    picture: &SourceImage,
+    output_rgb: &[u8],
+    width: usize,
+    height: usize,
+    outer_roi_gate: Option<LatentRoiGate>,
+) -> Result<(Vec<u8>, Kept)> {
+    let cfg = KeepUnchangedConfig {
+        outer_roi_gate,
+        ..KeepUnchangedConfig::snapback()
+    };
+    preserve_unchanged_rgb8(picture, output_rgb, width, height, &cfg)
 }
 
 /// Automatic drift-less localized edit snapback on RGBA8 outputs (`cr-667`), preserving exact
@@ -1407,14 +1631,22 @@ pub fn snapback_localized_edit_rgba8(
     width: usize,
     height: usize,
 ) -> Result<(Vec<u8>, Kept)> {
-    preserve_unchanged_rgba8_masked(
-        picture,
-        None,
-        output_rgba,
-        width,
-        height,
-        &KeepUnchangedConfig::snapback(),
-    )
+    snapback_localized_edit_rgba8_with_gate(picture, output_rgba, width, height, None)
+}
+
+/// Like [`snapback_localized_edit_rgba8`] with an optional latent-space outer ROI gate (`cr-766`).
+pub fn snapback_localized_edit_rgba8_with_gate(
+    picture: &SourceImage,
+    output_rgba: Vec<u8>,
+    width: usize,
+    height: usize,
+    outer_roi_gate: Option<LatentRoiGate>,
+) -> Result<(Vec<u8>, Kept)> {
+    let cfg = KeepUnchangedConfig {
+        outer_roi_gate,
+        ..KeepUnchangedConfig::snapback()
+    };
+    preserve_unchanged_rgba8_masked(picture, None, output_rgba, width, height, &cfg)
 }
 
 #[inline]
@@ -1568,6 +1800,22 @@ fn warp_chw(
     ty: f64,
     mode: WarpMode,
 ) -> Vec<f32> {
+    warp_chw_roi(x, channels, h, w, sx, sy, tx, ty, mode, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn warp_chw_roi(
+    x: &[f32],
+    channels: usize,
+    h: usize,
+    w: usize,
+    sx: f64,
+    sy: f64,
+    tx: f64,
+    ty: f64,
+    mode: WarpMode,
+    roi_bbox: Option<(usize, usize, usize, usize)>,
+) -> Vec<f32> {
     if sx == 1.0 && sy == 1.0 && tx == 0.0 && ty == 0.0 {
         return x.to_vec();
     }
@@ -1636,6 +1884,11 @@ fn warp_chw(
                     .par_chunks_exact_mut(w)
                     .enumerate()
                     .for_each(|(iy, dst_row)| {
+                        if let Some((_, y0, _, y1)) = roi_bbox
+                            && (iy < y0 || iy >= y1)
+                        {
+                            return;
+                        }
                         let fy = read_at(iy, h, sy, ty, mirror);
                         let y_base = fy.floor() as isize;
                         let dy = (fy - y_base as f64) as f32;
@@ -1655,7 +1908,12 @@ fn warp_chw(
                         let r1 = &src_plane[ys[1] * w..(ys[1] + 1) * w];
                         let r2 = &src_plane[ys[2] * w..(ys[2] + 1) * w];
                         let r3 = &src_plane[ys[3] * w..(ys[3] + 1) * w];
-                        for (dst, &(xs, wx)) in dst_row.iter_mut().zip(x_lut.iter()) {
+                        let (col_start, col_end) = roi_bbox
+                            .map_or((0, w), |(x0, _, x1, _)| (x0.min(w), x1.min(w)));
+                        for (dst, &(xs, wx)) in dst_row[col_start..col_end]
+                            .iter_mut()
+                            .zip(&x_lut[col_start..col_end])
+                        {
                             let v0 = r0[xs[0]] * wx[0]
                                 + r0[xs[1]] * wx[1]
                                 + r0[xs[2]] * wx[2]
@@ -4366,5 +4624,119 @@ mod tests {
             mean_delta < -2.0,
             "outer 2-band feather ring must darken smoothly under negative cast-shadow residual, got mean_delta={mean_delta:.2}"
         );
+    }
+
+    #[test]
+    fn outer_roi_gate_suppresses_background_speckles_keeps_subpixel_feather_and_honors_global_bypass()
+    {
+        // 256x256 textured portrait canvas (`16x16` coarse latent grid @ 16 px/cell).
+        let (w, h) = (256usize, 256usize);
+        let (gh, gw) = (16usize, 16usize);
+        let mut src_pixels = Vec::with_capacity(w * h * 3);
+        let mut dit_pixels = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 3 + y * 5) % 140 + 50) as u8;
+                let g = ((x * 7 + y * 2) % 130 + 60) as u8;
+                let b = ((x * 2 + y * 9) % 120 + 70) as u8;
+                src_pixels.extend_from_slice(&[r, g, b]);
+
+                // Localized circular red edit at center (128, 128), radius 16 px.
+                let d = (x as f32 - 128.0).hypot(y as f32 - 128.0);
+                // Strong artificial background speckles/blobs strictly outside the active gate
+                // (at corners & margins — e.g. VAE texture drift with ΔE >> 25!).
+                let is_bg_speckle = ((12..24).contains(&y) && (12..24).contains(&x))
+                    || ((224..240).contains(&y) && (220..236).contains(&x))
+                    || ((16..28).contains(&y) && (216..232).contains(&x));
+                if d <= 16.0 {
+                    dit_pixels.extend_from_slice(&[235, 35, 35]);
+                } else if is_bg_speckle {
+                    dit_pixels.extend_from_slice(&[240, 240, 20]);
+                } else {
+                    dit_pixels.extend_from_slice(&[r, g, b]);
+                }
+            }
+        }
+        let pic = SourceImage::rgb8(w, h, src_pixels.clone()).unwrap();
+
+        // Latent gate activates ONLY the 2x2 center cells `[7..9, 7..9]` (`[112..144)`) with
+        // `halo_px = 32` -> dilated gate covers cells `[5..11, 5..11]` = pixels `[80..176)`.
+        let mut active = vec![false; gh * gw];
+        for gy in 7..9 {
+            for gx in 7..9 {
+                active[gy * gw + gx] = true;
+            }
+        }
+        let gate = LatentRoiGate::from_active_tokens(gh, gw, active, 32).unwrap();
+        let proj = gate.project_to_pixel_bbox_and_mask(w, h);
+        assert_eq!(proj.bbox(), Some((80, 80, 176, 176)));
+
+        let cfg_gated = KeepUnchangedConfig {
+            measure_side: 256,
+            blur_sigma: 0.0,
+            ..KeepUnchangedConfig::snapback()
+        }
+        .with_outer_roi_gate(gate.clone());
+
+        let (snapped, kept) = preserve_unchanged_rgb8(&pic, &dit_pixels, w, h, &cfg_gated).unwrap();
+        assert!(kept.skipped.is_none(), "unexpected skip: {:?}", kept.skipped);
+        assert_eq!(kept.latent_gate_active_fraction, Some(gate.active_fraction));
+
+        // 1. GUARANTEED exact `0` max diff for EVERY pixel outside the projected dilated gate
+        //    (all 3 artificial background ΔE >> 25 speckle blobs are 100% eliminated!).
+        for y in 0..h {
+            for x in 0..w {
+                if !proj.contains_pixel(x, y) {
+                    let off = (y * w + x) * 3;
+                    assert_eq!(
+                        &snapped[off..off + 3],
+                        &src_pixels[off..off + 3],
+                        "pixel ({x},{y}) outside LatentRoiGate must be exact source copy"
+                    );
+                }
+            }
+        }
+
+        // 2. Inside the gate: center circular edit is preserved, AND corners of the dilated
+        //    latent box `[80..176)` stay exact source (proving sub-pixel circular EDT feathering,
+        //    NOT blocky latent-grid copying!).
+        let center_off = (128 * w + 128) * 3;
+        assert!(
+            snapped[center_off] > 210 && snapped[center_off + 1] < 60,
+            "edited center lost under outer_roi_gate: {:?}",
+            &snapped[center_off..center_off + 3]
+        );
+        let box_corner_off = (82 * w + 82) * 3;
+        assert_eq!(
+            &snapped[box_corner_off..box_corner_off + 3],
+            &src_pixels[box_corner_off..box_corner_off + 3],
+            "untouched corner inside dilated latent box must remain exact source (not blocky!)"
+        );
+
+        // 3. `global_bypass = true` in `outer_roi_gate` immediately bypasses Snapback without
+        //    clipping global edits.
+        let bypass_gate =
+            LatentRoiGate::from_active_tokens(gh, gw, vec![true; gh * gw], 32).unwrap();
+        assert!(bypass_gate.global_bypass);
+        let cfg_bypass = KeepUnchangedConfig {
+            measure_side: 256,
+            ..KeepUnchangedConfig::snapback()
+        }
+        .with_outer_roi_gate(bypass_gate);
+        let (bypassed, kept_bypass) =
+            preserve_unchanged_rgb8(&pic, &dit_pixels, w, h, &cfg_bypass).unwrap();
+        assert!(kept_bypass.skipped.is_some());
+        assert_eq!(kept_bypass.fraction, 0.0);
+        assert_eq!(bypassed, dit_pixels);
+
+        // 4. Empty (0 active cells) `outer_roi_gate` snaps back 100% exact source pixels.
+        let empty_gate =
+            LatentRoiGate::from_active_tokens(gh, gw, vec![false; gh * gw], 32).unwrap();
+        let (all_src, kept_empty) =
+            snapback_localized_edit_rgb8_with_gate(&pic, &dit_pixels, w, h, Some(empty_gate))
+                .unwrap();
+        assert!(kept_empty.skipped.is_none());
+        assert_eq!(kept_empty.fraction, 1.0);
+        assert_eq!(all_src, src_pixels);
     }
 }

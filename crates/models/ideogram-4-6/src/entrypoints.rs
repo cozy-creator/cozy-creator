@@ -29,6 +29,9 @@ use strassen_media::BINARY_MEGAPIXEL;
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::fit::SizeRule;
 use strassen_media::image::{WEBP_VP8L_MAX_DIMENSION, composite_rgba8_over_white, rgb8_to_rgba8};
+use strassen_media::latent_roi::{
+    LatentRoiGate, LatentRoiGateConfig, latent_roi_halo_px_for_stride,
+};
 use strassen_media::resize::{RoundingMode, resize_bicubic_rgb8, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, concat_optional_tensors,
@@ -48,7 +51,7 @@ use strassen_model::{
     BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints, ImageDitPrepareSummary,
     ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
     TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
-    active_primary_edit_frame, apply_in_place_edit_snapback_rgba8, image_dit_package,
+    active_primary_edit_frame, apply_in_place_edit_snapback_rgba8_with_gate, image_dit_package,
     load_full_res_edit_snapback_source, resolve_prepared_or, should_apply_in_place_edit_snapback,
     vae_slot_mount,
 };
@@ -491,7 +494,16 @@ async fn run_ideogram_entrypoint<'r>(
     let scale_dev = req.import(scale_ht).await?;
 
     // Fresh vs `cr-497` resume fast path: on resume, skip TE, reference VAE, and `llm_cond_proj`.
-    let (start_step, init_f32, cond_tokens, num_text, ref_grids, outpaint_mask, raw_edit_source) =
+    let (
+        start_step,
+        init_f32,
+        cond_tokens,
+        num_text,
+        ref_grids,
+        outpaint_mask,
+        raw_edit_source,
+        primary_ref_nchw,
+    ) =
         if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
             let ckpt = decode_ideogram_resume_checkpoint(
                 &resume_bytes,
@@ -517,6 +529,7 @@ async fn run_ideogram_entrypoint<'r>(
                 ckpt.meta.ref_grids,
                 ckpt.outpaint_mask,
                 ckpt.edit_source,
+                None,
             )
         } else {
             // 1. Prompt encoding via native Qwen3-VL-8B-Instruct 13-layer `LayerPack::Interleaved`.
@@ -570,15 +583,30 @@ async fn run_ideogram_entrypoint<'r>(
                 });
             }
 
+            let will_snapback_fresh = should_apply_in_place_edit_snapback(
+                layout.common.has_edit_target,
+                false,
+                interior_preserve,
+                layout.common.edit_frame,
+                has_references,
+            );
+            let mut primary_ref_nchw: Option<Vec<f32>> = None;
             let ref_latents = if prep_refs.vae_inputs.is_empty() {
                 None
             } else {
                 let inv_scale_dev = req.import(inv_scale_ht).await?;
                 let mut packed_refs = Vec::with_capacity(prep_refs.vae_inputs.len());
-                for vae_ht in prep_refs.vae_inputs {
+                for (idx, vae_ht) in prep_refs.vae_inputs.into_iter().enumerate() {
                     let raw_nchw =
                         encode_autoencoder_kl_nchw_adaptive(req, vae_ht, VAE_SLOT, &vae_cfg)
                             .await?;
+                    if idx == 0
+                        && will_snapback_fresh
+                        && raw_nchw.shape()
+                            == [1, vae_cfg.latent_channels, grid_h * 2, grid_w * 2]
+                    {
+                        primary_ref_nchw = Some(req.readback(&raw_nchw).await?.to_f32()?);
+                    }
                     let tokens = req
                         .compute(
                             &(&raw_nchw, &shift_dev, &inv_scale_dev),
@@ -621,6 +649,7 @@ async fn run_ideogram_entrypoint<'r>(
                 ref_grids,
                 prep_refs.outpaint_mask,
                 prep_refs.edit_source,
+                primary_ref_nchw,
             )
         };
 
@@ -700,6 +729,23 @@ async fn run_ideogram_entrypoint<'r>(
         .await?;
     drop((final_latent, shift_dev, scale_dev));
 
+    let outer_roi_gate = if let Some(ref z_src_f32) = primary_ref_nchw {
+        let z_out_f32 = req.readback(&raw_latent_nchw).await?.to_f32()?;
+        LatentRoiGate::from_latent_diff(
+            &z_out_f32,
+            z_src_f32,
+            vae_cfg.latent_channels,
+            grid_h * 2,
+            grid_w * 2,
+            latent_roi_halo_px_for_stride(8),
+            &LatentRoiGateConfig::for_vae_stride(8),
+        )
+        .ok()
+    } else {
+        None
+    };
+    drop(primary_ref_nchw);
+
     let rgb_host =
         decode_autoencoder_kl_nchw_adaptive(req, &raw_latent_nchw, VAE_SLOT, &vae_cfg).await?;
     drop(raw_latent_nchw);
@@ -715,7 +761,7 @@ async fn run_ideogram_entrypoint<'r>(
 
     // 7. Post-decode edit preservation / Snapback:
     //    - Workflow (1) pure outpaint: crisp feathered `paste_original_rgba8`
-    //    - In-place edit / pure crop (`<edit:name>`): `cr-667` drift-less localized edit snapback
+    //    - In-place edit / pure crop (`<edit:name>`): `cr-667`/`cr-766` latent-guided localized edit snapback
     //    - Workflow (2) Edit + Canvas Expansion / plain multi-ref / T2I: raw output
     let interior_preserve_post = has_references
         && is_pure_outpaint(
@@ -751,14 +797,32 @@ async fn run_ideogram_entrypoint<'r>(
         layout.common.edit_frame,
         has_references,
     ) {
-        let src = load_full_res_edit_snapback_source(
-            req,
-            &layout.common.references[0].artifact_id,
-            layout.common.edit_frame,
-            "ideogram_4_6::edit_snapback",
-        )
-        .await?;
-        apply_in_place_edit_snapback_rgba8(&src, rgba_full, eff_w, eff_h, "ideogram-4-6")?
+        if let Some(gate) = outer_roi_gate.as_ref().filter(|g| g.global_bypass) {
+            tracing::info!(
+                model = "ideogram-4-6",
+                out_w = eff_w,
+                out_h = eff_h,
+                latent_gate_bypass = gate.bypass_reason.map_or("global_edit", |r| r.as_str()),
+                "in-place edit snapback bypassed via latent outer ROI gate"
+            );
+            rgba_full
+        } else {
+            let src = load_full_res_edit_snapback_source(
+                req,
+                &layout.common.references[0].artifact_id,
+                layout.common.edit_frame,
+                "ideogram_4_6::edit_snapback",
+            )
+            .await?;
+            apply_in_place_edit_snapback_rgba8_with_gate(
+                &src,
+                rgba_full,
+                eff_w,
+                eff_h,
+                outer_roi_gate.as_ref(),
+                "ideogram-4-6",
+            )?
+        }
     } else {
         rgba_full
     };

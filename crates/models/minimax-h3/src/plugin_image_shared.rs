@@ -535,6 +535,9 @@ pub(crate) struct H3ImagePreparedRun<'r> {
     pub(crate) outpaint_mask: Option<Vec<u8>>,
     pub(crate) edit_source: Option<SourceImage>,
     pub(crate) outpaint_paste: bool,
+    /// Host copy of the primary edit reference's normalized `[C, H_l, W_l]` latent (only captured
+    /// on fresh runs eligible for in-place edit snapback when shapes match target, `cr-766`).
+    pub(crate) primary_ref_latent: Option<(u32, u32, Vec<f32>)>,
     pub(crate) sample_input: H3ImageSampleInput,
 }
 
@@ -563,6 +566,7 @@ pub(crate) async fn unpack_h3_image_resume_checkpoint<'r>(
         outpaint_mask: ckpt.outpaint_mask,
         edit_source: ckpt.edit_source,
         outpaint_paste: ckpt.meta.outpaint_paste,
+        primary_ref_latent: None,
         sample_input: H3ImageSampleInput::Resumed {
             start_step: ckpt.next_step,
             state: ckpt.state,

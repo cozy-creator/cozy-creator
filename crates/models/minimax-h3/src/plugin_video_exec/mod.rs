@@ -37,6 +37,9 @@ use strassen::adapter::{AttentionBackend, InferenceProfile};
 use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_media::fit::{FrameFit, cover_within_aspect};
+use strassen_media::latent_roi::{
+    LatentRoiGate, LatentRoiGateConfig, latent_roi_halo_px_for_stride,
+};
 use strassen_media::mux::{
     Mp4Probe, Mp4Reader, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange,
     mux_rgb8_mp4_bytes,
@@ -65,7 +68,7 @@ use self::av_context::{
     H3ContextSource, encode_context_sound, export_h3_av_context_sidecar,
     finish_context_video_on_request, read_media_raw_bytes,
 };
-use self::composite::{finalize_bypassed_splicing_mp4, left_out, over_its_source};
+use self::composite::{finalize_bypassed_splicing_mp4, left_out, over_its_source_with_gates};
 use self::pause_packet::{
     H3PostDenoiseMeta, finish_h3_step_paused, pack_h3_denoise_plan, unpack_h3_denoise_plan,
     unpack_h3_step_checkpoint,
@@ -1015,6 +1018,7 @@ struct H3PreparedDenoiseState<'r> {
     encoded_hidden: Option<Tensor<'r>>,
     resumed_hs_bf16: Option<HostTensor>,
     post_meta: H3PostDenoiseMeta,
+    guide_latent: Option<([usize; 5], Vec<f32>)>,
 }
 
 enum H3InputPreparation<'r> {
@@ -1027,6 +1031,7 @@ struct H3LeaderLocal<'a, 'r> {
     work_dir: PathBuf,
     encoded_hidden: Option<Tensor<'r>>,
     post_meta: H3PostDenoiseMeta,
+    guide_latent: Option<([usize; 5], Vec<f32>)>,
 }
 
 pub(super) struct H3DecodedMuxResult {
@@ -1067,6 +1072,7 @@ fn prepare_or_resume_h3_inputs<'r>(
             encoded_hidden: None,
             resumed_hs_bf16: ckpt.text_hidden,
             post_meta,
+            guide_latent: None,
         }));
     }
 
@@ -2137,6 +2143,16 @@ fn assemble_h3_denoise_plan<'r>(
             .unwrap_or_default(),
     };
 
+    let guide_latent = if eff_req.composite != VideoCompositeMode::Off
+        && matches!(eff_req.guide_video, Some(MediaSource::Staged(_)))
+        && post_meta.splice.is_none()
+        && post_meta.deliver_start_frame == 0
+    {
+        conds.owned_guide.map(|g| (g.shape, g.video))
+    } else {
+        None
+    };
+
     Ok(H3PreparedDenoiseState {
         plan,
         schedule,
@@ -2144,6 +2160,7 @@ fn assemble_h3_denoise_plan<'r>(
         encoded_hidden: Some(prompt.hidden),
         resumed_hs_bf16: None,
         post_meta,
+        guide_latent,
     })
 }
 
@@ -2196,8 +2213,78 @@ fn capture_first_video_tap_frame(
     }
 }
 
+/// Build per-delivered-frame [`LatentRoiGate`]s for MiniMax-H3 video `edit` compositing
+/// (`cr-766`) by comparing denoised `video_ncthw_f32` against the encoded guide latent per latent
+/// frame and expanding each latent slot to its exact delivered pixel frame range.
+fn build_h3_video_outer_roi_gates(
+    video_ncthw_f32: &[f32],
+    video_shape: [usize; 5],
+    guide_latent: Option<&([usize; 5], Vec<f32>)>,
+    delivered_video_frames: usize,
+) -> Option<Vec<LatentRoiGate>> {
+    let &(g_shape, ref g_lat) = guide_latent?;
+    if delivered_video_frames == 0 || g_shape != video_shape {
+        return None;
+    }
+    let [b, c, f_lat, h_lat, w_lat] = video_shape;
+    if b != 1 || c == 0 || f_lat == 0 || h_lat == 0 || w_lat == 0 {
+        return None;
+    }
+    let expected = c
+        .checked_mul(f_lat)?
+        .checked_mul(h_lat)?
+        .checked_mul(w_lat)?;
+    if video_ncthw_f32.len() != expected || g_lat.len() != expected {
+        return None;
+    }
+
+    let hw = h_lat * w_lat;
+    let fhw = f_lat * hw;
+    let stride = H3_VAE_SPATIAL_COMPRESSION as usize;
+    let halo_px = latent_roi_halo_px_for_stride(stride);
+    let gate_cfg = LatentRoiGateConfig::for_vae_stride(stride);
+
+    let mut z_out_t = vec![0.0_f32; c * hw];
+    let mut z_src_t = vec![0.0_f32; c * hw];
+    let mut latent_gates = Vec::with_capacity(f_lat);
+    for t in 0..f_lat {
+        for ch in 0..c {
+            let src_off = ch * fhw + t * hw;
+            let dst_off = ch * hw;
+            z_out_t[dst_off..dst_off + hw]
+                .copy_from_slice(&video_ncthw_f32[src_off..src_off + hw]);
+            z_src_t[dst_off..dst_off + hw].copy_from_slice(&g_lat[src_off..src_off + hw]);
+        }
+        let gate = LatentRoiGate::from_latent_diff(
+            &z_out_t, &z_src_t, c, h_lat, w_lat, halo_px, &gate_cfg,
+        )
+        .ok()?;
+        latent_gates.push(gate);
+    }
+
+    let ranges = h3_vae_latent_pixel_ranges(delivered_video_frames, f_lat);
+    let fallback = latent_gates.last()?.clone();
+    let mut frame_gates: Vec<Option<LatentRoiGate>> = vec![None; delivered_video_frames];
+    for (t, range) in ranges.into_iter().enumerate() {
+        if let Some(gate) = latent_gates.get(t) {
+            for f in range {
+                if f < delivered_video_frames {
+                    frame_gates[f] = Some(gate.clone());
+                }
+            }
+        }
+    }
+    Some(
+        frame_gates
+            .into_iter()
+            .map(|g| g.unwrap_or_else(|| fallback.clone()))
+            .collect(),
+    )
+}
+
 /// Stage 6: Unpatchify latents, decode 32 kHz stereo audio + canonical tiled video with OOM retry
 /// and zero-duplicate MP4 writer reset, mux BT.709 H.264+AAC MP4, and splice a redo or a pickup into its take.
+#[allow(clippy::too_many_arguments)]
 async fn decode_and_mux_h3_video_audio(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
@@ -2205,6 +2292,7 @@ async fn decode_and_mux_h3_video_audio(
     work_dir: &Path,
     denoise_out: &H3DenoiseOutput,
     post_meta: &H3PostDenoiseMeta,
+    guide_latent: Option<&([usize; 5], Vec<f32>)>,
 ) -> AuthorResult<H3DecodedMuxResult> {
     let deliver_start_frame = post_meta.deliver_start_frame;
     let deliver_end_frame = post_meta.deliver_end_frame;
@@ -2306,7 +2394,20 @@ async fn decode_and_mux_h3_video_audio(
         (mode, Some(MediaSource::Staged(source))) if post_meta.splice.is_none() && deliver_start_frame == 0 => {
             req.progress(1, 1, "decoding");
             req.stage("compositing");
-            let (path, report, warning) = over_its_source(raw_mp4_path, source, mode, &mp4_cfg, audio_slice);
+            let outer_roi_gates = build_h3_video_outer_roi_gates(
+                &video_ncthw_f32,
+                latent_shape,
+                guide_latent,
+                delivered_video_frames as usize,
+            );
+            let (path, report, warning) = over_its_source_with_gates(
+                raw_mp4_path,
+                source,
+                mode,
+                &mp4_cfg,
+                audio_slice,
+                outer_roi_gates,
+            );
             // `raw_mp4_path` was written at CRF 8 (`for_splicing()`) so Pass 2 avoids double-lossy
             // encoding. When `Auto` bypasses (or compositing falls back), re-encode video to
             // `mp4_cfg` (`for_keeping()`, copying AAC) so bypassed deliveries are neither bloated
@@ -2565,6 +2666,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                         work_dir,
                         encoded_hidden: prepared.encoded_hidden,
                         post_meta: prepared.post_meta,
+                        guide_latent: prepared.guide_latent,
                     },
                 })
             },
@@ -2753,6 +2855,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                             &local.work_dir,
                             &denoise_out,
                             &local.post_meta,
+                            local.guide_latent.as_ref(),
                         )
                         .await?;
 

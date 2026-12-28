@@ -20,6 +20,9 @@ use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt, is_pure_outpaint,
     outpaint_paste_allowed, resize_unpadded_overlap_rgb8, resolve_inherited_canvas_aspect,
 };
+use strassen_media::latent_roi::{
+    LatentRoiGate, LatentRoiGateConfig, latent_roi_halo_px_for_stride,
+};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::diffusion::{build_rgb8_spatial_guides, log_spatial_prune_stats};
 use strassen_model::entrypoint_pkg::{
@@ -29,7 +32,7 @@ use strassen_model::geometry::{catalog_edit_frame, validated_edit_frame};
 use strassen_model::{
     BoundaryWirePolicy, InPlaceEditSnapback, ModelError, ResolvedImageRef, Result as ModelResult,
     TextEncodeRequest, TypedPrepareCtx, WeightSlots, image_dit_package, readback_tensor_bf16_bytes,
-    resolve_prepared_or, stage_image_references,
+    resolve_prepared_or, should_apply_in_place_edit_snapback, stage_image_references,
 };
 use tensorfs::store::Checkpoint;
 
@@ -399,6 +402,7 @@ async fn run_ph3_entrypoint<'r>(
         outpaint_mask,
         edit_source: raw_edit_source,
         outpaint_paste: _,
+        primary_ref_latent,
         sample_input,
     } = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
         let canonical_ph3 = PH3ImageConfig::canonical();
@@ -572,6 +576,21 @@ async fn run_ph3_entrypoint<'r>(
             packed_latents.ref_compressed_coords,
         );
 
+        let primary_ref_latent = should_apply_in_place_edit_snapback(
+            norm.has_edit_target,
+            norm.upscale,
+            interior_preserve,
+            norm.edit_frame,
+            !layout.references.is_empty(),
+        )
+        .then(|| {
+            ref_latents_owned
+                .into_iter()
+                .next()
+                .filter(|(lh, lw, _)| (*lh, *lw) == (target_lat_h, target_lat_w))
+        })
+        .flatten();
+
         H3ImagePreparedRun {
             target_width,
             target_height,
@@ -587,6 +606,7 @@ async fn run_ph3_entrypoint<'r>(
             outpaint_mask,
             edit_source: raw_edit_source,
             outpaint_paste: true,
+            primary_ref_latent,
             sample_input: H3ImageSampleInput::Fresh {
                 cond_rows_f32,
                 target_rows_f32,
@@ -710,6 +730,18 @@ async fn run_ph3_entrypoint<'r>(
     }
 
     // 6. Post-denoise `H3ViTDecoder(PH3Image3d)` 256×256 tiled decode with headroom relief + typed OOM retry.
+    let outer_roi_gate = primary_ref_latent.as_ref().and_then(|&(lh, lw, ref z_src)| {
+        LatentRoiGate::from_latent_diff(
+            &latent_5d,
+            z_src,
+            dit_cfg.in_channels as usize,
+            lh as usize,
+            lw as usize,
+            latent_roi_halo_px_for_stride(ratio as usize),
+            &LatentRoiGateConfig::for_vae_stride(ratio as usize),
+        )
+        .ok()
+    });
     let shape_5d = [1usize, dit_cfg.in_channels as usize, 1, target_lat_h as usize, target_lat_w as usize];
     decode_and_finish_h3_image(
         req,
@@ -734,6 +766,7 @@ async fn run_ph3_entrypoint<'r>(
                 edit_frame: norm.edit_frame,
                 primary_ref_artifact_id: layout.references.first().map(|r| r.artifact_id.as_str()),
                 model_label: "p-h3-image",
+                outer_roi_gate: outer_roi_gate.as_ref(),
             },
         },
     )

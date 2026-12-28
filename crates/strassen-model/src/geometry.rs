@@ -10,10 +10,11 @@ use strassen_media::edit_frame::{
     resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
 };
 use strassen_media::edit_preserve::{
-    SourceImage, snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
+    SourceImage, snapback_localized_edit_rgb8_with_gate, snapback_localized_edit_rgba8_with_gate,
 };
 use strassen_media::fit::SizeRule;
 use strassen_media::image::composite_rgba8_over_white;
+use strassen_media::latent_roi::LatentRoiGate;
 
 use crate::{ModelError, Result};
 
@@ -535,10 +536,28 @@ pub fn apply_in_place_edit_snapback_rgb8(
     height: u32,
     model_label: &str,
 ) -> strassen::prelude::Result<Vec<u8>> {
+    apply_in_place_edit_snapback_rgb8_with_gate(source, output_rgb, width, height, None, model_label)
+}
+
+/// Like [`apply_in_place_edit_snapback_rgb8`] with an optional latent-space outer ROI gate
+/// (`cr-766`).
+pub fn apply_in_place_edit_snapback_rgb8_with_gate(
+    source: &SourceImage,
+    output_rgb: Vec<u8>,
+    width: u32,
+    height: u32,
+    outer_roi_gate: Option<&LatentRoiGate>,
+    model_label: &str,
+) -> strassen::prelude::Result<Vec<u8>> {
     let t0 = std::time::Instant::now();
-    let (snapped, kept) =
-        snapback_localized_edit_rgb8(source, &output_rgb, width as usize, height as usize)
-            .map_err(|e| author_op_err(format!("{model_label}::edit_snapback"), e))?;
+    let (snapped, kept) = snapback_localized_edit_rgb8_with_gate(
+        source,
+        &output_rgb,
+        width as usize,
+        height as usize,
+        outer_roi_gate.cloned(),
+    )
+    .map_err(|e| author_op_err(format!("{model_label}::edit_snapback"), e))?;
     tracing::info!(
         model = model_label,
         src_w = source.width,
@@ -546,6 +565,7 @@ pub fn apply_in_place_edit_snapback_rgb8(
         out_w = width,
         out_h = height,
         kept_fraction = format_args!("{:.4}", kept.fraction),
+        latent_gate_active_fraction = ?kept.latent_gate_active_fraction,
         scale = format_args!("{:.5}", kept.scale),
         shift_x = format_args!("{:.2}", kept.shift.0),
         shift_y = format_args!("{:.2}", kept.shift.1),
@@ -565,10 +585,35 @@ pub fn apply_in_place_edit_snapback_rgba8(
     height: u32,
     model_label: &str,
 ) -> strassen::prelude::Result<Vec<u8>> {
+    apply_in_place_edit_snapback_rgba8_with_gate(
+        source,
+        output_rgba,
+        width,
+        height,
+        None,
+        model_label,
+    )
+}
+
+/// Like [`apply_in_place_edit_snapback_rgba8`] with an optional latent-space outer ROI gate
+/// (`cr-766`).
+pub fn apply_in_place_edit_snapback_rgba8_with_gate(
+    source: &SourceImage,
+    output_rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    outer_roi_gate: Option<&LatentRoiGate>,
+    model_label: &str,
+) -> strassen::prelude::Result<Vec<u8>> {
     let t0 = std::time::Instant::now();
-    let (snapped, kept) =
-        snapback_localized_edit_rgba8(source, output_rgba, width as usize, height as usize)
-            .map_err(|e| author_op_err(format!("{model_label}::edit_snapback"), e))?;
+    let (snapped, kept) = snapback_localized_edit_rgba8_with_gate(
+        source,
+        output_rgba,
+        width as usize,
+        height as usize,
+        outer_roi_gate.cloned(),
+    )
+    .map_err(|e| author_op_err(format!("{model_label}::edit_snapback"), e))?;
     tracing::info!(
         model = model_label,
         src_w = source.width,
@@ -576,6 +621,7 @@ pub fn apply_in_place_edit_snapback_rgba8(
         out_w = width,
         out_h = height,
         kept_fraction = format_args!("{:.4}", kept.fraction),
+        latent_gate_active_fraction = ?kept.latent_gate_active_fraction,
         scale = format_args!("{:.5}", kept.scale),
         shift_x = format_args!("{:.2}", kept.shift.0),
         shift_y = format_args!("{:.2}", kept.shift.1),
@@ -586,7 +632,7 @@ pub fn apply_in_place_edit_snapback_rgba8(
     Ok(snapped)
 }
 
-/// Parameters controlling automatic drift-less localized edit snapback (`cr-667`).
+/// Parameters controlling automatic drift-less localized edit snapback (`cr-667`, `cr-766`).
 #[derive(Debug, Clone, Copy)]
 pub struct InPlaceEditSnapback<'a> {
     pub has_edit_target: bool,
@@ -595,11 +641,14 @@ pub struct InPlaceEditSnapback<'a> {
     pub edit_frame: Option<EditFrame>,
     pub primary_ref_artifact_id: Option<&'a str>,
     pub model_label: &'a str,
+    /// Optional latent-space outer ROI gate (`z_out - z_src` or `M_dit`) computed before VAE
+    /// decode (`cr-766`).
+    pub outer_roi_gate: Option<&'a LatentRoiGate>,
 }
 
 /// Conditionally load the full-resolution primary edit source and apply drift-less localized edit
-/// snapback (`cr-667`) to decoded RGB8 pixels when eligible, returning `output_rgb` untouched
-/// otherwise.
+/// snapback (`cr-667`, `cr-766`) to decoded RGB8 pixels when eligible, returning `output_rgb`
+/// untouched otherwise.
 pub async fn maybe_apply_in_place_edit_snapback_rgb8(
     req: &mut strassen::prelude::Request<'_>,
     output_rgb: Vec<u8>,
@@ -619,14 +668,31 @@ pub async fn maybe_apply_in_place_edit_snapback_rgb8(
     ) {
         return Ok(output_rgb);
     }
+    if let Some(gate) = snapback.outer_roi_gate.filter(|g| g.global_bypass) {
+        tracing::info!(
+            model = snapback.model_label,
+            out_w = width,
+            out_h = height,
+            latent_gate_bypass = gate.bypass_reason.map_or("global_edit", |r| r.as_str()),
+            "in-place edit snapback bypassed via latent outer ROI gate"
+        );
+        return Ok(output_rgb);
+    }
     let op = format!("{}::edit_snapback", snapback.model_label);
     let src = load_full_res_edit_snapback_source(req, primary_ref_id, snapback.edit_frame, &op).await?;
-    apply_in_place_edit_snapback_rgb8(&src, output_rgb, width, height, snapback.model_label)
+    apply_in_place_edit_snapback_rgb8_with_gate(
+        &src,
+        output_rgb,
+        width,
+        height,
+        snapback.outer_roi_gate,
+        snapback.model_label,
+    )
 }
 
 /// Conditionally load the full-resolution primary edit source and apply drift-less localized edit
-/// snapback (`cr-667`) to decoded RGBA8 pixels when eligible, returning `output_rgba` untouched
-/// otherwise.
+/// snapback (`cr-667`, `cr-766`) to decoded RGBA8 pixels when eligible, returning `output_rgba`
+/// untouched otherwise.
 pub async fn maybe_apply_in_place_edit_snapback_rgba8(
     req: &mut strassen::prelude::Request<'_>,
     output_rgba: Vec<u8>,
@@ -646,9 +712,26 @@ pub async fn maybe_apply_in_place_edit_snapback_rgba8(
     ) {
         return Ok(output_rgba);
     }
+    if let Some(gate) = snapback.outer_roi_gate.filter(|g| g.global_bypass) {
+        tracing::info!(
+            model = snapback.model_label,
+            out_w = width,
+            out_h = height,
+            latent_gate_bypass = gate.bypass_reason.map_or("global_edit", |r| r.as_str()),
+            "in-place edit snapback bypassed via latent outer ROI gate"
+        );
+        return Ok(output_rgba);
+    }
     let op = format!("{}::edit_snapback", snapback.model_label);
     let src = load_full_res_edit_snapback_source(req, primary_ref_id, snapback.edit_frame, &op).await?;
-    apply_in_place_edit_snapback_rgba8(&src, output_rgba, width, height, snapback.model_label)
+    apply_in_place_edit_snapback_rgba8_with_gate(
+        &src,
+        output_rgba,
+        width,
+        height,
+        snapback.outer_roi_gate,
+        snapback.model_label,
+    )
 }
 
 #[cfg(test)]

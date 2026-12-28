@@ -107,7 +107,8 @@ pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{
     CanvasSizeSpec, ConditionedEditFrameRgb, ConditionedEditFrameRgba, ImageCanvasSpec,
     InPlaceEditSnapback, ResolvedBaseCanvas, active_primary_edit_frame,
-    apply_in_place_edit_snapback_rgb8, apply_in_place_edit_snapback_rgba8,
+    apply_in_place_edit_snapback_rgb8, apply_in_place_edit_snapback_rgb8_with_gate,
+    apply_in_place_edit_snapback_rgba8, apply_in_place_edit_snapback_rgba8_with_gate,
     apply_primary_edit_frame_rgb, author_edit_frame, catalog_edit_frame, crop_rgba8_box,
     load_full_res_edit_snapback_source, maybe_apply_in_place_edit_snapback_rgb8,
     maybe_apply_in_place_edit_snapback_rgba8, patch_token_count,

@@ -24,6 +24,9 @@ use strassen_media::edit_frame::{
     outpaint_paste_allowed, plan_unpadded_overlap_placement, settle_pure_outpaint,
 };
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
+use strassen_media::latent_roi::{
+    LatentRoiGate, LatentRoiGateConfig, latent_roi_halo_px_for_stride,
+};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
@@ -42,8 +45,8 @@ use strassen_model::{
     StepCheckpointWriter, TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage,
     TypedPrepareCtx, active_primary_edit_frame, catalog_edit_frame, checked_grid_area,
     crop_rgba8_box, image_dit_package, maybe_apply_in_place_edit_snapback_rgba8,
-    plan_image_dit_geometry, resolve_prepared_or, vae_slot_mount,
-    validate_compressed_ref_grids_and_offset,
+    plan_image_dit_geometry, resolve_prepared_or, should_apply_in_place_edit_snapback,
+    vae_slot_mount, validate_compressed_ref_grids_and_offset,
 };
 
 use crate::config::{
@@ -812,6 +815,53 @@ async fn run_klein_entrypoint<'r>(
         }
     };
     req.tap("latent.final", &final_latent)?;
+    let interior_preserve_post = !layout.upscale
+        && !layout.references.is_empty()
+        && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
+    let will_snapback = outpaint_mask.is_none()
+        && layout.single_ref_crop_box.is_none()
+        && should_apply_in_place_edit_snapback(
+            layout.has_edit_target,
+            layout.upscale,
+            interior_preserve_post,
+            layout.edit_frame,
+            !layout.references.is_empty(),
+        );
+    let ref0_uncompressed = ref_compressed_coords
+        .as_ref()
+        .is_none_or(|v| v.first().is_none_or(Option::is_none));
+    let outer_roi_gate = if will_snapback
+        && cfg.in_channels == cfg.cond_in_channels
+        && primary_ref_rope_offset.is_none()
+        && ref0_uncompressed
+        && ref_grids.first() == Some(&(rows, cols))
+        && let Some(refs_dev) = ref_latents.as_ref()
+        && refs_dev.shape().len() == 2
+        && refs_dev.shape()[0] >= img_tokens
+        && refs_dev.shape()[1] == cfg.in_channels
+    {
+        let ref0_dev = if refs_dev.shape()[0] == img_tokens {
+            refs_dev.clone()
+        } else {
+            req.compute(refs_dev, |ops, r| ops.slice(r, 0, 0, img_tokens))
+                .await?
+        };
+        let z_out_f32 = req.readback(&final_latent).await?.to_f32()?;
+        let z_src_f32 = req.readback(&ref0_dev).await?.to_f32()?;
+        LatentRoiGate::from_latent_diff_hwc(
+            &z_out_f32,
+            &z_src_f32,
+            cfg.in_channels,
+            rows as usize,
+            cols as usize,
+            latent_roi_halo_px_for_stride(patch_px as usize),
+            &LatentRoiGateConfig::for_vae_stride(patch_px as usize),
+        )
+        .ok()
+    } else {
+        None
+    };
+    drop(ref_latents);
 
     // 6. Unified `AutoencoderKLFlux2` decode + optional masked edit preservation / crop + WebP encode.
     req.stage(STAGE_DECODING);
@@ -822,9 +872,6 @@ async fn run_klein_entrypoint<'r>(
     let mut rgba_full = decoded_host_tensor_to_rgba8(
         &rgb_host, vae_cfg.out_channels, layout.width, layout.height, "flux3_klein::decode",
     )?;
-    let interior_preserve_post = !layout.upscale
-        && !layout.references.is_empty()
-        && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
     let (rgba_out, out_w, out_h) = if let (Some(mask), Some(canvas), Some(frame), Some(source)) =
         (&outpaint_mask, &raw_edit_source, &layout.edit_frame, layout.references.first())
     {
@@ -851,6 +898,7 @@ async fn run_klein_entrypoint<'r>(
                 edit_frame: layout.edit_frame,
                 primary_ref_artifact_id: layout.references.first().map(|r| r.artifact_id.as_str()),
                 model_label: "flux.3-klein",
+                outer_roi_gate: outer_roi_gate.as_ref(),
             },
         )
         .await?;

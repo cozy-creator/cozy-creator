@@ -21,6 +21,9 @@ use strassen_media::edit_frame::{
     is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
     resize_unpadded_overlap_rgb8, resolve_inherited_canvas_aspect, settle_pure_outpaint,
 };
+use strassen_media::latent_roi::{
+    LatentRoiGate, LatentRoiGateConfig, latent_roi_halo_px_for_stride,
+};
 use strassen_model::diffusion::{build_rgb8_spatial_guides, log_spatial_prune_stats};
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
@@ -30,7 +33,7 @@ use strassen_model::step_checkpoint::resumed_try;
 use strassen_model::{
     BoundaryWirePolicy, InPlaceEditSnapback, ModelError, ResolvedImageRef, Result as ModelResult,
     TextEncodeRequest, TypedPrepareCtx, WeightSlots, image_dit_package, resolve_prepared_or,
-    stage_image_references,
+    should_apply_in_place_edit_snapback, stage_image_references,
 };
 use tensorfs::store::Checkpoint;
 
@@ -320,6 +323,7 @@ async fn paint(req: &mut Request<'_>, layout: &ResolvedH3ImageLayout, attempt: u
         outpaint_mask,
         edit_source: raw_edit_source,
         outpaint_paste: prepared_outpaint_paste,
+        primary_ref_latent,
         sample_input,
     } = if let Some(resume_bytes) = resume {
         let can_inherit_canvas = vae_grid == H3_IMAGE_GRID
@@ -529,6 +533,21 @@ async fn paint(req: &mut Request<'_>, layout: &ResolvedH3ImageLayout, attempt: u
             None
         };
 
+        let primary_ref_latent = should_apply_in_place_edit_snapback(
+            norm.has_edit_target,
+            false,
+            interior_preserve,
+            norm.edit_frame,
+            !layout.references.is_empty(),
+        )
+        .then(|| {
+            ref_latents_owned
+                .into_iter()
+                .next()
+                .filter(|(lh, lw, _)| (*lh, *lw) == (target_lat_h, target_lat_w))
+        })
+        .flatten();
+
         H3ImagePreparedRun {
             target_width,
             target_height,
@@ -544,6 +563,7 @@ async fn paint(req: &mut Request<'_>, layout: &ResolvedH3ImageLayout, attempt: u
             outpaint_mask,
             edit_source: raw_edit_source,
             outpaint_paste: paste_allowed,
+            primary_ref_latent,
             sample_input: H3ImageSampleInput::Fresh {
                 cond_rows_f32,
                 target_rows_f32,
@@ -658,6 +678,18 @@ async fn paint(req: &mut Request<'_>, layout: &ResolvedH3ImageLayout, attempt: u
     if req.tap_enabled() {
         req.tap_host_f32(TAP_H3_IMAGE_LATENT_FINAL, Some(H3_IMAGE_STEPS), latent_shape.to_vec(), &latent_4d);
     }
+    let outer_roi_gate = primary_ref_latent.as_ref().and_then(|&(lh, lw, ref z_src)| {
+        LatentRoiGate::from_latent_diff(
+            &latent_4d,
+            z_src,
+            cfg.dit.in_channels as usize,
+            lh as usize,
+            lw as usize,
+            latent_roi_halo_px_for_stride(ratio as usize),
+            &LatentRoiGateConfig::for_vae_stride(ratio as usize),
+        )
+        .ok()
+    });
     decode_and_finish_h3_image(
         req,
         &latent_4d,
@@ -681,6 +713,7 @@ async fn paint(req: &mut Request<'_>, layout: &ResolvedH3ImageLayout, attempt: u
                 edit_frame: norm.edit_frame,
                 primary_ref_artifact_id: layout.references.first().map(|r| r.artifact_id.as_str()),
                 model_label: "minimax-h3-image",
+                outer_roi_gate: outer_roi_gate.as_ref(),
             },
         },
     )
