@@ -183,7 +183,7 @@ function classify(body: ErrorBody | undefined, rawMessage: string, mode: "render
 
 /** Which machine didn't answer, as Calcifer names it before the addresses it tried. */
 function silent(message: string): string {
-  const name = /^(\S+) (?:hasn't answered|isn't answering)\b/.exec(message)?.[1]
+  const name = /^(\S+?)(?: hasn't answered\b| isn't answering\b|: )/.exec(message)?.[1]
   return `${name === "local" ? "this computer's machine" : name ?? "the machine"} didn't answer.`
 }
 

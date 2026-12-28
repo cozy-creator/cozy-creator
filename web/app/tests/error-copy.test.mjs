@@ -37,6 +37,9 @@ it("says whether the GPU's or the machine's memory ran out", async () => {
     assert.equal(formatRenderFailure("Shot 1", refusedBy("studio")).headline, "Shot 1 didn't render — studio didn't answer.")
     assert.equal(formatRenderFailure("Shot 1", refusedBy("local")).headline, "Shot 1 didn't render — this computer's machine didn't answer.")
 
+    const other = { kind: "unavailable", code: "machine_unreachable", message: "studio: Connection reset by peer (os error 104)" }
+    assert.equal(formatRenderFailure("Shot 1", other).headline, "Shot 1 didn't render — studio didn't answer.")
+
     // What a package needs of cozy is said, and the host's own words are in the details (cl-978).
     const lacks = "acme/torch says it needs Cozy 0.99.0 or newer, and this is Cozy 0.30.0-dev."
     const host = "failed to link/instantiate .wasm component: component imports instance `cozy:package/host@0.3.0`, but a matching implementation was not found in the linker"
