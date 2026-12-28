@@ -2483,13 +2483,22 @@ pub(crate) mod tests {
                     assert!(status.is_success(), "{said}");
                     said
                 };
-                let waits = async |run: &str, what: &str| loop {
-                    let shown: serde_json::Value = client.get(format!("{runs}/{run}")).send().await.unwrap().json().await.unwrap();
-                    if shown["waiting"] == what {
-                        break shown;
+                // Its machine says its `downloads` again and again, as a real one does: a frame of its Status without them may come between.
+                let hears = async |run: &str, downloads: Option<&[::api::machine::Operation]>, what: &str| {
+                    let began = std::time::Instant::now();
+                    loop {
+                        if let Some(downloads) = downloads {
+                            api.calcifer.observe_downloads("rental", downloads);
+                        }
+                        let shown: serde_json::Value = client.get(format!("{runs}/{run}")).send().await.unwrap().json().await.unwrap();
+                        if shown["waiting"] == what {
+                            break shown;
+                        }
+                        assert!(began.elapsed().as_secs() < 60, "not {what:?}: {shown}");
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 };
+                let waits = async |run: &str, what: &str| hears(run, None, what).await;
                 let said = tokio::time::timeout(std::time::Duration::from_secs(60), ask()).await.expect("no answer before its rewrite");
                 assert!(said["notes"].to_string().contains("Its prompt is rewritten first"), "{said}");
                 let run = said["run"]["id"].as_str().unwrap().to_owned();
@@ -2505,10 +2514,9 @@ pub(crate) mod tests {
                 // What its rewriter downloads is said there, and no longer once it's here; another run's download isn't.
                 let download = |runs: &str, done: u64| ::api::machine::Operation { id: format!("download {runs}"), kind: "download".into(), subject: "openuncensored/qwen4".into(),
                     bytes_done: done, bytes_total: 40_000_000_000, runs: vec![runs.to_owned()], ..Default::default() };
-                api.calcifer.observe_downloads("rental", &[download(rewrite.id.as_str(), 12_100_000_000), download("another", 0)]);
-                waits(&run, "waiting for its prompt to be rewritten, downloading qwen4: 12GB of 40GB").await;
-                api.calcifer.observe_downloads("rental", &[download("another", 0)]);
-                waits(&run, "waiting for its prompt to be rewritten").await;
+                let both = [download(rewrite.id.as_str(), 12_100_000_000), download("another", 0)];
+                hears(&run, Some(&both), "waiting for its prompt to be rewritten, downloading qwen4: 12GB of 40GB").await;
+                hears(&run, Some(&both[1..]), "waiting for its prompt to be rewritten").await;
                 let again = ask().await;
                 assert_eq!((again["run"]["id"].as_str(), &again["replay"]), (Some(run.as_str()), &true.into()));
 
