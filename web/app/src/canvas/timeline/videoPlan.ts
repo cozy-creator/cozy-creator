@@ -8,24 +8,6 @@ export interface TimelineRate {
   den: number
 }
 
-/** Legacy v1 half-open generation span (`version: 1`). */
-export interface GenerationSpan {
-  id: string
-  start: number
-  end: number
-  cut: boolean
-  prompt: string
-}
-
-/** Legacy v1 timeline (`version: 1`). */
-export interface VideoPlanV1 {
-  version: 1
-  fps: TimelineRate
-  frames: number
-  source?: { at: number; in: number; out: number; take_id?: string; sha256: string }
-  generate: GenerationSpan[]
-}
-
 export type VideoTrack = "V1" | "V2"
 export type CarriedFrames = 22 | 39 | 56
 export type ClipAudioMode = "use_shot" | "mute" | "replace" | "mix"
@@ -137,12 +119,6 @@ export interface VideoPlanV2 {
   audio_tracks?: AudioTrackClip[]
 }
 
-/** Read-compatible union accepted by `validPlan`. */
-export type AnyVideoPlan = VideoPlanV1 | VideoPlanV2
-
-/** Back-compat alias kept for legacy consumers/tests. */
-export type VideoPlan = VideoPlanV1
-
 export interface SourceTake {
   name: string
   takeId?: string
@@ -186,61 +162,9 @@ const SHOT_ID_RE = /^[A-Za-z0-9_-]+$/
 const VALID_CARRIED = new Set([22, 39, 56])
 const frame = (n: number) => Number.isInteger(n) && n >= 0 && n <= 2_147_483_647
 export const shotNameKey = (s: string) => s.replace(/[_-]/g, " ").trim().split(/\s+/).join(" ").toLowerCase()
-const nameKey = shotNameKey
 const isValidShotIdString = (id: string): boolean =>
   SHOT_ID_RE.test(id) && !/^[0-9]+$/.test(id) && id.toLowerCase() !== "self"
 const validShotId = (id: unknown): id is string => typeof id === "string" && isValidShotIdString(id)
-
-export function validPlanV1(input: unknown): input is VideoPlanV1 {
-  if (!input || typeof input !== "object") return false
-  const p = input as VideoPlanV1
-  if (
-    p.version !== 1 ||
-    !frame(p.frames) ||
-    !p.frames ||
-    !frame(p.fps?.num) ||
-    !p.fps.num ||
-    !frame(p.fps.den) ||
-    !p.fps.den ||
-    !Array.isArray(p.generate)
-  ) {
-    return false
-  }
-  const s = p.source
-  if (
-    s != null &&
-    (!frame(s.in) ||
-      !frame(s.out) ||
-      !frame(s.at) ||
-      s.out <= s.in ||
-      s.at + s.out - s.in > p.frames ||
-      !SHA256_RE.test(s.sha256))
-  ) {
-    return false
-  }
-  const ids = new Set<string>()
-  let end = 0
-  for (const span of [...p.generate].sort((a, b) => a?.start - b?.start)) {
-    if (
-      !span ||
-      !frame(span.start) ||
-      span.start < end ||
-      !frame(span.end) ||
-      span.end <= span.start ||
-      span.end > p.frames ||
-      typeof span.id !== "string" ||
-      !span.id.trim() ||
-      ids.has(span.id) ||
-      typeof span.prompt !== "string" ||
-      typeof span.cut !== "boolean"
-    ) {
-      return false
-    }
-    ids.add(span.id)
-    end = span.end
-  }
-  return true
-}
 
 export function validPlanV2(input: unknown): input is VideoPlanV2 {
   if (!input || typeof input !== "object") return false
@@ -386,223 +310,6 @@ export function validPlanV2(input: unknown): input is VideoPlanV2 {
   return true
 }
 
-/** Preserve unsupported data instead of silently replacing it with an empty draft. Accepts v1 and v2. */
-export function validPlan(input: unknown): input is AnyVideoPlan {
-  return validPlanV2(input) || validPlanV1(input)
-}
-
-export type SavedPlanMode =
-  | { kind: "empty" }
-  | { kind: "invalid" }
-  | { kind: "readonly_v2"; plan: VideoPlanV2 }
-  | { kind: "editable_v1"; plan: VideoPlanV1 }
-
-/**
- * Classify a saved `video_timeline` draft for the legacy v1 strip editor.
- * Canonical v2 timelines MUST stay read-only until `cl-1847` ships the multi-track v2 editor
- * so edits in the v1 strip can never overwrite v2 tracks, refs, keyframes, or shot takes.
- */
-export function classifySavedPlan(saved: unknown): SavedPlanMode {
-  if (saved == null) return { kind: "empty" }
-  if (validPlanV2(saved)) return { kind: "readonly_v2", plan: saved }
-  if (validPlanV1(saved)) return { kind: "editable_v1", plan: saved }
-  return { kind: "invalid" }
-}
-
-/** Match Rust `H3_DEFAULT_GOES.ends(frames, continues)` (24 fps, `17n + 5`, max 362, carries 22). */
-function h3Ends(frames: number, continues: boolean): number[] {
-  const step = 17
-  const offset = 5
-  const maxFrames = 362
-  const carries = 22
-  const added = Math.floor((maxFrames - carries) / step) * step // 340
-  const firstOffset = continues ? 0 : offset
-  const firstMost = continues ? added : maxFrames
-  const count = 1 + Math.ceil(Math.max(0, frames - firstMost) / added)
-  const ends: number[] = []
-  let end = 0
-  for (let left = count; left >= 2; left -= 1) {
-    const segOffset = end === 0 ? firstOffset : 0
-    const segMost = end === 0 ? firstMost : added
-    const rest = frames - end
-    const least = Math.ceil(Math.max(0, rest - (left - 1) * added - segOffset) / step)
-    const even = Math.floor((Math.max(0, Math.floor(rest / left) - segOffset) + Math.floor(step / 2)) / step)
-    const maxSteps = Math.floor((segMost - segOffset) / step)
-    end += Math.min(Math.max(even, least), maxSteps) * step + segOffset
-    ends.push(end)
-  }
-  ends.push(frames)
-  return ends
-}
-
-/** Upgrade a v1 plan to canonical v2 in memory (v2 plans pass through unchanged). */
-export function upgradePlan(plan: AnyVideoPlan): VideoPlanV2 {
-  if (plan.version === 2) return plan
-  const edit_sources: EditSourceClip[] = plan.source
-    ? [
-        {
-          id: "source-0",
-          at: plan.source.at,
-          in: plan.source.in,
-          out: plan.source.out,
-          take_id: plan.source.take_id,
-          sha256: plan.source.sha256,
-          retain_audio: true,
-        },
-      ]
-    : []
-  const srcStart = plan.source?.at ?? -1
-  const srcEnd = plan.source ? plan.source.at + (plan.source.out - plan.source.in) : -1
-  const sorted = [...plan.generate].sort((a, b) => a.start - b.start)
-
-  const usedShotKeys = new Set<string>()
-  const allocShotId = (raw: string): string => {
-    const base = isValidShotIdString(raw) ? raw : `shot_${raw.replace(/[^A-Za-z0-9_-]/g, "_")}`
-    let candidate = base
-    let n = 2
-    while (usedShotKeys.has(nameKey(candidate))) {
-      candidate = `${base}_${n}`
-      n += 1
-    }
-    usedShotKeys.add(nameKey(candidate))
-    return candidate
-  }
-
-  const shots: Shot[] = []
-  const clips: TimelineClip[] = []
-  let prevGen: { id: string; end: number; frames: number } | undefined
-  sorted.forEach((span) => {
-    const len = span.end - span.start
-    const insideSource = plan.source != null && span.start >= srcStart && span.end <= srcEnd
-    const overlapsSource = plan.source != null && span.start < srcEnd && span.end > srcStart
-    if (len <= 362) {
-      const id = allocShotId(span.id)
-      const continue_from: ContinueFrom | undefined =
-        !span.cut && !overlapsSource && prevGen && prevGen.end === span.start && prevGen.frames >= 22 && len <= 340
-          ? { shot_id: prevGen.id, carried_frames: 22 }
-          : undefined
-      shots.push({
-        id,
-        color: shots.length % SHOT_PALETTE_SIZE,
-        frames: len,
-        prompt: span.prompt,
-        ...(continue_from ? { continue_from } : {}),
-        ...(insideSource ? { edit_mode: "vfx_edit" as const } : {}),
-      })
-      clips.push({
-        id: `clip-${id}`,
-        shot_id: id,
-        track: "V1",
-        at: span.start,
-        in: 0,
-        out: len,
-      })
-      prevGen = overlapsSource ? undefined : { id, end: span.end, frames: len }
-    } else if (overlapsSource) {
-      let offset = 0
-      let part = 1
-      while (offset < len) {
-        const chunkLen = Math.min(len - offset, 362)
-        const chunkStart = span.start + offset
-        const chunkEnd = chunkStart + chunkLen
-        const chunkInside = plan.source != null && chunkStart >= srcStart && chunkEnd <= srcEnd
-        const id = allocShotId(`${span.id}__p${part}`)
-        shots.push({
-          id,
-          color: shots.length % SHOT_PALETTE_SIZE,
-          frames: chunkLen,
-          prompt: span.prompt,
-          ...(chunkInside ? { edit_mode: "vfx_edit" as const } : {}),
-        })
-        clips.push({
-          id: `clip-${id}`,
-          shot_id: id,
-          track: "V1",
-          at: chunkStart,
-          in: 0,
-          out: chunkLen,
-        })
-        offset += chunkLen
-        part += 1
-      }
-      prevGen = undefined
-    } else {
-      const continuesFirst = Boolean(!span.cut && prevGen && prevGen.end === span.start && prevGen.frames >= 22)
-      const ends = h3Ends(len, continuesFirst)
-      let from = 0
-      let chainPrev = continuesFirst ? prevGen?.id : undefined
-      for (let idx = 0; idx < ends.length; idx += 1) {
-        const to = ends[idx]
-        const chunkLen = to - from
-        const id = allocShotId(`${span.id}__p${idx + 1}`)
-        const continue_from: ContinueFrom | undefined = chainPrev ? { shot_id: chainPrev, carried_frames: 22 } : undefined
-        shots.push({
-          id,
-          color: shots.length % SHOT_PALETTE_SIZE,
-          frames: chunkLen,
-          prompt: span.prompt,
-          ...(continue_from ? { continue_from } : {}),
-        })
-        clips.push({
-          id: `clip-${id}`,
-          shot_id: id,
-          track: "V1",
-          at: span.start + from,
-          in: 0,
-          out: chunkLen,
-        })
-        chainPrev = id
-        prevGen = { id, end: span.start + to, frames: chunkLen }
-        from = to
-      }
-    }
-  })
-  return {
-    version: 2,
-    fps: { ...plan.fps },
-    frames: plan.frames,
-    shots,
-    clips,
-    ...(edit_sources.length ? { edit_sources } : {}),
-  }
-}
-
-/** Project a v2 plan onto the legacy v1 view shape (read-only projection; kept for back-compat tests). */
-export function planAsV1View(plan: AnyVideoPlan): VideoPlanV1 {
-  if (plan.version === 1) {
-    return { ...plan, generate: [...plan.generate].sort((a, b) => a.start - b.start) }
-  }
-  const shotMap = new Map(plan.shots.map((s) => [shotNameKey(s.id), s]))
-  const firstSrc = plan.edit_sources?.[0]
-  const source = firstSrc
-    ? {
-        at: firstSrc.at,
-        in: firstSrc.in,
-        out: firstSrc.out,
-        ...(firstSrc.take_id ? { take_id: firstSrc.take_id } : {}),
-        sha256: firstSrc.sha256,
-      }
-    : undefined
-  const seenIds = new Set<string>()
-  const generate: GenerationSpan[] = plan.clips
-    .filter((c) => (c.track ?? "V1") === "V1")
-    .sort((a, b) => a.at - b.at)
-    .map((c) => {
-      const shot = shotMap.get(shotNameKey(c.shot_id))
-      const baseId = shot?.id ?? c.shot_id
-      const id = seenIds.has(baseId) ? c.id : baseId
-      seenIds.add(id)
-      return {
-        id,
-        start: c.at,
-        end: c.at + (c.out - c.in),
-        cut: !shot?.continue_from,
-        prompt: shot?.prompt ?? "",
-      }
-    })
-  return { version: 1, fps: plan.fps, frames: plan.frames, source, generate }
-}
-
 function frameRate(measured?: number | null): TimelineRate {
   const fps = measured && Number.isFinite(measured) && measured > 0 ? measured : FPS
   for (const num of [24000, 30000, 60000, 120000]) {
@@ -612,7 +319,7 @@ function frameRate(measured?: number | null): TimelineRate {
 }
 
 export const digestOf = (file: MainFile) => "sha256:" + hexOf(file.sha256)
-export const rateOf = (plan: Pick<AnyVideoPlan, "fps">) => plan.fps.num / plan.fps.den
+export const rateOf = (plan: Pick<VideoPlanV2, "fps">) => plan.fps.num / plan.fps.den
 
 /** Resolve a video source's frame count via shared `framesIn`, preferring container frames when available. */
 export function sourceFrames(take: SourceTake | undefined, seconds = 0): number {
@@ -621,15 +328,6 @@ export function sourceFrames(take: SourceTake | undefined, seconds = 0): number 
   const rate = fps.num / fps.den
   if (!file) return framesIn(seconds * 1000, rate)
   return framesIn({ frames: file.frames, fps: file.fps, duration_ms: file.duration_ms ?? seconds * 1000 }, rate)
-}
-
-/** Legacy v1 draft initializer (kept for v1 back-compat tests). */
-export function initialPlan(take: SourceTake | undefined, seconds: number): VideoPlanV1 {
-  const file = take?.file
-  const fps = frameRate(file?.fps)
-  const frames = sourceFrames(take, seconds)
-  const source = file ? { at: 0, in: 0, out: frames, sha256: digestOf(file), take_id: take?.takeId } : undefined
-  return { version: 1, fps, frames, source, generate: [] }
 }
 
 /** Tight timeline extent in frames matching actual covered clips / edit sources (0 when empty). */
@@ -695,38 +393,22 @@ export function initialPlanV2(take?: SourceTake, _seconds = 15): VideoPlanV2 {
   }
 }
 
-/** Validate and normalize any stored `video_timeline` payload to canonical v2 without mutating unsupported future versions. */
-export function ensurePlanV2(
-  saved: unknown,
-  take?: SourceTake,
-  seconds = 15,
-): { readonly invalid: true } | { readonly invalid: false; readonly plan: VideoPlanV2; readonly migratedFromV1: boolean } {
+export type ParsedVideoPlan =
+  | { readonly invalid: true }
+  | { readonly invalid: false; readonly plan: VideoPlanV2 }
+
+/**
+ * Parse a canonical `video_timeline` v2 document handed by Calcifer (`#6393` performs the sole
+ * lossless v1 -> v2 upgrade on the server). Initializes an empty v2 workspace only when the field
+ * is absent/null on a brand-new box, and returns `{ invalid: true }` for non-v2 or malformed
+ * payloads without ever re-slicing or overwriting legacy v1 `segments`/`same`.
+ */
+export function parseVideoPlan(saved: unknown, take?: SourceTake, seconds = 15): ParsedVideoPlan {
   if (saved == null) {
-    return { invalid: false, plan: initialPlanV2(take, seconds), migratedFromV1: false }
+    return { invalid: false, plan: initialPlanV2(take, seconds) }
   }
-  if (!validPlan(saved)) return { invalid: true }
-  const migratedFromV1 = saved.version === 1
-  const plan = upgradePlan(saved)
-  return { invalid: false, plan, migratedFromV1 }
-}
-
-export function spanAt(plan: VideoPlanV1, frameNum: number): GenerationSpan | undefined {
-  return plan.generate.find((s) => s.start <= frameNum && frameNum < s.end)
-}
-
-/** Legacy v1 split helper (kept for back-compat tests). */
-export function splitAt(plan: VideoPlanV1, cursor: number, cut: boolean): { plan: VideoPlanV1; selected: string } {
-  const old = spanAt(plan, cursor)
-  if (old?.start === cursor) {
-    const generate = plan.generate.map((span) => (span === old ? { ...span, cut } : span))
-    return { plan: { ...plan, generate }, selected: old.id }
-  }
-  const next = plan.generate.find((span) => span.start > cursor)
-  const id = crypto.randomUUID()
-  const added = { id, start: cursor, end: old?.end ?? next?.start ?? plan.frames, cut, prompt: "" }
-  const generate = plan.generate.map((span) => (span === old ? { ...span, end: cursor } : span))
-  generate.splice(next ? plan.generate.indexOf(next) : generate.length, 0, added)
-  return { plan: { ...plan, generate }, selected: id }
+  if (!validPlanV2(saved)) return { invalid: true }
+  return { invalid: false, plan: saved }
 }
 
 // ---------------------------------------------------------------------------
@@ -1705,25 +1387,10 @@ export function addAudioTrackDrop(
   }
 }
 
-/** Delete a clip (removing its parent shot and cleaning all dangling refs/keyframes/mentions if last clip) and tighten `plan.frames`. */
-export function removeClip(plan: VideoPlanV2, clipId: string): VideoPlanV2 {
-  const target = clipById(plan, clipId)
-  if (!target) return plan
-  const remainingClips = plan.clips.filter((c) => c.id !== clipId)
-  const stillUsed = remainingClips.some((c) => shotNameKey(c.shot_id) === shotNameKey(target.shot_id))
-  if (stillUsed) {
-    return {
-      ...plan,
-      frames: timelineExtentFrames({
-        fps: plan.fps,
-        clips: remainingClips,
-        edit_sources: plan.edit_sources,
-        audio_tracks: plan.audio_tracks,
-      }),
-      clips: remainingClips,
-    }
-  }
-  const goneKey = shotNameKey(target.shot_id)
+/** Remove a shot and every clip referencing it, cleaning all dangling refs/keyframes/mentions, and tighten `plan.frames`. */
+export function removeShot(plan: VideoPlanV2, shotId: string): VideoPlanV2 {
+  const goneKey = shotNameKey(shotId)
+  const remainingClips = plan.clips.filter((c) => shotNameKey(c.shot_id) !== goneKey)
   const pointsToGone = (raw: string): boolean => {
     const trimmed = raw.trim()
     const inner = trimmed.startsWith("<") && trimmed.endsWith(">") ? trimmed.slice(1, -1) : trimmed
@@ -1779,4 +1446,25 @@ export function removeClip(plan: VideoPlanV2, clipId: string): VideoPlanV2 {
     shots: remainingShots,
     clips: remainingClips,
   }
+}
+
+/** Delete a clip (removing its parent shot and cleaning all dangling refs/keyframes/mentions if last clip) and tighten `plan.frames`. */
+export function removeClip(plan: VideoPlanV2, clipId: string): VideoPlanV2 {
+  const target = clipById(plan, clipId)
+  if (!target) return plan
+  const remainingClips = plan.clips.filter((c) => c.id !== clipId)
+  const stillUsed = remainingClips.some((c) => shotNameKey(c.shot_id) === shotNameKey(target.shot_id))
+  if (stillUsed) {
+    return {
+      ...plan,
+      frames: timelineExtentFrames({
+        fps: plan.fps,
+        clips: remainingClips,
+        edit_sources: plan.edit_sources,
+        audio_tracks: plan.audio_tracks,
+      }),
+      clips: remainingClips,
+    }
+  }
+  return removeShot(plan, target.shot_id)
 }

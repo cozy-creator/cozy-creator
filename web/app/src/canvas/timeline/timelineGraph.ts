@@ -752,6 +752,31 @@ export function reorderClipWithSeamRepair(
   return { plan: nextPlan, clearedSeams, remainingCycle: cycle }
 }
 
+/** Human-readable action description for breaking a dependency edge (shared by Timeline & Causal views). */
+export function describeDependencyEdge(plan: VideoPlanV2, edge: DepEdge): string {
+  const from = shotById(plan, edge.fromShot)
+  const to = shotById(plan, edge.toShot)
+  const fromLabel = from ? shotDisplayLabel(from) : edge.fromShot
+  const toLabel = to ? shotDisplayLabel(to) : edge.toShot
+  if (edge.kind === "continue_from") {
+    return `Switch ${toLabel} seam from Continue (${fromLabel}) to Hard Cut`
+  }
+  const sel = edge.selector
+    ? edge.selector.by === "last"
+      ? "last"
+      : edge.selector.by === "frame"
+        ? `f${edge.selector.frame}`
+        : `${edge.selector.at_s}s`
+    : "frame"
+  if (edge.sourceKind === "keyframe") {
+    return `Remove <${edge.fromShot}:${sel}> keyframe from ${toLabel}`
+  }
+  if (edge.sourceKind === "prompt") {
+    return `Remove <${edge.fromShot}:${sel}> mention from ${toLabel} script`
+  }
+  return `Remove <${edge.fromShot}:${sel}> from ${toLabel} Reference Tray`
+}
+
 /** Remove one concrete dependency edge (`continue_from`, `refs[i]`, `keyframes[i]`, or `<shot:t>` / `<role:shot:t>` prompt mention). */
 export function removeDependencyEdge(plan: VideoPlanV2, edge: DepEdge): VideoPlanV2 {
   const fromKey = shotNameKey(edge.fromShot)

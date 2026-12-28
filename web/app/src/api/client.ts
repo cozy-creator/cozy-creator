@@ -411,12 +411,14 @@ export class Client {
     throw failure
   }
 
-  private write<T>(method: string, path: string, body: unknown, key?: string, options?: Options): Promise<T> {
+  write<T>(method: string, path: string, body: unknown, key?: string, options?: Options): Promise<T> {
     const headers: Record<string, string> = { "Content-Type": "application/json" }
     const text = JSON.stringify(body)
     const asked = keyOf(method, path, text, key, options?.action)
     if (asked) headers["Idempotency-Key"] = asked
-    return this.json(path, { method, headers, body: text }, options)
+    return this.send(path, { method, headers, body: text }, options).then((res) =>
+      res.status === 204 ? (undefined as T) : (res.json() as Promise<T>),
+    )
   }
 
   status(): Promise<CalciferStatus> {

@@ -1,6 +1,6 @@
 import { useId, useState } from "react"
 import { ARC_LANE_HEIGHT, shotById, shotDisplayLabel, type VideoPlanV2 } from "./videoPlan"
-import type { ArcGeometry, CycleDiagnostics, DepEdge } from "./timelineGraph"
+import { describeDependencyEdge, type ArcGeometry, type CycleDiagnostics, type DepEdge } from "./timelineGraph"
 
 export interface DependencyArcsProps {
   readonly plan: VideoPlanV2
@@ -9,30 +9,6 @@ export interface DependencyArcsProps {
   readonly cycle: CycleDiagnostics | null
   readonly onBreakEdge?: (edge: DepEdge) => void
   readonly onSelectShot?: (shotId: string) => void
-}
-
-function edgeDescription(plan: VideoPlanV2, edge: DepEdge): string {
-  const from = shotById(plan, edge.fromShot)
-  const to = shotById(plan, edge.toShot)
-  const fromLabel = from ? shotDisplayLabel(from) : edge.fromShot
-  const toLabel = to ? shotDisplayLabel(to) : edge.toShot
-  if (edge.kind === "continue_from") {
-    return `Switch ${toLabel} seam from Continue (${fromLabel}) to Hard Cut`
-  }
-  const sel = edge.selector
-    ? edge.selector.by === "last"
-      ? "last"
-      : edge.selector.by === "frame"
-        ? `f${edge.selector.frame}`
-        : `${edge.selector.at_s}s`
-    : "frame"
-  if (edge.sourceKind === "keyframe") {
-    return `Remove <${edge.fromShot}:${sel}> keyframe from ${toLabel}`
-  }
-  if (edge.sourceKind === "prompt") {
-    return `Remove <${edge.fromShot}:${sel}> mention from ${toLabel} script`
-  }
-  return `Remove <${edge.fromShot}:${sel}> from ${toLabel} Reference Tray`
 }
 
 /**
@@ -221,7 +197,7 @@ export function DependencyArcs({
                     setCycleMenuOpen(false)
                   }}
                 >
-                  {edgeDescription(plan, edge)}
+                  {describeDependencyEdge(plan, edge)}
                 </button>
               </li>
             ))}

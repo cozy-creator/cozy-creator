@@ -26,10 +26,13 @@ import { useFullScreen } from "../FullScreen"
 import { Thumb } from "../Media"
 import { MentionText } from "../MentionText"
 import { onlyHere } from "../pageFiles"
+import type { Pasted } from "../pasted"
 import { FPS, framePointToken, framesIn } from "../ranges"
 import { orbitOf, shownOf, takingOf, valueIn, viewedFailedVersion } from "../shown"
 import { isRenderAsked } from "../state"
 import { mentionsIn } from "../text"
+import { usePastedRanges } from "../usePastedRanges"
+import { CausalGraphView } from "./CausalGraphView"
 import { DependencyArcs } from "./DependencyArcs"
 import { KeyframeMarkers } from "./KeyframeMarkers"
 import { lay, marks, type Layout, timecode } from "./model"
@@ -69,7 +72,6 @@ import {
   computeLaneLayout,
   DEFAULT_SHOT_FRAMES,
   digestOf,
-  ensurePlanV2,
   findFirstUncoveredGap,
   findSnapFrame,
   isEditShot,
@@ -77,12 +79,14 @@ import {
   MAX_DRAWN_SHOT_FRAMES,
   MIN_RECOMMENDED_SHOT_FRAMES,
   moveKeyframe,
+  parseVideoPlan,
   pinKeyframe,
   rateOf,
   razorSplitAtFrame,
   razorSplitClip,
   removeClip,
   removeKeyframe,
+  removeShot,
   removeShotRef,
   resolveSelectorFrame,
   RULER_HEIGHT,
@@ -139,7 +143,7 @@ export function videoView(view: NodeRecord, plays: boolean, inspectSource = fals
       .map(Number)
       .find((n) => n > 0 && Number.isFinite(n)) ?? 15
 
-  const parsed = ensurePlanV2(saved, take, seconds)
+  const parsed = parseVideoPlan(saved, take, seconds)
   if (parsed.invalid) return { invalid: true as const }
   const plan = parsed.plan
   const firstSrc = plan.edit_sources?.[0]
@@ -348,7 +352,11 @@ function TimelineWorkspace({
   const playback: Playback = direct ? player : preview
   const currentFrame = useSignal(playback.frame)
 
+  const [viewMode, setViewMode] = useState<"timeline" | "causal">("timeline")
   const [selectedClipId, setSelectedClipId] = useState<string | null>(() => plan.clips[0]?.id ?? null)
+  const [selectedShotId, setSelectedShotId] = useState<string | null>(
+    () => plan.clips[0]?.shot_id ?? plan.shots[0]?.id ?? null,
+  )
   const [focusPromptOnSelect, setFocusPromptOnSelect] = useState(false)
   const [selectedKfIndex, setSelectedKfIndex] = useState<number | null>(null)
   const [tool, setTool] = useState<"select" | "razor">("select")
@@ -375,7 +383,9 @@ function TimelineWorkspace({
   const requestedShotId = view.ui.focusedShotId
   useEffect(() => {
     if (!requestedShotId) return
+    const targetShot = shotById(plan, requestedShotId)
     const firstClip = clipsForShot(plan, requestedShotId)[0]
+    if (targetShot) setSelectedShotId(targetShot.id)
     if (firstClip) {
       setSelectedClipId(firstClip.id)
       playback.seek(firstClip.at)
@@ -383,12 +393,15 @@ function TimelineWorkspace({
     store.patchUi(name, { focusedShotId: undefined })
   }, [requestedShotId, plan, playback, store, name])
 
-  // Clear stale clip selection if deleted externally
+  // Clear stale clip / shot selection if deleted externally
   useEffect(() => {
     if (selectedClipId && !clipById(plan, selectedClipId)) {
       setSelectedClipId(null)
     }
-  }, [plan, selectedClipId])
+    if (selectedShotId && !shotById(plan, selectedShotId)) {
+      setSelectedShotId(null)
+    }
+  }, [plan, selectedClipId, selectedShotId])
 
   // Drag states (rubber-band draw on empty V1, clip reorder / V2 lift, clip edge trim)
   const [drawRange, setDrawRange] = useState<{ start: number; end: number } | null>(null)
@@ -429,6 +442,7 @@ function TimelineWorkspace({
   const rootEl = useRef<HTMLDivElement>(null)
 
   useLayoutEffect(() => {
+    if (viewMode !== "timeline") return
     const el = scrollEl.current
     if (!el) return
     const measure = () => setRoom(Math.max(320, el.clientWidth - 96))
@@ -436,7 +450,7 @@ function TimelineWorkspace({
     watcher.observe(el)
     measure()
     return () => watcher.disconnect()
-  }, [])
+  }, [viewMode])
 
   const displayPlan = trimPreview?.plan ?? plan
   const available = useMemo(() => sources(store, view, take), [store, view, take, names])
@@ -485,9 +499,32 @@ function TimelineWorkspace({
     [displayPlan, graph, statusByShot],
   )
 
-  const selectedClip = selectedClipId ? clipById(displayPlan, selectedClipId) ?? null : null
-  const selectedShot = selectedClip ? shotById(displayPlan, selectedClip.shot_id) ?? null : null
+  const explicitClip = selectedClipId ? (clipById(displayPlan, selectedClipId) ?? null) : null
+  const selectedShot =
+    (selectedShotId ? shotById(displayPlan, selectedShotId) : undefined) ??
+    (explicitClip ? shotById(displayPlan, explicitClip.shot_id) : undefined) ??
+    null
+  const selectedClip =
+    explicitClip ?? (selectedShot ? (clipsForShot(displayPlan, selectedShot.id)[0] ?? null) : null)
   const activeShotId = hoveredShotId ?? selectedShot?.id ?? null
+
+  const selectClipAndShot = useCallback(
+    (clipId: string | null, nextPlan: VideoPlanV2 = plan) => {
+      setSelectedClipId(clipId)
+      const clip = clipId ? clipById(nextPlan, clipId) : undefined
+      setSelectedShotId(clip ? clip.shot_id : null)
+    },
+    [plan],
+  )
+
+  const selectShotOnly = useCallback(
+    (shotId: string | null, nextPlan: VideoPlanV2 = plan) => {
+      setSelectedShotId(shotId)
+      const first = shotId ? clipsForShot(nextPlan, shotId)[0] : undefined
+      setSelectedClipId(first?.id ?? null)
+    },
+    [plan],
+  )
 
   const arcs = useMemo(
     () =>
@@ -578,7 +615,7 @@ function TimelineWorkspace({
           prompt: `Edit <Edit:${dropped.localName}>`,
         })
         if (commitPlan(added.plan)) {
-          setSelectedClipId(added.clipId)
+          selectClipAndShot(added.clipId, added.plan)
           say(`Attached ${dropped.localName} on Edit Source + created matching V1 shot`)
         }
       } else if (kind === "audio") {
@@ -613,7 +650,7 @@ function TimelineWorkspace({
               : { keyframes: [{ image: `<${dropped.localName}>`, at_s: 0 }] }),
           })
           if (commitPlan(added.plan)) {
-            setSelectedClipId(added.clipId)
+            selectClipAndShot(added.clipId, added.plan)
             say(kind === "character" ? `Created Shot 1 with <${dropped.localName}> in Reference Tray` : `Created Shot 1 with <${dropped.localName}> pinned at 0:00`)
           }
         }
@@ -691,10 +728,44 @@ function TimelineWorkspace({
   const handleAddShot = (prompt = "", frames = DEFAULT_SHOT_FRAMES, at?: number) => {
     const res = addShotAndClip(plan, { prompt, frames, at })
     if (commitPlan(res.plan)) {
-      setSelectedClipId(res.clipId)
+      selectClipAndShot(res.clipId, res.plan)
       setFocusPromptOnSelect(true)
       playback.seek(clipById(res.plan, res.clipId)?.at ?? 0)
     }
+  }
+
+  const handleContinueShot = (sourceShotId: string) => {
+    const sourceShot = shotById(plan, sourceShotId)
+    if (!sourceShot) return
+    if (sourceShot.frames < 22) {
+      say("Source shot must be at least 22 frames to continue motion.")
+      return
+    }
+    if (isEditShot(plan, sourceShot.id)) {
+      say("Edit Source shots cannot be continued directly.")
+      return
+    }
+    const v1Slices = clipsForShot(plan, sourceShot.id).filter((c) => (c.track ?? "V1") === "V1")
+    const lastSlice = v1Slices[v1Slices.length - 1]
+    const preferredAt = lastSlice ? lastSlice.at + (lastSlice.out - lastSlice.in) : undefined
+    const res = addShotAndClip(plan, {
+      at: preferredAt,
+      frames: DEFAULT_SHOT_FRAMES,
+      continueFrom: { shot_id: sourceShot.id, carried_frames: 22 },
+    })
+    if (commitPlan(res.plan)) {
+      selectClipAndShot(res.clipId, res.plan)
+      setFocusPromptOnSelect(true)
+      playback.seek(clipById(res.plan, res.clipId)?.at ?? 0)
+    }
+  }
+
+  const handleJumpToSliceFromCausal = (shotId: string, clipId: string, atFrame: number) => {
+    setViewMode("timeline")
+    setSelectedShotId(shotId)
+    setSelectedClipId(clipId)
+    setFocusPromptOnSelect(false)
+    playback.seek(atFrame)
   }
 
   const handleRazorSplit = (clipId: string, splitFrame: number) => {
@@ -706,7 +777,7 @@ function TimelineWorkspace({
     const res = razorSplitClip(plan, clipId, splitFrame)
     if (!res) return
     if (commitPlan(res.plan)) {
-      setSelectedClipId(res.rightClipId)
+      selectClipAndShot(res.rightClipId, res.plan)
       setFocusPromptOnSelect(false)
     }
   }
@@ -725,7 +796,7 @@ function TimelineWorkspace({
       return
     }
     if (commitPlan(res.plan)) {
-      setSelectedClipId(res.rightClipId)
+      selectClipAndShot(res.rightClipId, res.plan)
       setFocusPromptOnSelect(false)
     }
   }
@@ -734,7 +805,7 @@ function TimelineWorkspace({
     const res = makeIndependentShot(plan, clipId)
     if (!res) return
     if (commitPlan(res.plan)) {
-      setSelectedClipId(clipId)
+      selectClipAndShot(clipId, res.plan)
       say(`Detached slice into independent ${shotDisplayLabel(shotById(res.plan, res.newShotId) ?? { id: res.newShotId, frames: 1, prompt: "" })}`)
     }
   }
@@ -774,7 +845,8 @@ function TimelineWorkspace({
     }
     if (commitPlan(res.plan)) {
       const targetClip = clipsForShot(res.plan, targetShotId)[0]
-      if (targetClip) setSelectedClipId(targetClip.id)
+      if (targetClip) selectClipAndShot(targetClip.id, res.plan)
+      else selectShotOnly(targetShotId, res.plan)
       say(`Pinned ${token} as keyframe at ${atS.toFixed(1)}s`)
     }
   }
@@ -793,17 +865,21 @@ function TimelineWorkspace({
     const targetLocalFrame = resolveSelectorFrame(targetShot, selector, fps)
     const slice = slices.find((c) => targetLocalFrame >= c.in && targetLocalFrame <= c.out) ?? slices[0]!
     const timelineFrame = slice.at + Math.max(0, Math.min(slice.out - slice.in - 1, targetLocalFrame - slice.in))
-    setSelectedClipId(slice.id)
+    selectClipAndShot(slice.id)
     setFocusPromptOnSelect(false)
     playback.seek(timelineFrame)
   }
 
   const handleJumpToShot = (shotId: string) => {
     const first = clipsForShot(plan, shotId)[0]
-    if (!first) return
-    setSelectedClipId(first.id)
+    setSelectedShotId(shotId)
     setFocusPromptOnSelect(false)
-    playback.seek(first.at)
+    if (first) {
+      setSelectedClipId(first.id)
+      playback.seek(first.at)
+    } else {
+      setSelectedClipId(null)
+    }
   }
 
   const uncoveredGap = useMemo(() => findFirstUncoveredGap(displayPlan), [displayPlan])
@@ -910,7 +986,7 @@ function TimelineWorkspace({
     if ((e.target as Element).closest("button, .tl-v2-clip, .seam-pill, .kf-marker")) return
     if (displayPlan.clips.some((c) => (c.track ?? "V1") === "V1")) {
       seekAtPointer(e)
-      setSelectedClipId(null)
+      selectClipAndShot(null)
       return
     }
     e.preventDefault()
@@ -960,7 +1036,7 @@ function TimelineWorkspace({
       return
     }
 
-    setSelectedClipId(clip.id)
+    selectClipAndShot(clip.id)
     setFocusPromptOnSelect(false)
     setSelectedKfIndex(null)
     playback.seek(clip.at)
@@ -1027,7 +1103,7 @@ function TimelineWorkspace({
     e.preventDefault()
     e.stopPropagation()
     e.currentTarget.setPointerCapture(e.pointerId)
-    setSelectedClipId(clip.id)
+    selectClipAndShot(clip.id)
     setFocusPromptOnSelect(false)
     trimRef.current = {
       pointerId: e.pointerId,
@@ -1107,19 +1183,25 @@ function TimelineWorkspace({
     if (e.key === "Delete" || e.key === "Backspace") {
       e.preventDefault()
       e.stopPropagation()
-      if (selectedClip && !e.repeat) {
-        if (commitPlan(removeClip(plan, selectedClip.id))) {
-          setSelectedClipId(null)
+      if (!e.repeat) {
+        if (selectedClip) {
+          if (commitPlan(removeClip(plan, selectedClip.id))) {
+            selectClipAndShot(null)
+          }
+        } else if (selectedShot) {
+          if (commitPlan(removeShot(plan, selectedShot.id))) {
+            selectShotOnly(null)
+          }
         }
       }
       return
     }
     if (e.key === "Escape") {
-      if (selectedClipId || pinMenuOpen) {
+      if (selectedClipId || selectedShotId || pinMenuOpen) {
         e.preventDefault()
         e.stopPropagation()
         setPinMenuOpen(false)
-        setSelectedClipId(null)
+        selectClipAndShot(null)
       }
       return
     }
@@ -1131,10 +1213,11 @@ function TimelineWorkspace({
       playback.seek(Math.max(0, Math.min(Math.max(0, displayPlan.frames - 1), currentFrame + (e.key === "ArrowLeft" ? -step : step))))
     } else if (e.key === "Home") playback.seek(0)
     else if (e.key === "End") playback.seek(Math.max(0, displayPlan.frames - 1))
-    else if (key === "s") handleSplitAtPlayhead()
-    else if (key === "v") setTool("select")
-    else if (key === "r") setTool("razor")
-    else if (key === "n") setSnapEnabled((s) => !s)
+    else if (key === "g") setViewMode((m) => (m === "timeline" ? "causal" : "timeline"))
+    else if (key === "s" && viewMode === "timeline") handleSplitAtPlayhead()
+    else if (key === "v" && viewMode === "timeline") setTool("select")
+    else if (key === "r" && viewMode === "timeline") setTool("razor")
+    else if (key === "n" && viewMode === "timeline") setSnapEnabled((s) => !s)
     else if (key === "p" && activePinFrame) setPinMenuOpen((o) => !o)
     else return
     e.preventDefault()
@@ -1166,6 +1249,13 @@ function TimelineWorkspace({
   }, [view.asset?.missing, selectedShot?.prompt, store, name, names])
 
   const quickDraft = view.ui.directorDraft ?? ""
+  const getQuickDraftText = () => store.getById(view.id)?.ui.directorDraft ?? ""
+  const getQuickDraftPasted = (): Pasted => store.getById(view.id)?.ui.directorDraftPasted ?? []
+  const quickPastedTracker = usePastedRanges({
+    getText: getQuickDraftText,
+    getPasted: getQuickDraftPasted,
+    onChange: (text, parts) => store.setDirectorDraft(name, text, parts),
+  })
   const isEmptyTimeline = displayPlan.shots.length === 0
   const stageFile = take?.file
   const aspect = stageFile?.display_aspect || (stageFile?.width && stageFile.height ? stageFile.width / stageFile.height : 16 / 9)
@@ -1320,7 +1410,7 @@ function TimelineWorkspace({
           snapEnabled={snapEnabled}
           snapTargets={snapTargets}
           onSelect={(idx) => {
-            setSelectedClipId(clip.id)
+            selectClipAndShot(clip.id)
             setSelectedKfIndex(idx)
           }}
           onCommitMove={(idx, nextAtS) => {
@@ -1454,45 +1544,87 @@ function TimelineWorkspace({
             <Icon name="plus" />
             Add shot
           </button>
-          <div className="tl-tool-group" role="group" aria-label="Edit tool">
+          <div
+            className="tl-view-toggle"
+            role="tablist"
+            aria-label="Timeline view mode"
+            onKeyDown={(e) => {
+              if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                e.preventDefault()
+                const next = viewMode === "timeline" ? "causal" : "timeline"
+                setViewMode(next)
+                e.currentTarget.querySelector<HTMLButtonElement>(`[data-view="${next}"]`)?.focus()
+              }
+            }}
+          >
             <button
               type="button"
-              className={`tb${tool === "select" ? " active" : ""}`}
-              aria-pressed={tool === "select"}
-              title="Select & drag clips (V)"
-              onClick={() => setTool("select")}
+              role="tab"
+              data-view="timeline"
+              className={`tl-view-tab${viewMode === "timeline" ? " active" : ""}`}
+              aria-selected={viewMode === "timeline"}
+              tabIndex={viewMode === "timeline" ? 0 : -1}
+              title="Editorial multi-track timeline view (G to toggle)"
+              onClick={() => setViewMode("timeline")}
             >
-              Select (V)
+              Timeline
             </button>
             <button
               type="button"
-              className={`tb${tool === "razor" ? " active" : ""}`}
-              aria-pressed={tool === "razor"}
-              title="Razor split tool — creates linked slices of the same Shot (R)"
-              onClick={() => setTool("razor")}
+              role="tab"
+              data-view="causal"
+              className={`tl-view-tab${viewMode === "causal" ? " active" : ""}`}
+              aria-selected={viewMode === "causal"}
+              tabIndex={viewMode === "causal" ? 0 : -1}
+              title="Causal generation-order wave view (G to toggle)"
+              onClick={() => setViewMode("causal")}
             >
-              <Icon name="split" />
-              Razor (R)
+              Causal
             </button>
           </div>
-          <button
-            type="button"
-            className={`tb${snapEnabled ? " active" : ""}`}
-            aria-pressed={snapEnabled}
-            title="Toggle magnetic snapping (N · hold Alt to bypass)"
-            onClick={() => setSnapEnabled((s) => !s)}
-          >
-            Snap
-          </button>
-          <button
-            type="button"
-            className="tb"
-            title="Split clip at playhead (S)"
-            disabled={!razorSplitAtFrame(displayPlan, currentFrame)}
-            onClick={handleSplitAtPlayhead}
-          >
-            Split (S)
-          </button>
+          {viewMode === "timeline" && (
+            <>
+              <div className="tl-tool-group" role="group" aria-label="Edit tool">
+                <button
+                  type="button"
+                  className={`tb${tool === "select" ? " active" : ""}`}
+                  aria-pressed={tool === "select"}
+                  title="Select & drag clips (V)"
+                  onClick={() => setTool("select")}
+                >
+                  Select (V)
+                </button>
+                <button
+                  type="button"
+                  className={`tb${tool === "razor" ? " active" : ""}`}
+                  aria-pressed={tool === "razor"}
+                  title="Razor split tool — creates linked slices of the same Shot (R)"
+                  onClick={() => setTool("razor")}
+                >
+                  <Icon name="split" />
+                  Razor (R)
+                </button>
+              </div>
+              <button
+                type="button"
+                className={`tb${snapEnabled ? " active" : ""}`}
+                aria-pressed={snapEnabled}
+                title="Toggle magnetic snapping (N · hold Alt to bypass)"
+                onClick={() => setSnapEnabled((s) => !s)}
+              >
+                Snap
+              </button>
+              <button
+                type="button"
+                className="tb"
+                title="Split clip at playhead (S)"
+                disabled={!razorSplitAtFrame(displayPlan, currentFrame)}
+                onClick={handleSplitAtPlayhead}
+              >
+                Split (S)
+              </button>
+            </>
+          )}
           {differsFromSource && take && (
             <button
               type="button"
@@ -1509,50 +1641,77 @@ function TimelineWorkspace({
             {timecode(Math.min(currentFrame, displayPlan.frames), fps)} / {timecode(displayPlan.frames, fps)}
           </span>
 
-          <div className="tl-zoom-controls" role="group" aria-label="Timeline zoom">
-            <button
-              type="button"
-              className="tb tl-zoom-step"
-              aria-label="Zoom out"
-              onClick={() => {
-                const next = scale / 1.35
-                setZoom(next <= minScale * 1.02 ? null : next)
-              }}
-            >
-              <Icon name="minus" />
-            </button>
-            <input
-              type="range"
-              className="tl-zoom-slider"
-              aria-label="Timeline zoom level"
-              min={minScale}
-              max={MAX_PX_PER_FRAME}
-              step={0.05}
-              value={scale}
-              onChange={(e) => {
-                const v = Number(e.target.value)
-                setZoom(v <= minScale * 1.01 ? null : v)
-              }}
-            />
-            <button
-              type="button"
-              className="tb tl-zoom-step"
-              aria-label="Zoom in"
-              onClick={() => setZoom(Math.min(MAX_PX_PER_FRAME, scale * 1.35))}
-            >
-              <Icon name="plus" />
-            </button>
-            <button
-              type="button"
-              className="tb"
-              title="Fit entire timeline"
-              onClick={() => setZoom(null)}
-            >
-              Fit
-            </button>
-          </div>
+          {viewMode === "timeline" && (
+            <div className="tl-zoom-controls" role="group" aria-label="Timeline zoom">
+              <button
+                type="button"
+                className="tb tl-zoom-step"
+                aria-label="Zoom out"
+                onClick={() => {
+                  const next = scale / 1.35
+                  setZoom(next <= minScale * 1.02 ? null : next)
+                }}
+              >
+                <Icon name="minus" />
+              </button>
+              <input
+                type="range"
+                className="tl-zoom-slider"
+                aria-label="Timeline zoom level"
+                min={minScale}
+                max={MAX_PX_PER_FRAME}
+                step={0.05}
+                value={scale}
+                onChange={(e) => {
+                  const v = Number(e.target.value)
+                  setZoom(v <= minScale * 1.01 ? null : v)
+                }}
+              />
+              <button
+                type="button"
+                className="tb tl-zoom-step"
+                aria-label="Zoom in"
+                onClick={() => setZoom(Math.min(MAX_PX_PER_FRAME, scale * 1.35))}
+              >
+                <Icon name="plus" />
+              </button>
+              <button
+                type="button"
+                className="tb"
+                title="Fit entire timeline"
+                onClick={() => setZoom(null)}
+              >
+                Fit
+              </button>
+            </div>
+          )}
         </div>
 
+        {viewMode === "causal" ? (
+          <CausalGraphView
+            plan={displayPlan}
+            graph={graph}
+            cycle={cycle}
+            available={available}
+            statusByShot={statusByShot}
+            waitingMap={waitingMap}
+            selectedShotId={selectedShot?.id ?? null}
+            hoveredShotId={hoveredShotId}
+            blastRadiusMode={blastRadiusMode}
+            canRender={!blockedNode && !cycle}
+            onSelectShot={(shotId) => {
+              selectShotOnly(shotId)
+              setFocusPromptOnSelect(false)
+            }}
+            onHoverShot={scheduleHoverShot}
+            onHoverRender={setBlastRadiusMode}
+            onJumpToSlice={handleJumpToSliceFromCausal}
+            onContinueShot={handleContinueShot}
+            onRenderShot={handleRenderShot}
+            onAddFirstShot={() => handleAddShot("", DEFAULT_SHOT_FRAMES, 0)}
+            onBreakEdge={handleBreakEdge}
+          />
+        ) : (
         <div
           ref={scrollEl}
           className="tl-scroll tl-v2-scroll"
@@ -1819,11 +1978,12 @@ function TimelineWorkspace({
             </div>
           </div>
         </div>
+        )}
 
         {/* Inline Quick-Prompt Bar when empty, else Per-Shot Inspector */}
         {isEmptyTimeline ? (
           <div className="timeline-quick-prompt canvas-control">
-            <div className="timeline-quick-input">
+            <div className="timeline-quick-input" {...quickPastedTracker.containerProps}>
               <MentionText
                 asset={name}
                 place="timeline-quick-prompt"
@@ -1833,12 +1993,13 @@ function TimelineWorkspace({
                 missing={view.asset?.missing ?? []}
                 thumbs={false}
                 enterSubmits
-                onDraft={(text) => store.setDirectorDraft(name, text)}
+                pasted={getQuickDraftPasted}
+                onDraft={quickPastedTracker.onDraft}
                 onSave={() => {}}
                 onSubmit={() => {
                   if (quickDraft.trim()) {
                     const text = quickDraft.trim()
-                    store.setDirectorDraft(name, "")
+                    store.setDirectorDraft(name, "", [])
                     handleAddShot(text, DEFAULT_SHOT_FRAMES, 0)
                   }
                 }}
@@ -1857,7 +2018,7 @@ function TimelineWorkspace({
                 className="tb primary"
                 onClick={() => {
                   const text = quickDraft.trim()
-                  if (text) store.setDirectorDraft(name, "")
+                  if (text) store.setDirectorDraft(name, "", [])
                   handleAddShot(text, DEFAULT_SHOT_FRAMES, 0)
                 }}
               >
@@ -1865,7 +2026,7 @@ function TimelineWorkspace({
               </button>
             </div>
           </div>
-        ) : selectedClip && selectedShot ? (
+        ) : selectedShot ? (
           <ShotInspector
             key={selectedShot.id}
             plan={displayPlan}
@@ -1899,13 +2060,22 @@ function TimelineWorkspace({
               })
             }}
             onSelectSlice={(clipId) => {
-              setSelectedClipId(clipId)
+              selectClipAndShot(clipId)
               setFocusPromptOnSelect(false)
               const c = clipById(plan, clipId)
-              if (c) playback.seek(c.at)
+              if (c) {
+                setViewMode("timeline")
+                playback.seek(c.at)
+              }
             }}
             onMakeIndependent={handleMakeIndependent}
             onToggleSeam={handleToggleSeam}
+            onClearContinueFrom={(shotId) => {
+              commitPlan({
+                ...plan,
+                shots: plan.shots.map((s) => (s.id === shotId ? { ...s, continue_from: null } : s)),
+              })
+            }}
             onAddRef={(ref) => commitPlan(addShotRef(plan, selectedShot.id, ref))}
             onRemoveRef={(idx) => commitPlan(removeShotRef(plan, selectedShot.id, idx))}
             onPinKeyframePrompt={() => setPinMenuOpen(true)}
@@ -1924,14 +2094,17 @@ function TimelineWorkspace({
             onHoverRender={setBlastRadiusMode}
             onSelectTake={handleSelectShotTake}
             onDeleteClip={(clipId) => {
-              if (commitPlan(removeClip(plan, clipId))) setSelectedClipId(null)
+              if (commitPlan(removeClip(plan, clipId))) selectClipAndShot(null)
             }}
-            onClose={() => setSelectedClipId(null)}
+            onDeleteShot={(shotId) => {
+              if (commitPlan(removeShot(plan, shotId))) selectShotOnly(null)
+            }}
+            onClose={() => selectClipAndShot(null)}
           />
         ) : (
           <div className="timeline-idle-footer">
             <span>
-              {displayPlan.shots.length} {displayPlan.shots.length === 1 ? "shot" : "shots"} · Click any clip to inspect its verbatim MiniMax-H3 script, references, and keyframes · Press <code>R</code> for Razor or <code>S</code> to split at playhead.
+              {displayPlan.shots.length} {displayPlan.shots.length === 1 ? "shot" : "shots"} · Click any {viewMode === "causal" ? "shot card" : "clip"} to inspect its verbatim MiniMax-H3 script, references, and keyframes · Press <code>G</code> for {viewMode === "causal" ? "Timeline" : "Causal"} view{viewMode === "timeline" ? <> · Press <code>R</code> for Razor or <code>S</code> to split at playhead</> : null}.
             </span>
           </div>
         )}

@@ -1720,14 +1720,484 @@
   font-size: 15px;
 }
 
+.director-step {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.director-running-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .director-send {
   flex: none;
   min-height: 42px;
 }
 
+/* Segmented `Timeline | Causal` View Toggle (cl-1847 Owner decision 2026-12-28) */
+.tl-view-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: var(--well);
+}
+
+.tl-view-tab {
+  min-height: 28px;
+  padding: 3px 11px;
+  border: 0;
+  border-radius: calc(var(--round) - 2px);
+  background: transparent;
+  color: var(--mute);
+  font: 600 13px / 1 var(--sans);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.tl-view-tab.active,
+.tl-view-tab[aria-selected="true"] {
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: 0 1px 3px var(--shadow);
+}
+
+.tl-view-tab:hover:not([aria-selected="true"]) {
+  color: var(--ink);
+  background: var(--tint);
+}
+
+/* Causal / Generation-Order Wave Graph View */
+.causal-view {
+  display: flex;
+  flex-direction: column;
+  min-height: 220px;
+  background: var(--well);
+  border-bottom: 1px solid var(--line);
+}
+
+.causal-empty {
+  align-items: center;
+  justify-content: center;
+  padding: 28px 16px;
+}
+
+.causal-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 440px;
+  padding: 20px 24px;
+  border: 1px dashed var(--line2);
+  border-radius: var(--round2);
+  background: var(--panel);
+  text-align: center;
+}
+
+.causal-empty-title {
+  margin: 0;
+  font: 700 16px / 1.2 var(--sans);
+  color: var(--ink);
+}
+
+.causal-empty-sub {
+  margin: 0 0 6px;
+  font: 400 13px / 1.45 var(--sans);
+  color: var(--mute);
+}
+
+.causal-cycle-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--bad);
+  background: color-mix(in srgb, var(--bad) 12%, var(--panel));
+}
+
+.causal-cycle-summary {
+  font: 600 13px / 1.35 var(--mono);
+  color: var(--ink);
+}
+
+.causal-cycle-summary strong {
+  color: var(--bad);
+  font-family: var(--sans);
+}
+
+.causal-cycle-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.causal-break-btn {
+  border-color: color-mix(in srgb, var(--bad) 55%, var(--line)) !important;
+  font-size: 12px !important;
+  min-height: 28px !important;
+}
+
+.causal-canvas-scroll {
+  position: relative;
+  overflow: auto;
+  max-height: 360px;
+  background: radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--line) 42%, transparent) 1px, transparent 0);
+  background-size: 20px 20px;
+}
+
+.causal-stage {
+  position: relative;
+  min-width: 100%;
+}
+
+.causal-wave-col {
+  position: absolute;
+  top: 6px;
+  border: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+  border-radius: var(--round2);
+  background: color-mix(in srgb, var(--panel) 55%, transparent);
+  pointer-events: none;
+  box-sizing: border-box;
+}
+
+.causal-wave-col.is-cycle {
+  border-color: color-mix(in srgb, var(--bad) 65%, var(--line));
+  background: color-mix(in srgb, var(--bad) 8%, var(--panel));
+}
+
+.causal-wave-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+}
+
+.causal-wave-head strong {
+  font: 700 12px / 1 var(--mono);
+  color: var(--ink);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.causal-wave-col.is-cycle .causal-wave-head strong {
+  color: var(--bad);
+}
+
+.causal-wave-head span {
+  font: 500 11px / 1 var(--sans);
+  color: var(--mute);
+}
+
+.causal-edges-svg {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.causal-edge {
+  pointer-events: stroke;
+  cursor: pointer;
+  transition: opacity 120ms ease;
+}
+
+.causal-edge.dimmed {
+  opacity: 0.28;
+}
+
+.causal-edge.is-cycle .causal-edge-path {
+  animation: dep-pulse 1.1s ease-in-out infinite;
+}
+
+.causal-edge-badge {
+  position: absolute;
+  z-index: 4;
+  transform: translate(-50%, -50%);
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--card);
+  color: var(--ink);
+  font: 600 10.5px / 1.25 var(--mono);
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 1px 4px var(--shadow);
+  transition: opacity 120ms ease, border-color 120ms ease, transform 120ms ease;
+}
+
+.causal-edge-badge:hover {
+  transform: translate(-50%, -50%) scale(1.04);
+}
+
+.causal-edge-badge.is-continue,
+.causal-edge-badge.is-upstream {
+  border-color: var(--dep-upstream);
+  color: var(--dep-upstream);
+}
+
+.causal-edge-badge.is-ref {
+  border-color: var(--select);
+  color: var(--select);
+}
+
+.causal-edge-badge.is-downstream {
+  border-color: var(--dep-downstream);
+  color: var(--dep-downstream);
+}
+
+.causal-edge-badge.is-cycle {
+  border-color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 16%, var(--card));
+  color: var(--bad);
+}
+
+.causal-edge-badge.dimmed {
+  opacity: 0.28;
+}
+
+.causal-cycle-popover {
+  position: absolute;
+  z-index: 20;
+}
+
+/* Compact Causal Shot Card */
+.causal-card {
+  position: absolute;
+  z-index: 3;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px 8px 13px;
+  border: 1.5px solid var(--line2);
+  border-left: 4px solid var(--shot-color, var(--ember));
+  border-radius: var(--round);
+  background: var(--card);
+  box-shadow: 0 2px 8px var(--shadow);
+  cursor: pointer;
+  transition: opacity 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+  overflow: hidden;
+}
+
+.causal-card:hover,
+.causal-card.hovered {
+  border-color: color-mix(in srgb, var(--shot-color, var(--ember)) 75%, var(--line));
+  border-left-color: var(--shot-color, var(--ember));
+  box-shadow: 0 4px 14px var(--shadow);
+}
+
+.causal-card.selected {
+  border-color: var(--select);
+  border-left-color: var(--shot-color, var(--ember));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--select) 42%, transparent);
+}
+
+.causal-card.is-upstream {
+  border-color: var(--dep-upstream);
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--dep-upstream) 45%, transparent);
+}
+
+.causal-card.is-downstream,
+.causal-card.is-blast {
+  border-color: var(--dep-downstream);
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--dep-downstream) 48%, transparent);
+}
+
+.causal-card.is-blast {
+  background: color-mix(in srgb, var(--dep-downstream) 10%, var(--card));
+}
+
+.causal-card.in-cycle {
+  border-color: var(--bad);
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--bad) 45%, transparent);
+}
+
+.causal-card.dimmed {
+  opacity: 0.36;
+}
+
+.causal-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.causal-card-title {
+  font: 700 13px / 1.2 var(--sans);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.causal-card-dur {
+  flex: none;
+  font: 600 11px / 1 var(--mono);
+  color: var(--mute);
+}
+
+.causal-card-dur.warn {
+  color: var(--ood);
+}
+
+.causal-status-pill {
+  margin-left: auto;
+  flex: none;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--well);
+  color: var(--mute);
+  font: 600 10.5px / 1.2 var(--sans);
+}
+
+.causal-status-pill.status-ready {
+  background: color-mix(in srgb, var(--state-unseen) 16%, var(--well));
+  color: var(--state-unseen);
+}
+
+.causal-status-pill.status-stale {
+  background: color-mix(in srgb, var(--ood) 18%, var(--well));
+  color: var(--ood);
+}
+
+.causal-status-pill.status-queued,
+.causal-status-pill.status-rendering {
+  background: color-mix(in srgb, var(--mak) 18%, var(--well));
+  color: var(--mak);
+}
+
+.causal-status-pill.status-waiting {
+  background: color-mix(in srgb, var(--dep-upstream) 16%, var(--well));
+  color: var(--dep-upstream);
+}
+
+.causal-status-pill.status-failed {
+  background: color-mix(in srgb, var(--bad) 18%, var(--well));
+  color: var(--bad);
+}
+
+.causal-card-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-height: 32px;
+}
+
+.causal-card-thumb {
+  flex: none;
+  width: 54px;
+  height: 32px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--stage);
+  border: 1px solid var(--line);
+}
+
+.causal-card-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.causal-card-prompt {
+  margin: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  font: 400 11.5px / 1.35 var(--sans);
+  color: var(--ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.causal-card-prompt.empty {
+  color: var(--mute);
+  font-style: italic;
+}
+
+.causal-card-slices {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.causal-card-slices::-webkit-scrollbar {
+  display: none;
+}
+
+.causal-slice-count {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--dep-linked) 18%, var(--well));
+  color: var(--dep-linked);
+  font: 700 10px / 1.3 var(--mono);
+}
+
+.causal-slice-pill {
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--line2);
+  border-radius: 4px;
+  background: var(--well);
+  color: var(--ink);
+  font: 600 10.5px / 1.2 var(--mono);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.causal-slice-pill:hover {
+  border-color: var(--select);
+  color: var(--select);
+  background: color-mix(in srgb, var(--select) 12%, var(--well));
+}
+
+.causal-slice-unplaced {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--well);
+  color: var(--mute);
+  font: 600 10.5px / 1.2 var(--mono);
+}
+
+.causal-card-actions {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.causal-action-btn {
+  flex: 1 1 0;
+  justify-content: center;
+  min-height: 24px !important;
+  padding: 2px 6px !important;
+  font-size: 11.5px !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tab-badge-dot.working,
-  .dep-arc-cycle .dep-arc-path {
+  .dep-arc-cycle .dep-arc-path,
+  .causal-edge.is-cycle .causal-edge-path {
     animation: none;
   }
 }

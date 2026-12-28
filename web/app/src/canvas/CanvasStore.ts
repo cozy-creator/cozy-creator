@@ -3314,9 +3314,24 @@ export class CanvasStore {
     this.patchUiById(rec.id, { tabBadge: cleaned })
   }
 
-  /** Persist composer draft across empty-timeline quick-prompt bar and the `Chat` tab. */
-  setDirectorDraft(name: string, text: string) {
-    this.patchUi(name, { directorDraft: text || undefined })
+  /** Persist composer draft and tracked pasted ranges across empty-timeline quick-prompt bar and the `Chat` tab. */
+  setDirectorDraft(name: string, text: string, pasted?: Pasted) {
+    const rec = this.get(name)
+    const was = rec?.ui.directorDraft ?? ""
+    const prevPasted = rec?.ui.directorDraftPasted ?? []
+    const nextPasted = !text
+      ? undefined
+      : pasted !== undefined
+        ? pasted.length
+          ? pasted
+          : undefined
+        : prevPasted.length
+          ? (() => {
+              const updated = pastedAfter(prevPasted, was, text)
+              return updated.length ? updated : undefined
+            })()
+          : undefined
+    this.patchUi(name, { directorDraft: text || undefined, directorDraftPasted: nextPasted })
   }
   videoTakes(besides: string): Array<{ name: string; number: number }> {
     const out: Array<{ name: string; number: number }> = []

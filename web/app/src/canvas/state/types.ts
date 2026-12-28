@@ -212,6 +212,8 @@ export interface NodeUiState {
   }
   /** Preserved composer handoff between the empty-timeline quick-prompt bar and the `Chat` tab. */
   readonly directorDraft?: string
+  /** Tracked pasted ranges for `directorDraft`. */
+  readonly directorDraftPasted?: Pasted
   /** Target shot ID requested when jumping from a `Chat` diff chip back to the `Video` tab. */
   readonly focusedShotId?: string
   readonly preview?: { readonly url: string; readonly sha256?: string }

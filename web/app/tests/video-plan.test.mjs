@@ -52,42 +52,43 @@ const {
   addEditSourceDrop,
   addShotAndClip,
   allShotTakes,
-  classifySavedPlan,
   clipsForShot,
   computeLaneLayout,
   digestOf,
-  ensurePlanV2,
   findFirstUncoveredGap,
   findSnapFrame,
-  initialPlan,
   initialPlanV2,
   isEditShot,
   makeIndependentShot,
   moveKeyframe,
   parseShotFrameRef,
+  parseVideoPlan,
   pinKeyframe,
-  planAsV1View,
   rateOf,
   razorSplitAtFrame,
   razorSplitClip,
   removeClip,
   removeKeyframe,
+  removeShot,
   selectShotTake,
   sourceFrames,
-  spanAt,
-  splitAt,
   timelineExtentFrames,
   trimClip,
-  upgradePlan,
-  validPlan,
-  validPlanV1,
   validPlanV2,
 } = await import("../src/canvas/timeline/videoPlan.ts")
 const {
   createDirectorClient,
   directorEditKey,
   directorEndpoint,
+  directorStopEndpoint,
+  groupDirectorMessages,
 } = await import("../src/canvas/timeline/directorClient.ts")
+const {
+  computeCausalLayout,
+  formatCausalEdgeBadge,
+  summarizeEditorialSlices,
+} = await import("../src/canvas/timeline/causalLayout.ts")
+const { Client } = await import("../src/api/client.ts")
 const {
   angleOf,
   baseOf,
@@ -119,129 +120,97 @@ function makeTake(overrides = {}) {
   }
 }
 
-describe("videoPlan: sourceFrames, initialPlan, validPlan, and splitAt", () => {
-  it("prefers exact container frame count over rounded duration_ms", () => {
+describe("videoPlan: canonical v2 parsing, sourceFrames & server-owned v1->v2 authority", () => {
+  it("prefers exact container frame count over rounded duration_ms and preserves NTSC fractional rates", () => {
     assert.equal(sourceFrames(makeTake({ frames: 122, duration_ms: 5083, fps: 24 })), 122)
     assert.equal(sourceFrames(makeTake({ frames: undefined, duration_ms: 5083, fps: 24 })), 122)
     assert.equal(sourceFrames(undefined, 5), 120)
-  })
 
-  it("preserves exact NTSC fractional rates and canonical sha256 digests", () => {
-    const plan = initialPlan(makeTake({ fps: 30000 / 1001, frames: 150 }), 5)
-    assert.deepEqual(plan.fps, { num: 30000, den: 1001 })
-    assert.equal(plan.frames, 150)
-    assert.equal(plan.source?.out, 150)
-    assert.equal(plan.source?.sha256, `sha256:${SHA1}`)
+    const ntsc = initialPlanV2(makeTake({ fps: 30000 / 1001, frames: 150 }), 5)
+    assert.deepEqual(ntsc.fps, { num: 30000, den: 1001 })
+    assert.equal(ntsc.frames, 0)
     assert.equal(digestOf(makeTake().file), `sha256:${SHA1}`)
-    assert.ok(Math.abs(rateOf(plan) - 30000 / 1001) < 1e-9)
-    assert.equal(validPlan(plan), true)
+    assert.ok(Math.abs(rateOf(ntsc) - 30000 / 1001) < 1e-9)
   })
 
-  it("rejects overlapping generation spans and invalid source bounds", () => {
-    const base = initialPlan(makeTake({ frames: 240 }), 10)
-    assert.equal(
-      validPlan({
-        ...base,
-        generate: [
-          { id: "a", start: 0, end: 120, cut: true, prompt: "first" },
-          { id: "b", start: 100, end: 240, cut: true, prompt: "overlap" },
-        ],
-      }),
-      false,
-    )
-    assert.equal(
-      validPlan({
-        ...base,
-        source: { ...base.source, at: 20, in: 0, out: 240 },
-      }),
-      false,
-    )
-  })
+  it("never runs a lossy client-side v1 re-slice and preserves a Calcifer-upgraded v2 plan verbatim when editing one word in shot 2", () => {
+    // Missing/null field on a brand-new box initializes an empty v2 workspace cleanly
+    const fresh = parseVideoPlan(null)
+    assert.equal(fresh.invalid, false)
+    assert.equal(fresh.plan.version, 2)
+    assert.equal(fresh.plan.frames, 0)
+    assert.deepEqual(fresh.plan.shots, [])
+    assert.deepEqual(fresh.plan.clips, [])
 
-  it("splits gaps up to the next span and toggles cut mode when splitting at a span start", () => {
-    const base = initialPlan(makeTake({ frames: 240 }), 10)
-    const first = splitAt(base, 120, true)
-    assert.equal(first.plan.generate.length, 1)
-    assert.deepEqual([first.plan.generate[0].start, first.plan.generate[0].end], [120, 240])
-
-    const earlier = splitAt(first.plan, 24, true)
-    assert.equal(earlier.plan.generate.length, 2)
-    assert.deepEqual([earlier.plan.generate[0].start, earlier.plan.generate[0].end], [24, 120])
-
-    const toggled = splitAt(earlier.plan, 24, false)
-    assert.equal(toggled.plan.generate.length, 2)
-    assert.equal(toggled.plan.generate[0].cut, false)
-    assert.equal(spanAt(toggled.plan, 24)?.id, toggled.selected)
-    assert.equal(spanAt(toggled.plan, 10), undefined)
-  })
-
-  it("validates canonical v2 plans and upgrades v1 plans into v2 cleanly", () => {
-    const v1 = initialPlan(makeTake({ frames: 240 }), 10)
-    const { plan: withSpan } = splitAt(v1, 120, true)
-    const v2 = upgradePlan(withSpan)
-    assert.equal(v2.version, 2)
-    assert.equal(v2.edit_sources?.length, 1)
-    assert.equal(v2.shots.length, 1)
-    assert.equal(v2.clips.length, 1)
-    assert.equal(validPlanV2(v2), true)
-    assert.equal(validPlan(v2), true)
-
-    const projected = planAsV1View(v2)
-    assert.equal(projected.version, 1)
-    assert.equal(projected.generate.length, 1)
-
-    // Guard v2 timelines as read-only for the legacy v1 editor so edits never overwrite v2 data.
-    assert.equal(classifySavedPlan(null).kind, "empty")
-    assert.equal(classifySavedPlan(withSpan).kind, "editable_v1")
-    assert.equal(classifySavedPlan(v2).kind, "readonly_v2")
-    assert.equal(classifySavedPlan({ version: 2, fps: { num: 24, den: 1 }, frames: 0, shots: [], clips: [] }).kind, "invalid")
-
-    // `upgradePlan` chunks >362-frame v1 spans (both source-overlapping edits and standalone gens)
-    // and sanitizes spaces/punctuation in span IDs so upgraded v2 plans always pass `validPlanV2`.
-    const longEditV1 = {
+    // Raw legacy v1 payload with `same` / `segments` is NEVER lossily re-sliced on the frontend
+    const legacyV1WithSameAndSegments = {
       version: 1,
       fps: { num: 24, den: 1 },
-      frames: 720,
-      source: { at: 0, in: 0, out: 720, sha256: `sha256:${SHA1}` },
-      generate: [{ id: "Shot 1: intro!", start: 0, end: 720, cut: true, prompt: "Swap coat" }],
-    }
-    const longEditV2 = upgradePlan(longEditV1)
-    assert.equal(validPlanV2(longEditV2), true)
-    assert.deepEqual(
-      longEditV2.shots.map((s) => s.frames),
-      [362, 358],
-    )
-    assert.ok(longEditV2.shots.every((s) => s.edit_mode === "vfx_edit" && s.continue_from == null))
-
-    const longGenV1 = {
-      version: 1,
-      fps: { num: 24, den: 1 },
-      frames: 1440,
-      generate: [{ id: "walk: 1m", start: 0, end: 1440, cut: true, prompt: "A minute walk" }],
-    }
-    const longGenV2 = upgradePlan(longGenV1)
-    assert.equal(validPlanV2(longGenV2), true)
-    assert.equal(longGenV2.shots.length, 5)
-    assert.ok(longGenV2.shots.every((s) => s.frames <= 362))
-    assert.equal(longGenV2.shots[0].continue_from, undefined)
-    for (let i = 1; i < longGenV2.shots.length; i += 1) {
-      assert.equal(longGenV2.shots[i].continue_from?.shot_id, longGenV2.shots[i - 1].id)
-    }
-
-    // `planAsV1View` emits unique span IDs even when a single shot has 2 V1 clips.
-    const splitV2 = {
-      version: 2,
-      fps: { num: 24, den: 1 },
-      frames: 240,
-      shots: [{ id: "master", frames: 240, prompt: "Wide shot" }],
-      clips: [
-        { id: "c1", shot_id: "master", track: "V1", at: 0, in: 0, out: 120 },
-        { id: "c2", shot_id: "master", track: "V1", at: 120, in: 120, out: 240 },
+      frames: 480,
+      generate: [
+        {
+          id: "scene_1",
+          start: 0,
+          end: 480,
+          cut: true,
+          prompt: "Walk through neon market",
+          same: { world: "Rainy cyberpunk market", style: "35mm anamorphic" },
+          segments: [
+            { start: 0, end: 240, prompt: "Wide establishing entrance" },
+            { start: 240, end: 480, prompt: "Close-up stepping over puddle" },
+          ],
+        },
       ],
     }
-    const splitProjected = planAsV1View(splitV2)
-    assert.equal(validPlanV1(splitProjected), true)
-    assert.notEqual(splitProjected.generate[0].id, splitProjected.generate[1].id)
+    assert.deepEqual(parseVideoPlan(legacyV1WithSameAndSegments), { invalid: true })
+    assert.deepEqual(parseVideoPlan({ version: 99, fps: { num: 24, den: 1 }, frames: 240 }), { invalid: true })
+
+    // Canonical v2 plan served by Calcifer's lossless `TimelineV1::into_v2` passes through verbatim
+    const calciferUpgradedV2 = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 480,
+      shots: [
+        {
+          id: "scene_1__p1",
+          frames: 240,
+          prompt: "World: Rainy cyberpunk market\nStyle: 35mm anamorphic\nWide establishing entrance",
+          refs: [{ kind: "mention", mention: "<Hero>" }],
+        },
+        {
+          id: "scene_1__p2",
+          frames: 240,
+          prompt: "World: Rainy cyberpunk market\nStyle: 35mm anamorphic\nClose-up stepping over puddle",
+          continue_from: { shot_id: "scene_1__p1", carried_frames: 22 },
+          keyframes: [{ image: "<MidPose>", at_s: 2.0 }],
+        },
+      ],
+      clips: [
+        { id: "clip-scene_1__p1", shot_id: "scene_1__p1", track: "V1", at: 0, in: 0, out: 240 },
+        { id: "clip-scene_1__p2", shot_id: "scene_1__p2", track: "V1", at: 240, in: 0, out: 240 },
+      ],
+      continuity: { style_bible: "35mm anamorphic neon" },
+    }
+    const parsed = parseVideoPlan(calciferUpgradedV2)
+    assert.equal(parsed.invalid, false)
+    assert.deepEqual(parsed.plan, calciferUpgradedV2)
+
+    // Editing one word in shot 2 preserves shot 1, continue_from, keyframes, refs, clips, and extra fields verbatim
+    const edited = {
+      ...parsed.plan,
+      shots: parsed.plan.shots.map((s) =>
+        s.id === "scene_1__p2" ? { ...s, prompt: s.prompt.replace("puddle", "reflection") } : s,
+      ),
+    }
+    const reparsed = parseVideoPlan(edited)
+    assert.equal(reparsed.invalid, false)
+    assert.equal(reparsed.plan.shots[0].prompt, calciferUpgradedV2.shots[0].prompt)
+    assert.deepEqual(reparsed.plan.shots[0].refs, calciferUpgradedV2.shots[0].refs)
+    assert.deepEqual(reparsed.plan.shots[1].continue_from, { shot_id: "scene_1__p1", carried_frames: 22 })
+    assert.deepEqual(reparsed.plan.shots[1].keyframes, [{ image: "<MidPose>", at_s: 2.0 }])
+    assert.equal(reparsed.plan.shots[1].prompt.includes("reflection"), true)
+    assert.deepEqual(reparsed.plan.clips, calciferUpgradedV2.clips)
+    assert.deepEqual(reparsed.plan.continuity, { style_bible: "35mm anamorphic neon" })
 
     // Rejects >362 frames and overlapping V2 clips
     assert.equal(
@@ -271,16 +240,28 @@ describe("videoPlan: sourceFrames, initialPlan, validPlan, and splitAt", () => {
 })
 
 describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes, lane layout & <segN:t> parsing", () => {
-  it("rejects unsupported future timeline versions non-destructively while upgrading v1 cleanly", () => {
-    assert.deepEqual(ensurePlanV2({ version: 99, fps: { num: 24, den: 1 }, frames: 240 }), { invalid: true })
-
-    const v1 = initialPlan(makeTake({ frames: 240 }), 10)
-    const { plan: withSpan } = splitAt(v1, 120, true)
-    const res = ensurePlanV2(withSpan)
-    assert.equal(res.invalid, false)
-    assert.equal(res.migratedFromV1, true)
-    assert.equal(res.plan.version, 2)
-    assert.equal(res.plan.shots.length, 1)
+  it("removeShot removes an unplaced shot and cleans dangling downstream references", () => {
+    const plan = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 120,
+      shots: [
+        { id: "seg1", frames: 120, prompt: "Unplaced master" },
+        {
+          id: "seg2",
+          frames: 120,
+          prompt: "Ref <seg1:last>",
+          continue_from: { shot_id: "seg1", carried_frames: 22 },
+          refs: [{ kind: "shot_frame", shot_id: "seg1", selector: { by: "last" } }],
+        },
+      ],
+      clips: [{ id: "c2", shot_id: "seg2", track: "V1", at: 0, in: 0, out: 120 }],
+    }
+    const cleaned = removeShot(plan, "seg1")
+    assert.deepEqual(cleaned.shots.map((s) => s.id), ["seg2"])
+    assert.equal(cleaned.shots[0].continue_from, null)
+    assert.equal(cleaned.shots[0].refs, undefined)
+    assert.equal(cleaned.shots[0].prompt, "Ref")
   })
 
   it("Razor splits a Shot into linked slices sharing shot_id, and Make independent shot clones & remaps keyframes", () => {
@@ -712,16 +693,74 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
     assert.equal(overflow.ok, false)
   })
 
-  it("wires directorClient to exact cl-1846 GET/POST/DELETE .../director routes, wire types & edit keys", async () => {
+  it("wires directorClient through Client.write with Idempotency-Key, pasted ranges, running/stop, and single-Undo message grouping", async () => {
     assert.equal(directorEndpoint("proj-1", "Scene 1"), "/v1/projects/proj-1/assets/Scene%201/director")
+    assert.equal(directorStopEndpoint("proj-1", "Scene 1"), "/v1/projects/proj-1/assets/Scene%201/director/stop")
     assert.equal(directorEditKey({ turn_id: "t-42", timeline_committed: true }), "director_chat:t-42")
-    assert.equal(directorEditKey({ turn_id: "t-42", timeline_committed: false }), undefined)
+    assert.equal(
+      directorEditKey({ turn_id: "t-42", timeline_committed: true, undo_tag: "director_chat:msg-7" }),
+      "director_chat:msg-7",
+    )
+    assert.equal(directorEditKey({ turn_id: "t-42", timeline_committed: false, undo_tag: "director_chat:msg-7" }), undefined)
+
+    // Grouping multi-step tool turns produces ONE Undo button at the end of each user message reply
+    const grouped = groupDirectorMessages([
+      {
+        turn_id: "t-1",
+        ord: 1,
+        at_ms: 1000,
+        user_text: "Build two shots",
+        answer_text: "",
+        calls: [{ id: "c1", name: "list_boxes", arguments: "{}", own: true }],
+        timeline_committed: false,
+      },
+      {
+        turn_id: "t-2",
+        ord: 2,
+        at_ms: 1100,
+        user_text: "",
+        answer_text: "",
+        calls: [{ id: "c2", name: "edit_video_timeline", arguments: "{}", own: true }],
+        timeline_committed: true,
+        undo_tag: "director_chat:msg-1",
+      },
+      {
+        turn_id: "t-3",
+        ord: 3,
+        at_ms: 1200,
+        user_text: "",
+        answer_text: "Added 2 shots to V1.",
+        timeline_committed: true,
+        undo_tag: "director_chat:msg-1",
+      },
+      {
+        turn_id: "t-4",
+        ord: 4,
+        at_ms: 2000,
+        user_text: "What fps is this?",
+        answer_text: "24 fps.",
+        timeline_committed: false,
+      },
+    ])
+    assert.equal(grouped.length, 2)
+    assert.equal(grouped[0].steps.length, 3)
+    assert.equal(grouped[0].timelineCommitted, true)
+    assert.equal(grouped[0].undoKey, "director_chat:msg-1")
+    assert.equal(grouped[1].steps.length, 1)
+    assert.equal(grouped[1].timelineCommitted, false)
+    assert.equal(grouped[1].undoKey, undefined)
 
     const calls = []
-    const mockClient = {
-      transport: {
+    const realClient = new Client(
+      {
         async fetch(path, init) {
-          calls.push({ path, method: init?.method ?? "GET", body: init?.body ? JSON.parse(init.body) : null })
+          const headers = new Headers(init?.headers)
+          calls.push({
+            path,
+            method: init?.method ?? "GET",
+            idempotencyKey: headers.get("Idempotency-Key"),
+            body: init?.body ? JSON.parse(String(init.body)) : null,
+          })
           if ((init?.method ?? "GET") === "GET") {
             return new Response(
               JSON.stringify({
@@ -735,13 +774,20 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
                     user_text: "Make 2 shots",
                     answer_text: "Done",
                     timeline_committed: true,
+                    undo_tag: "director_chat:msg-1",
                   },
                 ],
-                running: false,
+                running: true,
+                active_turn_id: "t-active",
                 timeline_etag: "etag-1",
               }),
               { status: 200 },
             )
+          }
+          if (init?.method === "POST" && path.endsWith("/director/stop")) {
+            return new Response(JSON.stringify({ box_id: "b1", stopped: true, active_turn_id: "t-active" }), {
+              status: 200,
+            })
           }
           if (init?.method === "POST") {
             return new Response(
@@ -755,6 +801,7 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
                   user_text: "Add rain",
                   answer_text: "Updated shot 1",
                   timeline_committed: true,
+                  undo_tag: "director_chat:msg-2",
                 },
                 turns_added: [],
                 timeline_committed: true,
@@ -767,21 +814,29 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
           }
           return new Response(JSON.stringify({ box_id: "b1", cleared: 2 }), { status: 200 })
         },
+        retireProject() {},
+        allowProject() {},
       },
-    }
+      { signedOut() {}, attempt() {} },
+    )
 
-    const dc = createDirectorClient(mockClient)
+    const dc = createDirectorClient(realClient)
     const thread = await dc.readThread("proj-1", "Scene 1")
     assert.equal(thread?.turns[0].user_text, "Make 2 shots")
-    assert.equal(thread?.turns[0].timeline_committed, true)
+    assert.equal(thread?.running, true)
+    assert.equal(thread?.active_turn_id, "t-active")
 
     const reply = await dc.sendMessage("proj-1", "Scene 1", {
       message: "Add rain",
+      pasted: [[4, 8]],
       on: ["local"],
       hub: "",
     })
     assert.equal(reply?.timeline_committed, true)
     assert.equal(reply?.turn.turn_id, "t-2")
+
+    const stopped = await dc.stopRun("proj-1", "Scene 1")
+    assert.equal(stopped?.stopped, true)
 
     const cleared = await dc.clearThread("proj-1", "Scene 1")
     assert.equal(cleared?.cleared, 2)
@@ -791,16 +846,165 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
       [
         ["GET", "/v1/projects/proj-1/assets/Scene%201/director"],
         ["POST", "/v1/projects/proj-1/assets/Scene%201/director"],
+        ["POST", "/v1/projects/proj-1/assets/Scene%201/director/stop"],
         ["DELETE", "/v1/projects/proj-1/assets/Scene%201/director"],
       ],
     )
-    assert.deepEqual(calls[1].body, { message: "Add rain", on: ["local"], hub: "" })
+    assert.ok(calls[1].idempotencyKey?.startsWith("director-send-"), "sendMessage must include Idempotency-Key")
+    assert.ok(calls[2].idempotencyKey?.startsWith("director-stop-"), "stopRun must include Idempotency-Key")
+    assert.ok(calls[3].idempotencyKey?.startsWith("director-clear-"), "clearThread must include Idempotency-Key")
+    assert.deepEqual(calls[1].body, { message: "Add rain", pasted: [[4, 8]], on: ["local"], hub: "" })
 
-    // 404 degrades gracefully to null
-    const unavailable = createDirectorClient({
-      transport: { async fetch() { return new Response("", { status: 404 }) } },
-    })
+    // 404 degrades gracefully to null on GET, POST, stop, and DELETE
+    const unavailable = createDirectorClient(
+      new Client(
+        {
+          async fetch() {
+            return new Response("", { status: 404 })
+          },
+          retireProject() {},
+          allowProject() {},
+        },
+        { signedOut() {}, attempt() {} },
+      ),
+    )
     assert.equal(await unavailable.readThread("p", "v"), null)
+    assert.equal(await unavailable.sendMessage("p", "v", { message: "hi", pasted: [], on: [], hub: "" }), null)
+    assert.equal(await unavailable.stopRun("p", "v"), null)
+    assert.equal(await unavailable.clearThread("p", "v"), null)
+  })
+
+  it("computes Causal wave layout: collapses razor-split shots into 1 node with slice pills, cross-wave edges & cycle column", () => {
+    const plan = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 480,
+      shots: [
+        { id: "seg1", label: "Shot 1", frames: 192, prompt: "Master shot split across timeline" },
+        {
+          id: "seg2",
+          label: "Shot 2",
+          frames: 120,
+          prompt: "Continues motion from Shot 1",
+          continue_from: { shot_id: "seg1", carried_frames: 22 },
+        },
+        {
+          id: "seg3",
+          label: "Shot 3",
+          frames: 120,
+          prompt: "Independent parallel establish",
+        },
+        {
+          id: "seg4",
+          label: "Shot 4",
+          frames: 120,
+          prompt: "Matches <seg1:2.0s> and pins <seg2:last>",
+          refs: [{ kind: "shot_frame", shot_id: "seg1", selector: { by: "seconds", at_s: 2.0 } }],
+          keyframes: [{ image: "<seg2:last>", at_s: 4.0 }],
+        },
+        {
+          id: "seg5",
+          label: "Unplaced Shot",
+          frames: 120,
+          prompt: "Not yet placed on timeline",
+        },
+      ],
+      clips: [
+        // Shot 1 razor-split into 2 slices on V1 (0:00-0:04) and V2 (0:08-0:11)
+        { id: "c1a", shot_id: "seg1", track: "V1", at: 0, in: 0, out: 96 },
+        { id: "c1b", shot_id: "seg1", track: "V2", at: 192, in: 96, out: 168 },
+        { id: "c2", shot_id: "seg2", track: "V1", at: 96, in: 0, out: 120 },
+        { id: "c3", shot_id: "seg3", track: "V1", at: 216, in: 0, out: 120 },
+        { id: "c4", shot_id: "seg4", track: "V1", at: 336, in: 0, out: 120 },
+      ],
+    }
+
+    const layout = computeCausalLayout(plan)
+    assert.equal(layout.cycle, null)
+    // Strictly 1 node per Shot (5 shots, NOT 6 clips)
+    assert.equal(layout.nodes.length, 5)
+    assert.equal(layout.columns.length, 3)
+    assert.deepEqual(
+      layout.columns.map((c) => [c.title, c.shotIds]),
+      [
+        ["Wave 0", ["seg1", "seg3", "seg5"]],
+        ["Wave 1", ["seg2"]],
+        ["Wave 2", ["seg4"]],
+      ],
+    )
+
+    // Razor-split Shot 1 appears ONCE with clickable editorial slice summaries
+    const node1 = layout.nodeByShotId.get("seg1")
+    assert.ok(node1)
+    assert.equal(node1.sliceHeaderSummary, "2 clips · 0:00, 0:08")
+    assert.deepEqual(
+      node1.slices.map((s) => s.pillLabel),
+      ["V1 0:00–0:04", "V2 0:08–0:11"],
+    )
+
+    // Unplaced shot shows Unplaced
+    const unplaced = summarizeEditorialSlices(plan, "seg5")
+    assert.equal(unplaced.headerSummary, "Unplaced")
+    assert.equal(unplaced.slices.length, 0)
+
+    // Cross-wave edges carry expected badges and valid SVG Bezier paths
+    const contEdge = layout.edges.find((e) => e.fromShot === "seg1" && e.toShot === "seg2")
+    const refEdge = layout.edges.find((e) => e.fromShot === "seg1" && e.toShot === "seg4" && e.edge.sourceKind === "ref")
+    const kfEdge = layout.edges.find((e) => e.fromShot === "seg2" && e.toShot === "seg4" && e.edge.sourceKind === "keyframe")
+    assert.ok(contEdge && refEdge && kfEdge)
+    assert.equal(contEdge.badge, "Continue · 22f")
+    assert.equal(refEdge.badge, "@ 2.0s")
+    assert.equal(kfEdge.badge, "Pin @ 4.0s")
+    assert.equal(formatCausalEdgeBadge(contEdge.edge), "Continue · 22f")
+    assert.ok(contEdge.d.startsWith("M ") && contEdge.d.includes(" C "))
+    assert.ok(refEdge.x1 < refEdge.x2, "cross-wave edge flows left-to-right")
+
+    // Cycle fallback column: acyclic Wave 0 preserved, cycle shots grouped in `⚠ Cycle`, downstream shot trailing
+    const cyclicPlan = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 480,
+      shots: [
+        { id: "seg1", frames: 120, prompt: "Root" },
+        {
+          id: "seg2",
+          frames: 120,
+          prompt: "Cycle A",
+          continue_from: { shot_id: "seg1", carried_frames: 22 },
+          refs: [{ kind: "shot_frame", shot_id: "seg3", selector: { by: "last" } }],
+        },
+        {
+          id: "seg3",
+          frames: 120,
+          prompt: "Cycle B",
+          continue_from: { shot_id: "seg2", carried_frames: 22 },
+        },
+        {
+          id: "seg4",
+          frames: 120,
+          prompt: "Downstream of cycle",
+          refs: [{ kind: "shot_frame", shot_id: "seg3", selector: { by: "seconds", at_s: 1.0 } }],
+        },
+      ],
+      clips: [
+        { id: "c1", shot_id: "seg1", track: "V1", at: 0, in: 0, out: 120 },
+        { id: "c2", shot_id: "seg2", track: "V1", at: 120, in: 0, out: 120 },
+        { id: "c3", shot_id: "seg3", track: "V1", at: 240, in: 0, out: 120 },
+        { id: "c4", shot_id: "seg4", track: "V1", at: 360, in: 0, out: 120 },
+      ],
+    }
+    const cyclicLayout = computeCausalLayout(cyclicPlan)
+    assert.ok(cyclicLayout.cycle)
+    assert.equal(cyclicLayout.nodes.length, 4)
+    assert.equal(cyclicLayout.columns.length, 3)
+    assert.equal(cyclicLayout.columns[0].isCycle, false)
+    assert.deepEqual(cyclicLayout.columns[0].shotIds, ["seg1"])
+    assert.equal(cyclicLayout.columns[1].isCycle, true)
+    assert.equal(cyclicLayout.columns[1].title, "⚠ Cycle")
+    assert.deepEqual(cyclicLayout.columns[1].shotIds, ["seg2", "seg3"])
+    assert.deepEqual(cyclicLayout.columns[2].shotIds, ["seg4"])
+    const redEdges = cyclicLayout.edges.filter((e) => e.isCycle)
+    assert.equal(redEdges.length, 2)
   })
 
   it("addShotAndClip skips uncovered EditSourceClip tails on V1 and timelineExtentFrames guards audio_clip_out_of_timeline", () => {

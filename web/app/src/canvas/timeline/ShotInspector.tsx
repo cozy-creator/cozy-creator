@@ -30,7 +30,7 @@ import {
 export interface ShotInspectorProps {
   readonly plan: VideoPlanV2
   readonly shot: Shot
-  readonly clip: TimelineClip
+  readonly clip?: TimelineClip | null
   readonly assetName: string
   readonly store: CanvasStore
   readonly graph: DependencyGraph
@@ -48,6 +48,7 @@ export interface ShotInspectorProps {
   readonly onSelectSlice: (clipId: string) => void
   readonly onMakeIndependent: (clipId: string) => void
   readonly onToggleSeam: (prevClipId: string, nextClipId: string) => void
+  readonly onClearContinueFrom?: (shotId: string) => void
   readonly onAddRef: (ref: ShotRef) => void
   readonly onRemoveRef: (index: number) => void
   readonly onPinKeyframePrompt: () => void
@@ -59,6 +60,7 @@ export interface ShotInspectorProps {
   readonly onHoverRender: (hovering: boolean) => void
   readonly onSelectTake?: (shotId: string, takeId: string) => void
   readonly onDeleteClip: (clipId: string) => void
+  readonly onDeleteShot?: (shotId: string) => void
   readonly onClose: () => void
 }
 
@@ -99,6 +101,7 @@ export function ShotInspector({
   onSelectSlice,
   onMakeIndependent,
   onToggleSeam,
+  onClearContinueFrom,
   onAddRef,
   onRemoveRef,
   onPinKeyframePrompt,
@@ -110,6 +113,7 @@ export function ShotInspector({
   onHoverRender,
   onSelectTake,
   onDeleteClip,
+  onDeleteShot,
   onClose,
 }: ShotInspectorProps) {
   const [editingLabel, setEditingLabel] = useState(false)
@@ -125,13 +129,14 @@ export function ShotInspector({
   const isShort = shot.frames < MIN_RECOMMENDED_SHOT_FRAMES
   const colorIdx = shotColorIndex(plan, shot.id)
   const siblings = useMemo(() => clipsForShot(plan, shot.id), [plan, shot.id])
-  const editSources = useMemo(() => editSourcesUnder(plan, clip), [plan, clip])
+  const editSources = useMemo(() => (clip ? editSourcesUnder(plan, clip) : []), [plan, clip])
   const editLocked = useMemo(() => isEditShot(plan, shot.id), [plan, shot.id])
   const leadingSeam = useMemo(
-    () => adjoiningSeams(plan).find((s) => s.next.id === clip.id) ?? null,
-    [plan, clip.id],
+    () => (clip ? adjoiningSeams(plan).find((s) => s.next.id === clip.id) ?? null : null),
+    [plan, clip],
   )
   const prevShot = leadingSeam ? shotById(plan, leadingSeam.prev.shot_id) : undefined
+  const continueSourceShot = !leadingSeam && shot.continue_from ? shotById(plan, shot.continue_from.shot_id) : undefined
 
   const blast = useMemo(() => downstreamShots(graph, shot.id), [graph, shot.id])
   const blastList = useMemo(() => {
@@ -248,19 +253,21 @@ export function ShotInspector({
                 <button
                   key={s.id}
                   type="button"
-                  className={`shot-slice-pill${s.id === clip.id ? " active" : ""}`}
+                  className={`shot-slice-pill${clip && s.id === clip.id ? " active" : ""}`}
                   onClick={() => onSelectSlice(s.id)}
                 >
                   {formatSliceRange(s, fps)}
                 </button>
               ))}
-              <button
-                type="button"
-                className="tb shot-independent-btn"
-                onClick={() => onMakeIndependent(clip.id)}
-              >
-                Make independent shot
-              </button>
+              {clip && (
+                <button
+                  type="button"
+                  className="tb shot-independent-btn"
+                  onClick={() => onMakeIndependent(clip.id)}
+                >
+                  Make independent shot
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -307,14 +314,16 @@ export function ShotInspector({
             {shot.take ? "↻ Regenerate shot" : "▶ Render shot"}
           </button>
 
-          <button
-            type="button"
-            className="tb shot-delete-btn"
-            title="Remove clip (Delete)"
-            onClick={() => onDeleteClip(clip.id)}
-          >
-            Remove
-          </button>
+          {(clip || onDeleteShot) && (
+            <button
+              type="button"
+              className="tb shot-delete-btn"
+              title={clip ? "Remove clip (Delete)" : "Remove shot"}
+              onClick={() => (clip ? onDeleteClip(clip.id) : onDeleteShot?.(shot.id))}
+            >
+              Remove
+            </button>
+          )}
 
           <button
             type="button"
@@ -328,7 +337,7 @@ export function ShotInspector({
         </div>
       </header>
 
-      {(leadingSeam || editSources.length > 0) && (
+      {(leadingSeam || continueSourceShot || editSources.length > 0) && (
         <div className="shot-seam-strip">
           {leadingSeam && prevShot && (
             <div className="shot-seam-toggle" role="group" aria-label="Leading seam continuity">
@@ -358,6 +367,27 @@ export function ShotInspector({
                 }}
               >
                 Continue from {shotDisplayLabel(prevShot)} →
+              </button>
+            </div>
+          )}
+          {!leadingSeam && continueSourceShot && onClearContinueFrom && (
+            <div className="shot-seam-toggle" role="group" aria-label="Motion continuity">
+              <span className="shot-strip-label">Motion:</span>
+              <button
+                type="button"
+                className="seam-seg"
+                aria-pressed={false}
+                onClick={() => onClearContinueFrom(shot.id)}
+              >
+                | Hard Cut
+              </button>
+              <button
+                type="button"
+                className="seam-seg active continuous"
+                aria-pressed={true}
+                onClick={() => onJumpToShot(continueSourceShot.id)}
+              >
+                Continue from {shotDisplayLabel(continueSourceShot)} →
               </button>
             </div>
           )}

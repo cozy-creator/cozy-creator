@@ -1,5 +1,5 @@
-// Typed node-scoped Qwen-4 Director API client aligned 100% with `cl-1846` (#6406)
-// HTTP routes (`GET/POST/DELETE /v1/projects/{id}/assets/{name}/director`) and wire types,
+// Typed node-scoped Qwen-4 Director API client aligned with `cl-1846` (#6406)
+// HTTP routes (`GET/POST/DELETE /v1/projects/{id}/assets/{name}/director` and `POST .../director/stop`),
 // degrading gracefully on 404/405/501 when `cl-1846` routes are not yet active.
 import type { Agreed, Called, JsonValue, On } from "../../api/calcifer"
 import { ApiError, type Client } from "../../api/client"
@@ -33,6 +33,8 @@ export interface DirectorTurnView {
   readonly calls?: readonly Called[]
   readonly ended?: string
   readonly timeline_committed: boolean
+  /** Shared Project History edit key for all timeline edits in this user message exchange. */
+  readonly undo_tag?: string | null
 }
 
 /** Exact `cl-1846` wire struct (`DirectorThread` from `GET .../director`). */
@@ -42,6 +44,7 @@ export interface DirectorThread {
   readonly turns: readonly DirectorTurnView[]
   readonly sync_cursor?: TimelineSyncCursor | null
   readonly running: boolean
+  readonly active_turn_id?: string | null
   readonly timeline_etag: string
 }
 
@@ -66,10 +69,26 @@ export interface DirectorSendReply {
   readonly sync_cursor: TimelineSyncCursor
 }
 
+/** Response from `POST .../director/stop`. */
+export interface DirectorStopped {
+  readonly box_id?: string
+  readonly stopped?: boolean
+  readonly active_turn_id?: string | null
+}
+
 /** Exact `cl-1846` wire struct (`DirectorCleared` from `DELETE .../director`). */
 export interface DirectorCleared {
   readonly box_id: string
   readonly cleared: number
+}
+
+export interface DirectorMessageGroup<T extends DirectorTurnView = DirectorTurnView> {
+  readonly id: string
+  readonly userText: string
+  readonly steps: readonly T[]
+  readonly timelineCommitted: boolean
+  /** Single Project History undo key for the whole user message reply (never duplicated on intermediate steps). */
+  readonly undoKey?: string
 }
 
 export interface DirectorClient {
@@ -78,9 +97,18 @@ export interface DirectorClient {
     projectId: string,
     assetName: string,
     body: DirectorSend,
-    signal?: AbortSignal,
+    idempotencyKey?: string,
   ): Promise<DirectorSendReply | null>
-  clearThread(projectId: string, assetName: string, signal?: AbortSignal): Promise<DirectorCleared | null>
+  stopRun(
+    projectId: string,
+    assetName: string,
+    idempotencyKey?: string,
+  ): Promise<DirectorStopped | null>
+  clearThread(
+    projectId: string,
+    assetName: string,
+    idempotencyKey?: string,
+  ): Promise<DirectorCleared | null>
 }
 
 const isUnavailableRoute = (status: number) => status === 404 || status === 405 || status === 501
@@ -89,50 +117,120 @@ export function directorEndpoint(projectId: string, assetName: string): string {
   return `/v1/projects/${encodeURIComponent(projectId)}/assets/${encodeURIComponent(assetName)}/director`
 }
 
-/** Canonical Calcifer Project History edit key recorded by `cl-1846` `history::as_director`. */
-export function directorEditKey(turn: Pick<DirectorTurnView, "turn_id" | "timeline_committed">): string | undefined {
-  return turn.timeline_committed ? `director_chat:${turn.turn_id}` : undefined
+export function directorStopEndpoint(projectId: string, assetName: string): string {
+  return `${directorEndpoint(projectId, assetName)}/stop`
 }
 
-/** Create a typed Director client backed by `Client.transport.fetch` (preserving auth headers) that degrades gracefully on 404/405/501. */
-export function createDirectorClient(client: Client): DirectorClient {
-  async function requestJson<T>(path: string, init?: RequestInit): Promise<T | null> {
-    const res = await client.transport.fetch(path, init)
-    if (isUnavailableRoute(res.status)) return null
-    if (!res.ok) {
-      const body = await res.json().catch(() => null)
-      const err = body?.error
-      throw new ApiError(
-        res.status,
-        typeof err?.message === "string"
-          ? err
-          : { kind: "internal", code: `http_${res.status}`, message: `Director request failed (HTTP ${res.status})` },
-      )
+/** Canonical Calcifer Project History edit key recorded by `cl-1846` `history::as_director`. */
+export function directorEditKey(
+  turn: Pick<DirectorTurnView, "turn_id" | "timeline_committed" | "undo_tag">,
+): string | undefined {
+  if (!turn.timeline_committed) return undefined
+  const explicit = turn.undo_tag?.trim()
+  if (explicit) return explicit
+  return `director_chat:${turn.turn_id}`
+}
+
+/**
+ * Group consecutive multi-step tool turns belonging to a single user message into one exchange
+ * so UI renders ONE single Undo button at the end of the assistant's reply (using the shared `undo_tag`).
+ */
+export function groupDirectorMessages<T extends DirectorTurnView>(
+  turns: readonly T[],
+): DirectorMessageGroup<T>[] {
+  const buckets: T[][] = []
+  for (const turn of turns) {
+    const startsNewMessage = buckets.length === 0 || turn.user_text.trim().length > 0
+    if (startsNewMessage) {
+      buckets.push([turn])
+    } else {
+      buckets[buckets.length - 1]!.push(turn)
     }
-    if (res.status === 204) return null
-    return (await res.json()) as T
+  }
+  return buckets.map((steps) => {
+    const first = steps[0]!
+    const timelineCommitted = steps.some((s) => s.timeline_committed)
+    const explicitTag =
+      steps.find((s) => s.timeline_committed && s.undo_tag?.trim())?.undo_tag?.trim() ??
+      steps.find((s) => s.undo_tag?.trim())?.undo_tag?.trim()
+    const lastCommitted = [...steps].reverse().find((s) => s.timeline_committed)
+    const undoKey = timelineCommitted
+      ? (explicitTag ?? (lastCommitted ? directorEditKey(lastCommitted) : undefined))
+      : undefined
+    return {
+      id: first.turn_id,
+      userText: first.user_text,
+      steps,
+      timelineCommitted,
+      ...(undoKey ? { undoKey } : {}),
+    }
+  })
+}
+
+/** Create a typed Director client backed by `Client.write` (with `Idempotency-Key`) that degrades gracefully on 404/405/501. */
+export function createDirectorClient(client: Client): DirectorClient {
+  async function writeOrUnavailable<T>(
+    method: string,
+    path: string,
+    body: unknown,
+    key: string,
+  ): Promise<T | null> {
+    try {
+      const res = await client.write<T>(method, path, body, key)
+      return res === undefined ? ({} as T) : res
+    } catch (error) {
+      if (error instanceof ApiError && isUnavailableRoute(error.status)) return null
+      throw error
+    }
   }
 
   return {
     async readThread(projectId, assetName, signal) {
-      return requestJson<DirectorThread>(directorEndpoint(projectId, assetName), {
+      const res = await client.transport.fetch(directorEndpoint(projectId, assetName), {
         method: "GET",
+        cache: "no-store",
         signal,
       })
+      if (isUnavailableRoute(res.status)) return null
+      if (!res.ok) {
+        const body = await res.json().catch(() => null)
+        const err = body?.error
+        throw new ApiError(
+          res.status,
+          typeof err?.message === "string"
+            ? err
+            : { kind: "internal", code: `http_${res.status}`, message: `Director request failed (HTTP ${res.status})` },
+        )
+      }
+      if (res.status === 204) return null
+      return (await res.json()) as DirectorThread
     },
-    async sendMessage(projectId, assetName, body, signal) {
-      return requestJson<DirectorSendReply>(directorEndpoint(projectId, assetName), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal,
-      })
+    async sendMessage(projectId, assetName, body, idempotencyKey) {
+      const key = idempotencyKey ?? `director-send-${crypto.randomUUID()}`
+      return writeOrUnavailable<DirectorSendReply>(
+        "POST",
+        directorEndpoint(projectId, assetName),
+        body,
+        key,
+      )
     },
-    async clearThread(projectId, assetName, signal) {
-      return requestJson<DirectorCleared>(directorEndpoint(projectId, assetName), {
-        method: "DELETE",
-        signal,
-      })
+    async stopRun(projectId, assetName, idempotencyKey) {
+      const key = idempotencyKey ?? `director-stop-${crypto.randomUUID()}`
+      return writeOrUnavailable<DirectorStopped>(
+        "POST",
+        directorStopEndpoint(projectId, assetName),
+        {},
+        key,
+      )
+    },
+    async clearThread(projectId, assetName, idempotencyKey) {
+      const key = idempotencyKey ?? `director-clear-${crypto.randomUUID()}`
+      return writeOrUnavailable<DirectorCleared>(
+        "DELETE",
+        directorEndpoint(projectId, assetName),
+        {},
+        key,
+      )
     },
   }
 }

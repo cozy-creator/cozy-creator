@@ -20,7 +20,7 @@ import { WhyItFailed } from "./FailedTakePanel"
 import { StateDot, viewState } from "./StateDot"
 import { noHash } from "./text"
 import { isVideoTimelineNode } from "./timeline/VideoTimeline"
-import { ensurePlanV2 } from "./timeline/videoPlan"
+import { parseVideoPlan } from "./timeline/videoPlan"
 import { useSignal } from "../ui/signal"
 import "./FocusedViewport.css"
 
@@ -77,7 +77,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
       !view.asset?.prefixes?.some((v) => !v.failure) &&
       !view.asset?.sha256 &&
       (() => {
-        const p = ensurePlanV2(valueIn(view, "video_timeline"))
+        const p = parseVideoPlan(valueIn(view, "video_timeline"))
         return !p.invalid && p.plan.shots.length === 0
       })(),
   )
