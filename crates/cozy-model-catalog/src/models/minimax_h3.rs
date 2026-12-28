@@ -1017,6 +1017,13 @@ const H3_VIDEO_RESULT_JSON: &str = "{\"fields\":[{\"asset_bound\":{\"max_bytes\"
 
 const H3_SEGMENT_RESULT_JSON: &str = "{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":33554432,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"}},{\"name\":\"provenance\",\"type\":{\"fields\":[{\"name\":\"model_manifest\",\"type\":\"str\"},{\"name\":\"turbo_lora_manifest\",\"type\":\"str\",\"wire\":\"optional\"}]}},{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"application/octet-stream\"]},\"name\":\"context\",\"type\":{\"asset\":\"file\"}},{\"name\":\"last_frame\",\"type\":{\"asset\":\"image\"}},{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"application/octet-stream\"]},\"name\":\"latents\",\"type\":{\"asset\":\"file\"}}]}";
 
+/// The seconds of video that `generate`'s pinned pictures weigh in a step: each is one latent frame more, of which 17 frames have five.
+macro_rules! pictures_s {
+    () => {
+        "double(size(request.keyframes) + (request.first_frame != null ? 1 : 0) + (request.last_frame != null ? 1 : 0)) * 17.0 / 5.0 / 24.0"
+    };
+}
+
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<EditInput>(OutputKind::Video)
         .with_slots(EDIT_SLOTS)
@@ -1051,7 +1058,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_router_priority(100)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(GENERATE_CALLS)
-        .with_estimate(EstimateSpec { size: &[("seconds", "double(request.duration_s) + (request.pickup != null ? double(request.carried_frames) / 24.0 : 0.0)"), ("steps", "request.turbo ? 8.0 : (request.steps != null ? double(request.steps) : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
+        .with_estimate(EstimateSpec { size: &[("seconds", concat!("double(request.duration_s) + (request.pickup != null ? double(request.carried_frames) / 24.0 : 0.0) + ", pictures_s!())), ("steps", "request.turbo ? 8.0 : (request.steps != null ? double(request.steps) : 30.0)")], ms: concat!("measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(min(size.seconds, 15.0 + ", pictures_s!(), ") / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))") }),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<Ref2vaSegmentInput>(OutputKind::Video)
         .with_slots(REF2VA_SEGMENT_SLOTS)
