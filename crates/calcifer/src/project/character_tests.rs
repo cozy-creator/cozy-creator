@@ -223,7 +223,7 @@ async fn stage_character_with_looks(
     (api, project, raw, ids, [face1, face2])
 }
 
-/// The page shows it beside the sheets (cl-1827).
+/// The page shows it under the take (cl-1827).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_the_function_says_of_a_characters_sheets_is_in_their_row() {
     let root = tempfile::tempdir().unwrap();

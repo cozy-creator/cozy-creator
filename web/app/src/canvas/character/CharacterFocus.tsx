@@ -276,7 +276,6 @@ function Focus({ name, view, character }: Props & { character: Character }) {
                 activate={() => setSheet("face")}
               />
             </div>
-            {row?.said?.map((line) => <p className="muted" key={line}>{line}</p>)}
             <div className="character-caption">
               <label htmlFor={descriptionId}>Description</label>
               {!current && (

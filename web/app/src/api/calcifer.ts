@@ -4635,7 +4635,7 @@ character_look?: string | null,
  */
 face?: MainFile | null,
 /**
- * A Character's: what its run said of its sheets, a line each.
+ * What its run said of it, a line each.
  */
 said?: Array<string>,
 /**
