@@ -243,11 +243,9 @@ impl H3DitBlockSpec {
 
         if use_sol {
             Approx::sol_block_sparse(self.protected_prefix, self.attn_policy.tau)
-        } else if matches!(self.attn_policy.backend, AttentionBackend::Int8Mma)
-            || matches!(
-                self.attn_policy.dense_step_backend,
-                AttentionBackend::Int8Mma
-            )
+        } else if self.attn_policy.backend == AttentionBackend::Int8Mma
+            || (self.attn_policy.backend.is_sparse()
+                && self.attn_policy.dense_step_backend == AttentionBackend::Int8Mma)
         {
             Approx::Int8Dense
         } else {
