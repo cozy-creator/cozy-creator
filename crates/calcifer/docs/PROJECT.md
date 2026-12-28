@@ -151,7 +151,7 @@ Discarding a take takes it off its asset at once. Nothing runs and no bytes go: 
 - **The last take:** the asset stays, with no take, and a render makes it again like anything with no state.
 - **A running take** isn't a take yet: Cancel in the browser stops it.
 - **What read it** reads what the asset stands on now. A take that picked up from this one stands, and still says which take it picked up from.
-- **`reclaim`** ends Undo and deletes the files, except a file another version names, or that a clip of an Edit's version cut.
+- **`reclaim`** ends Undo and deletes the files (refused for now, `leftovers_kept`), except a file another version names, or that a clip of an Edit's version cut.
 
 ## Storyboards
 

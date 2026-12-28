@@ -3460,8 +3460,8 @@ async fn dismiss(State(api): State<Arc<Api>>, Path((id, warning)): Path<(String,
     Ok(Json(json!({})))
 }
 
-/// `POST /v1/projects/{id}/reclaim`: what it would free, and with `yes` frees it: orphans' versions, and any file nothing else
-/// names. What a run left in `.runs/` that `files/` doesn't hold stays, listed. Refused while the project renders. Never automatic.
+/// `POST /v1/projects/{id}/reclaim`: what it would free: orphans' versions, and any file nothing else names. `yes`, which frees it, is refused
+/// for now (`leftovers::deletes_none`). What a run left in `.runs/` that `files/` doesn't hold stays, listed. Never automatic.
 async fn reclaim(
     State(api): State<Arc<Api>>,
     Path(id): Path<String>,
@@ -3469,6 +3469,10 @@ async fn reclaim(
 ) -> Result<Json<Reclaimed>, Refusal> {
     let asked: Reclaim = parse(&body?)?;
     let project = api.projects.get(&api, &id)?;
+    // So nothing below for `yes` is reached until a project can tell a file that was let go of from one that was lost (cl-1841).
+    if asked.yes {
+        return Err(leftovers::deletes_none());
+    }
     let id = project.id.clone();
     // Run via `block_in_place` (not `spawn_blocking`) so `keyed::CLAIM` and `history::EDITING`
     // task-locals remain active throughout `folder.act()` and `keyed::answering(...)`.

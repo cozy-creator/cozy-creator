@@ -3331,10 +3331,10 @@ pub(crate) mod tests {
         });
     }
 
-    /// Files of a shot whose take is gone, as an older Cozy left them, are listed and go only as somebody asks. What a take still uses isn't
-    /// among them, nor what a person added, renamed, moved or changed.
+    /// A shot's take is gone and its files stay, as a box that lost what it made has them (cl-1873), or an older Cozy left them. They are listed,
+    /// and asked to delete them, Cozy refuses: each is still there. What a take uses isn't listed, nor what a person added, renamed or moved.
     #[test]
-    fn leftover_files_are_named_and_go_when_asked() {
+    fn leftover_files_are_named_and_none_goes() {
         deep(async {
             let dir = tempfile::tempdir().unwrap();
             let shot = Shooting::begun_by(dir.path(), false, true, &[]).await;
@@ -3367,13 +3367,16 @@ pub(crate) mod tests {
             let named = |texts: &[&str]| texts.iter().map(|text| Shooting::hash(text)).collect::<std::collections::BTreeSet<_>>();
             assert_eq!(hashes(&listed), named(&["film 5", "latents 3", "latents 4", "latents 5"]));
             assert_eq!(listed.bytes, 6 + 3 * 9);
-            // One is left out, and one it never listed is asked for.
-            let asked: Vec<_> = named(&["film 5", "latents 3", "latents 4", "latents 1"]).into_iter().collect();
-            let gone = http.post(format!("{at}/delete")).header("idempotency-key", "leftovers").json(&serde_json::json!({"files": asked})).send().await.unwrap();
-            assert!(gone.status().is_success(), "{}", gone.text().await.unwrap());
-            assert_eq!(hashes(&gone.json().await.unwrap()), named(&["film 5", "latents 4"]));
-            assert_eq!(traces(&files, &files, &["film 5", "latents 4"]), []);
-            for (path, bytes) in [(files.join("mine.txt"), "my own"), (files.join("kept.bin"), "latents 1"), (files.join("mine").join("kept.bin"), "latents 2"), (changed, "latents X"), (of("latents 5"), "latents 5")] {
+            let asked: Vec<_> = hashes(&listed).into_iter().collect();
+            for (key, at, body) in [("delete", format!("{at}/delete"), serde_json::json!({"files": asked})), ("reclaim", at.replace("/leftovers", "/reclaim"), serde_json::json!({"yes": true}))] {
+                let refused = http.post(&at).header("idempotency-key", key).json(&body).send().await.unwrap();
+                assert_eq!(refused.status(), 409, "{at}");
+                assert_eq!(refused.json::<serde_json::Value>().await.unwrap()["error"]["code"], "leftovers_kept", "{at}");
+            }
+            assert_eq!(left().await, listed);
+            for (path, bytes) in [(files.join("mine.txt"), "my own"), (files.join("kept.bin"), "latents 1"), (files.join("mine").join("kept.bin"), "latents 2"), (changed, "latents X")]
+                .into_iter().chain(["film 5", "latents 4", "latents 5"].map(|bytes| (of(bytes), bytes)))
+            {
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
             }
             shot.api.down().await.unwrap();
