@@ -186,10 +186,10 @@ mod tests {
             steps: 1,
             block_compute_ms_hint: 1.0,
         };
-        // cuDNN's convolution keeps a second copy of input and result.
+        // cuDNN's convolution keeps a second copy of its result.
         let ladder = compile_plan_ladder_prepared(&graph, ExecTarget::Sm120, &budget, |node, _| {
             let bytes = |v| graph.value_desc(v).unwrap().byte_len().unwrap();
-            Ok(if matches!(node.op, OpKind::Conv2d { .. }) { bytes(node.inputs[0]) + bytes(node.outputs[0]) } else { 0 })
+            Ok(if matches!(node.op, OpKind::Conv2d { .. }) { bytes(node.outputs[0]) } else { 0 })
         })
         .unwrap();
         let plan = ladder.primary().unwrap();

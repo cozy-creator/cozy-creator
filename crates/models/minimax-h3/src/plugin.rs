@@ -32,7 +32,7 @@ use crate::plugin_video_exec::{
     H3_VIDEO_META_RESOURCE_KEY, H3VideoSessionMeta, LATENT_UPSCALER_SLOT, TE_SLOT,
     VAE_DECODER_SLOT, VAE_ENCODER_SLOT, emit_minimax_h3_video_on_request,
     ensure_h3_turbo_overlay_present, execute_minimax_h3_on_request,
-    execute_minimax_h3_upscale_on_request, execute_orbit_on_request, mount_h3_video_slots,
+    execute_minimax_h3_upscale_on_request, execute_orbit_on_request, mount_h3_latent_upscaler, mount_h3_video_slots,
     resolve_h3_plate_lora_from_weights, resolve_h3_request_adapters, resolve_minimax_h3_vaes,
     resolve_orbit_orb360_lora_from_weights, select_minimax_h3_checkpoints_from_weights,
 };
@@ -163,7 +163,6 @@ const H3_COMPANION_SLOTS: &[CompanionSlotSpec] = &[CompanionSlotSpec {
     component_name: "upscaler",
     fallback_slots: &["latent_upsampler"],
     unbound_leaves: &["latent_upscaler", "latent_upsampler"],
-    include_in_warm_key: false,
 }];
 
 fn resolve_h3_entrypoint_alias(application: &str, entrypoint: &str) -> Option<&'static str> {
@@ -367,6 +366,12 @@ fn h3_video_mount_plan(
                     )
                 }),
             },
+        }, EntrypointSlotMount {
+            slot_name: LATENT_UPSCALER_SLOT.into(),
+            weight_slot: LATENT_UPSCALER_SLOT.into(),
+            fallback_weight_slots: Vec::new(),
+            required: false,
+            kind: SlotMountKind::Custom { mount: Arc::new(|_, store, w, _, resources| mount_h3_latent_upscaler(store, w, resources)) },
         }],
         extra_slot_configs: BTreeMap::new(),
         extra_resources: BTreeMap::new(),

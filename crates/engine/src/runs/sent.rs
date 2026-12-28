@@ -227,17 +227,7 @@ fn spec_of(mut spec: v1::RunSpec, by_owner: bool) -> Result<(crate::runs::Spec, 
         source,
         entrypoint: spec.entrypoint,
         input,
-        inputs: spec
-            .inputs
-            .into_iter()
-            .map(|file| crate::journal::InputFile {
-                input_id: file.field,
-                digest: file.digest,
-                length: file.length,
-                media_type: file.media_type,
-                order: file.order,
-            })
-            .collect(),
+        inputs: spec.inputs.into_iter().map(Into::into).collect(),
         models,
         attention_kernel: spec.attention_kernel,
         attention_capture: spec.attention_capture,

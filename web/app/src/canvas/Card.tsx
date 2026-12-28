@@ -28,7 +28,7 @@ import { FocusReferences } from "./FocusReferences"
 import { Media, Thumb } from "./Media"
 import { buildApplyEditFramePatch, collectFocusReferences } from "./referenceColumn"
 import { SlowNotice } from "./RenderTime"
-import { LeadIn, VideoTransport } from "./Segments"
+import { VideoTransport } from "./Segments"
 import { bodyWidth, shownOf, valuesOf, widthFor } from "./shown"
 import type { NodeRecord } from "./state"
 import { useNodeTake } from "./TakeDetails"
@@ -65,7 +65,7 @@ type CardSurfaceRendererMap = {
 /**
  * Shared media-in-frame renderer preserving React tree identity across every media-backed mode:
  * `<FocusFrame>` always owns the exact same `Fragment -> [<Media>, cropOverlay]` structure, and `<Media>`
- * always keeps its 5 child slots in fixed positions so switching view/edit/crop never remounts `<Media>` or `<InFrame>`.
+ * always keeps its 4 child slots in fixed positions so switching view/edit/crop never remounts `<Media>` or `<InFrame>`.
  */
 function renderMediaInFrame(
   ctx: CardSurfaceRenderContext,
@@ -75,7 +75,6 @@ function renderMediaInFrame(
     readonly cropping?: boolean
     readonly under?: ReactNode
     readonly backdrop?: ReactNode
-    readonly showLeadIn?: boolean
     readonly showCorner?: boolean
     readonly savedFramePill?: SavedFramePill | null
     readonly cropOverlay?: ReactNode
@@ -97,7 +96,6 @@ function renderMediaInFrame(
         <Media view={view} name={name} cardWidth={vm.here ? HERE_THUMB : bodyWidth(view, width)} restWidth={width}>
           {options.backdrop ?? null}
           {renderInFrame()}
-          {options.showLeadIn ? <LeadIn name={name} view={view} /> : null}
           {options.showCorner ? <CornerResize name={name} view={view} width={width} /> : null}
           {pill ? (
             <div className="focus-edit-frame-pill canvas-control" data-edit-frame-active="true">
@@ -194,14 +192,12 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
       backdrop: mode.editTarget ? (
         <EditTargetBackdrop target={mode.editTarget} savedFrame={ctx.vm.savedEditFrame} />
       ) : null,
-      showLeadIn: ctx.vm.showLeadIn,
       showCorner: ctx.vm.showCorner,
       savedFramePill: ctx.vm.savedFramePill,
     }),
   image_viewing: (_mode, ctx) => renderMediaInFrame(ctx),
-  video_editing: (mode, ctx) =>
+  video_editing: (_mode, ctx) =>
     renderMediaInFrame(ctx, {
-      showLeadIn: mode.showLeadIn,
       showCorner: ctx.vm.showCorner,
       savedFramePill: ctx.vm.savedFramePill,
     }),
@@ -213,20 +209,17 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
   text_note: (_mode, ctx) =>
     renderMediaInFrame(ctx, {
       fitted: false,
-      showLeadIn: ctx.vm.showLeadIn,
       showCorner: ctx.vm.showCorner,
       savedFramePill: ctx.vm.savedFramePill,
     }),
   text_tool: (_mode, ctx) =>
     renderMediaInFrame(ctx, {
       fitted: false,
-      showLeadIn: ctx.vm.showLeadIn,
       showCorner: ctx.vm.showCorner,
       savedFramePill: ctx.vm.savedFramePill,
     }),
   media_card: (_mode, ctx) =>
     renderMediaInFrame(ctx, {
-      showLeadIn: ctx.vm.showLeadIn,
       showCorner: ctx.vm.showCorner,
       savedFramePill: ctx.vm.savedFramePill,
     }),
@@ -373,7 +366,7 @@ const CardBody = memo(function CardBody({
       vm.inFrameMode === "text_asset" ? (
         <TextAsset name={name} view={view} />
       ) : vm.inFrameMode === "in_frame" ? (
-        <InFrame key={activeDraftId ?? "live"} name={name} view={view} />
+        <InFrame key={cardDrafts.find((draft) => draft.id === activeDraftId)?.createdAt ?? "live"} name={name} view={view} />
       ) : null,
     openDraft: () => store.openDraft(name),
     toggleCrop,

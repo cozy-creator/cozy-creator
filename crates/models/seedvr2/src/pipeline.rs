@@ -9,16 +9,13 @@ use strassen_media::color::{ColorCorrection, correct_frame_chw_f32_masked};
 use strassen_media::image::RgbImage;
 use strassen_media::resize::{RoundingMode, letterbox_rgb8, resize_lanczos3_rgb8};
 use strassen_media::tiling::{TemporalFadeMode, crossfade_rgb8_overlap, mirror_extend_slice};
+use strassen_model::media_err;
 
 use crate::config::SeedVr2Config;
 use crate::dit::{
     DitStaticState, dit_denoise_latent, dit_precompute_static, timestep_transform_latent_noise,
 };
 use crate::vae::{vae_decode_video, vae_encode_video};
-
-fn media_err(err: strassen_media::MediaError) -> AuthorError {
-    AuthorError::Strassen(strassen::Error::Config(err.to_string()))
-}
 
 /// Restoration options for one window (`restore_window`).
 #[derive(Debug, Clone, Copy)]

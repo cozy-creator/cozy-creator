@@ -266,7 +266,7 @@ struct Tasks {
 }
 
 /// One of a project's tasks, until it has ended or been dropped.
-struct Unended(Arc<AtomicUsize>);
+pub(crate) struct Unended(Arc<AtomicUsize>);
 
 impl Drop for Unended {
     fn drop(&mut self) {
@@ -1866,6 +1866,19 @@ impl Project {
         std::mem::take(&mut tasks.going).iter().for_each(tokio::task::AbortHandle::abort);
     }
 
+    /// What a blocking thread does for it, which no abort reaches: a stop waits for it as for a task (`has_stopped`). None: it's stopped.
+    fn step(&self) -> Option<Unended> {
+        let tasks = self.tasks.lock().expect("tasks lock");
+        if tasks.stopped {
+            return None;
+        }
+        tasks.left.fetch_add(1, Ordering::AcqRel);
+        Some(Unended(tasks.left.clone()))
+    }
+
+    /// Whether it's stopped (`stops`): each of its tasks ends at its next wait.
+    fn is_stopped(&self) -> bool { self.tasks.lock().expect("tasks lock").stopped }
+
     /// Whether nothing goes on for it any more, once it's stopped (`stops`): waited for until `until`.
     fn has_stopped(&self, until: Instant) -> bool {
         let left = self.tasks.lock().expect("tasks lock").left.clone();
@@ -2403,6 +2416,9 @@ pub(super) fn not_saved(why: &str) -> String {
 /// used now: `cozy new` and the page's New alike (cl-980). A retry under its `Idempotency-Key` is answered once (`keyed`).
 async fn open(State(api): State<Arc<Api>>, headers: HeaderMap, retry:Option<axum::Extension<keyed::CreationRetry>>, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
     let mut open: Open = parse(&body?)?;
+    if !open.unencrypted {
+        vault::stay_in_ram();
+    }
     let _ownership=crate::maintenance_source::begin_project_creation().await;
     let key = headers.get("idempotency-key").and_then(|key| key.to_str().ok());
     if open.unencrypted {
@@ -2569,7 +2585,7 @@ fn create_new(api: &Api, dir: &FsPath, name: &str, starter: bool, passphrase: Op
     let (id, name) = (fresh_id(), unique_name(api, "", &canonical, name.to_owned())?);
     let written = if starter { format::starter() } else { written::Written::default() };
     let engine = engine.ok_or_else(|| Error::internal("vault_provider", "encrypted creation requires the prepared provider"))?;
-    let recovery = vault::create_new(api, &canonical, &id, &name, written, project_vault::SecretString::from(passphrase), engine)?;
+    let recovery = vault::create_new(api, &canonical, &id, &name, written, vault::secret(passphrase), engine)?;
     crate::events::project_changed(&canonical);
     Ok((canonical, Some(recovery)))
 }
@@ -3170,10 +3186,14 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
         Some(lines.join(" ")).filter(|why| !why.is_empty())
     };
     let numbers: HashMap<&str, u32> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| (take.key.as_str(), take.number)).collect();
+    let times: HashMap<&str, i64> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.created_at_ms?))).collect();
     let mut list = |asset: &str, id: &str| {
         if listed.insert(id.to_owned()) {
             let pending = sent.get(id);
             let number = pending.map(|pending| pending.version.number).or_else(|| numbers.get(id).copied());
+            let created_at_ms = pending
+                .and_then(|pending| pending.version.created_at_ms.or_else(|| pending.take.as_ref()?.created_at_ms))
+                .or_else(|| times.get(id).copied());
             let turn = match pending {
                 Some(pending) => chat::asked(&pending.version).map(|asked| (asked, pending.version.turn.as_ref().and_then(|turn| turn.after.clone()))),
                 None => queued.get(id).cloned(),
@@ -3185,6 +3205,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
             takes.entry(name_key(asset)).or_default().push(TakeNow {
                 id: id.to_owned(),
                 number: number.filter(|number| *number > 0),
+                created_at_ms,
                 queued: pending.is_none(),
                 run: pending.map(|pending| pending.run).filter(|run| *run > 0),
                 asked: asked.map(chat::shown),
@@ -3256,6 +3277,7 @@ fn row(reading: &Reading, i: usize) -> Row {
     };
     Row {
         name: asset.name.clone(),
+        id: asset.id.clone(),
         standing: row_standing,
         making: vec![],
         takes: vec![],
@@ -3274,6 +3296,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                 Some(VersionPrefix {
                     number: version.number,
                     id: version.id.clone(),
+                    created_at_ms: version.created_at_ms,
                     prefix,
                     pickup: version.pickup.clone(),
                     asked: chat::asked(version).map(chat::shown),
@@ -4410,6 +4433,9 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
                 if let Some(i) = doc.find(&take.asset).filter(|&i| begun.is_some() && doc.tool(i).is_none()) {
                     take.number = lock.number(&take.asset, &doc.assets[i].kind);
                 }
+                if take.created_at_ms.is_none() {
+                    take.created_at_ms = Some(now_ms());
+                }
             }
             // Canceled as it was planned, it's never there for a walk to take up.
             ask.takes.retain(|take| !canceled.iter().any(|gone| gone.key == take.key));
@@ -4884,10 +4910,11 @@ fn element(project: &Project, id: &str, wanted: &str, at: Option<api::calcifer::
             Ok(())
         })?;
         history::take(folder, &name, number.get(), if file.field == "video" { "take" } else { "version" }, history::Took::Absent, history::Took::Listed);
-        Ok((name, kept))
+        let box_id = folder.reading_boxes(|written| written.get(&name).map(|held| held.id.clone()))?.unwrap_or_default();
+        Ok((name, box_id, kept))
     });
-    let (name, kept) = made.map_err(Refusal)?;
-    Ok(Imported { name, sha256: file.file.sha256, field: file.field.to_owned(), path: file.file.path, already: file.already, kept })
+    let (name, box_id, kept) = made.map_err(Refusal)?;
+    Ok(Imported { name, id: box_id, sha256: file.file.sha256, field: file.field.to_owned(), path: file.file.path, already: file.already, kept })
 }
 
 /// What measures project files, one ffprobe at a time beside the thumbnails' own turns (`thumbs::FFMPEGS`): what a page shows never
@@ -5271,7 +5298,9 @@ pub(super) async fn job_of(host: &Host, dir: &FsPath, key: String, on: Vec<On>, 
 /// checkout twice, 80 ms each, 44204359393).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn job_and_package(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str, with: &str, made: Map<String, Value>, asked: Option<(&Asking, &str)>) -> Result<(placement::Job, Package), String> {
-    job_read(host, dir, key, on, hub, with, made, asked).await.map_err(|unread| match unread {
+    // A guess is of a box whose request may still wait for another box: its package isn't asked yet.
+    let read = job_read(host, dir, key, on, hub, with, made, asked).await.map(|(job, package)| (placement::Job { refused: None, ..job }, package));
+    read.map_err(|unread| match unread {
         Unquotable::Again(why) | Unquotable::Not(why) => why,
     })
 }
@@ -5333,7 +5362,8 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         true => files_bytes(&package, &renderer.function, &Value::Null, []),
         false => 0,
     };
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![], rewrite: None, divider };
+    let refused = request.as_ref().and_then(|request| placement::request_refused(&package.name, &renderer.function, "", request, &[]));
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![], refused, rewrite: None, divider };
     Ok((job, package))
 }
 
@@ -6624,6 +6654,8 @@ impl Walk {
             let unsent = &unsent[*at];
             // One held for its rewriter has no place in the plan, or what it won't download yet would be missing for the others.
             let (rewrite, on) = match job.divider.as_deref().filter(|_| unsent.rewriter != EnhancerMode::Off) {
+                // Its package won't make it, whatever its words are: it goes on to end with that (`refused_as_bound`).
+                _ if job.refused.is_some() => (None, job.on.clone()),
                 Some(divider) => placement::divided_on(job, divider, &pictures, now),
                 None => (placement::rewrite_without_room(job, &pictures, now), job.on.clone()),
             };
@@ -6653,7 +6685,11 @@ impl Walk {
         for job in &mut planned {
             api::estimate::learn_reads(&frames, &mut job.ask);
         }
-        let placed = plan::plan(&pictures, &planned, now);
+        let mut placed = plan::plan(&pictures, &planned, now);
+        for ((_, job), placement) in jobs.iter().zip(&mut placed).filter(|((_, job), _)| job.refused.is_some()) {
+            placement::refuse(&mut placement.offers, job.refused.as_ref());
+            placement.chosen = None;
+        }
         let said = |offers: &[Offer]| offers.iter().map(|offer| placement::said(offer, now)).collect::<Vec<_>>().join("; ");
         // What a job none of whose machines can run it says, once each time it changes (cl-1175, cl-1279).
         let (mut roomless, mut rooms) = (vec![], false);
@@ -6817,13 +6853,27 @@ impl Walk {
                 let (key, hub, with) = (&unsent.key, &unsent.target.hub, &unsent.with);
                 let asked = asking.as_deref().map(|asking| (asking, unsent.asset.as_str()));
                 let on = self.sending(&unsent.ask, &self.wider(&unsent.target));
-                let quotable = self.quotable(key.clone(), on, hub, with, unsent.made.clone(), asked).await.map(|job| placement::Job { priority: unsent.priority, ..job });
+                let quotable = self.quotable(key.clone(), on, hub, with, unsent.made.clone(), asked).await;
+                // What it needs is all there only once it's ready.
+                let quotable = quotable.map(|job| placement::Job { priority: unsent.priority, refused: job.refused.clone().filter(|_| unsent.ready), ..job });
                 match unsent.ready {
                     true => Done::Quoted { key: unsent.key, quotable },
                     false => Done::Foreseen { key: unsent.key, quotable },
                 }
             }.boxed());
         }
+    }
+
+    /// Why the package `call` is bound for won't make it, asked with all that will be sent but the words of a rewrite, and of one made in
+    /// several goes with the first. None: it makes it, or the request can't be bound yet.
+    fn refused_as_bound(&self, call: &binder::Call<'_>, package: &Package, function: &str, lock: &Lock) -> Option<v1::Reason> {
+        let whole = binder::bind(call).ok()?.payload;
+        let request = Value::Object(crate::runs::goes::of(call.callable, &whole, &[], false).map_or(whole, |goes| goes.go(false).0));
+        let clips = self.clips.lock().expect("clips lock").clone();
+        let files: Vec<v1::InputFile> = tools::files_in(&request, self.folder(), lock, &clips).into_iter()
+            .map(|(field, path, digest)| v1::InputFile { field, digest, media_type: media_type(&path).to_owned(), ..Default::default() })
+            .collect();
+        placement::request_refused(&package.name, function, "", &request, &files)
     }
 
     /// Of `on`, where job `job` goes, as the last plan placed it (`pick`).
@@ -7613,6 +7663,7 @@ impl Walk {
         let version = Version {
             id: key.to_owned(),
             number: take.number,
+            created_at_ms: take.created_at_ms.or_else(|| Some(now_ms())),
             inputs: inputs.unwrap_or_default().to_owned(),
             tool: Some(doc.target(i)),
             turn: Some(turn),
@@ -7900,6 +7951,14 @@ impl Walk {
                 None => base_fields,
             };
             let (reserved, title) = (package.reserved(), package.title());
+            // What its package won't make ends here, before its prompt is rewritten, a machine chosen or anything downloaded (cr-760).
+            let as_typed = binder::Call {
+                name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved,
+                doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: None,
+            };
+            if let Some(why) = self.refused_as_bound(&as_typed, &package, &maker.function, lock) {
+                return Err(Error::new(Kind::Validation, "invalid_request", why.message));
+            }
             // Two-layer memoized prompt enhancement (cl-1454 Phase 1B, cl-1629):
             // Owner decision (2026-12-25): prompt enhancement is ON by default for all image/video
             // nodes including `cozy/auto` (after routing resolves the concrete target tool),
@@ -8279,7 +8338,8 @@ impl Walk {
                 // Asked of an older build, which numbered a take as it was sent (cl-1573).
                 self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
             }
-            let mut version = Version { id: key.clone(), number, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, ..Default::default() };
+            let created_at_ms = next.take.as_ref().and_then(|take| take.created_at_ms).or_else(|| Some(now_ms()));
+            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {
@@ -8670,6 +8730,10 @@ impl Walk {
         let run = match sent {
             Ok(run) => run,
             Err(error) => {
+                // Refused as the project stopped, which is no failure of it: the walk ends here, and the next start owes it (`owe_unsent`).
+                if self.project.is_stopped() {
+                    return std::future::pending().await;
+                }
                 self.folder().update_walk(|walk| {
                     walk.pending.remove(key);
                 })?;
@@ -9257,8 +9321,10 @@ impl Walk {
         let name = asset.name.clone();
         let standing = &stand[i];
         let Some(inputs) = standing.inputs.clone() else { return Ok(()) };
-        let id = ask.takes.iter().find(|take| name_key(&take.asset) == name_key(&doc.assets[i].name)).map(|take| take.key.clone()).unwrap_or_default();
-        let mut version = Version { id, inputs, fields: Some(doc.authoring_fields(i)), ..Default::default() };
+        let take = ask.takes.iter().find(|take| name_key(&take.asset) == name_key(&doc.assets[i].name));
+        let id = take.map(|take| take.key.clone()).unwrap_or_default();
+        let created_at_ms = take.and_then(|take| take.created_at_ms).or_else(|| Some(now_ms()));
+        let mut version = Version { id, created_at_ms, inputs, fields: Some(doc.authoring_fields(i)), ..Default::default() };
         match doc.tool(i).expect("a tool") {
             Tool::Cut => {
                 // Once a walk: what it cuts stands, or says why not.
@@ -9891,6 +9957,8 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         source: None,
         cost,
         preferred_machines: vec![],
+        // `runs::prepare` asked its package before this.
+        refused: None,
         rewrite: None,
         divider: None,
     };
@@ -9930,7 +9998,7 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package
     let size = cost.as_ref().map(|cost| cost.size.clone()).unwrap_or_default();
     let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec(), rewrite: None, divider: None })
+        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec(), refused: None, rewrite: None, divider: None })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;

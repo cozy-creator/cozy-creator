@@ -1429,8 +1429,9 @@ impl AuthorSession {
             // Another model in the same session.
             let layers = if draft_head { Vec::new() } else { self.experts_that_can_leave(graph) };
             if !layers.is_empty() && self.expert_fit.layers != layers {
+                let can_read_file = self.backend.can_read_experts(&layers);
                 self.expert_fit.begin_anew(layers, weights);
-                self.expert_fit.loaded = loaded;
+                (self.expert_fit.loaded, self.expert_fit.can_read_file) = (loaded, can_read_file);
             }
             if self.expert_fit.layers.is_empty() {
                 self.expert_fit.seen.insert(graph.fingerprint);
@@ -1578,17 +1579,23 @@ impl AuthorSession {
     /// Makes the room that the choice of slots counts on.
     fn keep_experts(&mut self, limits: ExpertLimits) {
         self.lacked_room_bytes = None;
-        let fit = &self.expert_fit;
         let started = std::time::Instant::now();
         #[cfg(feature = "cuda")]
         {
+            let fit = &self.expert_fit;
             let kept = fit.kept();
             let layers = kept.iter().map(|(layer, slots)| (&layer.weights, layer.experts, slots.as_ref()));
-            self.backend.experts_streamed = !fit.resident;
+            (self.backend.experts_streamed, self.backend.experts_in_file) = (!fit.resident, fit.in_file);
             self.backend.keep_experts(layers);
+            // Only now, as what was locked for them has left RAM.
+            if fit.in_file && !self.backend.hold_file_way(&fit.layers) {
+                self.expert_fit.give_up_file();
+                (self.backend.experts_streamed, self.backend.experts_in_file) = (true, false);
+            }
         }
-        let (took_ms, slots, state) = (started.elapsed().as_millis() as u64, fit.slots, fit.state());
-        tracing::info!(?slots, ?limits, state, took_ms, "experts on the card");
+        let fit = &self.expert_fit;
+        let (took_ms, slots, in_file, state) = (started.elapsed().as_millis() as u64, fit.slots, fit.in_file, fit.state());
+        tracing::info!(?slots, in_file, ?limits, state, took_ms, "experts on the card");
     }
 
     /// Makes more room for a step that failed with `err`, by fewer expert slots or else by streaming layers. False if it
@@ -2160,6 +2167,19 @@ impl AuthorSession {
         Ok(whole.primary()?.peak_total_vram_bytes.saturating_add(ends))
     }
 
+    /// Whether `graph` has room beside the run's tensors, whole or in the pieces that a step without room is cut into: by the count
+    /// and by what other programs leave just now. The run keeps to this answer: if they take more later, it ends unless its steps
+    /// can go finer still.
+    pub(crate) fn fits(&self, graph: &OpGraph) -> AuthorResult<bool> {
+        let now = self.backend.room_for_model().unwrap_or(u64::MAX).saturating_sub(self.kept_beside(graph, 0));
+        let room = self.room_beside(graph, 0).min(now);
+        match self.plans_for(graph, room) {
+            Ok((plans, _)) => Ok(plans.least_bytes()? <= room),
+            Err(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Evict just enough pinned weight slabs to free at least `target_bytes` (evicting auxiliary
     /// non-`"model"` slots first so hot DiT blocks stay resident across warm prompts on 24 GiB GPUs).
     pub fn evict_pinned_to_free_bytes(&mut self, target_bytes: u64) -> u64 {
@@ -2234,11 +2254,15 @@ impl AuthorSession {
         }
     }
 
-    /// What a step of `graph` may take: beside it the card holds the run's tensors, but for the `planned` bytes that its plans
-    /// have themselves, and what the step gives out.
+    /// What the card holds beside a step of `graph`: the run's tensors, but for the `planned` bytes that its plans have
+    /// themselves, and what the step gives out.
+    fn kept_beside(&self, graph: &OpGraph, planned: u64) -> u64 {
+        self.backend.tensor_store().resident_tensor_bytes().saturating_sub(planned) + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs())
+    }
+
+    /// What a step of `graph` may take beside what is [kept](Self::kept_beside).
     fn room_beside(&self, graph: &OpGraph, planned: u64) -> u64 {
-        let kept = self.backend.tensor_store().resident_tensor_bytes().saturating_sub(planned) + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs());
-        let counted = self.backend.limit_for_model().unwrap_or(u64::MAX).min(self.spec.hw_budget.effective_cap_bytes()).saturating_sub(kept);
+        let counted = self.backend.limit_for_model().unwrap_or(u64::MAX).min(self.spec.hw_budget.effective_cap_bytes()).saturating_sub(self.kept_beside(graph, planned));
         counted.saturating_sub(self.miscounted.get(&graph.fingerprint).copied().unwrap_or(0))
     }
 
@@ -2267,8 +2291,12 @@ impl AuthorSession {
 
     /// The plans of `graph` for the room there is, whole or in pieces, and the room for which they are the right ones.
     fn plans_that_fit(&self, graph: &OpGraph, planned: u64) -> Result<(PlanLadder, Range<u64>), PlanError> {
+        self.plans_for(graph, self.room_beside(graph, planned))
+    }
+
+    fn plans_for(&self, graph: &OpGraph, room: u64) -> Result<(PlanLadder, Range<u64>), PlanError> {
         let policy = self.spec.plan_search_policy_for(graph);
-        finer::plans_that_fit(graph, self.room_beside(graph, planned), self.may_go_in_parts, |graph, pieces| {
+        finer::plans_that_fit(graph, room, self.may_go_in_parts, |graph, pieces| {
             let policy = match pieces {
                 Some(pieces) => PlanSearchPolicy { tight: true, over_operands: pieces == Pieces::Rows, ..policy },
                 None => policy,
@@ -3445,7 +3473,7 @@ mod tests {
         assert_eq!(session.plan_cache_misses(), 1);
     }
 
-    /// A decoder that has tiles is refused, and takes smaller ones. Only who says that it has nothing smaller goes in parts.
+    /// Whoever doesn't say so is refused, and takes the smaller way it has.
     #[test]
     fn a_network_goes_in_parts_only_where_its_caller_says_so() {
         use crate::exec::parts::tests::{Size, graph};

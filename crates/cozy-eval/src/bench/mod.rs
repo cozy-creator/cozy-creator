@@ -10,7 +10,7 @@
 //! - Real isolated `cozy run` execution (`COZY_HOME` unset, disposable scratch projects), Calcifer
 //!   SSE prompt rewriting (`"default"` Qwen-4 & `"native"` Official PE), secret-safe fal.ai runner
 //!   with HTTP 410 handling, safe RAII GPU pod rental (`PodManager` / `RentedPod`), and
-//!   cache-first ComfyUI SSH runner with `--lowvram` / `--novram` OOM retries ([`runners`]).
+//!   cache-first ComfyUI SSH runner that tries its low-memory settings where memory is short ([`runners`]).
 //! - Self-contained 5-tab dark-mode HTML report generator wired directly into `cozy-eval`'s own
 //!   scoring pipeline, including Tab 5 (`Kernel Matrix: Speed × Quality`) ([`report`]).
 //! - Pure-Rust Tokio HTTP/1.1 static report server with dynamic auto-discovery ([`serve`]).

@@ -18,7 +18,7 @@ mod scope;
 
 #[cfg(feature = "seams-core")]
 pub use scope::{
-    Budget, STALL, Scope, all_stuck, budget, contain, follow, on_stuck, pid_in_namespace, stuck,
+    Budget, STALL, Scope, all_stuck, apart, budget, contain, follow, may_swap, on_stuck, pid_in_namespace, stay_in_ram, stuck,
 };
 
 /// What the kernel accounts for a contained machine, for varena to size its limit from

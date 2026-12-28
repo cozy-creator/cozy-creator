@@ -47,6 +47,32 @@ mod step_sync_tests {
         });
     }
 
+    /// Two blocks of 4 MiB of weights: they come one by one where both have no room, and the values and one block have to have it.
+    #[test]
+    fn a_run_fits_if_its_smallest_plan_does() {
+        let store = crate::author::CheckpointWeightStore::new();
+        for block in 0..2 {
+            store.insert_f32("model", &format!("blocks.{block}.up.weight"), [1024, 1024], &[1.0; 1 << 20]).unwrap();
+        }
+        let mut session = test_session();
+        session.rebind_weights(Arc::new(store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let mut fits = |rows: usize, card: u64| {
+            let mut spec = host.session().request_spec().clone();
+            spec.hw_budget.usable_vram_bytes = card;
+            host.session_mut().set_request_spec(spec);
+            with_request(&mut host, |req| {
+                req.fits(&[("x", TensorDesc::contiguous([rows, 1024], DType::F32))], |ops, v| {
+                    Ok(vec![(0..2).try_fold(v[0], |x, block| ops.block(block, "blocks", |blk| blk.linear("up", x, 1024)))?])
+                })
+                .unwrap()
+            })
+        };
+        assert!(fits(1024, 1 << 30));
+        // 64 MiB for each value.
+        assert!(!fits(16 << 10, 64 << 20) && fits(16 << 10, 1 << 30));
+    }
+
     #[test]
     fn weights_make_way_for_a_cache_after_idle_scratch_did() {
         let store = crate::author::CheckpointWeightStore::new();

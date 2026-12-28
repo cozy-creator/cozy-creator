@@ -218,6 +218,12 @@ impl<'g> Old<'g> {
         }
     }
 
+    /// Whether a norm stands between two nodes. A side path from before it stays there: computed behind it, it would hold what
+    /// it reads for as long.
+    fn norm_between(&self, a: usize, b: usize) -> bool {
+        self.graph.nodes[a.min(b)..a.max(b)].iter().any(|node| matches!(node.op, OpKind::GroupNorm { .. }))
+    }
+
     /// What lies between norms around the convolution `at`.
     fn stretch(&self, at: usize) -> Option<Stretch> {
         let input = self.graph.nodes[at].inputs[0];
@@ -236,6 +242,7 @@ impl<'g> Old<'g> {
             for next in self.makers.get(&value).copied().into_iter().chain([reader]) {
                 if self.graph.nodes.get(next).is_some_and(|node| node.block == self.graph.nodes[at].block)
                     && !nodes.contains(&next)
+                    && !self.norm_between(at, next)
                     && let Some(related) = self.relate(next, value, rows)
                 {
                     nodes.insert(next);
@@ -269,7 +276,9 @@ impl<'g> Old<'g> {
             self.desc(source) == self.desc(result) && !whole(source) && self.readers[&source].iter().all(|&reader| reader <= stretch.last)
         });
         let size = |value: ValId| self.desc(value).byte_len().unwrap_or(u64::MAX);
-        let small = sources.iter().any(|&source| size(source) / 4 >= size(result));
+        // While it's joined, a result is there twice: worth it from half its source's size on. A cut that then needs more than the whole isn't taken
+        // (`plans_that_fit`).
+        let small = sources.iter().any(|&source| size(source) / 2 >= size(result));
         over.map(Place::Over).or(small.then_some(Place::Joined))
     }
 
@@ -473,6 +482,33 @@ pub(crate) mod tests {
             assert!(result(&cut, &store) == whole, "{parts} parts");
         }
         assert!(in_parts(&graph, SMALL.rows + 1).is_none(), "a part has a row at least");
+    }
+
+    /// As a picture decoder's block that makes fewer channels: its side path reads the block's input, whose room the norm takes next.
+    #[test]
+    fn a_side_path_stays_before_the_norm_it_was_recorded_before() {
+        let (wide, narrow) = (8, 4);
+        let store = Arc::new(CheckpointWeightStore::new());
+        let layers: [(&str, &[usize]); 6] = [
+            ("conv_in", &[wide, 2, 3, 3]), ("side", &[narrow, wide, 1, 1]), ("norm_1", &[wide]), ("conv_1", &[narrow, wide, 3, 3]), ("norm_2", &[narrow]), ("conv_2", &[narrow, narrow, 3, 3]),
+        ];
+        for (seed, (name, shape)) in layers.into_iter().enumerate() {
+            store.insert_f32("net", format!("{name}.weight"), shape.to_vec(), &numbers(shape.iter().product(), 2 * seed as u32 + 1)).unwrap();
+            store.insert_f32("net", format!("{name}.bias"), vec![shape[0]], &numbers(shape[0], 2 * seed as u32 + 2)).unwrap();
+        }
+        let graph = Net::record_with_slot("net", &[("x", TensorDesc::contiguous(vec![1, 2, 13, 5], DType::F32))], store.as_ref(), |net, xs| {
+            let conv = |name: &str, x, out, k: usize| net.conv2d(name, x, out, [k, k], [1, 1], [k / 2, k / 2]);
+            let x = conv("conv_in", xs[0], wide, 3)?;
+            let side = conv("side", x, narrow, 1)?;
+            let y = conv("conv_1", net.silu(net.group_norm("norm_1", x, 2, 1e-6)?)?, narrow, 3)?;
+            net.add(conv("conv_2", net.silu(net.group_norm("norm_2", y, 2, 1e-6)?)?, narrow, 3)?, side)
+        })
+        .unwrap();
+        let cut = in_parts(&graph, 4).unwrap();
+        let at = |name: &str| cut.nodes.iter().enumerate().filter(|(_, node)| node.name.ends_with(name)).map(|(at, _)| at).collect::<Vec<_>>();
+        assert_eq!(["side", "conv_1", "conv_2"].map(|name| at(name).len() >= 4), [true; 3], "all but `conv_in`, which makes much of little");
+        assert!(at("side").iter().max() < at("norm_1").first(), "it would hold its input behind the norm");
+        assert!(result(&cut, &store) == result(&graph, &store));
     }
 
     /// Two whole values are enough, the one that is carried on and the one that is worked on, beside those of one part.

@@ -6475,7 +6475,7 @@ impl ExecutorSession {
 
     /// Inspect a `cozy.package.interface/1` document to determine whether `entrypoint`'s
     /// declared result field is a single asset (`image`) or list (`images`).
-    fn resolve_output_schema_for(doc: Option<&Value>, entrypoint: &str) -> OutputSchema {
+    pub(crate) fn resolve_output_schema_for(doc: Option<&Value>, entrypoint: &str) -> OutputSchema {
         let Some(doc) = doc else {
             return OutputSchema::List("images".into());
         };
