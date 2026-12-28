@@ -2234,9 +2234,14 @@ impl LiveExecBackend {
     /// of them: from there they come back into slots without being read again.
     pub(crate) fn stream_through_ram(&mut self, layers: &[ExpertLayer]) {
         #[cfg(feature = "cuda")]
-        if self.has_ram_for_experts(layers) {
-            let missing = layers.iter().filter(|layer| !self.has_experts_in_ram(layer)).map(experts::ToRead::of).collect();
-            if let Some(state) = &mut self.cuda_state {
+        if self.engine.is_cuda() {
+            let missing: Vec<_> = layers.iter().filter(|layer| !self.has_experts_in_ram(layer)).map(experts::ToRead::of).collect();
+            let room = experts::room_in_ram(self.ram_missing_for(layers) as usize);
+            if !missing.is_empty() {
+                let refused = room.as_ref().err().map(tracing::field::display);
+                tracing::info!(layers = missing.len(), refused, "layers are streamed, and their experts go to RAM on the way unless refused");
+            }
+            if let Some(state) = self.cuda_state.as_mut().filter(|_| room.is_ok()) {
                 state.experts_to_read = missing;
             }
         }
@@ -3022,13 +3027,14 @@ impl LiveExecBackend {
         };
         #[cfg(feature = "cuda")]
         if let Some(state) = &mut self.cuda_state {
-            state.experts_to_read.clear();
             // Any part of a layer's experts may be another now, not only the one whose key they go by.
-            state.experts_in_ram.retain(|key, _| match (replaced, changed_slots) {
-                (Some(binding), _) => key.0 != binding.0,
-                (None, Some(slots)) => !slots.contains(&key.0),
+            let stay = |slot: &String| match (replaced, changed_slots) {
+                (Some(binding), _) => *slot != binding.0,
+                (None, Some(slots)) => !slots.contains(slot),
                 (None, None) => false,
-            });
+            };
+            state.experts_in_ram.retain(|key, _| stay(&key.0));
+            state.experts_to_read.retain(|layer| stay(layer.slot()));
             let before_bytes = state.pinned.total_bytes();
             let any_pinned_affected = state.pinned.keys_any(|k| affected(k));
             let any_staged_affected = state

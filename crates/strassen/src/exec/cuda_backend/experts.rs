@@ -40,6 +40,11 @@ impl ToRead {
     pub(super) fn of(layer: &ExpertLayer) -> Self {
         Self { weights: layer.weights.clone(), slots: layer.slots.clone(), experts: layer.experts }
     }
+
+    /// The weight slot of its model.
+    pub(super) fn slot(&self) -> &String {
+        &self.weights.up_proj.slot
+    }
 }
 
 impl HostExperts {
@@ -85,12 +90,19 @@ pub(super) fn read_first(
     weight: &WeightRef,
     source: impl Fn(&WeightRef) -> Result<LoadedWeightBytes, ExecError>,
 ) -> Result<(), ExecError> {
-    let Some(at) = to_read.iter().position(|layer| layer.weights.parts().any(|part| part == weight)) else { return Ok(()) };
+    if to_read.is_empty() {
+        return Ok(());
+    }
+    let key = weight.scoped_cache_key();
+    let Some(at) = to_read.iter().position(|layer| layer.weights.parts().any(|part| part.scoped_cache_key() == key)) else { return Ok(()) };
     let ToRead { weights, slots, experts } = to_read.swap_remove(at);
     match read(cuda, &slots, &weights, experts, source) {
         Ok(all) => _ = in_ram.insert(weights.up_proj.scoped_cache_key(), Arc::new(all)),
         // Others took the RAM meanwhile. Then the layers are streamed from their files.
-        Err(ExecError::OutOfPinnedRam { .. }) => to_read.clear(),
+        Err(err @ ExecError::OutOfPinnedRam { .. }) => {
+            tracing::info!("the experts of layers that are streamed stay in their files: {err}");
+            to_read.clear();
+        }
         Err(err) => return Err(err),
     }
     Ok(())
