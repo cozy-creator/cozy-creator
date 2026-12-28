@@ -263,6 +263,7 @@ fn validation_catches_all_structural_invariants_with_exact_codes() {
             retain_audio: true,
         }],
         audio_tracks: vec![],
+        continuity: None,
     };
 
     let codes: Vec<&str> = tl.validate_detailed().iter().map(|i| i.code).collect();
@@ -336,6 +337,7 @@ fn dag_topological_wave_sort_renders_forward_referenced_master_before_opening_cl
         ],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
 
     tl.validate().expect("forward-ref DAG is valid");
@@ -369,6 +371,7 @@ fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
         clips: vec![clip("c1", "s1", VideoTrack::V1, 0, 0, 120)],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let err = self_loop.schedule().unwrap_err();
     assert_eq!(err.cycle_shots, vec!["s1", "s1"]);
@@ -408,6 +411,7 @@ fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
         ],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let b1 = tier1.break_cycles(None);
     assert_eq!(b1.len(), 1);
@@ -438,6 +442,7 @@ fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
         ],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let mut tier2 = prior.clone();
     // User just pinned `<s2:last>` as a keyframe on `s1`, closing `s1 -> s2 -> s1`.
@@ -494,6 +499,7 @@ fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
         ],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let b4 = tier4.break_cycles(None);
     assert_eq!(b4.len(), 1);
@@ -515,6 +521,7 @@ fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
         ],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let b5 = tier5.break_cycles(None);
     assert_eq!(b5.len(), 1);
@@ -580,6 +587,7 @@ fn duplicate_shot_ids_and_edit_shot_constraints_are_validated_without_panicking(
         clips: vec![clip("c1", "s1", VideoTrack::V1, 0, 0, 120)],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let exact_codes: Vec<&str> = exact_dup.validate_detailed().iter().map(|i| i.code).collect();
     assert!(exact_codes.contains(&"duplicate_shot_id"), "{exact_codes:?}");
@@ -604,6 +612,7 @@ fn duplicate_shot_ids_and_edit_shot_constraints_are_validated_without_panicking(
         clips: vec![clip("c1", "Hero_Shot", VideoTrack::V1, 0, 0, 120)],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let case_codes: Vec<&str> = case_dup.validate_detailed().iter().map(|i| i.code).collect();
     assert!(case_codes.contains(&"duplicate_shot_id"), "{case_codes:?}");
@@ -634,6 +643,7 @@ fn duplicate_shot_ids_and_edit_shot_constraints_are_validated_without_panicking(
             retain_audio: true,
         }],
         audio_tracks: vec![],
+        continuity: None,
     };
     let edit_codes: Vec<&str> = bad_edit.validate_detailed().iter().map(|i| i.code).collect();
     assert!(
@@ -679,6 +689,7 @@ fn assembly_plan_suppresses_double_audio_only_when_unmuted_audio_track_overlaps_
             gain_db: 0.0,
             muted: false,
         }],
+        continuity: None,
     };
     let plan = tl.compile_assembly(&H3_DEFAULT_GOES).unwrap();
     // [0..120) suppressed to Silence because s_copy has hear_source_audio=true && generate_audio=false.

@@ -506,6 +506,98 @@ pub(super) fn named_by_chats(folder: &Folder) -> Vec<String> {
     named
 }
 
+/// Stable node-local history scope keyed by immutable `Boxed.id`, matching `cl-1842`.
+pub(super) fn node_scope(id: &str, name: &str) -> String {
+    if !id.is_empty() {
+        format!("node:{id}")
+    } else {
+        format!("node_name:{}", name_key(name))
+    }
+}
+
+/// Snapshot of one history entry scoped to a specific video node (used by `director_sync` for
+/// `cl-1842` user-edit & undo awareness without leaking `"canvas"` or other nodes' edits).
+#[derive(Clone, Debug)]
+pub(super) struct NodeHistoryEntry {
+    pub uid: String,
+    pub number: u64,
+    pub at_ms: i64,
+    pub is_chat: bool,
+    pub by: By,
+    pub words: String,
+    pub edits: Vec<String>,
+    pub undone: Option<Undone>,
+    pub touched_fields: Vec<String>,
+}
+
+/// Returns all history entries affecting the content of node `(box_id, current_name)` oldest-first,
+/// tracing backwards through renames while excluding canvas card moves and edits to other nodes.
+pub(super) fn node_entries(folder: &Folder, box_id: &str, current_name: &str) -> Vec<NodeHistoryEntry> {
+    let entries = book(folder).entries();
+    let mut tracked_name = current_name.to_owned();
+    let mut matched = Vec::new();
+    for entry in entries.iter().rev() {
+        if entry.undone.is_none()
+            && let Some(Change::Renamed { from, .. }) = entry
+                .changes
+                .iter()
+                .find(|c| matches!(c, Change::Renamed { to, .. } if name_key(to) == name_key(&tracked_name)))
+        {
+            tracked_name = from.clone();
+            continue;
+        }
+        let mut touched_fields = Vec::new();
+        let mut hits_node = false;
+        for change in &entry.changes {
+            match change {
+                Change::Card { .. } | Change::Renamed { .. } => {}
+                Change::Fields { name, fields } if name_key(name) == name_key(&tracked_name) => {
+                    hits_node = true;
+                    for key in fields.keys() {
+                        if !touched_fields.contains(key) {
+                            touched_fields.push(key.clone());
+                        }
+                    }
+                }
+                Change::Asset { name, before, after } => {
+                    let id_matches = !box_id.is_empty()
+                        && (before.as_ref().is_some_and(|b| b.id == box_id)
+                            || after.as_ref().is_some_and(|a| a.id == box_id));
+                    let name_matches = name_key(name) == name_key(&tracked_name);
+                    if id_matches || name_matches {
+                        hits_node = true;
+                        touched_fields.push("asset".to_owned());
+                    }
+                }
+                Change::Take { name, .. } if name_key(name) == name_key(&tracked_name) => {
+                    hits_node = true;
+                    touched_fields.push("take".to_owned());
+                }
+                Change::Metadata { name, output, .. } if name_key(name) == name_key(&tracked_name) => {
+                    hits_node = true;
+                    touched_fields.push(format!("metadata:{output}"));
+                }
+                _ => {}
+            }
+        }
+        if hits_node {
+            matched.push(NodeHistoryEntry {
+                uid: entry.uid.clone(),
+                number: entry.number,
+                at_ms: entry.at_ms,
+                is_chat: entry.is_chats(),
+                by: entry.by.clone(),
+                words: entry.words.clone(),
+                edits: entry.edits.clone(),
+                undone: entry.undone.clone(),
+                touched_fields,
+            });
+        }
+    }
+    matched.reverse();
+    matched
+}
+
 /// When the oldest edit the history keeps was made: no Undo reaches past it.
 pub(super) fn oldest_ms(folder: &Folder) -> Option<i64> {
     book(folder).entries().iter().map(|entry| entry.at_ms).min()
@@ -594,7 +686,7 @@ pub(super) fn named_in(rows: Vec<db::OpRow>, written: &Written, gone: &[(String,
 }
 
 /// `changes`, made by `by`, in `entries`: one more entry, or onto what `edits` began, if one did and it stands. The rows that change.
-fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change>, written: &Written, lock: Option<&Lock>) -> (Vec<db::OpRow>, Vec<(String, u64)>) {
+fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, override_words: Option<String>, changes: Vec<Change>, written: &Written, lock: Option<&Lock>) -> (Vec<db::OpRow>, Vec<(String, u64)>) {
     let joins = entries.iter_mut().rev().find(|entry| entry.undone.is_none() && entry.edits.iter().any(|edit| edits.contains(edit)));
     if let Some(entry) = joins {
         for change in changes {
@@ -606,7 +698,7 @@ fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change
                 entry.edits.push(edit);
             }
         }
-        entry.words = said_of(&entry.by, &entry.changes, lock);
+        entry.words = override_words.unwrap_or_else(|| said_of(&entry.by, &entry.changes, lock));
         entry.scope = scope_of(&entry.changes, written);
         let (number, uid, empty) = (entry.number, entry.uid.clone(), entry.changes.is_empty());
         if empty {
@@ -622,7 +714,7 @@ fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change
         return (vec![], vec![]);
     }
     let number = entries.last().map_or(0, |entry| entry.number) + 1;
-    let words = said_of(&by, &composed, lock);
+    let words = override_words.unwrap_or_else(|| said_of(&by, &composed, lock));
     let scope = scope_of(&composed, written);
     let entry = Entry { uid: super::new_key(), number, at_ms: now_ms(), by, words, edits, changes: composed, undone: None, scope };
     let row = entry.row();
@@ -1497,6 +1589,8 @@ tokio::task_local! {
 struct Editing {
     by: By,
     edits: Vec<String>,
+    /// Optional explicit human-readable Undo label (used by `edit_video_timeline`'s `summary`).
+    words: Option<String>,
     /// The page arranging its own boxes: nothing to undo.
     quiet: bool,
 }
@@ -1504,7 +1598,29 @@ struct Editing {
 /// `edit` done as chat `name`'s, not a request's: its entry says so, and `tag` names it.
 pub(super) async fn as_chat<R>(name: &str, tag: String, edit: impl Future<Output = R>) -> R {
     let by = By { via: CHAT.to_owned(), client: Some(name.to_owned()) };
-    EDITING.scope(RefCell::new(Editing { by, edits: vec![tag], quiet: false }), edit).await
+    EDITING.scope(RefCell::new(Editing { by, edits: vec![tag], words: None, quiet: false }), edit).await
+}
+
+/// Test helper wrapping manual UI/page edits in `EDITING` so history entries are recorded.
+#[cfg(test)]
+pub(super) async fn as_page<R>(edit: impl Future<Output = R>) -> R {
+    let by = By { via: "page".to_owned(), client: Some("test-tab".to_owned()) };
+    EDITING.scope(RefCell::new(Editing { by, edits: vec![], words: None, quiet: false }), edit).await
+}
+
+/// `edit` done by node-scoped Director Chat for `box_name`, using `summary` as its Undo label (`cl-1846`).
+pub(super) async fn as_director<R>(
+    box_name: &str,
+    tag: String,
+    summary: Option<String>,
+    edit: impl Future<Output = R>,
+) -> R {
+    let by = By { via: CHAT.to_owned(), client: Some(box_name.to_owned()) };
+    let words = summary
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|s| s.chars().take(120).collect::<String>())
+        .filter(|s| !s.is_empty());
+    EDITING.scope(RefCell::new(Editing { by, edits: vec![tag], words, quiet: false }), edit).await
 }
 
 /// Rows this request's write set: each as it was and is now.
@@ -1576,7 +1692,7 @@ pub(super) async fn record(request: Request, next: Next) -> Response {
     let said = |said: &str| said.split(',').map(|edit| edit.trim().chars().take(64).collect::<String>()).filter(|edit| !edit.is_empty()).collect::<Vec<_>>();
     let edits = kept(request.method(), request.uri().path()).then(|| headers.get("cozy-edit").and_then(|value| value.to_str().ok()).map(said).unwrap_or_default());
     let quiet = edits.is_none();
-    let editing = Editing { by: by_of(headers), edits: edits.unwrap_or_default(), quiet };
+    let editing = Editing { by: by_of(headers), edits: edits.unwrap_or_default(), words: None, quiet };
     EDITING.scope(RefCell::new(editing), next.run(request)).await
 }
 
@@ -1605,7 +1721,7 @@ pub(super) fn composed(folder: &Folder, made: Vec<Made>, written: &Written, extr
     let lock = approves.then(|| folder.lock().ok()).flatten();
     let book = book(folder);
     let mut entries = Vec::clone(&book.entries());
-    let (rows, gone) = add(&mut entries, editing.by, editing.edits, changes, written, lock.as_ref());
+    let (rows, gone) = add(&mut entries, editing.by, editing.edits, editing.words, changes, written, lock.as_ref());
     extra.ops.extend(rows);
     extra.ops_gone.extend(gone);
     Some(entries)

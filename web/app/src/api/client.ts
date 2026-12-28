@@ -20,6 +20,10 @@ import type {
   Code,
   Copied,
   Copies,
+  DirectorCleared,
+  DirectorSend,
+  DirectorSendReply,
+  DirectorThread,
   Draft,
   Drafts,
   Ended,
@@ -728,6 +732,21 @@ export class Client {
   /** Changes a message in line, or sends it. */
   changeMessage(id: string, name: string, take: string, change: MessageChange, write: WriteInTurn): Promise<MessageNow[]> {
     return this.write("PATCH", `${project(id)}/assets/${encodeURIComponent(name)}/messages/${take}`, change, undefined, write)
+  }
+
+  /** Reads the focused video node's Qwen-4 Director Chat thread (cl-1846). */
+  directorThread(id: string, name: string): Promise<DirectorThread> {
+    return this.json(`${project(id)}/assets/${encodeURIComponent(name)}/director`)
+  }
+
+  /** Sends one user message to the focused video node's Qwen-4 Director Chat (cl-1846). */
+  sendDirectorMessage(id: string, name: string, body: DirectorSend, write: Write = {}): Promise<DirectorSendReply> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director`, body, undefined, write)
+  }
+
+  /** Clears the focused video node's Director Chat thread (cl-1846). */
+  clearDirectorThread(id: string, name: string, write: Write = {}): Promise<DirectorCleared> {
+    return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/director`, undefined, undefined, write)
   }
 
   /** The machines the project's runs and renders go to, each to whichever finishes first; none: any. */

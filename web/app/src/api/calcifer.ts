@@ -904,6 +904,16 @@ export type DevBuild = { sha256: Digest, name: string, version?: string | null, 
  */
 export type Digest = string;
 
+export type DirectorCleared = { box_id: string, cleared: number, };
+
+export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on: Array<On>, hub: string, agreed?: Agreed | null, };
+
+export type DirectorSendReply = { box_id: string, box_name: string, turn: DirectorTurnView, turns_added: Array<DirectorTurnView>, timeline_committed: boolean, retry_exhausted: boolean, timeline_etag: string, sync_cursor: TimelineSyncCursor, };
+
+export type DirectorThread = { box_id: string, box_name: string, turns: Array<DirectorTurnView>, sync_cursor?: TimelineSyncCursor | null, running: boolean, timeline_etag: string, };
+
+export type DirectorTurnView = { turn_id: string, ord: number, after_id?: string | null, at_ms: number, user_text: string, answer_text: string, calls?: Array<Called>, ended?: string, timeline_committed: boolean, };
+
 /**
  * This computer's disk with too little room for its machine to start: what a person reads, and the models they can remove
  * (`POST /v1/machines/local/models/remove`), least recently used first. None on another disk is listed.
@@ -4184,6 +4194,8 @@ export type TargetFunction = { function: string, description?: string, };
  * An Edit's clips as they read now, or as they read when a version of it was rendered.
  */
 export type TimelineNow = { fps: number, tracks: Array<TrackNow>, };
+
+export type TimelineSyncCursor = { last_seen_op_id: number, last_seen_undone_uids?: { [key in string]: number }, last_seen_timeline?: JsonValue | null, last_seen_etag: string, };
 
 /**
  * One tool, as `GET /v1/tools` lists it: what it makes and what its box asks for.

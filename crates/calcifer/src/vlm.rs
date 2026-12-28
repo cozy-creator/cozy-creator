@@ -674,6 +674,17 @@ pub(crate) async fn run_call(
     target: &str,
     input: Map<String, Value>,
 ) -> Result<Run, Error> {
+    run_call_with_agreed(api, place, target, input, None).await
+}
+
+/// `run_call` with an optional explicit rental `agreed` ceiling (used by node-scoped Director Chat).
+pub(crate) async fn run_call_with_agreed(
+    api: &Arc<Api>,
+    place: crate::enhance::Place,
+    target: &str,
+    input: Map<String, Value>,
+    agreed: Option<&Agreed>,
+) -> Result<Run, Error> {
     let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line, turn, began } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
@@ -688,7 +699,7 @@ pub(crate) async fn run_call(
             &on,
             placed,
             &hub,
-            None,
+            agreed,
             target,
             input,
             Vec::new(),

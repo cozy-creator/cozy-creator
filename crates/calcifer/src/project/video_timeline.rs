@@ -86,27 +86,6 @@ pub(super) fn validate_issues(value: &Value) -> Vec<TimelineIssue> {
     }
 }
 
-/// Check whether a raw JSON `video_timeline` is a legacy v1 single-span long shot that routes
-/// through `runs::goes` until `divide.rs` is retired in Phase 2 (`cl-1846`).
-pub(super) fn is_legacy_v1_divided_single_shot(value: &Value) -> bool {
-    if value.get("version").and_then(Value::as_u64) != Some(u64::from(TIMELINE_V1)) {
-        return false;
-    }
-    if value.get("source").is_some_and(|s| !s.is_null()) {
-        return false;
-    }
-    let Some([span]) = value.get("generate").and_then(Value::as_array).map(Vec::as_slice) else {
-        return false;
-    };
-    let has_segments = span.get("segments").is_some_and(Value::is_array);
-    let len = span
-        .get("end")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .saturating_sub(span.get("start").and_then(Value::as_u64).unwrap_or(0));
-    has_segments || len > u64::from(strassen_media::timeline::MAX_SHOT_FRAMES_H3)
-}
-
 /// True when a render of this video node should execute through the canonical v2 multi-shot DAG executor.
 pub(super) fn uses_timeline_executor(value: Option<&Value>, target_shot: Option<&str>) -> bool {
     let Some(value) = value.filter(|v| !v.is_null()) else {
@@ -114,9 +93,6 @@ pub(super) fn uses_timeline_executor(value: Option<&Value>, target_shot: Option<
     };
     if target_shot.is_some() {
         return true;
-    }
-    if is_legacy_v1_divided_single_shot(value) {
-        return false;
     }
     match Timeline::from_value(value) {
         Ok(tl) => !tl.shots.is_empty() || !tl.edit_sources.is_empty(),
@@ -285,87 +261,6 @@ pub(super) fn check(
     Ok(())
 }
 
-/// Legacy v1 divided long-shot bridge for `Asking::of` and `runs::goes` (deleted when `divide.rs`
-/// retires in Phase 2 `cl-1846`). Non-divided & v2 timelines are handled by the DAG executor.
-pub(super) fn shoot(api: &crate::api::Api, held: &mut super::written::Boxed) -> Result<(), Error> {
-    let Some(raw) = held.get(VIDEO_TIMELINE).filter(|v| is_legacy_v1_divided_single_shot(v)) else {
-        return Ok(());
-    };
-    let Some(fps_num) = raw["fps"]["num"].as_u64().filter(|&n| n > 0) else { return Ok(()) };
-    let Some(fps_den) = raw["fps"]["den"].as_u64().filter(|&d| d > 0) else { return Ok(()) };
-    let Some(span) = raw["generate"].as_array().and_then(|g| g.first()) else { return Ok(()) };
-    let (Some(start), Some(end), Some(prompt)) = (
-        span["start"].as_u64(),
-        span["end"].as_u64(),
-        span["prompt"].as_str(),
-    ) else {
-        return Ok(());
-    };
-    let length = |tool: &str| {
-        let (_, _, function, interface) = super::vlm_routes::resolve_tool_interface(api, tool)?;
-        interface
-            .callables
-            .into_iter()
-            .find(|callable| callable.name == function)?
-            .goes_on
-            .map(|goes| goes.length)
-    };
-    let Some(length) = held.get("tool").and_then(Value::as_str).and_then(length) else {
-        return Ok(());
-    };
-    let seconds = (end.saturating_sub(start) as f64) * (fps_den as f64) / (fps_num as f64);
-    held.set("prompt", json!(prompt));
-    held.set(&length, json!(seconds));
-    Ok(())
-}
-
-/// What happens in each segment of a legacy v1 divided long shot. Retired in Phase 2 (`cl-1846`).
-pub(super) fn divided(timeline: &Value, ends: &[u32]) -> Option<api::calcifer::goes::Divided> {
-    use api::calcifer::goes::{Divided, Same, Segment};
-    if !is_legacy_v1_divided_single_shot(timeline) {
-        return None;
-    }
-    let span = timeline.get("generate")?.as_array()?.first()?;
-    let span_start = u32::try_from(span.get("start")?.as_u64()?).ok()?;
-    let segments_val = span.get("segments")?;
-    let segments_raw: Vec<strassen_media::timeline::Segment> =
-        serde_json::from_value(segments_val.clone()).ok()?;
-    if !segments_raw
-        .iter()
-        .map(|s| s.end.saturating_sub(span_start))
-        .eq(ends.iter().copied())
-    {
-        return None;
-    }
-    let same: strassen_media::timeline::Same = span
-        .get("same")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-    let strassen_media::timeline::Same {
-        look,
-        people,
-        place,
-        light,
-        camera,
-        sound,
-        music,
-    } = same;
-    let segments = segments_raw
-        .into_iter()
-        .map(|part| Segment {
-            happens: part.prompt,
-            ends: part.ends,
-            in_picture: part.in_picture,
-            place_in_picture: part.place_in_picture,
-        })
-        .collect();
-    Some(Divided {
-        same: Same { look, people, place, light, camera, sound, music },
-        segments,
-        warnings: vec![],
-    })
-}
-
 /// Validate and freeze multi-shot / single-shot timeline render requests into the render snapshot
 /// (`written`), replacing the deleted v1 single-shot gate `snapshot()` / `one()` / `shot()`.
 pub(super) fn prepare_snapshot(
@@ -415,9 +310,6 @@ pub(super) fn prepare_snapshot(
         let Some(value) = held.get(VIDEO_TIMELINE).filter(|v| !v.is_null()).cloned() else {
             continue;
         };
-        if is_legacy_v1_divided_single_shot(&value) {
-            continue;
-        }
         let draft = parse(&value)?.ok_or_else(|| bad("Invalid video timeline."))?;
         if draft.shots.is_empty() && draft.edit_sources.is_empty() {
             continue;

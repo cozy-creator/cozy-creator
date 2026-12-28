@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 use crate::packages_store::PackagesStore;
 use super::{
     character::{from_the_document, in_the_document, listed, paired, unpaired},
-    db::{CardRow, OpRow, Stored},
+    db::{CardRow, DirectorTurnRow, OpRow, Stored},
     edits::{Merged, alone, edits, merged},
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
     format::{self, SELECTED_VERSION, SELECTED_VERSION_ID},
@@ -79,7 +79,7 @@ enum Group {
 }
 
 fn record_namespace(key: &str) -> bool {
-    matches!(key, "boxes" | "assets" | "files" | "canvas" | "history" | "runs")
+    matches!(key, "boxes" | "assets" | "files" | "canvas" | "history" | "runs" | "director_chat")
 }
 
 impl Group {
@@ -756,6 +756,79 @@ impl Document {
         self.update_projection(next)
     }
 
+    /// Mirror node-scoped Director Chat turns under `ROOT["director_chat"][box_id]` (`cl-1846`).
+    pub(super) fn update_director_turns(
+        &mut self,
+        upserts: &[DirectorTurnRow],
+        gone_boxes: &[String],
+        gone_ids: &[(String, String)],
+    ) -> Result<(), Error> {
+        let mut next = (*self.projection).clone();
+        let threads = records_mut(&mut next, "director_chat");
+        for box_id in gone_boxes {
+            if let Some(entry) = threads.get_mut(box_id) {
+                let row = Arc::make_mut(entry);
+                row["present"] = Value::Bool(false);
+                row["turns"] = json!({});
+            }
+        }
+        for (box_id, turn_id) in gone_ids {
+            if let Some(entry) = threads.get_mut(box_id)
+                && let Some(turns) = Arc::make_mut(entry).get_mut("turns").and_then(Value::as_object_mut)
+                && let Some(turn_val) = turns.get_mut(turn_id)
+            {
+                turn_val["present"] = Value::Bool(false);
+            }
+        }
+        for turn in upserts {
+            let entry = threads
+                .entry(turn.box_id.clone())
+                .or_insert_with(|| Arc::new(json!({ "present": true, "turns": {} })));
+            let obj = Arc::make_mut(entry);
+            obj["present"] = Value::Bool(true);
+            if !obj.get("turns").is_some_and(Value::is_object) {
+                obj["turns"] = json!({});
+            }
+            if let Some(turns) = obj.get_mut("turns").and_then(Value::as_object_mut) {
+                turns.insert(
+                    turn.turn_id.clone(),
+                    json!({
+                        "present": true,
+                        "ord": turn.ord,
+                        "after_id": turn.after_id,
+                        "record": turn.record,
+                    }),
+                );
+            }
+        }
+        self.update_projection(next)
+    }
+
+    /// Project all live Director Chat turns from `ROOT["director_chat"]`, ordered by `(box_id, ord, turn_id)`.
+    pub(super) fn director_turns(&self) -> Result<Vec<DirectorTurnRow>, Error> {
+        let mut out = Vec::new();
+        for (box_id, thread) in record_entries(&self.projection, "director_chat").filter(|(_, row)| present(row)) {
+            let Some(turns) = thread.get("turns").and_then(Value::as_object) else { continue };
+            for (turn_id, entry) in turns {
+                if !present(entry) {
+                    continue;
+                }
+                let Some(record) = entry.get("record").and_then(Value::as_str) else { continue };
+                let ord = entry.get("ord").and_then(Value::as_i64).unwrap_or(0);
+                let after_id = entry.get("after_id").and_then(Value::as_str).map(str::to_owned);
+                out.push(DirectorTurnRow {
+                    box_id: box_id.clone(),
+                    turn_id: turn_id.clone(),
+                    ord,
+                    after_id,
+                    record: record.to_owned(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.box_id.cmp(&b.box_id).then(a.ord.cmp(&b.ord)).then(a.turn_id.cmp(&b.turn_id)));
+        Ok(out)
+    }
+
     fn update_projection(&mut self, projection: Projection) -> Result<(), Error> {
         let known_empty = self.beside.get().is_some_and(Vec::is_empty);
         reconcile_projection(&mut self.doc, &self.projection, &projection, self.packages.as_deref())?;
@@ -893,7 +966,7 @@ impl Document {
         let mut merged = self.clone();
         merged.merge_incremental(chunks)?;
         let (mut purged, mut media, mut used) = (BTreeSet::new(), BTreeSet::new(), String::new());
-        for (key, group) in merged.projection.iter().filter(|(key, _)| key.as_str() != "history") {
+        for (key, group) in merged.projection.iter().filter(|(key, _)| !matches!(key.as_str(), "history" | "director_chat")) {
             let records = match group {
                 Group::Records(records) => records,
                 Group::Value(value) => {

@@ -21,7 +21,10 @@ mod db;
 mod deleted;
 mod crdt;
 mod crop;
-mod divide;
+mod director_chat;
+mod director_sync;
+mod timeline_diff;
+mod timeline_edit;
 mod benchmarks;
 pub(crate) mod fit;
 mod films;
@@ -53,6 +56,8 @@ mod picture_size_tests;
 mod timeline_kept_tests;
 #[cfg(test)]
 mod video_timeline_tests;
+#[cfg(test)]
+mod director_tests;
 #[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
@@ -314,6 +319,8 @@ pub(crate) struct Project {
     /// What's done for its chats, by whom it's for: an answer's calls (`chat_work`) or summary (`chat_fit`), a message in line (`chat_line`).
     /// Whether to look again once done.
     working: Mutex<HashMap<String, bool>>,
+    /// Video node `box_id`s with an active node-scoped Director Chat turn in flight (`cl-1846`).
+    director_busy: Mutex<BTreeSet<String>>,
     /// The summaries of its chats under way (`chat_fit`).
     sums: tokio::sync::watch::Sender<chat_fit::Sums>,
     /// Whether its files are being measured (`measure_soon`), and if so whether more landed meanwhile, measured once it ends.
@@ -429,7 +436,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}", get(assets::read).patch(assets::patch).delete(assets::delete))
         .route("/v1/projects/{id}/assets/{name}/caption", post(vlm_routes::caption_asset))
         .route("/v1/projects/{id}/assets/{name}/enhance", post(vlm_routes::enhance_asset))
-        .route("/v1/projects/{id}/assets/{name}/shots/{shot}/segments", post(divide::divide_shot))
+        .route("/v1/projects/{id}/assets/{name}/director", get(director_chat::read).post(director_chat::send).delete(director_chat::clear))
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
         .route("/v1/projects/{id}/assets/{name}/as-written", post(as_written))
@@ -744,6 +751,7 @@ impl Projects {
                     making_up: Mutex::default(),
                     unsaid: Mutex::default(),
                     working: Mutex::default(),
+                    director_busy: Mutex::default(),
                     sums: tokio::sync::watch::Sender::default(),
                     measuring: Mutex::new(None),
                     tasks: Mutex::default(),
@@ -4244,9 +4252,6 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         (None, None) => {
             if asked.pickup.is_none() {
                 video_timeline::prepare_snapshot(&mut written, &project.folder.lock().map_err(Refusal)?, &asked, None).map_err(Refusal)?;
-                for name in &asked.names {
-                    if let Ok(held) = written.get_mut(name) { video_timeline::shoot(&api, held).map_err(Refusal)?; }
-                }
             }
             let (digest, snapshot) = written.snapshot();
             (digest, snapshot, None)
@@ -5408,8 +5413,7 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
     // One of several goes is quoted by its first.
     let several = package.callable(&renderer.function).zip(request.as_ref().and_then(Value::as_object)).and_then(|(callable, whole)| crate::runs::goes::of(&callable, whole, &[], false));
     let goes = several.as_ref().map_or(1, |goes| goes.count() as u32);
-    let box_of = asked.and_then(|(asking, name)| asking.doc.assets.get(asking.doc.find(name)?));
-    let divider = match several.as_ref().filter(|goes| box_of.is_none_or(|asset| divided_already(asset, goes).is_none())) {
+    let divider = match several.as_ref() {
         Some(goes) => divider_of(host, dir, &on, hub, goes).await,
         None => None,
     };
@@ -5442,11 +5446,6 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
     let refused = request.as_ref().and_then(|request| placement::request_refused(&package.name, &renderer.function, "", request, &[]));
     let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![], refused, rewrite: None, divider };
     Ok((job, package))
-}
-
-/// The words of `asset`'s shot as they're divided on its timeline, where that's into just these `goes`.
-fn divided_already(asset: &format::Asset, goes: &api::calcifer::goes::Goes) -> Option<api::calcifer::goes::Divided> {
-    video_timeline::divided(asset.video_timeline.as_ref()?, goes.ends())
 }
 
 /// `placement::Job::divider` of a shot made in `goes`.
@@ -5485,13 +5484,9 @@ pub(super) struct Asking {
 
 impl Asking {
     /// `folder` as it stands, each box as a render of it would be asked. None: it can't be read.
-    pub(super) fn of(api: &Api, folder: &Folder) -> Option<Self> {
+    pub(super) fn of(_api: &Api, folder: &Folder) -> Option<Self> {
         let lock = folder.lock().ok()?;
-        let mut written = folder.written().ok()?;
-        for held in &mut written.boxes {
-            // A timeline that can't be rendered yet leaves its box as it is.
-            let _ = video_timeline::shoot(api, held);
-        }
+        let written = folder.written().ok()?;
         let doc = Doc::of(folder, &written, &lock).ok()?;
         let stand = doc.stand(&lock);
         Some(Self { doc, lock, stand })
@@ -9406,8 +9401,7 @@ impl Walk {
             crate::runs::goes::heard_on_in(&self.host.api().calcifer, Some(&self.project.id), callable, whole);
             submit.spec.payload = Some(crate::runs::bind::json_object(whole));
         }
-        if let Some(mut goes) = called.and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
-            if let Some(divided) = divided_already(asset, &goes) { goes.divided(divided); }
+        if let Some(goes) = called.and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
             let (payload, files, _) = goes.go(false);
             (submit.spec.payload, submit.spec.inputs) = (Some(crate::runs::bind::json_object(&payload)), files);
             self.say(Told::Said { message: format!("{name}: made in {} segments, one after the other.", goes.count()), name: Some(name.clone()) });
