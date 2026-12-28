@@ -377,12 +377,12 @@ function Remove({ name }: { name: string }) {
           ))}
         </select>
       </label>
-      <Confirm
-        label="Remove"
+      <button
+        type="button"
+        className="tb danger"
         disabled={ask.busy || !on}
-        says={`Remove every release of ${shown(name)} from ${on}, with its environment? The Hub and other machines keep it, and using it on ${on} installs it again.`}
-        yes="Remove"
-        onYes={() => {
+        title={`Removes every release of ${shown(name)} from ${on}, with its environment. The Hub and other machines keep it, and using it on ${on} installs it again.`}
+        onClick={() => {
           if (asked.current?.on !== on) asked.current = { on, key: `remove-${crypto.randomUUID()}` }
           const { key } = asked.current
           void ask.run(async () => {
@@ -391,7 +391,9 @@ function Remove({ name }: { name: string }) {
             navigate(to(`machines/${run.machine ?? on}`))
           })
         }}
-      />
+      >
+        Remove
+      </button>
       <Failure error={ask.error} lead="Couldn't remove the package" />
     </div>
   )
@@ -473,13 +475,15 @@ export function PackageDrawer() {
                 <td>{row.yanked && <span className="warn">Yanked</span>}</td>
                 <td className="end">
                   {signedIn && !row.yanked && (
-                    <Confirm
-                      label="Yank"
+                    <button
+                      type="button"
+                      className="tb danger"
                       disabled={ask.busy}
-                      says={`Yank ${shown(name)} ${row.release}? Machines that have it keep it, and only a request for exactly this version installs it. You can undo this.`}
-                      yes="Yank"
-                      onYes={() => yank(row.release, false)}
-                    />
+                      title="Machines that have it keep it, and only a request for exactly this version installs it. You can undo this."
+                      onClick={() => yank(row.release, false)}
+                    >
+                      Yank
+                    </button>
                   )}
                   {signedIn && row.yanked && (
                     <button type="button" className="tb" disabled={ask.busy} onClick={() => yank(row.release, true)}>
