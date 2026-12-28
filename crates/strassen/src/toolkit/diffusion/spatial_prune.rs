@@ -1623,7 +1623,7 @@ pub fn compress_spatial_ref_tokens_with_rgb_guide(
 ///   image border with near-pure-white RGB and low intra-patch texture — leaving normal outdoor,
 ///   room, and colored-wall scenes (`PR #6025`) 100% untouched.
 /// - Never touches interior white clothing/teeth/eyes (isolated from the outer border by the
-///   subject outline).
+///   subject outline), nor white clothing that runs out at the bottom edge.
 /// - Preserves a full 8-connected safety halo ([`Self::halo_radius`], default `1` = `3×3`) around
 ///   every foreground patch at exact 1×1 integer `(y, x)` RoPE coordinates (no 2×2 pooling).
 /// - Defaults to `border_anchor_stride = 0` so no blank pure-white border ring survives to bias
@@ -1871,36 +1871,42 @@ pub fn prune_white_margin_tokens_guide(
         }
     }
 
-    // 2. 4-connected BFS flood-fill strictly from outer image border patches so white clothing,
-    //    teeth, hats, or eyes enclosed inside a subject are 100% unreachable and NEVER pruned.
+    // 2. Every 4-connected white region that touches the picture's edge is margin, so white clothing, teeth, hats or eyes inside a visible
+    //    outline aren't. Nor is a region that reaches the bottom edge and no edge of the upper half: that's white clothes running out of
+    //    the picture. The margin round a person reaches the upper half, or in a lower row of portraits ends at the shoulders.
     let mut border_white = vec![false; total_tokens];
-    let mut queue = VecDeque::new();
-    for y in 0..height {
-        for x in 0..width {
-            if !is_border_cell(y, x, height, width) {
-                continue;
-            }
-            let idx = y * width + x;
-            if candidate_white[idx] && !border_white[idx] {
-                border_white[idx] = true;
-                queue.push_back((y, x));
+    let mut border_white_tokens = 0;
+    let mut seen = vec![false; total_tokens];
+    for start in 0..total_tokens {
+        if seen[start] || !candidate_white[start] || !is_border_cell(start / width, start % width, height, width) {
+            continue;
+        }
+        seen[start] = true;
+        let mut region = vec![start];
+        let (mut upper, mut bottom) = (false, false);
+        let mut next = 0;
+        while let Some(&idx) = region.get(next) {
+            next += 1;
+            let (y, x) = (idx / width, idx % width);
+            upper |= y < height.div_ceil(2) && is_border_cell(y, x, height, width);
+            bottom |= y + 1 == height;
+            let neighbors = [
+                (y > 0).then(|| idx - width),
+                (y + 1 < height).then(|| idx + width),
+                (x > 0).then(|| idx - 1),
+                (x + 1 < width).then(|| idx + 1),
+            ];
+            for n_idx in neighbors.into_iter().flatten() {
+                if candidate_white[n_idx] && !seen[n_idx] {
+                    seen[n_idx] = true;
+                    region.push(n_idx);
+                }
             }
         }
-    }
-    let mut border_white_tokens = queue.len();
-    while let Some((cy, cx)) = queue.pop_front() {
-        let neighbors = [
-            (cy > 0).then(|| (cy - 1, cx)),
-            (cy + 1 < height).then(|| (cy + 1, cx)),
-            (cx > 0).then(|| (cy, cx - 1)),
-            (cx + 1 < width).then(|| (cy, cx + 1)),
-        ];
-        for (ny, nx) in neighbors.into_iter().flatten() {
-            let n_idx = ny * width + nx;
-            if candidate_white[n_idx] && !border_white[n_idx] {
-                border_white[n_idx] = true;
-                border_white_tokens += 1;
-                queue.push_back((ny, nx));
+        if upper || !bottom {
+            border_white_tokens += region.len();
+            for idx in region {
+                border_white[idx] = true;
             }
         }
     }
@@ -2996,6 +3002,61 @@ mod tests {
             let got = &filtered[out_i * dim..(out_i + 1) * dim];
             assert_eq!(got, orig);
         }
+    }
+
+    /// Draws a sheet, white but for `dark`, and checks that all is cut but the `person` and one patch round them.
+    fn only_the_margin_goes(gh: usize, gw: usize, person: impl Fn(usize, usize) -> bool, dark: impl Fn(usize, usize) -> bool) {
+        const P: usize = 16;
+        let mut rgb = vec![252u8; gh * gw * P * P * 3];
+        for (i, pixel) in rgb.chunks_exact_mut(3).enumerate() {
+            if dark(i / (gw * P) / P, i % (gw * P) / P) {
+                pixel.fill(60);
+            }
+        }
+        let res = prune_white_margin_tokens_rgb(&rgb, gw * P, gh * P, gh, gw, &WhiteMarginPruneConfig::default()).unwrap();
+        for y in 0..gh {
+            for x in 0..gw {
+                let near = (y.saturating_sub(1)..gh.min(y + 2)).any(|y| (x.saturating_sub(1)..gw.min(x + 2)).any(|x| person(y, x)));
+                assert_eq!(res.kept_mask[y * gw + x], near, "({y},{x})");
+            }
+        }
+    }
+
+    #[test]
+    fn white_clothes_that_run_out_at_the_bottom_are_kept_and_the_margin_goes() {
+        // Two portraits side by side, as on a face sheet: a dark head, and a white coat with a dark outline that runs out at the bottom.
+        let head = |y: usize, x: usize| (3..11).contains(&y) && (9..15).contains(&(x % 24));
+        let coat = |y: usize, x: usize| y >= 11 && (3..21).contains(&(x % 24));
+        let outline = |y: usize, x: usize| coat(y, x) && (y == 11 || matches!(x % 24, 3 | 20));
+        only_the_margin_goes(24, 48, |y, x| head(y, x) || coat(y, x), |y, x| head(y, x) || outline(y, x));
+    }
+
+    #[test]
+    fn the_margin_of_a_lower_row_of_portraits_goes() {
+        // Two rows of two in dark clothes. Shoulders as wide as their panel shut the lower row's margin off from the upper half.
+        let person = |y: usize, x: usize| y % 24 >= 14 || (4..14).contains(&(y % 24)) && (8..16).contains(&(x % 24));
+        only_the_margin_goes(48, 48, person, person);
+    }
+
+    #[test]
+    fn a_margin_white_only_lower_down_still_goes() {
+        // A backdrop that's grey above and white from a third of the height down, a person standing in it, and the floor white to both corners.
+        let (gh, gw, p) = (24usize, 24usize, 16usize);
+        let person = |y: usize, x: usize| (4..21).contains(&y) && (9..15).contains(&x);
+        let mut rgb = vec![252u8; gh * gw * p * p * 3];
+        for (i, pixel) in rgb.chunks_exact_mut(3).enumerate() {
+            let (y, x) = (i / (gw * p) / p, i % (gw * p) / p);
+            if y < 8 {
+                pixel.fill(230);
+            }
+            if person(y, x) {
+                pixel.fill(60);
+            }
+        }
+        let res = prune_white_margin_tokens_rgb(&rgb, gw * p, gh * p, gh, gw, &WhiteMarginPruneConfig::default()).unwrap();
+        assert!(res.activated);
+        assert!(!res.kept_mask[(gh - 1) * gw] && !res.kept_mask[gh * gw - 1] && !res.kept_mask[(gh - 1) * gw + gw / 2]);
+        assert!((0..gh).all(|y| (0..gw).all(|x| !person(y, x) || res.kept_mask[y * gw + x])));
     }
 
     #[test]
