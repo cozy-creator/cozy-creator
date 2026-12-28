@@ -1,10 +1,10 @@
 # Cozy vs ComfyUI
 
-Cozy `v0.1.0` candidate (pure-Rust Strassen runtime, `cc8d84918f` / `strassen-v0.29.16` ABI v1 sidecars + PR `#4645` `314c76bcc1` canonical `256×256` Video3d VAE tiling) measured against ComfyUI HEAD (`08915eed`, PyTorch `2.14.1+cu130`, `comfy-kitchen`, `comfy-aimdo`) on identical rented GPUs with matched 8-bit precision, prompts, seeds, resolutions, and step counts. Re-measured 2026-12-16 through the real consumer `cozy run` CLI path after PRs `#4624`, `#4628`, `#4629`, `#4630`, `#4637`, and `#4645`, with every model output passing a mandatory visual quality gate.
+A Cozy build of 16 December 2026, before v0.1.0 (pure-Rust Strassen runtime, `cc8d84918f` / `strassen-v0.29.16` ABI v1 sidecars + PR `#4645` `314c76bcc1` canonical `256×256` Video3d VAE tiling) measured against ComfyUI HEAD (`08915eed`, PyTorch `2.14.1+cu130`, `comfy-kitchen`, `comfy-aimdo`) on identical rented GPUs with matched 8-bit precision, prompts, seeds, resolutions, and step counts. Re-measured 2026-12-16 through the real consumer `cozy run` CLI path after PRs `#4624`, `#4628`, `#4629`, `#4630`, `#4637`, and `#4645`, with every model output passing a mandatory visual quality gate.
 
-**What of this is in Cozy 0.30.0:** MiniMax H3, MiniMax-H3-Image, P-H3-Image, Qwen-Image 2.1, Ideogram 4.6 and RelayVSR. **SDXL, Anima, Krea 2, MOSS-Image, FLUX.2 Dev, Fibo-2 and LTX-2.5 aren't.** Their rows are marked ¹⁰, stay as a record of December's build, and are no wins of 0.30.0.
+**What of this is in Cozy 0.1.0:** MiniMax H3, MiniMax-H3-Image, P-H3-Image, Qwen-Image 2.1, Ideogram 4.6 and RelayVSR. LTX-2.5 is too, but written anew, so its numbers here don't hold for it. **SDXL, Anima, Krea 2, MOSS-Image, FLUX.2 Dev and Fibo-2 aren't.** Rows marked ¹⁰ stay as a record of December's build and are no wins of 0.1.0.
 
-¹⁰ Not in Cozy 0.30.0.
+¹⁰ Not in Cozy 0.1.0, or, for LTX-2.5, not this version of it.
 
 **Summary, of the build measured then:**
 - **Datacenter `1× H100 SXM5 80GB` (`sm_90`):** Cozy wins **6 of 12** workloads on warm median (**7 of 12** on steady W2 / exec)—including **SDXL 1024² (1.39× W2 / 1.67× exec)**, **Krea 2 Turbo 2048² (1.58×)**, **Anima 1536² (1.42×)**, **MiniMax-H3-Image 2048² (1.35× med / 1.59× W2, W1 reload spike fixed)**, **MOSS-Image 2048² (1.27×)**, and **Qwen-Image 2.1 2048² (1.18× med / 1.40× W2)**—and essentially ties **Ideogram 4.6** (`2.34s` W2 / `2.17s` exec vs. ComfyUI `2.31s`, with Cozy's per-step DiT compute **1.22× faster** at `129.1 ms/step` vs. `157.0 ms/step`). On **MiniMax H3 Turbo 15s**, PR `#4645` (`314c76bc`) delivers razor-sharp canonical `256×256` tiled video decode in **`323.34s`** (`0.90×` vs. ComfyUI `292.18s`) while cutting peak alloc VRAM by **21.1 GiB** (`72.75 → 51.66 GiB`).
