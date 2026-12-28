@@ -584,7 +584,7 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
         fields.push(("commit".into(), status.node.commit.clone()));
     }
     if status.gpus.is_empty() {
-        fields.push(("gpus".into(), "none: runs use the CPU".into()));
+        fields.push(("gpus".into(), "none that Cozy can use".into()));
     }
     for gpu in &status.gpus {
         let mut cell = format!("{} · {} GiB", gpu.name, gpu.memory_bytes >> 30);

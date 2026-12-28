@@ -446,7 +446,7 @@ impl InProcessHost {
                 .first()
                 .and_then(|gpu| platform::gpu::below_floor(&gpu.driver_version))
             {
-                gpu_problems.push(format!("{why}; until then this machine runs on its CPU"));
+                gpu_problems.push(why);
                 gpus.clear();
             }
             gpu_problems

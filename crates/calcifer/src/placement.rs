@@ -476,9 +476,15 @@ impl Roomless {
 }
 
 impl Offer {
-    /// Its machine has no GPU, and nothing measured says its job runs without one (`api::estimate::NO_GPU`, cl-1279).
+    /// Its machine has no GPU, or none that Cozy can use, and nothing measured says its job runs without one (`api::estimate::NO_GPU`,
+    /// cl-1279).
     pub(crate) fn no_gpu(&self) -> bool {
-        self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::NO_GPU)
+        self.gpu_unusable() || self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::NO_GPU)
+    }
+
+    /// Its machine has a GPU that Cozy can't use, as with too old a driver (`api::estimate::GPU_UNUSABLE`).
+    pub(crate) fn gpu_unusable(&self) -> bool {
+        self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::GPU_UNUSABLE)
     }
 
     /// Its machine has fewer GPUs in service than explicitly requested (`api::estimate::INSUFFICIENT_GPUS`).
@@ -503,6 +509,7 @@ impl Offer {
         match () {
             _ if self.memory_small() => "more memory",
             _ if self.insufficient_gpus() => "more GPUs",
+            _ if self.gpu_unusable() => "a working GPU",
             _ => "a GPU",
         }
     }
@@ -1312,10 +1319,14 @@ pub(crate) fn divided_on(job: &Job, (divider, models): &(String, Vec<v1::ModelRe
 }
 
 /// What a job says that only a machine with no GPU could take, where nothing measured says it runs without one (cl-1279), once: why,
-/// and a rental.
-pub(crate) fn no_gpu_line(offer: &Offer, verb: &str) -> String {
-    let here = if offer.machine.is_local() { "This computer".to_owned() } else { offer.machine.to_string() };
-    format!("{here} has no GPU, and this needs one: {verb} it on a new rental.")
+/// and a rental. For a GPU that Cozy can't use, why alone: a new driver costs nothing.
+fn no_gpu_line(offer: &Offer, verb: &str) -> String {
+    let why = no_gpu_why(offer);
+    if offer.gpu_unusable() { format!("{why}.") } else { format!("{why}: {verb} it on a new rental.") }
+}
+
+pub(crate) fn no_gpu_why(offer: &Offer) -> String {
+    refused_line(offer, "has no GPU, and this needs one")
 }
 
 /// Why a rewrite made ahead isn't sent to `on`, by its quote (none: the machine gave none, or the Hub didn't say how large its model is):
@@ -1364,7 +1375,10 @@ pub(crate) fn unable_line(offer: &Offer, verb: &str) -> String {
 /// `unable_line` as a refusal, for what isn't held to wait: nothing of it downloaded anywhere. None: each of `offers` can run it.
 pub(crate) fn cant(offers: &[Offer]) -> Option<Error> {
     let offer = unable(offers)?;
-    Some(if offer.no_gpu() {
+    Some(if offer.gpu_unusable() {
+        Error::new(Kind::Unavailable, "machine_gpu_unusable", no_gpu_line(offer, "run")).remedy("After a driver update, restart the computer.")
+            .next(format!("cozy machine show {}", offer.machine))
+    } else if offer.no_gpu() {
         Error::new(Kind::Unavailable, "machine_no_gpu", no_gpu_line(offer, "run")).remedy("Run it on a machine with a GPU, or rent one with --on new:<card>.")
             .next("cozy machine rent")
     } else if offer.insufficient_gpus() {
