@@ -389,6 +389,34 @@ fn a_render_whose_rental_never_came_waits_as_before() {
     });
 }
 
+/// A render waits for room on the machine its person named, though another has it (cl-1861). Once that machine has ended, it goes to the other
+/// (cl-920), and says so.
+#[test]
+fn a_render_whose_named_machine_ends_while_it_waits_goes_to_another() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        makes(&api, &project, "Boat", "p-h3-image/generate").await;
+        rental(&api, "full", 2, Some(1 << 40));
+        free_on(&api, "full", 52);
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["full"], "no_enhance": true})).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        // Asked again, with room on the other: it stays.
+        api.calcifer.machine_changed();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let sent = || project.folder.walk_now().unwrap().pending.values().map(|pending| pending.run).find(|run| *run > 0);
+        assert_eq!((held(&project).len(), sent()), (1, None));
+
+        api.calcifer.machine_ended("full", "its provider took it back").unwrap();
+        soon(async { while sent().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        assert_eq!(store.run_by_number(sent().unwrap()).unwrap().unwrap().machine.as_deref(), Some("rental"));
+        let said = project.jobs.board().said;
+        assert!(said.iter().any(|said| said.message.starts_with("full has ended. Cozy will send this render to ")), "{said:?}");
+        api.down().await.unwrap();
+    });
+}
+
 /// Cozy is closed, and the rental that a render was sent to ends. Once the project is open again the render comes back, its box says why, and
 /// it's sent once there's room (cl-1830): whether the queue is looked at before its walk goes on, or after (cl-1799).
 #[test]
