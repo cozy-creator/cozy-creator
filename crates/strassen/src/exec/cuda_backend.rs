@@ -16591,9 +16591,67 @@ impl LiveExecBackend {
                     let kv_pitch = h_kv_count * hd * eb;
                     let head_width = hd * eb;
 
-                    let mut mask_vals = vec![0.0_f32; bq * valid_sk];
+                    let mut mask_vals = Vec::with_capacity(bq * valid_sk);
                     let mut mask_bytes = Vec::with_capacity(bq * valid_sk * 4);
                     let mut zero_rows = Vec::with_capacity(bq);
+                    // The mask of rows `q0..q0 + tile_q` on the card, and which of them may read nothing.
+                    let mut put_mask = |bi: usize, global_h: usize, q0: usize, tile_q: usize, k_limit: usize, zero_rows: &mut Vec<usize>| -> crate::Result<()> {
+                        mask_vals.resize(tile_q * valid_sk, 0.0_f32);
+                        zero_rows.clear();
+                        for r in 0..tile_q {
+                            let qi = q0 + r;
+                            let q_seg = q_seg_map[qi];
+                            let mut any_allowed = false;
+                            for ki in 0..valid_sk {
+                                let k_seg = k_seg_map[ki];
+                                let allowed = attn_position_allowed(
+                                    params.mask,
+                                    qi,
+                                    ki,
+                                    valid_sq,
+                                    valid_sk,
+                                    k_limit,
+                                    q_seg,
+                                    k_seg,
+                                    !extra.q_segments.is_empty()
+                                        || !extra.k_segments.is_empty(),
+                                );
+                                if allowed {
+                                    any_allowed = true;
+                                    let b_val = if let Some((b_bytes, b_desc, b_kind)) =
+                                        bias_host.as_ref()
+                                    {
+                                        eval_attn_bias_at(
+                                            b_bytes, b_desc, *b_kind, bi, global_h, qi, ki,
+                                            q_seg.0, k_seg.0,
+                                        )
+                                        .map_err(|e| Error::Config(e.to_string()))?
+                                    } else {
+                                        0.0_f32
+                                    };
+                                    mask_vals[r * valid_sk + ki] = b_val;
+                                } else {
+                                    mask_vals[r * valid_sk + ki] = f32::NEG_INFINITY;
+                                }
+                            }
+                            if !any_allowed {
+                                // Avoid `-inf - (-inf) = NaN` in softmax kernel; zero the
+                                // output row explicitly after `P @ V`.
+                                mask_vals[r * valid_sk..(r + 1) * valid_sk].fill(0.0_f32);
+                                zero_rows.push(r);
+                            }
+                        }
+                        mask_bytes.clear();
+                        for &v in &mask_vals {
+                            mask_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                        arena.upload_at_sync(
+                            ws.offset as usize + mask_off_rel,
+                            &mask_bytes,
+                            stream,
+                        )?;
+                        Ok(())
+                    };
 
                     for bi in 0..b_count {
                         let qb_base = q_p + (bi * phys_sq * q_pitch) as u64;
@@ -16603,53 +16661,57 @@ impl LiveExecBackend {
                         let k_limit = key_lens
                             .as_ref()
                             .map_or(valid_sk, |kl| kl[bi].min(valid_sk));
-                        for hi in 0..h_count {
-                            let global_h = h_offset + hi;
-                            let kvh = hi / heads_per_kv.max(1);
-                            let kv_dst_k = if cast_code.is_some() { k_raw } else { k_f32 };
-                            let kv_dst_v = if cast_code.is_some() { v_raw } else { v_f32 };
-                            cuda.memcpy_2d_dtod_async(
-                                kv_dst_k,
-                                head_width,
-                                0,
-                                kb_base,
-                                kv_pitch,
-                                kvh * head_width,
-                                head_width,
-                                valid_sk,
-                            )?;
-                            cuda.memcpy_2d_dtod_async(
-                                kv_dst_v,
-                                head_width,
-                                0,
-                                vb_base,
-                                kv_pitch,
-                                kvh * head_width,
-                                head_width,
-                                valid_sk,
-                            )?;
-                            if let Some(code) = cast_code {
-                                cuda.ops().cast_dtype(
-                                    k_raw,
-                                    k_f32,
-                                    (valid_sk * hd) as i64,
-                                    code,
-                                    0,
-                                    stream,
-                                )?;
-                                cuda.ops().cast_dtype(
-                                    v_raw,
-                                    v_f32,
-                                    (valid_sk * hd) as i64,
-                                    code,
-                                    0,
-                                    stream,
-                                )?;
+                        for q0 in (0..valid_sq).step_by(bq) {
+                            let tile_q = (valid_sq - q0).min(bq);
+                            let qt_src = qb_base + (q0 * q_pitch) as u64;
+                            let ot_dst = ob_base + (q0 * q_pitch) as u64;
+                            // Only a bias differs from head to head.
+                            if bias_host.is_none() {
+                                put_mask(bi, h_offset, q0, tile_q, k_limit, &mut zero_rows)?;
                             }
-                            for q0 in (0..valid_sq).step_by(bq) {
-                                let tile_q = (valid_sq - q0).min(bq);
-                                let qt_src = qb_base + (q0 * q_pitch) as u64;
-                                let ot_dst = ob_base + (q0 * q_pitch) as u64;
+                            for hi in 0..h_count {
+                                let global_h = h_offset + hi;
+                                let kvh = hi / heads_per_kv.max(1);
+                                let kv_dst_k = if cast_code.is_some() { k_raw } else { k_f32 };
+                                let kv_dst_v = if cast_code.is_some() { v_raw } else { v_f32 };
+                                cuda.memcpy_2d_dtod_async(
+                                    kv_dst_k,
+                                    head_width,
+                                    0,
+                                    kb_base,
+                                    kv_pitch,
+                                    kvh * head_width,
+                                    head_width,
+                                    valid_sk,
+                                )?;
+                                cuda.memcpy_2d_dtod_async(
+                                    kv_dst_v,
+                                    head_width,
+                                    0,
+                                    vb_base,
+                                    kv_pitch,
+                                    kvh * head_width,
+                                    head_width,
+                                    valid_sk,
+                                )?;
+                                if let Some(code) = cast_code {
+                                    cuda.ops().cast_dtype(
+                                        k_raw,
+                                        k_f32,
+                                        (valid_sk * hd) as i64,
+                                        code,
+                                        0,
+                                        stream,
+                                    )?;
+                                    cuda.ops().cast_dtype(
+                                        v_raw,
+                                        v_f32,
+                                        (valid_sk * hd) as i64,
+                                        code,
+                                        0,
+                                        stream,
+                                    )?;
+                                }
                                 let q_dst = if cast_code.is_some() { q_raw } else { q_f32 };
                                 cuda.memcpy_2d_dtod_async(
                                     q_dst,
@@ -16687,60 +16749,9 @@ impl LiveExecBackend {
                                     (tile_q * valid_sk) as i64,
                                     stream,
                                 )?;
-                                mask_vals.resize(tile_q * valid_sk, 0.0_f32);
-                                zero_rows.clear();
-                                for r in 0..tile_q {
-                                    let qi = q0 + r;
-                                    let q_seg = q_seg_map[qi];
-                                    let mut any_allowed = false;
-                                    for ki in 0..valid_sk {
-                                        let k_seg = k_seg_map[ki];
-                                        let allowed = attn_position_allowed(
-                                            params.mask,
-                                            qi,
-                                            ki,
-                                            valid_sq,
-                                            valid_sk,
-                                            k_limit,
-                                            q_seg,
-                                            k_seg,
-                                            !extra.q_segments.is_empty()
-                                                || !extra.k_segments.is_empty(),
-                                        );
-                                        if allowed {
-                                            any_allowed = true;
-                                            let b_val = if let Some((b_bytes, b_desc, b_kind)) =
-                                                bias_host.as_ref()
-                                            {
-                                                eval_attn_bias_at(
-                                                    b_bytes, b_desc, *b_kind, bi, global_h, qi, ki,
-                                                    q_seg.0, k_seg.0,
-                                                )
-                                                .map_err(|e| Error::Config(e.to_string()))?
-                                            } else {
-                                                0.0_f32
-                                            };
-                                            mask_vals[r * valid_sk + ki] = b_val;
-                                        } else {
-                                            mask_vals[r * valid_sk + ki] = f32::NEG_INFINITY;
-                                        }
-                                    }
-                                    if !any_allowed {
-                                        // Avoid `-inf - (-inf) = NaN` in softmax kernel; zero the
-                                        // output row explicitly after `P @ V`.
-                                        mask_vals[r * valid_sk..(r + 1) * valid_sk].fill(0.0_f32);
-                                        zero_rows.push(r);
-                                    }
+                                if bias_host.is_some() {
+                                    put_mask(bi, global_h, q0, tile_q, k_limit, &mut zero_rows)?;
                                 }
-                                mask_bytes.clear();
-                                for &v in &mask_vals {
-                                    mask_bytes.extend_from_slice(&v.to_le_bytes());
-                                }
-                                arena.upload_at_sync(
-                                    ws.offset as usize + mask_off_rel,
-                                    &mask_bytes,
-                                    stream,
-                                )?;
                                 cuda.ops().add_f32_inplace(
                                     scores_f32,
                                     mask_f32,
