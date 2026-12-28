@@ -28,7 +28,7 @@ pub use crate::kernels::abi::{
     FnStrassenLoraBakeFp8Rowwise, FnStrassenLoraBakeInt8Convrot, FnStrassenLoraBakeNvfp4,
     FnStrassenMoeGroupedGemmSwigluBf16, FnStrassenNa3d,
     FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
-    FnStrassenStreamTail, FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack,
+    FnStrassenStreamTail, FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Unpack,
     FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
     SidecarError, SidecarKernelCapability, SidecarManifest,
     StrassenCudnnSdpaDesc, StrassenGgmlBundle, StrassenGgmlFattnVecDesc, StrassenGgmlGdnDesc,
@@ -5812,12 +5812,6 @@ impl StrassenKernelOps {
     #[inline]
     pub fn has_svdq(&self) -> bool {
         self.sidecar.has_svdq()
-    }
-
-    /// Whether the loaded sidecar exports group-16 W4A8 ConvRot-256 (`gemm_w4a8_mma` + rotate quantizer).
-    #[inline]
-    pub fn has_w4a8(&self) -> bool {
-        self.sidecar.has_w4a8()
     }
 
     /// Whether the kernel library has what an NVFP4 linear needs besides cuBLASLt.

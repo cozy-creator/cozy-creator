@@ -137,7 +137,6 @@ fn p039_zero_launch_path_cuda_func_set_attribute_calls() {
 
     let migrated_files = [
         "custom/conv3d_int8_mma.cuh",
-        "custom/gemm_w4a8_mma.cu",
         "custom/attention_fp8_tcgen05.cu",
         "custom/attention_int8_fp8_wgmma.cu",
         "custom/gemm_fp8_gated_residual_tma.cu",

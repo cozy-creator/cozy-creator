@@ -9,7 +9,7 @@
 //!
 //! - Linear / GEMM (`csrc/adapted/`, `csrc/custom/`): `int8.convrot` (`quantize_activations.cu`,
 //!   `gemm_int8_mma.cu`, `gemm_int8_tma.cu`), `fp8.rowwise` (`gemm_fp8_tma.cu`,
-//!   `gemm_fp8_gated_residual_tma.cu`), `w4a8.convrot` (`gemm_w4a8_mma.cu`), `svdq.nvfp4`
+//!   `gemm_fp8_gated_residual_tma.cu`), `w4a8.convrot` (`w4a8_unpack.cu`, then INT8's), `svdq.nvfp4`
 //!   (`svdquant.cu`), `nvfp4` (`gemv_nvfp4.cu`; comfy-kitchen's quantizer and cuBLASLt for more than 8 rows), MoE grouped GEMM
 //!   (`moe.cu`), and fused activation-quantization prologues (`gemm_int8.h`).
 //! - Attention (`csrc/shims/cudnn_fe.cpp`, `csrc/custom/`): lossless cuDNN 9 SDPA & FlashAttention-2
@@ -110,7 +110,6 @@ pub struct ArchSpec {
     pub prefers_tma_int8: bool,
     pub int8_gemm_strategy: Int8GemmStrategy,
     pub fp8_gemm_strategy: Fp8GemmStrategy,
-    pub w4a8_unpack_min_m: Option<usize>,
 
     // Attention & Conv strategies
     pub prefers_cudnn_sdpa: bool,
@@ -155,7 +154,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::MmaSync,
         fp8_gemm_strategy: Fp8GemmStrategy::FusedDequantBf16,
-        w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: false,
         supports_auto_sol_sparse: true,
         conv8_tile_config: Some(2),
@@ -177,7 +175,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::MmaSync,
         fp8_gemm_strategy: Fp8GemmStrategy::FusedDequantBf16,
-        w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: false,
         supports_auto_sol_sparse: true,
         conv8_tile_config: Some(0),
@@ -199,7 +196,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::MmaSync,
         fp8_gemm_strategy: Fp8GemmStrategy::CublasLtOnly,
-        w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: true,
         supports_auto_sol_sparse: true,
         conv8_tile_config: Some(0),
@@ -224,7 +220,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
             cublas_min_m: 4096,
             cublas_min_n: 2048,
         },
-        w4a8_unpack_min_m: Some(32),
         prefers_cudnn_sdpa: true,
         supports_auto_sol_sparse: true,
         conv8_tile_config: None,
@@ -246,7 +241,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_tma_int8: true,
         int8_gemm_strategy: Int8GemmStrategy::TmaTcgen05,
         fp8_gemm_strategy: Fp8GemmStrategy::Tcgen05,
-        w4a8_unpack_min_m: Some(32),
         prefers_cudnn_sdpa: true,
         supports_auto_sol_sparse: true,
         conv8_tile_config: None,
@@ -268,7 +262,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::Unsupported,
         fp8_gemm_strategy: Fp8GemmStrategy::Tcgen05,
-        w4a8_unpack_min_m: None,
         prefers_cudnn_sdpa: true,
         supports_auto_sol_sparse: true,
         conv8_tile_config: None,
@@ -290,7 +283,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::TmaSm120,
         fp8_gemm_strategy: Fp8GemmStrategy::MmaSyncSm120,
-        w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: true,
         supports_auto_sol_sparse: true,
         conv8_tile_config: Some(0),
@@ -312,7 +304,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::TmaSm120,
         fp8_gemm_strategy: Fp8GemmStrategy::MmaSyncSm120,
-        w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: true,
         supports_auto_sol_sparse: true,
         conv8_tile_config: Some(0),
@@ -337,7 +328,6 @@ const _: () = {
                 Int8GemmStrategy::Unsupported
             ));
             assert!(!spec.prefers_tma_int8);
-            assert!(spec.w4a8_unpack_min_m.is_none());
             assert!(spec.conv8_tile_config.is_none());
         }
         if !spec.has_fp8_tc {
@@ -1144,15 +1134,15 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
         notes: "Blackwell SM120/SM121 block-scaled FP4 MMA + low-rank R=32/64/128 SVDQ residual fusion",
     },
     KernelDescriptor {
-        id: "gemm_w4a8_mma",
+        id: "w4a8_unpack",
         category: KernelCategory::LinearGemm,
-        csrc_files: &["csrc/custom/gemm_w4a8_mma.cu", "csrc/adapted/gemm_int8.h"],
-        entrypoints: &["quantize_int8_hadamard", "gemm_w4a8_mma", "w4a8_unpack"],
+        csrc_files: &["csrc/custom/w4a8_unpack.cu"],
+        entrypoints: &["w4a8_unpack"],
         supported_arches: INT8_CAPABLE_ARCHES,
-        lanes: &[QuantLane::W4A8ConvRot, QuantLane::Nvfp4],
-        estimated_fatbin_mib: 14,
-        estimated_per_sm_mib: 4,
-        notes: "Group-16 W4A8 ConvRot-256 mma.sync GEMM on INT8-capable SM80–SM121 GPUs (excluding Sm103)",
+        lanes: &[QuantLane::W4A8ConvRot],
+        estimated_fatbin_mib: 1,
+        estimated_per_sm_mib: 1,
+        notes: "Unpacks a W4A8 weight for INT8's product, on every GPU with INT8 tensor cores (not Sm103)",
     },
     KernelDescriptor {
         id: "gemm_cublaslt_dense",
@@ -1339,12 +1329,12 @@ impl KernelRegistry {
             }
             QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 => {
                 if spec.has_nvfp4_tc {
-                    &["svdquant_gemm", "gemm_w4a8_mma"]
+                    &["svdquant_gemm"]
                 } else {
-                    &["gemm_w4a8_mma"]
+                    &[]
                 }
             }
-            QuantLane::W4A8ConvRot => &["gemm_w4a8_mma"],
+            QuantLane::W4A8ConvRot => &["w4a8_unpack"],
             QuantLane::Bf16 | QuantLane::Fp16 => &["gemm_cublaslt_dense"],
         };
         for id in preferred_ids {
@@ -1917,7 +1907,7 @@ mod tests {
                 assert!(win_syms.contains(&"ck_attention_int8_mma"));
             } else {
                 assert!(!linux_syms.contains(&"gemm_int8_mma"));
-                assert!(!linux_syms.contains(&"gemm_w4a8_mma"));
+                assert!(!linux_syms.contains(&"w4a8_unpack"));
                 assert!(!linux_syms.contains(&"conv3d_int8_mma"));
                 assert!(!linux_syms.contains(&"block_sparse_attention_int8_mma"));
                 assert!(!linux_syms.contains(&"ck_block_sparse_attention_int8_mma"));

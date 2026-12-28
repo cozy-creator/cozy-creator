@@ -1157,11 +1157,6 @@ impl KernelSidecarBundle {
     }
 
     #[inline]
-    pub fn has_w4a8(&self) -> bool {
-        self.quant.int8_rotate_quantize.is_some() && self.quant.w4a8_gemm.is_some()
-    }
-
-    #[inline]
     pub fn has_w4a8_unpack(&self) -> bool {
         self.quant.w4a8_unpack.is_some()
     }
