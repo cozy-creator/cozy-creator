@@ -524,65 +524,57 @@ struct PerFrameRaw {
     raw_soft: Vec<f32>,
     cleaned_core: Vec<bool>,
     de_corr: Vec<f32>,
-    /// How much of a place is the source's ground or what goes on from it ([`ground_goes_on`]).
-    ground: Vec<f32>,
+    /// What the step to the right and the one down cost on a way over the ground ([`steps_over_ground`]).
+    steps: Vec<[f32; 2]>,
     stats: FrameStats,
 }
 
-/// How much, from 0 to 1, a place of the generated picture is still the source's ground, or goes on from there without an edge:
-/// the wall behind a thing that was taken away. `lab` is the picture's colour, `off` how far each place is from the source. What a
-/// way from the nearest ground costs is each step in colour on it, so a little noise changes it a little.
-fn ground_goes_on(lab: &[f32], off: &[f32], w: usize, h: usize) -> Vec<f32> {
-    /// Steps up to here, in ΔE, are the ground's own grain.
+/// How far the colour steps from each place of the generated picture (`lab`) to the one at its right and to the one below, in ΔE
+/// above the ground's own grain.
+fn steps_over_ground(lab: &[f32], w: usize, h: usize) -> Vec<[f32; 2]> {
     const GRAIN: f32 = 1.0;
     let hw = w * h;
     let at = |i: usize| [lab[i], lab[hw + i], lab[2 * hw + i]];
-    let reach = VIDEO_COMPOSITE_CHANGED_DELTA_E - SAME_DELTA_E;
-    let mut far: Vec<f32> = off
-        .iter()
-        .map(|&d| if d < VIDEO_COMPOSITE_CHANGED_DELTA_E { (d - SAME_DELTA_E).max(0.0) } else { f32::INFINITY })
-        .collect();
-    let closer = |far: &mut [f32], i: usize, from: usize| {
-        if far[from] < reach && far[from] < far[i] {
-            far[i] = far[i].min(far[from] + (apart(at(i), at(from)) - GRAIN).max(0.0));
-        }
-    };
-    for _ in 0..2 {
-        for i in 0..hw {
-            if i % w > 0 { closer(&mut far, i, i - 1); }
-            if i >= w { closer(&mut far, i, i - w); }
-        }
-        for i in (0..hw).rev() {
-            if i % w + 1 < w { closer(&mut far, i, i + 1); }
-            if i + w < hw { closer(&mut far, i, i + w); }
-        }
-    }
-    far.iter().map(|&d| fades(d, 0.0, reach)).collect()
+    let step = |i: usize, there: bool, k: usize| if there { (apart(at(i), at(k)) - GRAIN).max(0.0) } else { f32::INFINITY };
+    (0..hw).map(|i| [step(i, i % w + 1 < w, i + 1), step(i, i + w < hw, i + w)]).collect()
 }
 
 /// Where a frame takes the drift out of the generated picture (`u8` per place): 0 where all of it is new, so that it keeps the
-/// colour that was asked for; else 1 and up to 254 more for the ground. What else is still the source's, its pixels tell
-/// ([`composite_single_frame_native_roi`]). Smoothed over the frames in which a place looks the same.
-fn drift_map(window: &[PerFrameRaw], center: usize, radius: usize, mw: usize, mh: usize) -> Vec<u8> {
-    let cur = &window[center];
-    let frames = center.saturating_sub(radius)..=(center + radius).min(window.len() - 1);
-    let map: Vec<u8> = (0..mw * mh)
-        .map(|i| {
-            let (mut ground, mut weight) = (0.0_f32, 0.0_f32);
-            for k in frames.clone().filter(|&k| k == center || source_pixel_is_stable(&cur.gen_rgb, &window[k].gen_rgb, i)) {
-                let w = 0.65_f32.powi(k.abs_diff(center) as i32);
-                ground += w * window[k].ground[i];
-                weight += w;
-            }
-            let ground = (ground / weight * 254.0 + 0.5) as u8;
-            if ground > 0 || cur.de_corr[i] < NEW_DELTA_E { 1 + ground } else { 0 }
+/// colour that was asked for; else 1, and up to 254 more as far as the ground beside the edit goes on there without an edge, such
+/// as the wall behind a thing that was taken away. A way over the ground costs each step in colour on it, so a little noise changes
+/// it a little. What else is still the source's, its pixels tell ([`composite_single_frame_native_roi`]).
+fn drift_map(frame: &PerFrameRaw, alpha: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let hw = w * h;
+    let reach = VIDEO_COMPOSITE_CHANGED_DELTA_E - SAME_DELTA_E;
+    let mut far: Vec<f32> = (0..hw)
+        .map(|i| match frame.de_corr[i] {
+            off if alpha[i] < 255 && off < VIDEO_COMPOSITE_CHANGED_DELTA_E => (off - SAME_DELTA_E).max(0.0),
+            _ => f32::INFINITY,
+        })
+        .collect();
+    for _ in 0..2 {
+        for i in 0..hw {
+            if i % w > 0 { far[i] = far[i].min(far[i - 1] + frame.steps[i - 1][0]); }
+            if i >= w { far[i] = far[i].min(far[i - w] + frame.steps[i - w][1]); }
+        }
+        for i in (0..hw).rev() {
+            if i % w + 1 < w { far[i] = far[i].min(far[i + 1] + frame.steps[i][0]); }
+            if i + w < hw { far[i] = far[i].min(far[i + w] + frame.steps[i][1]); }
+        }
+    }
+    let map: Vec<u8> = far
+        .iter()
+        .zip(&frame.de_corr)
+        .map(|(&far, &off)| {
+            let ground = (fades(far, 0.0, reach) * 254.0 + 0.5) as u8;
+            if ground > 0 || off < NEW_DELTA_E { 1 + ground } else { 0 }
         })
         .collect();
     // An outline is softer here than in the full picture: its neighbours are looked at pixel by pixel too.
-    (0..mw * mh)
+    (0..hw)
         .map(|i| {
-            let (x, y) = (i % mw, i / mw);
-            let beside = || (y.saturating_sub(1)..(y + 2).min(mh)).any(|y| map[y * mw + x.saturating_sub(1)..y * mw + (x + 2).min(mw)].iter().any(|&m| m > 0));
+            let (x, y) = (i % w, i / w);
+            let beside = || (y.saturating_sub(1)..(y + 2).min(h)).any(|y| map[y * w + x.saturating_sub(1)..y * w + (x + 2).min(w)].iter().any(|&m| m > 0));
             if map[i] == 0 && beside() { 1 } else { map[i] }
         })
         .collect()
@@ -1043,7 +1035,7 @@ fn analyze_measurement_frame(
         raw_core
     };
 
-    let ground = ground_goes_on(&gen_lab, &de_corr, mw, mh);
+    let steps = steps_over_ground(&gen_lab, mw, mh);
     Ok(PerFrameRaw {
         orig_rgb,
         gen_rgb,
@@ -1051,7 +1043,7 @@ fn analyze_measurement_frame(
         raw_soft,
         cleaned_core,
         de_corr,
-        ground,
+        steps,
         stats: FrameStats {
             changed_fraction: changed_count as f64 / hw as f64,
             still_fraction: still_count as f64 / hw as f64,
@@ -1318,7 +1310,8 @@ fn finalize_window_frame(
         }
     };
 
-    (alpha_u8, drift_map(window, center, r_mask, mw, mh), smoothed_grade, raw_ring, edited_frac)
+    let drift = drift_map(cur, &alpha_u8, mw, mh);
+    (alpha_u8, drift, smoothed_grade, raw_ring, edited_frac)
 }
 
 /// Compute frame `t`'s exact bidirectional `±radius` EMA-smoothed annular Lab boundary-ring
