@@ -1348,7 +1348,11 @@ tools: Array<string>,
 /**
  * Whether `DELETE /v1/packages/installed/{org}/{name}` may remove it (`false` for built-ins).
  */
-removable: boolean, };
+removable: boolean,
+/**
+ * Why an install took this release and not the newest.
+ */
+note?: string | null, };
 
 /**
  * `GET /v1/packages/installed`: every built-in Strassen/LLM package and locally installed `.wasm` package.
@@ -4077,6 +4081,10 @@ installs?: string | null,
  * From a dev home's packages checkout (xs-195): its branch and commit, `rc/0.26.0 @ 1a2b3c4d`.
  */
 source?: string | null,
+/**
+ * What its package says it needs of cozy that this one isn't: `Cozy 0.31.0 or newer`. It runs all the same.
+ */
+lacks_cozy?: string | null,
 /**
  * What its box asks for, in its struct's order.
  */
