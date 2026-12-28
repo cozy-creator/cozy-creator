@@ -146,7 +146,12 @@ impl ShotFramePlan {
             )));
         }
         let rounded_new = editorial_frames.div_ceil(goes.grid.stride) * goes.grid.stride;
-        let total = carried_frames.saturating_add(rounded_new).max(goes.grid.min_frames);
+        // Match H3's `GenerateInput.duration_s >= 5.0` minimum (7 chunks = 119 new frames on H3's
+        // 17n+5 grid) so `binder::rows()` never clamps `duration_s` above `ShotTake.model_frames`.
+        let min_new = (goes.grid.min_frames.saturating_sub(goes.grid.offset) / goes.grid.stride)
+            * goes.grid.stride;
+        let new_frames = rounded_new.max(min_new);
+        let total = carried_frames.saturating_add(new_frames).max(goes.grid.min_frames);
         if total > goes.grid.max_frames {
             return Err(MediaError::Config(format!(
                 "Aligned continued shot total {total} exceeds {}.",
@@ -196,17 +201,18 @@ impl ShotFramePlan {
     }
 
     /// Exact wire `duration_s` to send to MiniMax-H3 (`None` for Edit shots, which infer length from `plate`):
-    /// - Standalone: `(total_model_frames / fps).min(15.0)` — guards `< 0.5 s` refusal and aligns `1..=362`.
-    /// - Continued: `new_model_frames / fps` — prevents `pickup_sample_frames` from rounding down!
+    /// - Standalone: `(total_model_frames / fps).clamp(5.0, 15.0)` — guards `< 5.0 s` / `> 15.0 s` and aligns `1..=362`.
+    /// - Continued: `(new_model_frames / fps).clamp(5.0, 15.0)` — matches H3 `5.0..=15.0` (`119 -> 5.0 s`) and prevents
+    ///   `pickup_sample_frames` from rounding down!
     pub fn wire_duration_s(self, fps: u32) -> Option<f64> {
         if self.is_edit {
             return None;
         }
         let fps_f = f64::from(fps.max(1));
         if self.carried_frames > 0 {
-            Some(f64::from(self.new_model_frames) / fps_f)
+            Some((f64::from(self.new_model_frames) / fps_f).clamp(5.0, 15.0))
         } else {
-            Some((f64::from(self.total_model_frames) / fps_f).min(15.0))
+            Some((f64::from(self.total_model_frames) / fps_f).clamp(5.0, 15.0))
         }
     }
 }

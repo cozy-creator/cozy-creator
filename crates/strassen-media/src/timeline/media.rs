@@ -40,11 +40,13 @@ pub fn extract_single_frame_png(video_path: &Path, frame_idx: usize) -> Result<V
 }
 
 /// Slice `[start_s, end_s)` from a time-aligned audio file into `output` (WAV PCM stereo 48 kHz)
-/// for H3 `hear_source_audio` conditioning.
+/// for H3 `hear_source_audio` conditioning, optionally prepending `lead_silence_s` of silence so
+/// the output WAV always starts at this shot's `t = 0`.
 pub fn materialize_audio_slice(
     audio_path: &Path,
     start_s: f64,
     end_s: f64,
+    lead_silence_s: f64,
     output: &Path,
 ) -> Result<()> {
     if !audio_path.is_file() {
@@ -53,33 +55,66 @@ pub fn materialize_audio_slice(
             audio_path.display()
         )));
     }
-    if !start_s.is_finite() || !end_s.is_finite() || start_s < 0.0 || end_s <= start_s {
+    if !start_s.is_finite()
+        || !end_s.is_finite()
+        || !lead_silence_s.is_finite()
+        || start_s < 0.0
+        || end_s <= start_s
+        || lead_silence_s < 0.0
+    {
         return Err(MediaError::Config(format!(
-            "Invalid audio slice range [{start_s}, {end_s})."
+            "Invalid audio slice range [{start_s}, {end_s}) with lead silence {lead_silence_s}s."
         )));
     }
     let dur = end_s - start_s;
+    let lead_samples = (lead_silence_s * 48_000.0).round() as u64;
     let mut args: Vec<OsString> = ["-nostdin", "-v", "error", "-xerror", "-y"]
         .map(Into::into)
         .into();
     args.extend(["-ss", &format!("{start_s:.6}"), "-t", &format!("{dur:.6}")].map(OsString::from));
     args.extend(ffmpeg_input_args(audio_path, false, true)?);
-    args.extend(
-        [
-            "-vn",
-            "-map",
-            "0:a:0",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-c:a",
-            "pcm_s16le",
-            "-f",
-            "wav",
-        ]
-        .map(OsString::from),
-    );
+    if lead_samples > 0 {
+        let filter = format!(
+            "anullsrc=r=48000:cl=stereo,atrim=end_sample={lead_samples},asetpts=PTS-STARTPTS[lead];\
+             [0:a:0]aresample=48000:first_pts=0,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[src];\
+             [lead][src]concat=n=2:v=0:a=1[out]"
+        );
+        args.extend(
+            [
+                "-vn",
+                "-filter_complex",
+                &filter,
+                "-map",
+                "[out]",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+            ]
+            .map(OsString::from),
+        );
+    } else {
+        args.extend(
+            [
+                "-vn",
+                "-map",
+                "0:a:0",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+            ]
+            .map(OsString::from),
+        );
+    }
     publish(output, |temp| {
         args.push(ffmpeg_file_arg(temp)?);
         run_ffmpeg_checked(&args.iter().map(OsString::as_os_str).collect::<Vec<&OsStr>>())
@@ -464,6 +499,7 @@ impl Prepared {
                         let end = p.end.checked_add(*offset).ok_or_else(|| {
                             MediaError::Geometry("Audio frame offset overflow.".into())
                         })?;
+                        clip.check(self.plan.fps, end)?;
                         AudioSlice {
                             clip: Some(clip),
                             start,

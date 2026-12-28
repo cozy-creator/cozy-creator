@@ -8673,7 +8673,7 @@ impl Walk {
             .compile_assembly(&goes)
             .map_err(|e| cannot(&name, e.to_string()))?;
 
-        let forced: BTreeSet<String> = match &target_shot {
+        let mut forced: BTreeSet<String> = match &target_shot {
             Some(req_id) => {
                 let resolved = video_timeline::resolve_target_shot(&timeline, req_id)
                     .ok_or_else(|| cannot(&name, format!("Timeline has no shot `{req_id}`.")))?;
@@ -8682,7 +8682,19 @@ impl Walk {
             None => BTreeSet::new(),
         };
 
-        // Ensure all locally required edit sources, audio tracks, and cached shot videos are present locally.
+        let base_fields = doc.inputs_of(i);
+        let initial_digests = video_timeline::compute_effective_digests(
+            &timeline,
+            &schedule,
+            &assembly,
+            doc,
+            lock,
+            stand,
+            &base_fields,
+            &forced,
+        );
+
+        // Ensure all locally required edit sources and audio tracks are present locally.
         let mut local_needed: BTreeSet<String> = BTreeSet::new();
         for es in &assembly.edit_sources {
             local_needed.insert(es.sha256.clone());
@@ -8694,11 +8706,6 @@ impl Walk {
         }
         for clip in timeline.audio_tracks.iter().filter(|a| a.feed_to_model) {
             local_needed.insert(clip.sha256.clone());
-        }
-        for s in &timeline.shots {
-            if let Some(take) = &s.take {
-                local_needed.insert(take.video_sha256.clone());
-            }
         }
         for sha256 in &local_needed {
             let Some(file) = lock.files.get(sha256) else { continue };
@@ -8721,6 +8728,38 @@ impl Walk {
             }
         }
 
+        // Prefetch cached shot videos ONLY for fresh shots; if a fresh cached shot's video is
+        // unreachable (`Reach::Gone`), force-regenerate it and its downstream closure cleanly
+        // instead of failing the render unnecessarily.
+        let mut gone_fresh_shots: Vec<String> = Vec::new();
+        for s in &timeline.shots {
+            if !initial_digests.fresh.contains(&s.id) {
+                continue;
+            }
+            let Some(take) = &s.take else { continue };
+            let Some(file) = lock.files.get(&take.video_sha256) else { continue };
+            match self.reach(file, &target.on).await {
+                Reach::Here => {}
+                Reach::Fetch | Reach::There(_) => {
+                    self.fetching(
+                        &key,
+                        &name,
+                        folder::prefix_of(&take.video_sha256),
+                        &take.video_sha256,
+                        &file.machine,
+                        None,
+                    )
+                    .await?;
+                }
+                Reach::Gone => {
+                    gone_fresh_shots.push(s.id.clone());
+                }
+            }
+        }
+        for shot_id in gone_fresh_shots {
+            forced.extend(timeline.downstream_closure(&shot_id));
+        }
+
         let prepared_assembly = {
             let access = vault::admit_work(&self.project).await?;
             tokio::task::block_in_place(|| {
@@ -8729,7 +8768,6 @@ impl Walk {
             })?
         };
 
-        let base_fields = doc.inputs_of(i);
         let explicit_seed = next.take.as_ref().and_then(|t| t.seed);
         let priority = next.take.as_ref().map(|t| t.priority()).unwrap_or_default();
         let required_set: BTreeSet<String> = assembly.required_shots.iter().cloned().collect();
@@ -8830,6 +8868,7 @@ impl Walk {
                                 base_fields_ref,
                                 doc,
                                 &lock_snap,
+                                stand,
                                 shot_seed,
                             )
                         })?
@@ -8882,6 +8921,25 @@ impl Walk {
                     let mut shot_warnings = prep.warnings;
                     shot_warnings.extend(bound.warnings);
 
+                    // Stamp `voice_owner` from `ShotRef::Mention` onto bound audio references.
+                    if !prep.mention_voice_owners.is_empty()
+                        && let Some(refs) = payload
+                            .get_mut("prompt")
+                            .and_then(Value::as_object_mut)
+                            .and_then(|obj| obj.get_mut("references"))
+                            .and_then(Value::as_array_mut)
+                    {
+                        for entry in refs {
+                            if entry.get("type").and_then(Value::as_str) == Some("audio")
+                                && let Some(ref_key) = entry.get("key").and_then(Value::as_str)
+                                && let Some(owner) =
+                                    prep.mention_voice_owners.get(&graph::name_key(ref_key))
+                            {
+                                entry["voice_owner"] = json!(owner);
+                            }
+                        }
+                    }
+
                     // Append Reference Tray / sliced audio entries into `prompt.references`.
                     if !prep.extra_prompt_refs.is_empty() {
                         let prompt_val = payload
@@ -8903,13 +8961,19 @@ impl Walk {
                             _ => {}
                         }
                     }
-                    if let Some(kfs) = prep.keyframes_payload {
+                    if let Some(kfs) = prep.keyframes_payload
+                        && maker.accepts.contains("keyframes")
+                    {
                         payload.insert("keyframes".into(), Value::Array(kfs));
                     }
-                    if let Some(ff) = prep.first_frame {
+                    if let Some(ff) = prep.first_frame
+                        && maker.accepts.contains("first_frame")
+                    {
                         payload.insert("first_frame".into(), json!(ff));
                     }
-                    if let Some(lf) = prep.last_frame {
+                    if let Some(lf) = prep.last_frame
+                        && maker.accepts.contains("last_frame")
+                    {
                         payload.insert("last_frame".into(), json!(lf));
                     }
                     let expected_offset = if let Some(handoff) = prep.pickup_handoff {
@@ -9058,18 +9122,36 @@ impl Walk {
                                     )
                                 })?;
                             let video_sha = self.folder().keep(&video)?;
-                            let latents_sha = ended
+                            let mut latents_sha = None;
+                            if let Some(f) = ended
                                 .output
                                 .iter()
                                 .find(|f| f.name == "latents" && f.index <= 1)
-                                .and_then(|f| {
-                                    f.path
-                                        .as_ref()
-                                        .and_then(|p| vault::resolve_path(p).ok())
-                                        .filter(|p| p.is_file())
-                                        .and_then(|p| self.folder().keep(&p).ok())
-                                        .or_else(|| f.sha256.as_ref().map(ToString::to_string))
-                                });
+                            {
+                                let local = f
+                                    .path
+                                    .as_ref()
+                                    .and_then(|p| vault::resolve_path(p).ok())
+                                    .filter(|p| p.is_file());
+                                if let Some(p) = local {
+                                    latents_sha = Some(self.folder().keep(&p)?);
+                                } else if f.stays
+                                    && let (Some(sha256), Some(machine)) =
+                                        (&f.sha256, &ended.machine)
+                                {
+                                    let sha256 = sha256.to_string();
+                                    let away_name = crate::outputs::file_name(
+                                        ended.number,
+                                        &f.name,
+                                        f.index,
+                                        &f.media_type,
+                                    );
+                                    self.folder().update_lock(|lock| {
+                                        lock.away(&sha256, machine, f.length, &away_name, false);
+                                    })?;
+                                    latents_sha = Some(sha256);
+                                }
+                            }
                             Ok((video_sha, latents_sha))
                         })?
                     };
@@ -9104,6 +9186,7 @@ impl Walk {
                         if let Some(s) = timeline.shot_mut(&shot_id) {
                             s.record_take(take.clone());
                         }
+                        forced.remove(&shot_id);
                         wave_takes.insert(shot_id, take);
                     }
                     Err(err) => {

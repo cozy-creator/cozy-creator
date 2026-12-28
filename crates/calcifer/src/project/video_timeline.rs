@@ -786,11 +786,11 @@ pub(super) fn extract_frame_ref(
 }
 
 /// Slice `[start_s, end_s)` from an `AudioTrackClip` into `private_io::cache(..., "timeline-audio")`
-/// for H3 `hear_source_audio` conditioning (`cl-1845` §4.2).
+/// for H3 `hear_source_audio` conditioning (`cl-1845` §4.2), padding leading silence when the clip
+/// begins after `shot_start_s` so the WAV always starts at this shot's `t = 0`.
 pub(super) struct SlicedAudio {
     pub digest: String,
     pub path: PathBuf,
-    pub began_s: f64,
 }
 
 pub(super) fn materialize_shot_audio_slice(
@@ -839,7 +839,7 @@ pub(super) fn materialize_shot_audio_slice(
 
     let src_start_s = clip.start_s + (ov_start - clip_start_s);
     let src_end_s = clip.start_s + (ov_end - clip_start_s);
-    let began_s = ov_start - shot_start_s;
+    let lead_silence_s = (ov_start - shot_start_s).max(0.0);
 
     let scope = crate::private_io::of_path(&folder.dir)?;
     let cache_dir = crate::private_io::cache(
@@ -852,16 +852,17 @@ pub(super) fn materialize_shot_audio_slice(
     let prefix: String = sha_hex.chars().take(16).collect();
     let start_ms = (src_start_s * 1000.0).round() as u64;
     let end_ms = (src_end_s * 1000.0).round() as u64;
-    let cached = cache_dir.join(format!("{prefix}-{start_ms}-{end_ms}.wav"));
+    let lead_ms = (lead_silence_s * 1000.0).round() as u64;
+    let cached = cache_dir.join(format!("{prefix}-{start_ms}-{end_ms}-lead{lead_ms}.wav"));
     if !cached.is_file() {
-        materialize_audio_slice(&file, src_start_s, src_end_s, &cached).map_err(bad)?;
+        materialize_audio_slice(&file, src_start_s, src_end_s, lead_silence_s, &cached)
+            .map_err(bad)?;
     }
     let digest = folder::hash(&cached)?;
     Ok((
         Some(SlicedAudio {
             digest,
             path: cached,
-            began_s,
         }),
         warnings,
     ))
@@ -966,7 +967,7 @@ pub(super) fn resolve_pickup_handoff(
         && prev_shot.hear_source_audio.unwrap_or(false) == shot.hear_source_audio.unwrap_or(false);
     let can_use_latents = out == prev_take.model_frames
         && prev_take.latents_sha256.is_some()
-        && prev_take.latents_carry_frames >= cf.carried_frames
+        && prev_take.latents_carry_frames == cf.carried_frames
         && audio_compatible;
 
     if can_use_latents && let Some(latents) = &prev_take.latents_sha256 {
@@ -996,6 +997,8 @@ pub(super) struct PreparedShotInputs {
     pub inline: Vec<super::binder::Inline>,
     pub extra_clips: Vec<(String, PathBuf)>,
     pub extra_prompt_refs: Vec<Value>,
+    /// `name_key(canvas_mention_name) -> voice_owner` to apply onto bound audio `prompt.references`.
+    pub mention_voice_owners: BTreeMap<String, String>,
     pub keyframes_payload: Option<Vec<Value>>,
     pub first_frame: Option<String>,
     pub last_frame: Option<String>,
@@ -1016,13 +1019,21 @@ pub(super) fn prepare_shot_inputs(
     node_fields: &Map<String, Value>,
     doc: &Doc,
     lock: &Lock,
+    stand: &[format::Standing],
     explicit_seed: Option<u64>,
 ) -> Result<PreparedShotInputs, Error> {
     let is_edit = assembly.edit_plates.contains_key(&shot.id);
+    if is_edit && !shot.keyframes.is_empty() {
+        return Err(bad(format!(
+            "Edit shot `{}` cannot set `keyframes`; `minimax-h3/edit` follows the source plate directly.",
+            shot.id
+        )));
+    }
     let mut fields = Map::new();
     let mut inline = Vec::new();
     let mut extra_clips: Vec<(String, PathBuf)> = Vec::new();
     let mut extra_prompt_refs: Vec<Value> = Vec::new();
+    let mut mention_voice_owners: BTreeMap<String, String> = BTreeMap::new();
     let mut warnings = Vec::new();
 
     // Unique non-colliding inline ref name allocator.
@@ -1135,7 +1146,7 @@ pub(super) fn prepare_shot_inputs(
                 }));
                 inline_seen.insert(cache_key, key);
             }
-            ShotRef::Mention { mention, .. } => {
+            ShotRef::Mention { mention, voice_owner, .. } => {
                 if let Some(inner) = unwrap_single_mention(mention)
                     && let Some(parsed) = parse_inline_frame_mention(inner)
                     && let Some(sel) = parsed.selector
@@ -1154,13 +1165,25 @@ pub(super) fn prepare_shot_inputs(
                         }));
                         slot.insert(key);
                     }
-                } else if !rewritten_prompt.contains(mention) {
-                    // Canvas node mention in the Reference Tray not already written in prompt text:
-                    // keep it referenced cleanly via binder so Character/video-range/single-frame handling applies.
-                    if !rewritten_prompt.is_empty() {
-                        rewritten_prompt.push(' ');
+                } else {
+                    if let Some(owner) = voice_owner.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        && let Some(inner) = unwrap_single_mention(mention)
+                        && let Some(parsed) = super::graph::mention(inner)
+                    {
+                        let clean_owner = unwrap_single_mention(owner).unwrap_or(owner).trim();
+                        if !clean_owner.is_empty() {
+                            mention_voice_owners
+                                .insert(name_key(parsed.name), clean_owner.to_owned());
+                        }
                     }
-                    rewritten_prompt.push_str(mention);
+                    if !rewritten_prompt.contains(mention) {
+                        // Canvas node mention in the Reference Tray not already written in prompt text:
+                        // keep it referenced cleanly via binder so Character/video-range/single-frame handling applies.
+                        if !rewritten_prompt.is_empty() {
+                            rewritten_prompt.push(' ');
+                        }
+                        rewritten_prompt.push_str(mention);
+                    }
                 }
             }
             ShotRef::Digest { sha256, media, .. } => {
@@ -1180,43 +1203,51 @@ pub(super) fn prepare_shot_inputs(
     }
 
     // 3. Slice overlapping `feed_to_model` AudioTrackClip into H3 `prompt.references` + `hear_source_audio`.
+    // Never set `began_s` on the pre-sliced WAV: `materialize_shot_audio_slice` already pads any
+    // leading silence so the WAV always starts at this shot's `t = 0`, matching `sound_goes_on_at() == None`.
     let (sliced_audio, audio_warnings) =
         materialize_shot_audio_slice(folder, home, timeline, shot, lock)?;
     warnings.extend(audio_warnings);
     let has_audio_slice = sliced_audio.is_some();
     if let Some(audio) = sliced_audio {
         extra_clips.push((audio.digest.clone(), audio.path));
-        let mut entry = json!({
+        extra_prompt_refs.push(json!({
             "key": alloc_inline_name("tlaudio"),
             "type": "audio",
             "file": audio.digest,
-        });
-        if audio.began_s > 0.0 || shot.continue_from.is_some() {
-            entry["began_s"] = json!(audio.began_s);
-        }
-        extra_prompt_refs.push(entry);
+        }));
     }
 
     // 4. Resolve `cr-757` pinned `keyframes[]` (handling sha256, `<segJ:t>`, and canvas `<Video:t>`/`<Image>`).
     let fps_f = timeline.fps.as_f64();
     let mut resolved_kfs: Vec<(u32, f64, String)> = Vec::with_capacity(shot.keyframes.len());
-    for kf in &shot.keyframes {
-        let frame = (kf.at_s * fps_f).round() as u32;
-        let sha = if is_valid_sha256(&kf.image) {
-            kf.image.clone()
-        } else if let Some(inner) = unwrap_single_mention(&kf.image) {
-            if let Some(parsed) = parse_inline_frame_mention(inner)
-                && let Some(sel) = parsed.selector
-                && let Some(up) = timeline.shot(parsed.name)
-            {
-                extract_upstream_frame(&up.id, sel, &mut extra_clips)?
+    if !is_edit {
+        for kf in &shot.keyframes {
+            let frame = (kf.at_s * fps_f).round() as u32;
+            let sha = if is_valid_sha256(&kf.image) {
+                kf.image.clone()
+            } else if let Some(inner) = unwrap_single_mention(&kf.image) {
+                if let Some(parsed) = parse_inline_frame_mention(inner)
+                    && let Some(sel) = parsed.selector
+                    && let Some(up) = timeline.shot(parsed.name)
+                {
+                    extract_upstream_frame(&up.id, sel, &mut extra_clips)?
+                } else {
+                    resolve_canvas_keyframe_image(
+                        folder,
+                        home,
+                        doc,
+                        lock,
+                        stand,
+                        inner,
+                        &mut extra_clips,
+                    )?
+                }
             } else {
-                resolve_canvas_keyframe_image(folder, home, doc, lock, inner, &mut extra_clips)?
-            }
-        } else {
-            return Err(bad(format!("Invalid keyframe image `{}`.", kf.image)));
-        };
-        resolved_kfs.push((frame, kf.at_s, sha));
+                return Err(bad(format!("Invalid keyframe image `{}`.", kf.image)));
+            };
+            resolved_kfs.push((frame, kf.at_s, sha));
+        }
     }
     resolved_kfs.sort_by_key(|(f, _, _)| *f);
 
@@ -1332,6 +1363,7 @@ pub(super) fn prepare_shot_inputs(
         inline,
         extra_clips,
         extra_prompt_refs,
+        mention_voice_owners,
         keyframes_payload,
         first_frame,
         last_frame,
@@ -1342,12 +1374,14 @@ pub(super) fn prepare_shot_inputs(
 }
 
 /// Resolve a canvas `<Image>` or `<Video:t>` mention inside `ShotKeyframe.image` into a `sha256`
-/// (extracting video frames on demand into `private_io::cache` with zero stray canvas PNGs).
+/// (preferring pinned/approved `stand[j].files` to match `compute_effective_digests`, and extracting
+/// video frames on demand into `private_io::cache` with zero stray canvas PNGs).
 fn resolve_canvas_keyframe_image(
     folder: &Folder,
     home: &platform::paths::Home,
     doc: &Doc,
     lock: &Lock,
+    stand: &[format::Standing],
     inner: &str,
     extra_clips: &mut Vec<(String, PathBuf)>,
 ) -> Result<String, Error> {
@@ -1357,19 +1391,33 @@ fn resolve_canvas_keyframe_image(
         .find(parsed.name)
         .ok_or_else(|| bad(format!("Keyframe `<{inner}>` names no box in this project.")))?;
     let asset = &doc.assets[j];
+    let version = match parsed.version {
+        Some(num) => lock.asset(&asset.name).and_then(|a| a.version(num)),
+        None => stand[j]
+            .version()
+            .and_then(|num| lock.asset(&asset.name).and_then(|a| a.version(num)))
+            .or_else(|| lock.asset(&asset.name).and_then(folder::Asset::latest_succeeded)),
+    };
     let files = match parsed.version {
         Some(num) => doc.live_version_files(j, num, lock),
-        None => lock
-            .asset(&asset.name)
-            .and_then(folder::Asset::latest_succeeded)
-            .map(|v| v.files.clone()),
+        None => stand[j].files.clone().or_else(|| {
+            lock.asset(&asset.name)
+                .and_then(folder::Asset::latest_succeeded)
+                .map(|v| v.files.clone())
+        }),
     }
     .ok_or_else(|| bad(format!("Keyframe `<{inner}>` has no rendered take yet.")))?;
-    let sha = match parsed.part {
-        Some(part) => files.get(part),
-        None => folder::main_of(&files),
+    let (file_key, sha) = match parsed.part {
+        Some(part) => files.get(part).map(|s| (part.to_owned(), s.clone())),
+        None => folder::main_of(&files).map(|s| {
+            let k = files
+                .iter()
+                .find(|(_, v)| *v == s)
+                .map(|(k, _)| k.clone())
+                .unwrap_or_else(|| "video".to_owned());
+            (k, s.clone())
+        }),
     }
-    .cloned()
     .ok_or_else(|| bad(format!("Keyframe `<{inner}>` has no media file.")))?;
     let file = lock
         .files
@@ -1398,7 +1446,31 @@ fn resolve_canvas_keyframe_image(
                     ((sec * file.fps).round() as u32).min(frames - 1)
                 }
                 super::graph::Span::LastFrame => frames - 1,
-                super::graph::Span::Angle(_) => 0,
+                super::graph::Span::Angle(angle) => {
+                    const EVEN: f64 = 1e-9;
+                    let orbit = version
+                        .and_then(|v| v.metadata.get(&file_key))
+                        .and_then(|m| m.get("orbit"))
+                        .and_then(Value::as_object)
+                        .ok_or_else(|| {
+                            bad(format!(
+                                "Keyframe `<{inner}>` uses an angle selector, but `{}` is not an orbit video.",
+                                asset.name
+                            ))
+                        })?;
+                    let degrees = orbit
+                        .get("degrees")
+                        .and_then(Value::as_f64)
+                        .filter(|d| d.is_finite() && *d > 0.0)
+                        .unwrap_or(360.0);
+                    let loops = orbit.get("loops").and_then(Value::as_bool) != Some(false);
+                    let first = |a: f64| ((a * f64::from(frames) / degrees) + EVEN).floor() as u32;
+                    if loops {
+                        first(angle.rem_euclid(degrees)) % frames
+                    } else {
+                        first(angle.clamp(0.0, degrees)).min(frames - 1)
+                    }
+                }
                 _ => return Err(bad(format!("Keyframe `<{inner}>` needs a single frame."))),
             };
             let video_path = folder

@@ -44,9 +44,20 @@ registerHooks({
   },
 })
 
-const { digestOf, initialPlan, planAsV1View, rateOf, sourceFrames, spanAt, splitAt, upgradePlan, validPlan, validPlanV2 } = await import(
-  "../src/canvas/timeline/videoPlan.ts"
-)
+const {
+  classifySavedPlan,
+  digestOf,
+  initialPlan,
+  planAsV1View,
+  rateOf,
+  sourceFrames,
+  spanAt,
+  splitAt,
+  upgradePlan,
+  validPlan,
+  validPlanV1,
+  validPlanV2,
+} = await import("../src/canvas/timeline/videoPlan.ts")
 
 const SHA1 = "a".repeat(64)
 
@@ -138,6 +149,59 @@ describe("videoPlan: sourceFrames, initialPlan, validPlan, and splitAt", () => {
     const projected = planAsV1View(v2)
     assert.equal(projected.version, 1)
     assert.equal(projected.generate.length, 1)
+
+    // Guard v2 timelines as read-only for the legacy v1 editor so edits never overwrite v2 data.
+    assert.equal(classifySavedPlan(null).kind, "empty")
+    assert.equal(classifySavedPlan(withSpan).kind, "editable_v1")
+    assert.equal(classifySavedPlan(v2).kind, "readonly_v2")
+    assert.equal(classifySavedPlan({ version: 2, fps: { num: 24, den: 1 }, frames: 0, shots: [], clips: [] }).kind, "invalid")
+
+    // `upgradePlan` chunks >362-frame v1 spans (both source-overlapping edits and standalone gens)
+    // and sanitizes spaces/punctuation in span IDs so upgraded v2 plans always pass `validPlanV2`.
+    const longEditV1 = {
+      version: 1,
+      fps: { num: 24, den: 1 },
+      frames: 720,
+      source: { at: 0, in: 0, out: 720, sha256: `sha256:${SHA1}` },
+      generate: [{ id: "Shot 1: intro!", start: 0, end: 720, cut: true, prompt: "Swap coat" }],
+    }
+    const longEditV2 = upgradePlan(longEditV1)
+    assert.equal(validPlanV2(longEditV2), true)
+    assert.deepEqual(
+      longEditV2.shots.map((s) => s.frames),
+      [362, 358],
+    )
+    assert.ok(longEditV2.shots.every((s) => s.edit_mode === "vfx_edit" && s.continue_from == null))
+
+    const longGenV1 = {
+      version: 1,
+      fps: { num: 24, den: 1 },
+      frames: 1440,
+      generate: [{ id: "walk: 1m", start: 0, end: 1440, cut: true, prompt: "A minute walk" }],
+    }
+    const longGenV2 = upgradePlan(longGenV1)
+    assert.equal(validPlanV2(longGenV2), true)
+    assert.equal(longGenV2.shots.length, 5)
+    assert.ok(longGenV2.shots.every((s) => s.frames <= 362))
+    assert.equal(longGenV2.shots[0].continue_from, undefined)
+    for (let i = 1; i < longGenV2.shots.length; i += 1) {
+      assert.equal(longGenV2.shots[i].continue_from?.shot_id, longGenV2.shots[i - 1].id)
+    }
+
+    // `planAsV1View` emits unique span IDs even when a single shot has 2 V1 clips.
+    const splitV2 = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 240,
+      shots: [{ id: "master", frames: 240, prompt: "Wide shot" }],
+      clips: [
+        { id: "c1", shot_id: "master", track: "V1", at: 0, in: 0, out: 120 },
+        { id: "c2", shot_id: "master", track: "V1", at: 120, in: 120, out: 240 },
+      ],
+    }
+    const splitProjected = planAsV1View(splitV2)
+    assert.equal(validPlanV1(splitProjected), true)
+    assert.notEqual(splitProjected.generate[0].id, splitProjected.generate[1].id)
 
     // Rejects >362 frames and overlapping V2 clips
     assert.equal(
