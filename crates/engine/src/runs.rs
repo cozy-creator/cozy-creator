@@ -1941,6 +1941,14 @@ impl Runs {
         // A warm run naming no entrypoint installs its code, then makes its choices present.
         let install_only = spec.warm && spec.entrypoint.is_empty();
         let hub = spec.hub.clone().or_else(|| self.own_hub.clone());
+        // What the package itself won't do is said before its weights are lined up (cr-760).
+        let takes_it = |package: &str| match api::builtins::refuses(package, &spec.entrypoint, &spec.attention_kernel, &spec.input) {
+            Some(why) if !spec.warm => Err(refused("invalid_request", why)),
+            _ => Ok(()),
+        };
+        if let Source::Release { package, .. } = &spec.source {
+            takes_it(package)?;
+        }
         // Its weights come at its place in the download line while its code installs (cl-966).
         let planning = std::time::Instant::now();
         let mut early = self.early(actor, id, &spec, hub.clone(), &stoppable.stop);
@@ -1966,6 +1974,9 @@ impl Runs {
             Some(installed) => Some(self.callee_view(installed, &spec.application)?),
             None => None,
         };
+        if let Some(installed) = &held {
+            takes_it(&installed.package)?;
+        }
         let installed_ms = planning.elapsed().as_millis();
         let release = match &spec.source {
             Source::Release { package, release, digest, card } => Some((package.clone(), release.clone(), digest.clone(), card.clone())),
@@ -4185,6 +4196,30 @@ mod model_need_tests {
                 adapted.adapters.iter().flat_map(|lora| &lora.components).map(String::as_str).collect(),
             ))
         }).collect()
+    }
+
+    /// cr-760: with an empty store, 38 GB came first and the package's no after them.
+    #[test]
+    fn what_a_package_refuses_asks_nothing_of_the_hub() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        api::builtins::asked_through(|package, _, _, request| (package == "_/ltx-2.5" && request["duration_s"] == 20).then(|| "up to 12 seconds".into()));
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Its connections count, whatever is said on them.
+        let (origin, asked) = (format!("http://{}", hub.local_addr().unwrap()), Arc::new(AtomicUsize::new(0)));
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        std::thread::spawn({
+            let asked = asked.clone();
+            move || hub.incoming().for_each(|_| _ = asked.fetch_add(1, Ordering::SeqCst))
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, pool) = read::lease_tests::test_runs_and_pool(dir.path());
+        runs.service.configure_pool(pool).unwrap();
+        let runs = Arc::new(runs);
+        let source = Source::Release { package: "_/ltx-2.5".into(), release: String::new(), digest: String::new(), card: String::new() };
+        let hub = Some(hub::Source::new(&origin, None, None).unwrap());
+        let request = json!({"prompt": "Rain.", "resolution": "1080p", "duration_s": 20});
+        let no = prepare(&runs, Spec { source, hub, warm: false, ..asked_of("generate", request, &[], (true, "")) }).unwrap_err();
+        assert_eq!((no.code, no.message.as_str(), asked.load(Ordering::SeqCst)), ("invalid_request", "up to 12 seconds", 0));
     }
 
     /// cl-1671: a run, or a call whose caller goes on, is canceled while it's prepared, after the last look at its stop. Its preparation ends
