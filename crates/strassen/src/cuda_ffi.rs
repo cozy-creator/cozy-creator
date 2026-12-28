@@ -7924,7 +7924,6 @@ impl StrassenKernelOps {
         dst_weight: CuDevicePtr,
         dst_scale: CuDevicePtr,
         dst_scale_2: CuDevicePtr,
-        global_amax_scratch: Option<CuDevicePtr>,
         rows: i32,
         cols: i32,
         delta: &LoraBakeDeltaArgs,
@@ -7942,7 +7941,6 @@ impl StrassenKernelOps {
             )
         })?;
         let c_delta = delta.to_abi();
-        let amax_ptr = global_amax_scratch.map_or(std::ptr::null_mut(), |p| p as *mut f32);
         // SAFETY: Caller supplies valid NVFP4 device pointers matching `[rows, cols/2]`, `[rows, cols/16]`, `[1]`.
         check_cu("lora_bake_nvfp4", unsafe {
             func(
@@ -7952,7 +7950,7 @@ impl StrassenKernelOps {
                 dst_weight as *mut u8,
                 dst_scale as *mut u8,
                 dst_scale_2 as *mut f32,
-                amax_ptr,
+                std::ptr::null_mut(),
                 rows,
                 cols,
                 &c_delta,

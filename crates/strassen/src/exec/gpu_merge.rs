@@ -68,6 +68,11 @@ impl MergeWork {
         }
     }
 
+    /// What a card without room for the product has for `merge`.
+    pub(crate) fn least_for(cuda: &CudaEngineInner, merge: &WeightAdapters) -> Result<Self, ExecError> {
+        Ok(Self { least: true, ..Self::alloc(cuda, merge.least_work_size(cuda))? })
+    }
+
     pub(crate) fn is_least(&self) -> bool {
         self.least
     }
@@ -83,7 +88,7 @@ impl MergeWork {
 #[derive(Clone, Copy)]
 struct WorkLayout {
     down: usize,
-    /// DoRA row gains, or NVFP4's running maximum.
+    /// DoRA row gains.
     rows: usize,
     base_f32: usize,
     delta_f32: usize,
@@ -315,7 +320,7 @@ impl OnCard {
             }
             _ => {
                 let s2 = self.weight_ptr(self.part("scale_2")?)?;
-                ops.lora_bake_nvfp4(w, s, s2, w, s, s2, None, rows, cols, args, self.stream)
+                ops.lora_bake_nvfp4(w, s, s2, w, s, s2, rows, cols, args, self.stream)
             }
         }
         .map_err(|e| self.err(e))

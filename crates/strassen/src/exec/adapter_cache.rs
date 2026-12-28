@@ -1351,7 +1351,7 @@ fn bake_int8_convrot_cpu(
 }
 
 /// Rounds a merged quantized weight up as often as the value is near the next step, so a change much smaller than a step arrives on
-/// average; to the nearest step it would be lost, as the weight lies on the steps already (cr-735).
+/// average; to the nearest step it would be lost, as the weight lies on the steps already.
 ///
 /// The numbers come from the weight's name and the place in it alone, the same on every card, and here as in `lora_bake.cu`. Not from the
 /// LoRAs: a weight stays merged when a LoRA for others joins, and would then differ from the same request's in a new process.
@@ -1958,7 +1958,7 @@ mod tests {
         assert!(matches!(q_err, Err(ExecError::Unsupported { .. })));
     }
 
-    /// A LoRA's change is often a hundredth of a quantized weight's step. Rounded to the nearest step it would be gone (cr-735).
+    /// A LoRA's change is often a hundredth of a quantized weight's step. Rounded to the nearest step it would be gone.
     #[test]
     fn a_change_of_a_hundredth_of_a_step_arrives_and_a_strong_one_adds_no_more_than_a_rounding() {
         let (rows, cols) = (256usize, 4096usize);
