@@ -560,21 +560,35 @@ impl Drop for StreamZeroOpGuard<'_> {
 }
 
 /// Unwind-safe RAII guard for off-lock scrubbing of detached dirty idle [`LargeRange`]s (`var-052`).
+///
+/// Tracks every detached range — remaining, already released, and failed — so even a panic inside
+/// a backend `memset_async`/`stream_synchronize`/`unmap`/`release_physical`/`free_va` call commits
+/// exact `scrubbing_idle_bytes`, credits completed releases, and quarantines all remaining ranges.
 struct ScrubIdleGuard<'a> {
     manager: &'a GpuMemoryManager,
     ranges: Vec<LargeRange>,
+    released_bytes: usize,
+    released_parts: u64,
+    failed_ranges: Vec<LargeRange>,
 }
 
 impl Drop for ScrubIdleGuard<'_> {
     fn drop(&mut self) {
-        if self.ranges.is_empty() {
+        if self.ranges.is_empty() && self.failed_ranges.is_empty() && self.released_bytes == 0 {
             return;
         }
-        let ranges = std::mem::take(&mut self.ranges);
+        let mut all_failed = std::mem::take(&mut self.failed_ranges);
+        all_failed.append(&mut self.ranges);
+        let released_bytes = std::mem::take(&mut self.released_bytes);
+        let released_parts = std::mem::take(&mut self.released_parts);
         let err = Error::Poisoned("off-lock dirty idle VRAM scrub aborted before commit".into());
         self.manager.mark_poisoned(&err);
         let mut st = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.persistent.commit_scrubbed_idle(0, 0, ranges);
+        st.persistent
+            .commit_scrubbed_idle(released_bytes, released_parts, all_failed);
+        if released_bytes > 0 {
+            self.manager.account_persistent_sub(released_bytes);
+        }
     }
 }
 
@@ -2388,6 +2402,9 @@ impl GpuMemoryManager {
                     self.is_va_range_nccl_pinned(va, len)
                 })
             },
+            released_bytes: 0,
+            released_parts: 0,
+            failed_ranges: Vec::new(),
         };
         if guard.ranges.is_empty() {
             return Ok((0, 0, 0));
@@ -2415,13 +2432,8 @@ impl GpuMemoryManager {
             return Err(err);
         }
 
-        let ranges = std::mem::take(&mut guard.ranges);
-        let mut released_bytes = 0usize;
-        let mut released_parts = 0u64;
-        let mut failed_ranges = Vec::new();
         let mut first_err: Option<Error> = None;
-
-        for range in ranges {
+        while let Some(range) = guard.ranges.last() {
             let phys = range.physical_bytes();
             let parts_len = range.parts.len() as u64;
             let release = || {
@@ -2433,19 +2445,24 @@ impl GpuMemoryManager {
                 }
                 self.backend.free_va(range.va, range.reserved_bytes)
             };
-            match release() {
+            let res = release();
+            let range = guard.ranges.pop().expect("range peeked via last()");
+            match res {
                 Ok(()) => {
-                    released_bytes = released_bytes.saturating_add(phys);
-                    released_parts += parts_len;
+                    guard.released_bytes = guard.released_bytes.saturating_add(phys);
+                    guard.released_parts += parts_len;
                 }
                 Err(err) => {
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
-                    failed_ranges.push(range);
+                    guard.failed_ranges.push(range);
                 }
             }
         }
+        let released_bytes = std::mem::take(&mut guard.released_bytes);
+        let released_parts = std::mem::take(&mut guard.released_parts);
+        let failed_ranges = std::mem::take(&mut guard.failed_ranges);
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.persistent
@@ -2466,12 +2483,14 @@ impl GpuMemoryManager {
     /// Safe to invoke regardless of whether `zero_vram_on_free` was enabled during execution:
     /// 1. Refuses cleanly with [`Error::CaptureMap`] if any stream is undergoing CUDA Graph capture
     ///    (and guards against concurrent `enter_capture` until scrubbing finishes).
-    /// 2. Runs registered reclaim hooks (`ZeroCost`, `WarmCache`, `LastResort`) so cached
-    ///    workspace/graph buffers return to [`PersistentPool`].
+    /// 2. Runs `WarmCache` and `LastResort` reclaim hooks so cached workspace/graph buffers return
+    ///    to [`PersistentPool`].
     /// 3. Synchronizes all pending persistent stream fences off-lock without unmapping dirty ranges.
     /// 4. Zero-fills every dirty idle slab/range and dirty free small-slab slot on stream `0`,
     ///    synchronizes stream `0`, and unmaps/releases all idle slabs and ranges (preserving live
     ///    allocations and NCCL-pinned ranges).
+    /// 5. Runs `ZeroCost` hooks (`cuDeviceGraphMemTrim`) last so retired `CUgraphExec` pools are
+    ///    trimmed in the same pass.
     pub fn scrub_free_vram(&self) -> Result<ScrubStats> {
         self.check_not_poisoned()?;
         if is_in_reclaim_hook() {
@@ -2485,12 +2504,9 @@ impl GpuMemoryManager {
 
         let mut stats = ScrubStats::default();
 
-        // 1. Drain registered reclaim hooks so cached scratch/workspaces return to PersistentPool.
-        for prio in [
-            HookPriority::ZeroCost,
-            HookPriority::WarmCache,
-            HookPriority::LastResort,
-        ] {
+        // 1. Drain WarmCache and LastResort reclaim hooks first so cached scratch/workspaces and
+        //    CUgraphExec slots are released before syncing fences and unmapping idle slabs.
+        for prio in [HookPriority::WarmCache, HookPriority::LastResort] {
             let _ = self.run_hooks_off_lock(prio, usize::MAX, ReclaimProtect::NONE);
         }
 
@@ -2580,6 +2596,13 @@ impl GpuMemoryManager {
             return Err(err);
         }
         stats.bytes_freed = stats.bytes_freed.saturating_add(clean_freed);
+
+        // 7. Run ZeroCost hooks (`cuDeviceGraphMemTrim`) LAST so any CUgraphExec pools retired in
+        //    Step 1 are trimmed within the same scrub pass.
+        let zero_cost_freed =
+            self.run_hooks_off_lock(HookPriority::ZeroCost, usize::MAX, ReclaimProtect::NONE);
+        stats.bytes_freed = stats.bytes_freed.saturating_add(zero_cost_freed);
+
         if stats.bytes_freed > 0 {
             self.reclaimed_bytes
                 .fetch_add(stats.bytes_freed as u64, Ordering::Relaxed);
@@ -3530,7 +3553,7 @@ impl GpuMemoryManager {
                 self.refresh_device_ceiling();
                 freed = freed.saturating_add(direct);
             }
-            let (confirmed, err, waiting) = {
+            let (confirmed, err, waiting, needs_dirty_scrub) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let poll_target = if target == usize::MAX {
                     usize::MAX
@@ -3543,7 +3566,11 @@ impl GpuMemoryManager {
                     excluded,
                     |va, len| self.is_va_range_nccl_pinned(va, len),
                 );
-                (n, err, waiting)
+                let dirty = err.is_none()
+                    && n < poll_target
+                    && self.is_zero_vram_on_free()
+                    && st.persistent.has_dirty_idle();
+                (n, err, waiting, dirty)
             };
             if confirmed > 0 {
                 self.account_persistent_sub(confirmed);
@@ -3552,6 +3579,16 @@ impl GpuMemoryManager {
             if let Some(err) = err {
                 self.mark_poisoned(&err);
                 return Err(err);
+            }
+            if needs_dirty_scrub && freed < target {
+                let rem = if target == usize::MAX {
+                    usize::MAX
+                } else {
+                    target.saturating_sub(freed)
+                };
+                let (scrub_freed, _, _) =
+                    self.scrub_dirty_idle_persistent_off_lock(rem, false)?;
+                freed = freed.saturating_add(scrub_freed);
             }
             if freed >= target {
                 break;
@@ -3737,13 +3774,16 @@ impl GpuMemoryManager {
                 self.refresh_device_ceiling();
             }
 
-            let (pool_freed, pool_err) = {
+            let (pool_freed, pool_err, needs_dirty_scrub) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                self.poll_persistent_up_to_locked(
-                    &mut st,
-                    excluded_streams,
-                    target_bytes.saturating_sub(freed),
-                )
+                let poll_target = target_bytes.saturating_sub(freed);
+                let (n, err) =
+                    self.poll_persistent_up_to_locked(&mut st, excluded_streams, poll_target);
+                let dirty = err.is_none()
+                    && n < poll_target
+                    && self.is_zero_vram_on_free()
+                    && st.persistent.has_dirty_idle();
+                (n, err, dirty)
             };
             if pool_freed > 0 {
                 self.account_persistent_sub(pool_freed);
@@ -3752,6 +3792,13 @@ impl GpuMemoryManager {
             if let Some(err) = pool_err {
                 self.mark_poisoned(&err);
                 return Err(err);
+            }
+            if needs_dirty_scrub && freed < target_bytes {
+                let (scrub_freed, _, _) = self.scrub_dirty_idle_persistent_off_lock(
+                    target_bytes.saturating_sub(freed),
+                    false,
+                )?;
+                freed = freed.saturating_add(scrub_freed);
             }
         }
 

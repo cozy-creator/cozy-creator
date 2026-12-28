@@ -815,18 +815,38 @@ impl Engine {
 
     /// Explicitly scrub and release all idle/reclaimable persistent VRAM on this engine's GPU
     /// (`var-052` / `cr-721`). Safe no-op returning zero stats on CPU/Metal.
+    ///
+    /// Scopes `exec_stream_lock` strictly around synchronizing the engine's streams and zeroing
+    /// `cublas_workspace`, dropping `_exec` BEFORE invoking `varena::GpuMemoryManager::scrub_free_vram`
+    /// so external `ReclaimHook`s never risk ABBA deadlock with `exec_stream_lock`.
     pub fn scrub_free_vram(&self) -> Result<varena::ScrubStats> {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(c) = &self.backend {
-            let _exec = c.exec_stream_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if c.capturing.load(Ordering::Acquire)
-                || c.varena_device.is_any_stream_capturing_or_pending()
-            {
-                return Err(Error::Kernel(
-                    "cannot scrub free VRAM while CUDA graph capture is active".into(),
-                ));
+            let ws_bytes = {
+                let _exec = c.lock_exec_stream();
+                if c.capturing.load(Ordering::Acquire)
+                    || c.varena_device.is_any_stream_capturing_or_pending()
+                {
+                    return Err(Error::Kernel(
+                        "cannot scrub free VRAM while CUDA graph capture is active".into(),
+                    ));
+                }
+                let _ctx = c.driver.push_context(c.context)?;
+                c.sync_compute_stream()?;
+                c.driver.synchronize_stream(c.copy_stream)?;
+                let ws_bytes = c.cublas_workspace.bytes();
+                if ws_bytes > 0 {
+                    c.cublas_workspace.zero_async(c.compute_stream)?;
+                    c.sync_compute_stream()?;
+                }
+                ws_bytes
+            };
+            let mut stats = c.varena_device.scrub_free_vram().map_err(map_varena_err)?;
+            if ws_bytes > 0 {
+                stats.bytes_zeroed = stats.bytes_zeroed.saturating_add(ws_bytes);
+                stats.ranges_zeroed = stats.ranges_zeroed.saturating_add(1);
             }
-            return c.varena_device.scrub_free_vram().map_err(map_varena_err);
+            return Ok(stats);
         }
         Ok(varena::ScrubStats::default())
     }

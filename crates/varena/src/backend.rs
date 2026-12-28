@@ -97,8 +97,14 @@ pub trait VmmBackend: Send + Sync + 'static {
     fn memset_async(&self, dst_va: u64, value: u8, bytes: usize, stream: u64) -> Result<()>;
 
     /// Synchronize a single CUDA stream (`cuStreamSynchronize`) without blocking unrelated streams.
-    fn stream_synchronize(&self, _stream: u64) -> Result<()> {
-        Ok(())
+    ///
+    /// Default implementation synchronizes via [`Self::record_event`] + [`Self::sync_event`] +
+    /// [`Self::destroy_event`] so no backend can silently skip synchronization before unmapping.
+    fn stream_synchronize(&self, stream: u64) -> Result<()> {
+        let ev = self.record_event(stream)?;
+        let res = self.sync_event(ev);
+        let _ = self.destroy_event(ev);
+        res
     }
 
     /// Query live `(free_bytes, total_bytes)` on the device.

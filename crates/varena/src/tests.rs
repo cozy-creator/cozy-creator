@@ -5023,3 +5023,96 @@ fn zero_vram_on_free_fault_quarantines_without_unmap_and_fails_closed() {
         assert!(matches!(mgr.scrub_free_vram(), Err(Error::Poisoned(_))));
     }
 }
+
+#[test]
+fn dynamic_zero_toggle_reclaims_dirty_small_slab_via_warm_hook_and_scrub_orders_zero_cost_last() {
+    // P1: Start with `zero_vram_on_free = false`, allocate two slots in one 2 MiB `SmallSlab`,
+    // free slot 0 (marking it dirty while slab remains partially live via hook-owned slot 1),
+    // flip `set_zero_vram_on_free(true)`, and verify `reclaim()` scrubs & releases the 2 MiB slab
+    // when the WarmCache hook drops slot 1.
+    {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let dirty_slot = mgr.alloc_persistent(4096, 1).unwrap();
+        let hook_slot = mgr.alloc_persistent(4096, 1).unwrap();
+        mgr.free_persistent(dirty_slot, 1).unwrap();
+        // Complete dirty_slot's fence while zero_vram_on_free == false so slot 0 is marked dirty.
+        assert_eq!(mgr.trim_fast().unwrap(), 0);
+        assert_eq!(backend.allocated_bytes(), 2 * MIB);
+        assert!(backend.memset_calls().is_empty());
+
+        let mgr_hook = Arc::clone(&mgr);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_flag = Arc::clone(&dropped);
+        let _warm = mgr.register_hook(Arc::new(
+            FnReclaimHook::new("warm_small_slot", HookPriority::WarmCache, move |_| {
+                if !dropped_flag.swap(true, Ordering::AcqRel) {
+                    mgr_hook.free_persistent(hook_slot, 1).unwrap();
+                }
+                0
+            })
+            .with_reclaimable({
+                let dropped = Arc::clone(&dropped);
+                move || if dropped.load(Ordering::Acquire) { 0 } else { 2 * MIB }
+            }),
+        ));
+
+        // Dynamically toggle zero_vram_on_free on and reclaim via Rung 3 WarmCache hook.
+        mgr.set_zero_vram_on_free(true);
+        let report = mgr.reclaim(2 * MIB).unwrap();
+        assert_eq!(
+            report.reclaimed_bytes,
+            2 * MIB,
+            "dirty SmallSlab freed by WarmCache hook after false->true toggle must be scrubbed & reclaimed"
+        );
+        assert_eq!(backend.allocated_bytes(), 0);
+        // hook_slot was zeroed on free (4096 B on stream 1); the dirty 2 MiB slab was scrubbed on stream 0.
+        let memsets = backend.memset_calls();
+        assert!(memsets.contains(&(hook_slot, 0, 4096, 1)));
+        assert!(memsets.iter().any(|&(_, val, len, stream)| val == 0 && len == 2 * MIB && stream == 0));
+    }
+
+    // P2: `scrub_free_vram` runs WarmCache and LastResort hooks BEFORE ZeroCost (`cuDeviceGraphMemTrim`)
+    // so retired CUgraphExec pools are trimmed in the same scrub pass.
+    {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let o1 = Arc::clone(&order);
+        let _h_zero = mgr.register_hook(Arc::new(FnReclaimHook::new(
+            "zero_cost_probe",
+            HookPriority::ZeroCost,
+            move |_| {
+                o1.lock().unwrap().push("zero_cost");
+                0
+            },
+        )));
+        let o2 = Arc::clone(&order);
+        let _h_warm = mgr.register_hook(Arc::new(FnReclaimHook::new(
+            "warm_probe",
+            HookPriority::WarmCache,
+            move |_| {
+                o2.lock().unwrap().push("warm_cache");
+                0
+            },
+        )));
+        let o3 = Arc::clone(&order);
+        let _h_last = mgr.register_hook(Arc::new(FnReclaimHook::new(
+            "last_probe",
+            HookPriority::LastResort,
+            move |_| {
+                o3.lock().unwrap().push("last_resort");
+                0
+            },
+        )));
+
+        let _ = mgr.scrub_free_vram().unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["warm_cache", "last_resort", "zero_cost"],
+            "scrub_free_vram must run WarmCache and LastResort before ZeroCost (cuDeviceGraphMemTrim)"
+        );
+        assert!(backend.graph_mem_trim_calls() >= 1);
+    }
+}
