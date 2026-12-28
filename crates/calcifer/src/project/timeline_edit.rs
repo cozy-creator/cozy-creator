@@ -64,9 +64,9 @@ pub(super) enum TimelineOp {
         #[serde(default)]
         clips: Option<Vec<ClipSpec>>,
         #[serde(default)]
-        edit_sources: Vec<EditSourceSpec>,
+        edit_sources: Option<Vec<EditSourceSpec>>,
         #[serde(default)]
-        audio_tracks: Vec<AudioTrackSpec>,
+        audio_tracks: Option<Vec<AudioTrackSpec>>,
         #[serde(default)]
         continuity_ledger: Option<ContinuityLedgerPatch>,
     },
@@ -146,9 +146,9 @@ pub(super) struct ShotSpec {
     pub duration_s: f64,
     pub prompt: String,
     #[serde(default)]
-    pub refs: Vec<RefSpec>,
+    pub refs: Option<Vec<RefSpec>>,
     #[serde(default)]
-    pub keyframes: Vec<KeyframeSpec>,
+    pub keyframes: Option<Vec<KeyframeSpec>>,
     #[serde(default)]
     pub hear_source_audio: Option<bool>,
     #[serde(default)]
@@ -1164,6 +1164,122 @@ fn strip_angles(s: &str) -> &str {
     t.strip_prefix('<').and_then(|r| r.strip_suffix('>')).unwrap_or(t).trim()
 }
 
+pub(super) fn edit_source_display(es: &EditSourceClip) -> String {
+    match es.source_mention.as_deref().map(str::trim) {
+        Some(m) if !m.is_empty() && name_key(strip_angles(m)) != name_key(&es.id) => {
+            format!("{} ({m})", es.id)
+        }
+        _ => es.id.clone(),
+    }
+}
+
+pub(super) fn audio_track_display(at: &AudioTrackClip) -> String {
+    match at.source_mention.as_deref().map(str::trim) {
+        Some(m) if !m.is_empty() && name_key(strip_angles(m)) != name_key(&at.id) => {
+            format!("{} ({m})", at.id)
+        }
+        _ => at.id.clone(),
+    }
+}
+
+pub(super) fn same_media_source(
+    old_sha256: &str,
+    old_mention: Option<&str>,
+    spec_source: &str,
+) -> bool {
+    let raw = strip_angles(spec_source);
+    if is_valid_sha256(raw) {
+        return raw.eq_ignore_ascii_case(old_sha256);
+    }
+    match old_mention {
+        Some(m) => name_key(strip_angles(m)) == name_key(raw),
+        None => true,
+    }
+}
+
+fn shot_ref_display(r: &ShotRef) -> String {
+    match r {
+        ShotRef::Mention { mention, .. } => mention.clone(),
+        ShotRef::ShotFrame { shot_id, selector, .. } => {
+            format!("<{shot_id}:{}>", selector.selector_text())
+        }
+        ShotRef::Digest { sha256, label, .. } => {
+            label.clone().unwrap_or_else(|| sha256.chars().take(18).collect())
+        }
+    }
+}
+
+fn shot_ref_matches_spec(old: &ShotRef, spec: &RefSpec) -> bool {
+    let raw = spec.target.trim();
+    match old {
+        ShotRef::Digest { sha256, .. } => raw.eq_ignore_ascii_case(sha256),
+        ShotRef::Mention { mention, .. } => {
+            let old_inner = strip_angles(mention);
+            let new_inner = strip_angles(raw);
+            if old_inner.eq_ignore_ascii_case(new_inner) {
+                return true;
+            }
+            match (graph::mention(old_inner), graph::mention(new_inner)) {
+                (Some(a), Some(b)) => {
+                    name_key(a.name) == name_key(b.name)
+                        && a.span == b.span
+                        && a.version == b.version
+                        && a.part == b.part
+                }
+                _ => name_key(old_inner) == name_key(new_inner),
+            }
+        }
+        ShotRef::ShotFrame { shot_id, selector, .. } => {
+            let new_inner = strip_angles(raw);
+            parse_inline_frame_mention(new_inner).is_some_and(|p| {
+                name_key(p.name) == name_key(shot_id) && p.selector == Some(*selector)
+            })
+        }
+    }
+}
+
+pub(super) fn removed_shot_refs(old_refs: &[ShotRef], new_specs: &[RefSpec]) -> Vec<String> {
+    old_refs
+        .iter()
+        .filter(|old| !new_specs.iter().any(|spec| shot_ref_matches_spec(old, spec)))
+        .map(shot_ref_display)
+        .collect()
+}
+
+fn keyframe_matches_spec(old: &ShotKeyframe, spec: &KeyframeSpec) -> bool {
+    let same_img = if is_valid_sha256(&old.image) || is_valid_sha256(spec.image.trim()) {
+        old.image.eq_ignore_ascii_case(spec.image.trim())
+    } else {
+        let old_inner = strip_angles(&old.image);
+        let new_inner = strip_angles(&spec.image);
+        if old_inner.eq_ignore_ascii_case(new_inner) {
+            true
+        } else {
+            match (
+                parse_inline_frame_mention(old_inner),
+                parse_inline_frame_mention(new_inner),
+            ) {
+                (Some(a), Some(b)) if a.selector.is_some() || b.selector.is_some() => {
+                    name_key(a.name) == name_key(b.name) && a.selector == b.selector
+                }
+                _ => name_key(old_inner) == name_key(new_inner),
+            }
+        }
+    };
+    same_img && (old.at_s - spec.at_s).abs() <= 0.05
+}
+
+pub(super) fn removed_shot_keyframes(
+    old_kfs: &[ShotKeyframe],
+    new_specs: &[KeyframeSpec],
+) -> Vec<String> {
+    old_kfs
+        .iter()
+        .filter(|old| !new_specs.iter().any(|spec| keyframe_matches_spec(old, spec)))
+        .map(|kf| format!("{}@{:.2}s", kf.image, kf.at_s))
+        .collect()
+}
+
 fn apply_continuity_patch(
     existing: Option<ContinuityLedger>,
     patch: &ContinuityLedgerPatch,
@@ -1679,6 +1795,11 @@ pub(super) fn apply_and_validate(
 
     let mut pruned_shots = false;
     let mut dropped_rendered_shots: Vec<String> = Vec::new();
+    // Enforce the 5–15 s duration rule and non-empty prompt rule ONLY on shots created or
+    // modified in those fields by THIS call so a user's untouched short/blank shot never blocks
+    // editing another shot (structural `validate_detailed()` still runs on the whole plan).
+    let mut duration_touched_shots: BTreeSet<String> = BTreeSet::new();
+    let mut prompt_touched_shots: BTreeSet<String> = BTreeSet::new();
 
     // Execute every op in sequence.
     for (oi, op) in args.ops.iter().enumerate() {
@@ -1700,26 +1821,100 @@ pub(super) fn apply_and_validate(
                     .collect();
                 clips.clear();
                 clip_intents.clear();
-                edit_sources.clear();
-                audio_tracks.clear();
 
-                for (ei, es) in es_specs.iter().enumerate() {
-                    if let Some(built) =
-                        build_edit_source(es, &format!("{op_path}.edit_sources[{ei}]"), &mut errors)
-                    {
-                        edit_sources.push(built);
+                // Preserve existing `edit_sources` when omitted (`None`); warn on explicit removals.
+                if let Some(specs) = es_specs {
+                    let prior_es = std::mem::take(&mut edit_sources);
+                    for (ei, es) in specs.iter().enumerate() {
+                        if let Some(built) = build_edit_source(
+                            es,
+                            &format!("{op_path}.edit_sources[{ei}]"),
+                            &mut errors,
+                        ) {
+                            edit_sources.push(built);
+                        }
+                    }
+                    let removed_es: Vec<String> = prior_es
+                        .iter()
+                        .filter(|old| {
+                            !specs.iter().any(|s| {
+                                s.id == old.id
+                                    && same_media_source(
+                                        &old.sha256,
+                                        old.source_mention.as_deref(),
+                                        &s.source,
+                                    )
+                            })
+                        })
+                        .map(edit_source_display)
+                        .collect();
+                    if !removed_es.is_empty() {
+                        warnings.push(format!(
+                            "replace_plan removed edit source(s): {}. Tell the user these source videos were removed (Undo restores them).",
+                            removed_es.join(", ")
+                        ));
                     }
                 }
-                for (ai, at) in at_specs.iter().enumerate() {
-                    if let Some(built) =
-                        build_audio_track(at, &format!("{op_path}.audio_tracks[{ai}]"), &mut errors)
-                    {
-                        audio_tracks.push(built);
+
+                // Preserve existing `audio_tracks` when omitted (`None`); warn on explicit removals.
+                if let Some(specs) = at_specs {
+                    let prior_at = std::mem::take(&mut audio_tracks);
+                    for (ai, at) in specs.iter().enumerate() {
+                        if let Some(built) = build_audio_track(
+                            at,
+                            &format!("{op_path}.audio_tracks[{ai}]"),
+                            &mut errors,
+                        ) {
+                            audio_tracks.push(built);
+                        }
+                    }
+                    let removed_at: Vec<String> = prior_at
+                        .iter()
+                        .filter(|old| {
+                            !specs.iter().any(|s| {
+                                s.id == old.id
+                                    && same_media_source(
+                                        &old.sha256,
+                                        old.source_mention.as_deref(),
+                                        &s.source,
+                                    )
+                            })
+                        })
+                        .map(audio_track_display)
+                        .collect();
+                    if !removed_at.is_empty() {
+                        warnings.push(format!(
+                            "replace_plan removed audio track(s): {}. Tell the user these audio tracks were removed (Undo restores them).",
+                            removed_at.join(", ")
+                        ));
                     }
                 }
+
                 for (si, spec) in shot_specs.iter().enumerate() {
+                    let skey = name_key(&spec.id);
+                    let prev = prior_by_key.get(&skey).copied();
+                    match prev {
+                        None => {
+                            duration_touched_shots.insert(skey.clone());
+                            prompt_touched_shots.insert(skey.clone());
+                        }
+                        Some(old) => {
+                            let old_dur_s = f64::from(old.frames) / fps.as_f64();
+                            if !spec.duration_s.is_finite()
+                                || sec_to_frames(spec.duration_s, fps) != old.frames
+                                || (spec.duration_s - old_dur_s).abs()
+                                    > 0.5 / fps.as_f64() + 1e-6
+                            {
+                                duration_touched_shots.insert(skey.clone());
+                            }
+                            if spec.prompt != old.prompt {
+                                prompt_touched_shots.insert(skey.clone());
+                            }
+                        }
+                    }
+
                     let edit_mode = match &spec.edit_mode {
-                        None => None,
+                        None => prev.and_then(|s| s.edit_mode).filter(|_| !edit_sources.is_empty()),
                         Some(raw) => match parse_edit_mode(raw) {
                             Some(m) => Some(m),
                             None => {
@@ -1735,27 +1930,75 @@ pub(super) fn apply_and_validate(
                             }
                         },
                     };
-                    let prev = prior_by_key.get(&name_key(&spec.id)).copied();
-                    shots.push(WorkingShot {
-                        shot: Shot {
-                            id: spec.id.clone(),
-                            label: spec.label.clone(),
-                            color: prev.and_then(|s| s.color),
-                            frames: sec_to_frames(spec.duration_s, fps),
-                            prompt: spec.prompt.clone(),
-                            continue_from: None,
-                            refs: Vec::new(),
-                            keyframes: spec
-                                .keyframes
+
+                    let (preserved_refs, authored_refs) = match &spec.refs {
+                        None => (prev.map(|s| s.refs.clone()).unwrap_or_default(), None),
+                        Some(new_refs) => {
+                            if let Some(old) = prev {
+                                let removed = removed_shot_refs(&old.refs, new_refs);
+                                if !removed.is_empty() {
+                                    warnings.push(format!(
+                                        "replace_plan removed reference(s) from shot `{}`: {}. Tell the user these references were removed (Undo restores them).",
+                                        spec.id,
+                                        removed.join(", ")
+                                    ));
+                                }
+                            }
+                            (
+                                prev.map(|s| s.refs.clone()).unwrap_or_default(),
+                                Some(new_refs.clone()),
+                            )
+                        }
+                    };
+
+                    let keyframes = match &spec.keyframes {
+                        None => prev.map(|s| s.keyframes.clone()).unwrap_or_default(),
+                        Some(new_kfs) => {
+                            if let Some(old) = prev {
+                                let removed = removed_shot_keyframes(&old.keyframes, new_kfs);
+                                if !removed.is_empty() {
+                                    warnings.push(format!(
+                                        "replace_plan removed keyframe(s) from shot `{}`: {}. Tell the user these keyframes were removed (Undo restores them).",
+                                        spec.id,
+                                        removed.join(", ")
+                                    ));
+                                }
+                            }
+                            new_kfs
                                 .iter()
                                 .map(|k| ShotKeyframe {
                                     image: normalize_mention_target(&k.image),
                                     at_s: k.at_s,
                                 })
-                                .collect(),
+                                .collect()
+                        }
+                    };
+
+                    let hear_source_audio = spec.hear_source_audio.or_else(|| {
+                        if es_specs.is_none() && at_specs.is_none() {
+                            prev.and_then(|s| s.hear_source_audio)
+                        } else {
+                            prev.and_then(|s| s.hear_source_audio).filter(|&h| {
+                                !h || !audio_tracks.is_empty() || !edit_sources.is_empty()
+                            })
+                        }
+                    });
+                    let generate_audio =
+                        spec.generate_audio.or_else(|| prev.and_then(|s| s.generate_audio));
+
+                    shots.push(WorkingShot {
+                        shot: Shot {
+                            id: spec.id.clone(),
+                            label: spec.label.clone().or_else(|| prev.and_then(|s| s.label.clone())),
+                            color: prev.and_then(|s| s.color),
+                            frames: sec_to_frames(spec.duration_s, fps),
+                            prompt: spec.prompt.clone(),
+                            continue_from: None,
+                            refs: preserved_refs,
+                            keyframes,
                             edit_mode,
-                            hear_source_audio: spec.hear_source_audio,
-                            generate_audio: spec.generate_audio,
+                            hear_source_audio,
+                            generate_audio,
                             seed: prev.and_then(|s| s.seed),
                             quality: prev.and_then(|s| s.quality.clone()),
                             turbo: prev.and_then(|s| s.turbo),
@@ -1765,7 +2008,7 @@ pub(super) fn apply_and_validate(
                         edit_source_id: spec.edit_source_id.clone(),
                         shorthand_continue: spec.continue_motion,
                         shorthand_carried: spec.carried_frames,
-                        authored_refs: Some(spec.refs.clone()),
+                        authored_refs,
                     });
                 }
 
@@ -1863,12 +2106,17 @@ pub(super) fn apply_and_validate(
                 carried_frames,
             } => {
                 if let Some(ws) = shots.iter_mut().find(|s| name_key(&s.shot.id) == name_key(id)) {
+                    let skey = name_key(id);
                     if let Some(l) = label {
                         ws.shot.label = Some(l.clone());
                     }
                     if let Some(d) = duration_s {
                         let old_frames = ws.shot.frames;
+                        let old_dur = ws.duration_s;
                         let new_frames = sec_to_frames(*d, fps);
+                        if !d.is_finite() || new_frames != old_frames || (*d - old_dur).abs() > 1e-6 {
+                            duration_touched_shots.insert(skey.clone());
+                        }
                         ws.duration_s = *d;
                         ws.shot.frames = new_frames;
                         // Keep full-length 1:1 clips synchronized when a shot's duration changes.
@@ -1879,6 +2127,7 @@ pub(super) fn apply_and_validate(
                         }
                     }
                     if let Some(p) = prompt {
+                        prompt_touched_shots.insert(skey.clone());
                         ws.shot.prompt = p.clone();
                     }
                     if let Some(r) = refs {
@@ -1984,6 +2233,8 @@ pub(super) fn apply_and_validate(
                             }
                         },
                     };
+                    duration_touched_shots.insert(name_key(id));
+                    prompt_touched_shots.insert(name_key(id));
                     shots.push(WorkingShot {
                         shot: Shot {
                             id: id.clone(),
@@ -2233,9 +2484,11 @@ pub(super) fn apply_and_validate(
             ));
         }
 
-        if !ws.duration_s.is_finite()
-            || ws.duration_s < MIN_SHOT_DURATION_S - 1e-6
-            || ws.duration_s > MAX_SHOT_DURATION_S + 1e-6
+        let skey = name_key(id);
+        if duration_touched_shots.contains(&skey)
+            && (!ws.duration_s.is_finite()
+                || ws.duration_s < MIN_SHOT_DURATION_S - 1e-6
+                || ws.duration_s > MAX_SHOT_DURATION_S + 1e-6)
         {
             errors.push(TimelineValidationError::simple(
                 "shot_duration_out_of_range",
@@ -2250,7 +2503,7 @@ pub(super) fn apply_and_validate(
             ));
         }
 
-        if ws.shot.prompt.trim().is_empty() {
+        if prompt_touched_shots.contains(&skey) && ws.shot.prompt.trim().is_empty() {
             errors.push(TimelineValidationError::simple(
                 "shot_prompt_empty",
                 format!("shots[{si}].prompt"),

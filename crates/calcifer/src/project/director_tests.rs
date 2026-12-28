@@ -26,9 +26,10 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use strassen_media::timeline::{
-    BlockingState, CONTINUITY_LEDGER_VERSION, Clip, ContinueFrom, ContinuityLedger, EntityKind,
-    EntityOrigin, EntityState, EntrySource, FrameSelector, PropState, Rate, RefMediaKind,
-    SettingState, Shot, ShotRef, ShotRefRole, StateLogEntry, TIMELINE_V2, Timeline, VideoTrack,
+    AudioTrackClip, BlockingState, CONTINUITY_LEDGER_VERSION, Clip, ContinueFrom, ContinuityLedger,
+    EditSourceClip, EntityKind, EntityOrigin, EntityState, EntrySource, FrameSelector, PropState,
+    Rate, RefMediaKind, SettingState, Shot, ShotEditMode, ShotKeyframe, ShotRef, ShotRefRole,
+    StateLogEntry, TIMELINE_V2, Timeline, VideoTrack,
 };
 use tokio::sync::Notify;
 
@@ -39,7 +40,7 @@ use super::{
     },
     folder,
     format::{Doc, VIDEO_TIMELINE},
-    history, keyed, migrate_tests,
+    functions, history, keyed, migrate_tests,
     plain_tests::{self, deep},
     rename_now, timeline_edit, vault, video_timeline,
 };
@@ -3451,5 +3452,662 @@ fn director_idempotency_key_replay_returns_live_state_and_restart_surfaces_close
         assert_eq!(replay2.turn.ended, "Cozy was closed before this was done.");
 
         api2.down().await.unwrap();
+    });
+}
+
+#[test]
+fn unreadable_newer_schema_timeline_errors_before_model_and_stays_unchanged() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = video(root.path()).await;
+
+        // 1. Seed a newer-schema timeline with an unknown field (as synced from a newer Cozy).
+        let future_plan = json!({
+            "version": 2,
+            "fps": { "num": 24, "den": 1 },
+            "frames": 144,
+            "shots": [
+                { "id": "shot-1", "frames": 144, "prompt": valid_base_prompt("Future shot.") }
+            ],
+            "clips": [
+                { "id": "clip-1", "shot_id": "shot-1", "track": "V1", "at": 0, "in": 0, "out": 144 }
+            ],
+            "future_v3_layers": [{ "id": "fx-1", "blend": "screen" }]
+        });
+        project
+            .folder
+            .edit(|written| {
+                written
+                    .get_mut("Film")?
+                    .set(VIDEO_TIMELINE, future_plan.clone());
+                Ok(())
+            })
+            .unwrap();
+        let stored_before = serde_json::to_vec(
+            project
+                .folder
+                .written()
+                .unwrap()
+                .get("Film")
+                .unwrap()
+                .get(VIDEO_TIMELINE)
+                .unwrap(),
+        )
+        .unwrap();
+
+        let new_plan_call = edits(
+            "c1",
+            "Draft fresh plan",
+            json!([{
+                "op": "replace_plan",
+                "shots": [{ "id": "fresh-1", "duration_s": 6.0, "prompt": valid_base_prompt("Brand new scene.") }]
+            }]),
+        );
+        let model = ScriptedDirector::new([new_plan_call.clone()]);
+        let err = director_chat::run_director_turn(
+            &api,
+            &project,
+            "Film",
+            "Make a brand new plan",
+            &[],
+            &model,
+        )
+        .await
+        .expect_err("unreadable newer-schema timeline must fail before model runs");
+        assert_eq!(err.code, "director_unreadable_timeline");
+        assert!(
+            model.requests().is_empty(),
+            "model must NOT be invoked when stored timeline is unreadable"
+        );
+        let stored_after = serde_json::to_vec(
+            project
+                .folder
+                .written()
+                .unwrap()
+                .get("Film")
+                .unwrap()
+                .get(VIDEO_TIMELINE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            stored_after, stored_before,
+            "stored video_timeline must remain byte-for-byte unchanged"
+        );
+        let thread = director_chat::read(State(api.clone()), Path((project.id.clone(), "Film".to_owned())))
+            .await
+            .unwrap()
+            .0;
+        assert!(thread.turns.is_empty(), "no turn should be persisted when pre-flight rejects");
+
+        // 2. Concurrent sync writes a newer-schema timeline while the model is thinking:
+        //    the edit path + transaction must ALSO reject it, leave bytes unchanged, and stamp `ended`.
+        project
+            .folder
+            .edit(|written| {
+                written.get_mut("Film")?.set(VIDEO_TIMELINE, Value::Null);
+                Ok(())
+            })
+            .unwrap();
+
+        struct SyncUnreadableDuringComplete {
+            project: Arc<super::Project>,
+            future_plan: Value,
+            reply: Mutex<Option<DirectorModelReply>>,
+        }
+        impl DirectorModel for SyncUnreadableDuringComplete {
+            fn complete<'a>(
+                &'a self,
+                _req: DirectorModelRequest,
+            ) -> BoxFuture<'a, Result<DirectorModelReply, Error>> {
+                let project = self.project.clone();
+                let future_plan = self.future_plan.clone();
+                let reply = self.reply.lock().unwrap().take();
+                Box::pin(async move {
+                    project
+                        .folder
+                        .edit(|written| {
+                            written
+                                .get_mut("Film")?
+                                .set(VIDEO_TIMELINE, future_plan.clone());
+                            Ok(())
+                        })
+                        .unwrap();
+                    Ok(reply.unwrap_or_default())
+                })
+            }
+        }
+
+        let concurrent_model = SyncUnreadableDuringComplete {
+            project: project.clone(),
+            future_plan: future_plan.clone(),
+            reply: Mutex::new(Some(new_plan_call)),
+        };
+        let err2 = director_chat::run_director_turn(
+            &api,
+            &project,
+            "Film",
+            "Draft a new sequence",
+            &[],
+            &concurrent_model,
+        )
+        .await
+        .expect_err("mid-turn newer-schema sync must reject edit");
+        assert_eq!(err2.code, "director_unreadable_timeline");
+        let stored_after_concurrent = serde_json::to_vec(
+            project
+                .folder
+                .written()
+                .unwrap()
+                .get("Film")
+                .unwrap()
+                .get(VIDEO_TIMELINE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            stored_after_concurrent, stored_before,
+            "concurrent newer-schema video_timeline must remain byte-for-byte unchanged"
+        );
+        let thread_after =
+            director_chat::read(State(api.clone()), Path((project.id.clone(), "Film".to_owned())))
+                .await
+                .unwrap()
+                .0;
+        let last_turn = thread_after.turns.last().expect("turn persisted");
+        assert!(
+            !last_turn.ended.is_empty()
+                && last_turn.ended != director_chat::CLOSED_BEFORE_DONE,
+            "failed turn before edit must record its real error in `ended`, got {:?}",
+            last_turn.ended
+        );
+
+        // 3. `POST .../director` refuses `on: ["new:<card>"]` so director chat never rents.
+        let base_url = serve_project_routes(&api).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{base_url}/v1/projects/{}/assets/Film/director", project.id))
+            .json(&json!({ "message": "Hello", "on": ["new:rtx5090"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("message_rents"), "expected message_rents refusal, got {body}");
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn replace_plan_preserves_unmentioned_media_and_guards_explicit_removals() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, img_sha) = plain_tests::stage(root.path()).await;
+
+        let song_sha = format!("sha256:{}", "a".repeat(64));
+        let clip_sha = format!("sha256:{}", "b".repeat(64));
+        let poster_sha = img_sha.clone();
+
+        for (name, kind, tool) in [
+            ("Movie", "video", Some("minimax-h3/generate")),
+            ("ThemeSong", "audio", None),
+            ("RawClip", "video", None),
+            ("Hero", "image", None),
+            ("Poster", "image", None),
+        ] {
+            let mut body = json!({ "name": name, "exact": true, "kind": kind });
+            if let Some(t) = tool {
+                body["tool"] = json!(t);
+            }
+            assets::create(
+                State(api.clone()),
+                Path(project.id.clone()),
+                Ok(Bytes::from(body.to_string())),
+            )
+            .await
+            .unwrap();
+        }
+
+        // Register backing files and takes in lock.json for audio, edit source video, and image refs.
+        project
+            .folder
+            .update_lock(|lock| {
+                lock.files.insert(
+                    song_sha.clone(),
+                    folder::File {
+                        sha256: song_sha.clone(),
+                        path: format!("{}/theme_song.wav", folder::FILES),
+                        duration_ms: 30_000,
+                        here: true,
+                        ..Default::default()
+                    },
+                );
+                lock.asset_mut("ThemeSong", "audio").versions.push(folder::Version {
+                    id: "song-take-1".into(),
+                    number: 1,
+                    files: folder::Files::from([("audio".into(), song_sha.clone())]),
+                    ..Default::default()
+                });
+
+                lock.files.insert(
+                    clip_sha.clone(),
+                    folder::File {
+                        sha256: clip_sha.clone(),
+                        path: format!("{}/raw_clip.mp4", folder::FILES),
+                        fps: 24.0,
+                        frames: 240,
+                        duration_ms: 10_000,
+                        here: true,
+                        ..Default::default()
+                    },
+                );
+                lock.asset_mut("RawClip", "video").versions.push(folder::Version {
+                    id: "clip-take-1".into(),
+                    number: 1,
+                    files: folder::Files::from([("video".into(), clip_sha.clone())]),
+                    ..Default::default()
+                });
+
+                for (asset_name, take_id) in [("Hero", "hero-take-1"), ("Poster", "poster-take-1")] {
+                    lock.asset_mut(asset_name, "image").versions.push(folder::Version {
+                        id: take_id.into(),
+                        number: 1,
+                        files: folder::Files::from([("image".into(), poster_sha.clone())]),
+                        ..Default::default()
+                    });
+                }
+            })
+            .unwrap();
+
+        let p1 = valid_ref_prompt(&["<Hero>"], "<Hero> walks through rain along the waterfront.");
+        let p2 = valid_base_prompt("Wide harbor view under storm clouds.");
+
+        let mut shot1 = make_shot("shot-1", 144, p1.clone());
+        shot1.edit_mode = Some(ShotEditMode::VfxEdit);
+        shot1.refs = vec![ShotRef::Mention {
+            mention: "<Hero>".into(),
+            label: Some("Main character".into()),
+            role: Some(ShotRefRole::Reference),
+            voice_owner: None,
+        }];
+        shot1.seed = Some(42);
+        shot1.quality = Some("high".into());
+        shot1.turbo = Some(false);
+        shot1.color = Some(2);
+
+        let mut shot2 = make_shot("shot-2", 144, p2.clone());
+        shot2.keyframes = vec![ShotKeyframe {
+            image: "<Poster>".into(),
+            at_s: 0.0,
+        }];
+
+        let song_clip = AudioTrackClip {
+            id: "song-1".into(),
+            lane: 0,
+            at: 0,
+            start_s: 0.0,
+            end_s: 12.0,
+            take_id: Some("song-take-1".into()),
+            sha256: song_sha.clone(),
+            source_mention: Some("<ThemeSong>".into()),
+            feed_to_model: true,
+            gain_db: 0.0,
+            muted: false,
+        };
+        let source_clip = EditSourceClip {
+            id: "src-1".into(),
+            at: 0,
+            start: 0,
+            end: 144,
+            take_id: Some("clip-take-1".into()),
+            sha256: clip_sha.clone(),
+            source_mention: Some("<RawClip>".into()),
+            retain_audio: true,
+        };
+
+        let base = Timeline {
+            version: TIMELINE_V2,
+            fps: Rate { num: 24, den: 1 },
+            frames: 288,
+            shots: vec![shot1.clone(), shot2.clone()],
+            clips: vec![
+                Clip { id: "clip-shot-1".into(), shot_id: "shot-1".into(), track: VideoTrack::V1, at: 0, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
+                Clip { id: "clip-shot-2".into(), shot_id: "shot-2".into(), track: VideoTrack::V1, at: 144, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
+            ],
+            edit_sources: vec![source_clip.clone()],
+            audio_tracks: vec![song_clip.clone()],
+            continuity: None,
+        };
+        project
+            .folder
+            .edit(|written| {
+                written
+                    .get_mut("Movie")?
+                    .set(VIDEO_TIMELINE, serde_json::to_value(&base).unwrap());
+                Ok(())
+            })
+            .unwrap();
+
+        let movie_plan = || -> Timeline {
+            let written = project.folder.written().unwrap();
+            Timeline::from_value(written.get("Movie").unwrap().get(VIDEO_TIMELINE).unwrap())
+                .unwrap()
+        };
+
+        // (a) `replace_plan` specifying ONLY the same shots & updated scripts (omitting
+        //     `audio_tracks`, `edit_sources`, `refs`, `keyframes`) MUST preserve ALL FOUR!
+        let p2_updated = valid_base_prompt("Wide harbor view under amber sunset clouds.");
+        let preserve_ops = json!([{
+            "op": "replace_plan",
+            "shots": [
+                { "id": "shot-1", "duration_s": 6.0, "prompt": p1 },
+                { "id": "shot-2", "duration_s": 6.0, "prompt": p2_updated }
+            ]
+        }]);
+        let m_preserve = ScriptedDirector::with_raw_replies(
+            [
+                edits("c1", "Warm up shot-2 harbor light", preserve_ops),
+                DirectorModelReply {
+                    answer_text: "Updated shot-2 to amber sunset.".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            [Ok(json!({ "text": "{\"why\": \"They asked to warm shot-2.\", \"asked\": [1]}" }))],
+        );
+        let reply = director_chat::run_director_turn(
+            &api,
+            &project,
+            "Movie",
+            "Warm up the sunset in shot 2",
+            &[],
+            &m_preserve,
+        )
+        .await
+        .unwrap();
+        assert!(reply.timeline_committed);
+
+        let kept = movie_plan();
+        assert_eq!(kept.audio_tracks, vec![song_clip.clone()], "song must be preserved");
+        assert_eq!(kept.edit_sources, vec![source_clip.clone()], "source video must be preserved");
+        assert_eq!(kept.shot("shot-1").unwrap().refs, shot1.refs, "shot reference must be preserved");
+        assert_eq!(
+            kept.shot("shot-2").unwrap().keyframes,
+            shot2.keyframes,
+            "pinned keyframe must be preserved"
+        );
+        assert_eq!(kept.shot("shot-1").unwrap().edit_mode, Some(ShotEditMode::VfxEdit));
+        assert_eq!(kept.shot("shot-1").unwrap().seed, Some(42));
+        assert!(kept.shot("shot-2").unwrap().prompt.contains("amber sunset"));
+
+        // (b) `replace_plan` that explicitly removes the song (`audio_tracks: []`) MUST go
+        //     through `timeline_takes` check first and name the removed song in `warnings`.
+        let drop_song_ops = json!([{
+            "op": "replace_plan",
+            "shots": [
+                { "id": "shot-1", "duration_s": 6.0, "prompt": p1 },
+                { "id": "shot-2", "duration_s": 6.0, "prompt": p2_updated }
+            ],
+            "audio_tracks": []
+        }]);
+
+        // Denied by `chat_asked` -> refused and song stays!
+        let m_deny = ScriptedDirector::with_raw_replies(
+            [
+                edits("c2", "Drop theme song", drop_song_ops.clone()),
+                DirectorModelReply {
+                    answer_text: "Kept your song.".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            [Ok(json!({ "text": "{\"why\": \"They did not ask to remove the song.\", \"asked\": []}" }))],
+        );
+        let denied_reply = director_chat::run_director_turn(
+            &api,
+            &project,
+            "Movie",
+            "Just review the plan",
+            &[],
+            &m_deny,
+        )
+        .await
+        .unwrap();
+        assert!(!denied_reply.timeline_committed);
+        assert_eq!(m_deny.raw_requests().len(), 1, "timeline_takes must trigger chat_asked");
+        let asked_payload = serde_json::to_string(&m_deny.raw_requests()[0]).unwrap();
+        assert!(
+            asked_payload.contains("song-1") && asked_payload.contains("<ThemeSong>"),
+            "chat_asked check must name the removed song, got: {asked_payload}"
+        );
+        assert_eq!(movie_plan().audio_tracks, vec![song_clip.clone()], "denied removal must keep song");
+
+        // Approved by `chat_asked` -> commits AND names the removed song in `warnings`!
+        let m_allow = ScriptedDirector::with_raw_replies(
+            [
+                edits("c3", "Remove theme song", drop_song_ops),
+                DirectorModelReply {
+                    answer_text: "Removed the song.".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            [Ok(json!({ "text": "{\"why\": \"They asked to remove the song.\", \"asked\": [1]}" }))],
+        );
+        let allowed_reply = director_chat::run_director_turn(
+            &api,
+            &project,
+            "Movie",
+            "Remove the theme song",
+            &[],
+            &m_allow,
+        )
+        .await
+        .unwrap();
+        assert!(allowed_reply.timeline_committed);
+        assert!(movie_plan().audio_tracks.is_empty(), "approved removal should drop song");
+
+        let confirm_msg = m_allow
+            .requests()
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let confirm_json: Value = serde_json::from_str(&confirm_msg).unwrap();
+        let warnings_str = confirm_json["warnings"].to_string();
+        assert!(
+            warnings_str.contains("song-1") && warnings_str.contains("<ThemeSong>"),
+            "warnings must explicitly name the removed song, got: {warnings_str}"
+        );
+
+        // (c) Verify `timeline_takes` + `warnings` also cover a 0-shot timeline with a song,
+        //     explicit edit_source removal, explicit ref removal, and explicit keyframe removal.
+        let song_only_tl = Timeline {
+            version: TIMELINE_V2,
+            fps: Rate { num: 24, den: 1 },
+            frames: 288,
+            shots: Vec::new(),
+            clips: Vec::new(),
+            edit_sources: Vec::new(),
+            audio_tracks: vec![song_clip],
+            continuity: None,
+        };
+        let drop_song_on_empty = timeline_edit::parse_args(
+            &json!({
+                "summary": "Replace on 0-shot timeline",
+                "ops": [{
+                    "op": "replace_plan",
+                    "shots": [{ "id": "s1", "duration_s": 6.0, "prompt": valid_base_prompt("Opener.") }],
+                    "audio_tracks": []
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let takes_empty = functions::timeline_takes(
+            "Movie",
+            Some(&song_only_tl),
+            &drop_song_on_empty.ops,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .expect("removing audio track on 0-shot timeline must still trigger timeline_takes");
+        assert!(takes_empty.does.contains("song-1"));
+
+        let snap = project.folder.node_snapshot().unwrap();
+        let ctx = timeline_edit::ProjectContext::from_snapshot_for_box(
+            &project.folder,
+            &snap.written,
+            &snap.lock,
+            Some("Movie"),
+        );
+        let clear_src_ref_kf = timeline_edit::parse_args(
+            &json!({
+                "summary": "Explicitly clear source, ref, and keyframe",
+                "ops": [{
+                    "op": "replace_plan",
+                    "shots": [
+                        { "id": "shot-1", "duration_s": 6.0, "prompt": valid_base_prompt("No ref now."), "refs": [] },
+                        { "id": "shot-2", "duration_s": 6.0, "prompt": p2_updated, "keyframes": [] }
+                    ],
+                    "edit_sources": []
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let takes_all = functions::timeline_takes(
+            "Movie",
+            Some(&base),
+            &clear_src_ref_kf.ops,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .expect("explicit removal of source, ref, and keyframe must trigger timeline_takes");
+        assert!(takes_all.does.contains("src-1"), "got: {}", takes_all.does);
+        assert!(takes_all.does.contains("shot-1"), "got: {}", takes_all.does);
+        assert!(takes_all.does.contains("shot-2"), "got: {}", takes_all.does);
+
+        let applied_clear = timeline_edit::apply_and_validate(&clear_src_ref_kf, Some(&base), &ctx)
+            .expect("explicit clear should validate cleanly");
+        let clear_warnings = applied_clear.warnings.join(" | ");
+        assert!(clear_warnings.contains("src-1"), "missing edit_source warning: {clear_warnings}");
+        assert!(clear_warnings.contains("<Hero>"), "missing ref warning: {clear_warnings}");
+        assert!(clear_warnings.contains("<Poster>"), "missing keyframe warning: {clear_warnings}");
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn untouched_short_or_empty_shot_never_blocks_editing_another_shot() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = video(root.path()).await;
+
+        let p1 = valid_base_prompt("Bright noon alley establishing shot.");
+        let p2 = valid_base_prompt("Quick 3-second reaction cut.");
+        let base = Timeline {
+            version: TIMELINE_V2,
+            fps: Rate { num: 24, den: 1 },
+            frames: 408,
+            shots: vec![
+                make_shot("shot-1", 192, p1.clone()), // 8.0 s, scripted
+                make_shot("shot-2", 72, p2.clone()),  // 3.0 s short user shot
+                make_shot("shot-3", 144, String::new()), // 6.0 s empty user placeholder
+            ],
+            clips: vec![
+                Clip { id: "clip-1".into(), shot_id: "shot-1".into(), track: VideoTrack::V1, at: 0, start: 0, end: 192, audio_mode: None, audio_gain_db: None },
+                Clip { id: "clip-2".into(), shot_id: "shot-2".into(), track: VideoTrack::V1, at: 192, start: 0, end: 72, audio_mode: None, audio_gain_db: None },
+                Clip { id: "clip-3".into(), shot_id: "shot-3".into(), track: VideoTrack::V1, at: 264, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
+            ],
+            edit_sources: Vec::new(),
+            audio_tracks: Vec::new(),
+            continuity: None,
+        };
+        project
+            .folder
+            .edit(|written| {
+                written
+                    .get_mut("Film")?
+                    .set(VIDEO_TIMELINE, serde_json::to_value(&base).unwrap());
+                Ok(())
+            })
+            .unwrap();
+
+        // Editing ONLY Shot 1 via Director Chat ("make shot 1 darker") MUST succeed and leave
+        // Shot 2 (3 s) and Shot 3 (empty script) completely untouched!
+        let darker_p1 = valid_base_prompt("Moody midnight alley with deep shadows and dim streetlights.");
+        let edit_shot_1 = edits(
+            "c1",
+            "Make shot 1 darker",
+            json!([{
+                "op": "upsert_shot",
+                "id": "shot-1",
+                "prompt": darker_p1
+            }]),
+        );
+        let model = ScriptedDirector::with_raw_replies(
+            [
+                edit_shot_1,
+                DirectorModelReply {
+                    answer_text: "Made shot 1 darker.".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            [Ok(json!({ "text": "{\"why\": \"They asked to make shot 1 darker.\", \"asked\": [1]}" }))],
+        );
+        let reply = director_chat::run_director_turn(
+            &api,
+            &project,
+            "Film",
+            "make shot 1 darker",
+            &[],
+            &model,
+        )
+        .await
+        .unwrap();
+        assert!(reply.timeline_committed, "editing shot 1 must succeed despite short/empty sibling shots");
+
+        let after = plan_of(&project).unwrap();
+        assert_eq!(after.shot("shot-1").unwrap().prompt, darker_p1);
+        assert_eq!(after.shot("shot-1").unwrap().frames, 192);
+        assert_eq!(after.shot("shot-2").unwrap().frames, 72, "shot-2 3s duration must stay untouched");
+        assert_eq!(after.shot("shot-2").unwrap().prompt, p2, "shot-2 script must stay untouched");
+        assert_eq!(after.shot("shot-3").unwrap().frames, 144, "shot-3 duration must stay untouched");
+        assert_eq!(after.shot("shot-3").unwrap().prompt, "", "shot-3 empty script must stay untouched");
+
+        // Rules MUST still fire on shots created or modified in duration/prompt by THIS call!
+        let snap = project.folder.node_snapshot().unwrap();
+        let ctx = timeline_edit::ProjectContext::from_snapshot_for_box(
+            &project.folder,
+            &snap.written,
+            &snap.lock,
+            Some("Film"),
+        );
+        let bad_edit = json!({
+            "summary": "Bad edits to touched and new shots",
+            "ops": [
+                { "op": "upsert_shot", "id": "shot-1", "duration_s": 3.0, "prompt": "   " },
+                { "op": "upsert_shot", "id": "shot-4", "duration_s": 2.0, "prompt": "" }
+            ]
+        })
+        .to_string();
+        let errs = timeline_edit::parse_apply_and_validate(&bad_edit, Some(&after), &ctx)
+            .expect_err("short duration and empty prompt on touched/new shots must still fail");
+        let codes: Vec<(&str, &str)> = errs.iter().map(|e| (e.code, e.path.as_str())).collect();
+        assert!(codes.contains(&("shot_duration_out_of_range", "shots[0].duration_s")), "{codes:?}");
+        assert!(codes.contains(&("shot_prompt_empty", "shots[0].prompt")), "{codes:?}");
+        assert!(codes.contains(&("shot_duration_out_of_range", "shots[3].duration_s")), "{codes:?}");
+        assert!(codes.contains(&("shot_prompt_empty", "shots[3].prompt")), "{codes:?}");
+        // Untouched shots[1] and shots[2] must NEVER be blamed!
+        assert!(!errs.iter().any(|e| e.path.starts_with("shots[1]") || e.path.starts_with("shots[2]")), "{codes:?}");
+
+        api.down().await.unwrap();
     });
 }

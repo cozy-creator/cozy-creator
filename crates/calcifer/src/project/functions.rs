@@ -490,8 +490,9 @@ pub(super) fn takes(project: &Project, edit: &str, name: &str, arguments: &Value
 }
 
 /// What a call of `edit_video_timeline` on `box_name` would take from a person: deleting existing
-/// shots (unless created for this same message with no rendered films) or overwriting non-empty
-/// shot prompts not authored during this same message.
+/// shots (unless created for this same message with no rendered films), overwriting non-empty
+/// shot prompts not authored during this same message, or removing existing source videos, audio
+/// tracks, per-shot references, or pinned keyframes.
 pub(super) fn timeline_takes(
     box_name: &str,
     current: Option<&strassen_media::timeline::Timeline>,
@@ -500,9 +501,14 @@ pub(super) fn timeline_takes(
     own_authored_prompts: &BTreeMap<String, String>,
     rendered_shots: &BTreeSet<String>,
 ) -> Option<Takes> {
-    use super::timeline_edit::TimelineOp;
+    use super::timeline_edit::{
+        TimelineOp, audio_track_display, edit_source_display, removed_shot_keyframes,
+        removed_shot_refs, same_media_source,
+    };
 
-    let current = current.filter(|tl| !tl.shots.is_empty())?;
+    let current = current.filter(|tl| {
+        !tl.shots.is_empty() || !tl.edit_sources.is_empty() || !tl.audio_tracks.is_empty()
+    })?;
     let existing: BTreeMap<String, &strassen_media::timeline::Shot> = current
         .shots
         .iter()
@@ -511,10 +517,17 @@ pub(super) fn timeline_takes(
 
     let mut deleted: Vec<String> = Vec::new();
     let mut overwritten: Vec<String> = Vec::new();
-    let mut record_delete = |shot: &strassen_media::timeline::Shot| {
+    let mut removed_sources: Vec<String> = Vec::new();
+    let mut removed_audio: Vec<String> = Vec::new();
+    let mut removed_refs: Vec<String> = Vec::new();
+    let mut removed_keyframes: Vec<String> = Vec::new();
+
+    let is_user_shot = |shot: &strassen_media::timeline::Shot| -> bool {
         let key = name_key(&shot.id);
-        let has_film = rendered_shots.contains(&key);
-        if (!own_created_shots.contains(&key) || has_film) && !deleted.contains(&shot.id) {
+        !own_created_shots.contains(&key) || rendered_shots.contains(&key)
+    };
+    let mut record_delete = |shot: &strassen_media::timeline::Shot| {
+        if is_user_shot(shot) && !deleted.contains(&shot.id) {
             deleted.push(shot.id.clone());
         }
     };
@@ -530,6 +543,24 @@ pub(super) fn timeline_takes(
             overwritten.push(shot.id.clone());
         }
     };
+    let mut record_removed_refs = |shot: &strassen_media::timeline::Shot,
+                                   new_refs: &[super::timeline_edit::RefSpec]| {
+        if is_user_shot(shot)
+            && !removed_shot_refs(&shot.refs, new_refs).is_empty()
+            && !removed_refs.contains(&shot.id)
+        {
+            removed_refs.push(shot.id.clone());
+        }
+    };
+    let mut record_removed_keyframes = |shot: &strassen_media::timeline::Shot,
+                                        new_kfs: &[super::timeline_edit::KeyframeSpec]| {
+        if is_user_shot(shot)
+            && !removed_shot_keyframes(&shot.keyframes, new_kfs).is_empty()
+            && !removed_keyframes.contains(&shot.id)
+        {
+            removed_keyframes.push(shot.id.clone());
+        }
+    };
 
     for op in ops {
         match op {
@@ -538,12 +569,46 @@ pub(super) fn timeline_takes(
                     record_delete(shot);
                 }
             }
-            TimelineOp::UpsertShot { id, prompt: Some(new_prompt), .. } => {
-                if let Some(shot) = existing.get(&name_key(id)) {
-                    record_overwrite(shot, new_prompt);
+            TimelineOp::DeleteEditSource { id } => {
+                if let Some(es) = current.edit_sources.iter().find(|e| e.id == *id) {
+                    let display = edit_source_display(es);
+                    if !removed_sources.contains(&display) {
+                        removed_sources.push(display);
+                    }
                 }
             }
-            TimelineOp::ReplacePlan { shots, .. } => {
+            TimelineOp::DeleteAudioTrack { id } => {
+                if let Some(at) = current.audio_tracks.iter().find(|a| a.id == *id) {
+                    let display = audio_track_display(at);
+                    if !removed_audio.contains(&display) {
+                        removed_audio.push(display);
+                    }
+                }
+            }
+            TimelineOp::SetRefs { shot_id, refs } => {
+                if let Some(shot) = existing.get(&name_key(shot_id)) {
+                    record_removed_refs(shot, refs);
+                }
+            }
+            TimelineOp::SetKeyframes { shot_id, keyframes } => {
+                if let Some(shot) = existing.get(&name_key(shot_id)) {
+                    record_removed_keyframes(shot, keyframes);
+                }
+            }
+            TimelineOp::UpsertShot { id, prompt, refs, keyframes, .. } => {
+                if let Some(shot) = existing.get(&name_key(id)) {
+                    if let Some(new_prompt) = prompt {
+                        record_overwrite(shot, new_prompt);
+                    }
+                    if let Some(new_refs) = refs {
+                        record_removed_refs(shot, new_refs);
+                    }
+                    if let Some(new_kfs) = keyframes {
+                        record_removed_keyframes(shot, new_kfs);
+                    }
+                }
+            }
+            TimelineOp::ReplacePlan { shots, edit_sources, audio_tracks, .. } => {
                 let kept: BTreeSet<String> = shots.iter().map(|s| name_key(&s.id)).collect();
                 for shot in &current.shots {
                     if !kept.contains(&name_key(&shot.id)) {
@@ -553,6 +618,48 @@ pub(super) fn timeline_takes(
                 for spec in shots {
                     if let Some(shot) = existing.get(&name_key(&spec.id)) {
                         record_overwrite(shot, &spec.prompt);
+                        if let Some(new_refs) = &spec.refs {
+                            record_removed_refs(shot, new_refs);
+                        }
+                        if let Some(new_kfs) = &spec.keyframes {
+                            record_removed_keyframes(shot, new_kfs);
+                        }
+                    }
+                }
+                if let Some(new_es) = edit_sources {
+                    for es in &current.edit_sources {
+                        let kept_es = new_es.iter().any(|s| {
+                            s.id == es.id
+                                && same_media_source(
+                                    &es.sha256,
+                                    es.source_mention.as_deref(),
+                                    &s.source,
+                                )
+                        });
+                        if !kept_es {
+                            let display = edit_source_display(es);
+                            if !removed_sources.contains(&display) {
+                                removed_sources.push(display);
+                            }
+                        }
+                    }
+                }
+                if let Some(new_at) = audio_tracks {
+                    for at in &current.audio_tracks {
+                        let kept_at = new_at.iter().any(|s| {
+                            s.id == at.id
+                                && same_media_source(
+                                    &at.sha256,
+                                    at.source_mention.as_deref(),
+                                    &s.source,
+                                )
+                        });
+                        if !kept_at {
+                            let display = audio_track_display(at);
+                            if !removed_audio.contains(&display) {
+                                removed_audio.push(display);
+                            }
+                        }
                     }
                 }
             }
@@ -560,22 +667,52 @@ pub(super) fn timeline_takes(
         }
     }
 
-    if deleted.is_empty() && overwritten.is_empty() {
+    if deleted.is_empty()
+        && overwritten.is_empty()
+        && removed_sources.is_empty()
+        && removed_audio.is_empty()
+        && removed_refs.is_empty()
+        && removed_keyframes.is_empty()
+    {
         return None;
     }
 
-    let del_refs: Vec<&str> = deleted.iter().map(String::as_str).collect();
-    let ow_refs: Vec<&str> = overwritten.iter().map(String::as_str).collect();
-    let does = match (del_refs.is_empty(), ow_refs.is_empty()) {
-        (false, false) => format!(
-            "delete {} and write over the prompt of {} in",
-            history::listing(&del_refs),
-            history::listing(&ow_refs),
-        ),
-        (false, true) => format!("delete {} from", history::listing(&del_refs)),
-        (true, false) => format!("write over the prompt of {} in", history::listing(&ow_refs)),
-        (true, true) => unreachable!(),
+    let mut parts: Vec<String> = Vec::new();
+    if !deleted.is_empty() {
+        let refs: Vec<&str> = deleted.iter().map(String::as_str).collect();
+        parts.push(format!("delete {}", history::listing(&refs)));
+    }
+    if !overwritten.is_empty() {
+        let refs: Vec<&str> = overwritten.iter().map(String::as_str).collect();
+        parts.push(format!("write over the prompt of {}", history::listing(&refs)));
+    }
+    if !removed_sources.is_empty() {
+        let refs: Vec<&str> = removed_sources.iter().map(String::as_str).collect();
+        parts.push(format!("remove source video {}", history::listing(&refs)));
+    }
+    if !removed_audio.is_empty() {
+        let refs: Vec<&str> = removed_audio.iter().map(String::as_str).collect();
+        parts.push(format!("remove audio track {}", history::listing(&refs)));
+    }
+    if !removed_refs.is_empty() {
+        let refs: Vec<&str> = removed_refs.iter().map(String::as_str).collect();
+        parts.push(format!("remove references from {}", history::listing(&refs)));
+    }
+    if !removed_keyframes.is_empty() {
+        let refs: Vec<&str> = removed_keyframes.iter().map(String::as_str).collect();
+        parts.push(format!("remove keyframes from {}", history::listing(&refs)));
+    }
+
+    let part_refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let prep = if overwritten.is_empty()
+        && removed_refs.is_empty()
+        && removed_keyframes.is_empty()
+    {
+        "from"
+    } else {
+        "in"
     };
+    let does = format!("{} {prep}", history::listing(&part_refs));
     Some(Takes {
         does,
         name: box_name.to_owned(),

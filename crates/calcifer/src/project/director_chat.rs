@@ -443,8 +443,58 @@ fn resolve_video_box(project: &Project, name: &str) -> Result<(String, String, S
     Ok((box_id, boxed.name.clone(), boxed.etag()))
 }
 
+/// Strictly parse a stored `video_timeline` field.
+///
+/// Only an absent, `null`, empty-string, or empty-object field represents an empty timeline.
+/// Any non-empty value that this Cozy cannot parse (e.g. synced from a newer Cozy schema) MUST
+/// return an error so Director Chat never mistakes it for an empty plan and overwrites it.
+fn parse_stored_timeline(raw: Option<&Value>) -> Result<Option<Timeline>, Error> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.is_null()
+        || value.as_str().is_some_and(|s| s.trim().is_empty())
+        || value.as_object().is_some_and(Map::is_empty)
+    {
+        return Ok(None);
+    }
+    Timeline::from_value(value).map(Some).map_err(|err| {
+        Error::new(
+            Kind::Validation,
+            "director_unreadable_timeline",
+            format!(
+                "This timeline needs a newer editor and cannot be read by Director Chat. Its data is unchanged ({err})."
+            ),
+        )
+    })
+}
+
+/// Look up the focused video node's current name & etag by its immutable `box_id`
+/// without parsing `video_timeline` (for turn persistence and replay refreshes).
+fn current_box_identity_by_id(
+    project: &Project,
+    box_id: &str,
+    fallback_name: &str,
+) -> Result<(String, String), Error> {
+    project.folder.reading_boxes(|written| {
+        let held = written
+            .boxes
+            .iter()
+            .find(|b| !box_id.is_empty() && b.id == box_id)
+            .or_else(|| written.get(fallback_name))
+            .ok_or_else(|| {
+                Error::new(
+                    Kind::NotFound,
+                    "asset_unknown",
+                    "This video node was deleted from the project.",
+                )
+            })?;
+        Ok((held.name.clone(), held.etag()))
+    })?
+}
+
 /// Look up the focused video node's current name & timeline by its immutable `box_id`
-/// (immune to mid-thread renames).
+/// (immune to mid-thread renames), failing strictly if the stored timeline cannot be parsed.
 fn current_box_by_id(
     project: &Project,
     box_id: &str,
@@ -463,10 +513,7 @@ fn current_box_by_id(
                     "This video node was deleted from the project.",
                 )
             })?;
-        let tl = held
-            .get(VIDEO_TIMELINE)
-            .filter(|v| !v.is_null())
-            .and_then(|v| Timeline::from_value(v).ok());
+        let tl = parse_stored_timeline(held.get(VIDEO_TIMELINE))?;
         Ok((held.name.clone(), held.etag(), tl))
     })?
 }
@@ -787,6 +834,8 @@ async fn prepare_director_turn(
     let _access = vault::admit_root(&project.root).await?;
     project.require_view()?;
     let (box_id, current_name, initial_etag) = resolve_video_box(project, box_name)?;
+    // Reject unreadable / newer-schema timelines before persisting any turn or invoking the model.
+    let _ = current_box_by_id(project, &box_id, &current_name)?;
     let first_turn_id = new_key();
     let (active_guard, user_cancel) = ActiveGuard::acquire(project, &box_id, &first_turn_id)?;
     let existing = load_turns(project, &box_id)?;
@@ -877,7 +926,7 @@ async fn persist_row_best_effort(
     if project.require_view().is_err() {
         return;
     }
-    if let Ok((live_name, _, _)) = current_box_by_id(project, box_id, current_name)
+    if let Ok((live_name, _)) = current_box_identity_by_id(project, box_id, current_name)
         && let Ok(cursor) = director_sync::snapshot_cursor(&project.folder, box_id, &live_name)
     {
         rec.sync_cursor = cursor;
@@ -1265,7 +1314,7 @@ async fn execute_director_loop(
                         Ok(execute_read_only_tool(&api, &project, &call.name, &call.arguments).await)
                     }
                     .await,
-                    timeline_edit::TOOL_NAME => {
+                    timeline_edit::TOOL_NAME => async {
                         if retry_exhausted {
                             halted_for_exhaustion = true;
                             let body = timeline_edit::format_rejection_json(
@@ -1426,10 +1475,9 @@ async fn execute_director_loop(
                                                                 )
                                                             })?;
                                                         let name_now = written.boxes[idx].name.clone();
-                                                        let current_tl_now = written.boxes[idx]
-                                                            .get(VIDEO_TIMELINE)
-                                                            .filter(|v| !v.is_null())
-                                                            .and_then(|v| Timeline::from_value(v).ok());
+                                                        let current_tl_now = parse_stored_timeline(
+                                                            written.boxes[idx].get(VIDEO_TIMELINE),
+                                                        )?;
 
                                                         if !current_has_typed
                                                             && !first_plan(
@@ -1655,6 +1703,7 @@ async fn execute_director_loop(
                             }
                         }
                     }
+                    .await,
                     other => Ok(Did::failed(
                         format!(
                             "Tool `{other}` is not available in node-scoped Director Chat. Allowed tools: list_boxes, read_box, look_at, edit_video_timeline."
@@ -1740,7 +1789,7 @@ async fn execute_director_loop(
         let (row, record) = {
             let _access = vault::admit_root(&project.root).await?;
             project.require_view()?;
-            let (live_name, _, _) = current_box_by_id(&project, &box_id, &current_name)?;
+            let (live_name, _) = current_box_identity_by_id(&project, &box_id, &current_name)?;
             let cursor = director_sync::snapshot_cursor(&project.folder, &box_id, &live_name)?;
             let record = DirectorTurnRecord {
                 turn: turn.clone(),
@@ -1794,7 +1843,8 @@ async fn execute_director_loop(
     let (final_name, final_etag, final_cursor) = {
         let _access = vault::admit_root(&project.root).await?;
         project.require_view()?;
-        let (final_name, final_etag, _) = current_box_by_id(&project, &box_id, &current_name)?;
+        let (final_name, final_etag) =
+            current_box_identity_by_id(&project, &box_id, &current_name)?;
         let final_cursor = director_sync::snapshot_cursor(&project.folder, &box_id, &final_name)?;
         if let Some((last_row, last_rec)) = new_rows.last_mut()
             && last_rec.sync_cursor != final_cursor
@@ -2041,9 +2091,9 @@ pub(super) fn refresh_keyed_replay(
         .last()
         .map(|(_, rec)| rec.sync_cursor.clone())
         .unwrap_or(stored.sync_cursor);
-    let (box_name, timeline_etag) = current_box_by_id(project, &stored.box_id, &stored.box_name)
-        .map(|(n, e, _)| (n, e))
-        .unwrap_or((stored.box_name, stored.timeline_etag));
+    let (box_name, timeline_etag) =
+        current_box_identity_by_id(project, &stored.box_id, &stored.box_name)
+            .unwrap_or((stored.box_name, stored.timeline_etag));
 
     let refreshed = DirectorSendReply {
         box_id: stored.box_id,
@@ -2105,11 +2155,11 @@ pub(super) async fn send(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<DirectorSendReply>, Refusal> {
     let ask: DirectorSend = parse(&body?)?;
-    api::calcifer::machine_set(&ask.on).map_err(Refusal)?;
+    let target = super::chat_line::target(&api, ask.on).map_err(Refusal)?;
     let project = api.projects.get(&api, &id)?;
     let api_for_model = api.clone();
     let project_for_model = project.clone();
-    let on = ask.on;
+    let on = target.on;
     let hub = ask.hub;
     let agreed = ask.agreed;
     let (_, rx) = start_director_turn(
