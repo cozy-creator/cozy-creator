@@ -2210,7 +2210,8 @@ impl Reactor {
         let Some(arbiter) = self.arbiter.clone() else {
             return;
         };
-        if self.stopped.load(Ordering::Acquire) || arbiter.is_parked() {
+        // While the scheduler's log takes no writes, what is decided here wouldn't be applied: `FlushPendingWal` comes back to it.
+        if self.stopped.load(Ordering::Acquire) || arbiter.is_parked() || !self.pending_wal_events.is_empty() {
             return;
         }
         // While the arbiter socket is disconnected, leave paused/queued work waiting cleanly so
@@ -9795,12 +9796,13 @@ mod tests {
         (sock, say, heard)
     }
     #[cfg(unix)]
-    fn one_gpu_handed_out(sock: &Path) -> Arc<NodeScheduler> {
+    fn one_gpu_handed_out(sock: &Path) -> (Arc<NodeScheduler>, Arc<MockSpawner>) {
+        let spawner = MockSpawner::new();
         let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }];
-        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), MockSpawner::new()).unwrap();
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).unwrap();
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 1)));
         sched.attach_arbiter(ArbiterClientConfig::new(sock), None, None).unwrap();
-        sched
+        (sched, spawner)
     }
     /// Job `id` of `gib`, called by run `caller`: what it's given once it may run.
     #[cfg(unix)]
@@ -9821,7 +9823,7 @@ mod tests {
         for lost in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let (sock, say, heard) = hands_out(dir.path());
-            let sched = one_gpu_handed_out(&sock);
+            let (sched, _) = one_gpu_handed_out(&sock);
             let hears = |what: fn(&ClientMsg) -> bool| { let until = Instant::now() + SOON; while !what(&heard.recv_timeout(until.saturating_duration_since(Instant::now())).expect("it says so")) {} };
             let (parent, given) = submits(&sched, 1, 20, None);
             let parent_grant = given.recv_timeout(SOON).unwrap().unwrap();
@@ -9856,7 +9858,7 @@ mod tests {
         use crate::arbiter_client::ClientMsg;
         let dir = tempfile::tempdir().unwrap();
         let (sock, _say, heard) = hands_out(dir.path());
-        let sched = one_gpu_handed_out(&sock);
+        let (sched, _) = one_gpu_handed_out(&sock);
         let soon = |given: mpsc::Receiver<Result<GangGrant, String>>| given.recv_timeout(Duration::from_secs(5)).unwrap();
         let (_, c) = submits(&sched, 1, 4, None);
         let c = soon(c).unwrap();
@@ -9866,6 +9868,25 @@ mod tests {
         soon(b).unwrap().finish(true, "");
         let asked: Vec<u64> = heard.try_iter().filter_map(|msg| if let ClientMsg::AcquireLease { min_vram_bytes, .. } = msg { Some(min_vram_bytes / GIB) } else { None }).collect();
         assert_eq!(asked, [4, 8, 20]);
+        sched.stop();
+    }
+
+    /// A GPU's worker ends while two runs wait behind the one it computed: both run once the new worker is there.
+    #[cfg(unix)]
+    #[test]
+    fn runs_behind_a_worker_that_ends_keep_waiting_under_a_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sock, _say, _heard) = hands_out(dir.path());
+        let (sched, spawner) = one_gpu_handed_out(&sock);
+        let soon = |given: mpsc::Receiver<Result<GangGrant, String>>| given.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (_, first) = submits(&sched, 1, 4, None);
+        let first = soon(first).unwrap();
+        let ((_, a), (_, b)) = (submits(&sched, 2, 4, None), submits(&sched, 3, 4, None));
+        spawner.push_unsolicited_residency(&gpu_id(0), 1, GpuResidency { gpu: gpu_id(0), worker_incarnation: 1, varena_poisoned: true, ..Default::default() });
+        assert!(wait_until(Duration::from_secs(5), || sched.gpu_occupancy()[0].worker_incarnation != 1));
+        first.finish(false, "its worker ended");
+        soon(a).expect("the first one that waited").finish(true, "");
+        soon(b).expect("and the second").finish(true, "");
         sched.stop();
     }
 }

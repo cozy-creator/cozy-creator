@@ -31,16 +31,13 @@ pub struct Flags {
     #[arg(long = "allow-unpinned-kernels", hide = true)]
     pub allow_unpinned_kernels: bool,
     /// Unix domain socket path for an external GPU lease arbiter (`cozy-arbiter/1`, Unix only).
-    /// Also configurable via `COZY_GPU_ARBITER_SOCKET`.
     #[arg(long = "gpu-arbiter-socket", value_name = "PATH")]
     pub gpu_arbiter_socket: Option<PathBuf>,
     /// Drop resident GPU weights and voluntarily release any held arbiter lease after N idle
-    /// seconds while keeping the engine warm in host RAM. Also configurable via
-    /// `COZY_IDLE_VRAM_RELEASE_SECS`.
+    /// seconds while keeping the engine warm in host RAM.
     #[arg(long = "idle-vram-release-secs", value_name = "SECS")]
     pub idle_vram_release_secs: Option<u64>,
     /// Drain/flush engine state and exit cleanly (exit code 0) after N idle seconds.
-    /// Also configurable via `COZY_IDLE_EXIT_SECS`.
     #[arg(long = "idle-exit-secs", value_name = "SECS")]
     pub idle_exit_secs: Option<u64>,
 }
@@ -101,50 +98,16 @@ pub(crate) struct Config {
     pub idle_exit_secs: Option<u64>,
 }
 
-/// Resolve external GPU arbiter & idle-lifecycle options from CLI flags with env fallbacks
-/// (`COZY_GPU_ARBITER_SOCKET`, `COZY_IDLE_VRAM_RELEASE_SECS`, `COZY_IDLE_EXIT_SECS`).
-/// CLI flags take precedence over environment variables.
-pub(crate) fn resolve_arbiter_flags(
-    flags: &Flags,
-    env: &BTreeMap<String, String>,
-) -> io::Result<(Option<PathBuf>, Option<u64>, Option<u64>)> {
-    let env_nonempty = |key: &str| {
-        env.get(key)
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-    };
-    let parse_secs = |key: &str| -> io::Result<Option<u64>> {
-        match env_nonempty(key) {
-            Some(raw) => raw.parse::<u64>().map(Some).map_err(|e| {
-                invalid(&format!("{key}: invalid integer seconds {raw:?}: {e}"))
-            }),
-            None => Ok(None),
-        }
-    };
-    let socket = flags
-        .gpu_arbiter_socket
-        .clone()
-        .or_else(|| env_nonempty("COZY_GPU_ARBITER_SOCKET").map(PathBuf::from));
-    let idle_vram_release_secs = match flags.idle_vram_release_secs {
-        Some(v) => Some(v),
-        None => parse_secs("COZY_IDLE_VRAM_RELEASE_SECS")?,
-    };
-    let idle_exit_secs = match flags.idle_exit_secs {
-        Some(v) => Some(v),
-        None => parse_secs("COZY_IDLE_EXIT_SECS")?,
-    };
-    #[cfg(not(unix))]
-    if socket.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "--gpu-arbiter-socket / COZY_GPU_ARBITER_SOCKET is only supported on Unix platforms",
-        ));
-    }
-    if socket.is_none() && (idle_vram_release_secs.is_some() || idle_exit_secs.is_some()) {
+/// The three settings of a GPU that another program hands out.
+pub(crate) fn arbiter_flags(flags: &Flags) -> io::Result<(Option<PathBuf>, Option<u64>, Option<u64>)> {
+    let (socket, release, exit) = (flags.gpu_arbiter_socket.clone(), flags.idle_vram_release_secs, flags.idle_exit_secs);
+    if socket.is_none() && (release.is_some() || exit.is_some()) {
         return Err(invalid("--idle-vram-release-secs and --idle-exit-secs need --gpu-arbiter-socket"));
     }
-    Ok((socket, idle_vram_release_secs, idle_exit_secs))
+    if cfg!(not(unix)) && socket.is_some() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "--gpu-arbiter-socket works on Linux and macOS only"));
+    }
+    Ok((socket, release, exit))
 }
 
 /// The one load, which declares the origins this machine fetches at a local address.
@@ -515,56 +478,17 @@ mod tests {
     }
 
     #[test]
-    fn arbiter_and_idle_cli_flags_and_env_fallbacks_parse_with_cli_precedence() {
+    fn the_idle_flags_need_the_arbiter_socket() {
         use clap::Parser as _;
         #[derive(clap::Parser)]
         struct TestServe {
             #[command(flatten)]
             flags: super::Flags,
         }
-        let default = TestServe::try_parse_from(["serve"]).unwrap();
-        assert!(default.flags.gpu_arbiter_socket.is_none());
-        assert!(default.flags.idle_vram_release_secs.is_none());
-        assert!(default.flags.idle_exit_secs.is_none());
-
-        let env = BTreeMap::from([
-            ("COZY_GPU_ARBITER_SOCKET".into(), "/run/env-arbiter.sock".into()),
-            ("COZY_IDLE_VRAM_RELEASE_SECS".into(), "45".into()),
-            ("COZY_IDLE_EXIT_SECS".into(), "180".into()),
-        ]);
+        let read = |args: &[&str]| super::arbiter_flags(&TestServe::try_parse_from([&["serve"], args].concat()).unwrap().flags);
+        assert_eq!(read(&[]).unwrap(), (None, None, None));
+        assert!(read(&["--idle-exit-secs", "60"]).unwrap_err().to_string().contains("need --gpu-arbiter-socket"));
         #[cfg(unix)]
-        {
-            let (sock, vram_s, exit_s) = super::resolve_arbiter_flags(&default.flags, &env).unwrap();
-            assert_eq!(sock, Some(std::path::PathBuf::from("/run/env-arbiter.sock")));
-            assert_eq!(vram_s, Some(45));
-            assert_eq!(exit_s, Some(180));
-
-            let cli = TestServe::try_parse_from([
-                "serve",
-                "--gpu-arbiter-socket",
-                "/run/cli-arbiter.sock",
-                "--idle-vram-release-secs",
-                "10",
-                "--idle-exit-secs",
-                "60",
-            ])
-            .unwrap();
-            let (sock, vram_s, exit_s) = super::resolve_arbiter_flags(&cli.flags, &env).unwrap();
-            assert_eq!(sock, Some(std::path::PathBuf::from("/run/cli-arbiter.sock")));
-            assert_eq!(vram_s, Some(10));
-            assert_eq!(exit_s, Some(60));
-        }
-        #[cfg(not(unix))]
-        {
-            let err = super::resolve_arbiter_flags(&default.flags, &env).unwrap_err();
-            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-        }
-
-        let alone = BTreeMap::from([("COZY_IDLE_EXIT_SECS".into(), "180".into())]);
-        assert!(super::resolve_arbiter_flags(&default.flags, &alone).unwrap_err().to_string().contains("need --gpu-arbiter-socket"));
-
-        let bad_env = BTreeMap::from([("COZY_IDLE_VRAM_RELEASE_SECS".into(), "not-a-num".into())]);
-        let err = super::resolve_arbiter_flags(&default.flags, &bad_env).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(read(&["--gpu-arbiter-socket", "/run/a.sock", "--idle-exit-secs", "60"]).unwrap(), (Some("/run/a.sock".into()), None, Some(60)));
     }
 }

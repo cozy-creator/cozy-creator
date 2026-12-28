@@ -68,7 +68,7 @@ fn run(flags: &Flags) -> io::Result<()> {
     }
     let mut config = config::load(lifetime, explicit_home)?;
     let (gpu_arbiter_socket, idle_vram_release_secs, idle_exit_secs) =
-        config::resolve_arbiter_flags(flags, ::api::env::environment())?;
+        config::arbiter_flags(flags)?;
     validate_allow_unpinned_kernels(
         allow_unpinned_kernels,
         strassen_kernels::pins::allow_unpinned_kernels_build_allowed(),

@@ -381,7 +381,8 @@ impl Core {
         }) else {
             return false;
         };
-        let gpus = self.gpus.values().filter(|r| r.is_live() && lease.gpu_indices.contains(&r.ordinal)).count();
+        // One whose worker is starting again counts: it's as large as before.
+        let gpus = self.gpus.values().filter(|r| !r.gpu_faulted && lease.gpu_indices.contains(&r.ordinal)).count();
         let mut waiting = self.queued.values().map(|e| &e.spec).chain(self.paused.values().map(|p| &p.spec));
         !waiting.any(|spec| gpus >= least_width(spec) && least_vram(spec) <= lease.vram_cap_bytes)
     }
@@ -404,7 +405,7 @@ impl Core {
             .map(|(s, _)| s)?;
         let min_vram = best.needs_vram_bytes.unwrap_or(best.per_rank_vram_bytes);
         let ideal_vram = best.effective_concurrent_vram_bytes().max(min_vram);
-        let live_gpus = self.gpus.values().filter(|r| r.is_live()).count() as u32;
+        let live_gpus = self.gpus.values().filter(|r| !r.gpu_faulted).count() as u32;
         let max_w = self.effective_widths(best).into_iter().max().unwrap_or(1).max(1);
         let gpu_count = if live_gpus > 0 {
             max_w.min(live_gpus).max(1)
@@ -1466,6 +1467,8 @@ impl Core {
                             }
                         }
                     }
+                    // What was kept for others is free now for those that go on.
+                    self.pump_all(at, &mut cmds);
                 }
             }
             Event::ExternalLeaseReleased { lease_id } => {
@@ -4642,6 +4645,21 @@ mod tests {
 
         assert!(c.apply(Tick(17), Event::ExternalLeaseReleased { lease_id: "lease-a".into() }).is_empty());
         assert_eq!(dispatched(&c.apply(Tick(18), grant("lease-b", 1, 24))), [JobId(9)]);
+    }
+
+    /// Runs that wait behind one whose worker ends run once a new worker is there: the lease is as large as before.
+    #[test]
+    fn a_worker_that_starts_again_makes_no_lease_too_small() {
+        let mut c = leased(1, 1, 24);
+        for id in 1..4 {
+            let _ = c.apply(Tick(4 + id), Event::SubmitJob(job(id, Priority::Normal, "a", vec![1])));
+        }
+        let gone = c.apply(Tick(9), Event::WorkerExited { gpu: gpu(0), worker_incarnation: 1, reason: "sigsegv".into() });
+        assert!(gone.iter().any(|cmd| matches!(cmd, Command::FailJob { job_id: JobId(1), .. })), "{gone:?}");
+        assert_eq!((c.running_len(), c.queued_len()), (0, 2));
+        assert!(!c.held_external_lease_insufficient_for_waiting() && c.external_lease_request_spec().is_some_and(|(.., gpus, _)| gpus == 1));
+        assert_eq!(dispatched(&c.apply(Tick(10), Event::WorkerRegistered { gpu: gpu(0), worker_incarnation: 2, step_yield: true, nccl_version: 23203 })), [JobId(2)]);
+        assert_eq!(dispatched(&c.apply(Tick(11), ends(2))), [JobId(3)]);
     }
 
     /// A called run that had paused goes on once its caller lends its GPU, though the lease is being given back.
