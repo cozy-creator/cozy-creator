@@ -1,4 +1,5 @@
 import { type CSSProperties, type DragEvent, useState } from "react"
+import { useSignal } from "../../ui/signal"
 import type { CanvasStore } from "../CanvasStore"
 import { Thumb } from "../Media"
 import { baseOf, formatFramePoint, framePointOf } from "../ranges"
@@ -109,9 +110,10 @@ export function ReferenceTray({
 }: ReferenceTrayProps) {
   const [pickerOpen, setPickerOpen] = useState(false)
   const [dropActive, setDropActive] = useState(false)
+  useSignal(store.names)
   const refs = shot.refs ?? []
 
-  const canvasCandidates = [...store.names.get()]
+  const canvasCandidates = [...new Set(store.namesLike("", assetName).map((n) => baseOf(n)))]
     .filter((name) => name !== assetName)
     .map((name) => store.get(name))
     .filter((rec): rec is NonNullable<typeof rec> => Boolean(rec?.asset && rec.asset.kind !== "text"))
