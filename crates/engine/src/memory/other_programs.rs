@@ -90,8 +90,12 @@ struct Homes {
 #[cfg(target_os = "linux")]
 impl Homes {
     fn new() -> Self {
+        Self::of(contain::contain)
+    }
+
+    fn of(group: fn(&str) -> Result<std::path::PathBuf, String>) -> Self {
         let namespace = contain::namespace(std::path::Path::new("other-programs"));
-        let other = contain::contain(&namespace).expect("a delegated cgroup").parent().unwrap().join("others");
+        let other = group(&namespace).expect("a delegated cgroup").parent().unwrap().join("others");
         fs::create_dir_all(&other).unwrap();
         let model = contain::Scope::create(&namespace).unwrap();
         assert!(model.cgroup_relative().is_some(), "no cgroup of its own");
@@ -138,6 +142,51 @@ enum Model {
     /// It runs, and gives nothing, as one that is loading.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Keeps,
+}
+
+/// On a person's own computer: a run takes RAM without end, beside a program that holds 40 % of it. Once swap is full too, that run ends,
+/// not this process, which is the machine's as Calcifer is, nor the other program. Until an encrypted project is opened the run's memory
+/// goes to swap like any other; from then on nothing of cozy's does, and the run ends without.
+#[cfg(target_os = "linux")]
+fn outgrows_the_computer(encrypted: bool) {
+    let homes = Homes::of(contain::apart);
+    let (all, free) = host_memory::swap();
+    assert!(free > 1 << 30, "without swap this shows nothing");
+    let own = std::process::id();
+    assert_eq!(contain::may_swap(own), Some(true));
+    if encrypted {
+        contain::stay_in_ram().unwrap();
+        assert_eq!(contain::may_swap(own), Some(false));
+    }
+    let available = || host_memory::available_outside() as usize / MIB;
+    let mut other = Holder::start(available() * 2 / 5, |pid| homes.other(pid));
+    let held = other.tell("more", 0).unwrap();
+    let mut run = Holder::start(1024, |pid| homes.model(pid));
+    let group = std::path::Path::new("/sys/fs/cgroup").join(homes.model.cgroup_relative().unwrap().trim_start_matches('/'));
+    let swapped = || fs::read_to_string(group.join("memory.swap.current")).ok().and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(0) / MIB;
+    let (mut took, mut most) = (1024, 0);
+    while let Some(now) = run.tell("more", 256) {
+        (took, most) = (now, most.max(swapped()));
+        assert!(took < 64 << 10, "nothing ended it");
+    }
+    println!("ended after {took} MiB, {most} of them in swap, of {} MiB; {} MiB of swap were free at the start", all >> 20, free >> 20);
+    assert!(homes.killed(), "the kernel didn't end it");
+    assert_eq!(other.tell("more", 0), Some(held), "the other program was hit");
+    assert_eq!(most > 0, !encrypted, "{most} MiB of the run were in swap");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "takes all of the computer's memory"]
+fn where_ram_and_swap_are_used_up_only_the_run_ends() {
+    outgrows_the_computer(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "takes all of the computer's memory"]
+fn with_an_encrypted_project_open_nothing_of_cozy_goes_to_swap() {
+    outgrows_the_computer(true);
 }
 
 /// The other program takes 256 MiB at a time, up to `share` of what the computer has available, or until the model is stopped. The

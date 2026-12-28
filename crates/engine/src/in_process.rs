@@ -184,6 +184,26 @@ impl Drop for HeldLocks {
     }
 }
 
+/// The executors of this computer's own machine get a group of their own, and this process one beside it ([`platform::contain::apart`]).
+/// For the process that will run that machine, before it holds anything: what memory it has by then stays counted where it was.
+pub fn apart(home: &platform::paths::Home, shared: &::api::config::Config) {
+    let Ok(config) = crate::config::for_local(home, shared) else { return }; // the machine's start says why
+    let engine = config.grant.layout.engine();
+    if config.mode == ::api::config::MachineMode::Shared && std::fs::create_dir_all(&engine).is_ok() {
+        group_apart(&engine);
+    }
+}
+
+/// Once made, the groups stay for as long as this process lives.
+fn group_apart(engine: &std::path::Path) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let made = platform::contain::apart(&platform::contain::namespace(engine));
+    SAID.call_once(|| match made {
+        Ok(group) => tracing::info!("this machine's executors have a group of their own, {}", group.display()),
+        Err(why) => tracing::info!("this machine's executors have no group of their own: {why}"),
+    });
+}
+
 /// Owns a live in-process local engine instance inside Calcifer: its root/store locks,
 /// execution service and executor pool, optional WebRTC/remote listeners, and idle lifecycle
 /// thread. Calling [`Self::shutdown`] (or dropping the last `Arc`) stops everything cleanly
@@ -361,6 +381,10 @@ impl InProcessHost {
                 crate::serve::take_over_install_locks(&generations);
             }
             let origin = crate::origin::Machine::new(store.clone(), layout.cache.as_deref())?;
+            // Before the sweep: earlier executor scopes are found where this machine's go.
+            if mode == ::api::config::MachineMode::Shared {
+                group_apart(&engine);
+            }
             let cpu_slots = std::thread::available_parallelism()
                 .map_or(1, |cores| (cores.get() / 4).max(1));
             let service = crate::service::Service::open_with_options(
