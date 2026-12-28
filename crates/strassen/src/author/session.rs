@@ -2161,7 +2161,7 @@ impl AuthorSession {
     }
 
     /// Whether the smallest plan of all of `graph` has room beside the run's tensors, by the count and by what other programs
-    /// leave just now. A step of it can go finer if they take more later, but the run keeps to this answer.
+    /// leave just now. The run keeps to this answer: if they take more later, it ends unless its steps can go finer.
     pub(crate) fn fits_whole(&self, graph: &OpGraph) -> AuthorResult<bool> {
         match compile_plan_for_with_policy(graph, &self.backend, &self.spec.hw_budget, self.spec.plan_search_policy_for(graph)) {
             Ok(plans) => {
