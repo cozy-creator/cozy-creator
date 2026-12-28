@@ -228,22 +228,18 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
     // 2. Optional expression picks (`chosen.neutral`, `chosen.smile`): degrade gracefully with a
     //    warning instead of aborting the whole workflow (`cr-712`).
     let mut seen_expr: Vec<usize> = vec![chosen.face];
-    for (role, index) in [("neutral", chosen.neutral), ("smile", chosen.smile)] {
+    for (face, index) in [("neutral", chosen.neutral), ("smiling", chosen.smile)] {
         if index == 0 || seen_expr.contains(&index) {
             continue;
         }
         seen_expr.push(index);
+        let unused = format!("Photo {index} couldn't be used for the {face} face, so the main photo of the face was.");
         ops.stage("Locating the face");
         let found = match ops.locate(index).await {
             Ok(h) => h,
-            Err(err) => {
+            Err(_) => {
                 ops.check_cancelled()?;
-                ops.warn(
-                    "expression_photo",
-                    format!(
-                        "Skipping optional {role} expression reference #{index} ({err}); using the primary face reference."
-                    ),
-                );
+                ops.warn("expression_photo", unused);
                 continue;
             }
         };
@@ -251,36 +247,23 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
         if found.people != 1 {
             ops.warn(
                 "expression_photo",
-                format!(
-                    "Skipping optional {role} expression reference #{index} (expected 1 person, found {}); using the primary face reference.",
-                    found.people
-                ),
+                format!("Photo {index} wasn't used for the {face} face, as it shows {} people.", found.people),
             );
             continue;
         }
         let (pw, ph) = ops.photo_dims(index);
         let spec = match crop_spec_for_head(pw, ph, found.head) {
             Ok(s) => s,
-            Err(err) => {
-                ops.warn(
-                    "expression_photo",
-                    format!(
-                        "Skipping optional {role} expression reference #{index} ({err}); using the primary face reference."
-                    ),
-                );
+            Err(_) => {
+                ops.warn("expression_photo", unused);
                 continue;
             }
         };
         let crop = match ops.crop(index, spec.rect).await {
             Ok(c) => c,
-            Err(err) => {
+            Err(_) => {
                 ops.check_cancelled()?;
-                ops.warn(
-                    "expression_photo",
-                    format!(
-                        "Skipping optional {role} expression reference #{index} ({err}); using the primary face reference."
-                    ),
-                );
+                ops.warn("expression_photo", unused);
                 continue;
             }
         };

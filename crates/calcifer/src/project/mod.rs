@@ -3234,7 +3234,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                     main: main_file(folder, lock, version),
                     character_look: character_look_of(asset, version),
                     face: character_face(folder, lock, asset, version),
-                    said: version.warnings.iter().map(|line| line.split_once(": ").map_or(line.as_str(), |(_, said)| said).to_owned()).collect(),
+                    said: version.warnings.iter().map(|line| line.strip_prefix(&format!("{}: ", asset.name)).unwrap_or(line).to_owned()).collect(),
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
                     from: cut_from(lock, version),
                     without: version.without.iter().map(folder::Without::said).collect(),

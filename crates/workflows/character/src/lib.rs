@@ -631,9 +631,9 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     .await
     {
         Ok(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
-        Err(err) => {
+        Err(_) => {
             req.check_cancelled()?;
-            req.warn("description", format!("Both sheets were saved. Enter a description manually: {err}"));
+            req.warn("description", "Both sheets were saved, but the description couldn't be written. Enter one by hand.");
             String::new()
         }
     };
