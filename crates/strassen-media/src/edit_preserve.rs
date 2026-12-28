@@ -29,6 +29,12 @@ use serde::{Deserialize, Serialize};
 use crate::place::{Lies, Pixels, Sums, place_of};
 use crate::{MediaError, Result};
 
+/// [`Kept::skipped`] where the model did nearly nothing of what was asked.
+pub const NEXT_TO_NOTHING: &str = "the model changed next to nothing";
+/// The whole moved by less, which nobody sees, and no spot by more than [`OWN_COLOUR_DELTA_E`]. Edits that weren't made at all stay below 16 in every
+/// spot; the smallest that was, thin glasses, has one of 23 (cr-771).
+const NOTHING_DELTA_E: f32 = 1.0;
+
 /// Maximum relative aspect-ratio difference before framing counts as changed (`keep.py::RATIO_TOLERANCE`).
 pub const KEEP_RATIO_TOLERANCE: f64 = 0.04;
 /// An original that's enlarged more than this many times is softer than what a model paints beside it ([`with_finer_detail`]).
@@ -484,7 +490,8 @@ fn compute_keep_plan(
     let core_pad = total_reach * 0.25;
     if outpaint_mask.is_none() {
         if whole > cfg.even_delta_e || (particular.iter().filter(|p| **p).count() as f64 / valid_count as f64) < cfg.in_particular {
-            return left_alone("nothing changed but the whole picture evenly");
+            let idle = whole < NOTHING_DELTA_E && (0..shw).all(|i| !is_valid(i) || (!restructured[nearest(i)] && wished[i] <= OWN_COLOUR_DELTA_E));
+            return left_alone(if idle { NEXT_TO_NOTHING } else { "nothing changed but the whole picture evenly" });
         }
         // An edit ends where it ends, a new light fades over the picture. Looked at from beyond the blur on.
         let Some(particular) = without_gaps(&particular, 2.0 * total_reach, sh, sw) else { return left_alone("the edit changed most of the picture") };
@@ -2693,6 +2700,22 @@ mod tests {
         let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
         assert!(kept.skipped.is_none(), "{kept:?}");
         assert_eq!(out[..3], original.pixels[..3]);
+    }
+
+    /// A picture handed back as it was is told from a slight wish and from an edit as small as glasses (cr-771).
+    #[test]
+    fn a_picture_handed_back_as_it_was_says_so() {
+        let (w, h) = (512usize, 384usize);
+        let scene = seen(w, h, 100.0, 100.0, 1.0);
+        let original = SourceImage::rgb8(w, h, scene.clone()).unwrap();
+        let brighter = |by: u8| scene.iter().map(|v| v.saturating_add(by)).collect::<Vec<u8>>();
+        let mut glasses = brighter(1);
+        for i in (0..w * h).filter(|i| (250..262).contains(&(i % w)) && (200..212).contains(&(i / w))) { glasses[i * 3..i * 3 + 3].copy_from_slice(&[200, 20, 20]); }
+        for (result, idle) in [(scene.clone(), true), (brighter(1), true), (brighter(8), false), (glasses, false)] {
+            let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
+            assert_eq!(kept.skipped.as_deref() == Some(NEXT_TO_NOTHING), idle, "{kept:?}");
+            assert!(out == result || kept.skipped.is_none());
+        }
     }
 
     /// Black and white, and a low sun in a corner: wishes for the whole picture, though something in particular looks changed after them. No part of the

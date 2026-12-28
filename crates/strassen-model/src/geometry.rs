@@ -10,7 +10,7 @@ use strassen_media::edit_frame::{
     resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
 };
 use strassen_media::edit_preserve::{
-    SourceImage, snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
+    Kept, NEXT_TO_NOTHING, SourceImage, snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
 };
 use strassen_media::fit::SizeRule;
 use strassen_media::image::composite_rgba8_over_white;
@@ -526,9 +526,17 @@ pub async fn load_full_res_edit_snapback_source(
         .map_err(|e| author_op_err(op.to_owned(), e))
 }
 
+/// A finished picture without any change looks like a fault (cr-771).
+fn say_if_idle(req: &mut strassen::prelude::Request<'_>, kept: &Kept) {
+    if kept.skipped.as_deref() == Some(NEXT_TO_NOTHING) {
+        req.warn("prompt", "The model changed next to nothing. Try other words or another seed.");
+    }
+}
+
 /// Run automatic drift-less localized edit snapback (`cr-667`) on decoded RGB8 output and log
 /// alignment, keep-fraction, and bypass telemetry.
 pub fn apply_in_place_edit_snapback_rgb8(
+    req: &mut strassen::prelude::Request<'_>,
     source: &SourceImage,
     output_rgb: Vec<u8>,
     width: u32,
@@ -553,12 +561,14 @@ pub fn apply_in_place_edit_snapback_rgb8(
         elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
         "in-place drift-less edit snapback complete"
     );
+    say_if_idle(req, &kept);
     Ok(snapped)
 }
 
 /// Run automatic drift-less localized edit snapback (`cr-667`) on decoded RGBA8 output and log
 /// alignment, keep-fraction, and bypass telemetry.
 pub fn apply_in_place_edit_snapback_rgba8(
+    req: &mut strassen::prelude::Request<'_>,
     source: &SourceImage,
     output_rgba: Vec<u8>,
     width: u32,
@@ -583,6 +593,7 @@ pub fn apply_in_place_edit_snapback_rgba8(
         elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
         "in-place drift-less edit snapback complete"
     );
+    say_if_idle(req, &kept);
     Ok(snapped)
 }
 
@@ -621,7 +632,7 @@ pub async fn maybe_apply_in_place_edit_snapback_rgb8(
     }
     let op = format!("{}::edit_snapback", snapback.model_label);
     let src = load_full_res_edit_snapback_source(req, primary_ref_id, snapback.edit_frame, &op).await?;
-    apply_in_place_edit_snapback_rgb8(&src, output_rgb, width, height, snapback.model_label)
+    apply_in_place_edit_snapback_rgb8(req, &src, output_rgb, width, height, snapback.model_label)
 }
 
 /// Conditionally load the full-resolution primary edit source and apply drift-less localized edit
@@ -648,7 +659,7 @@ pub async fn maybe_apply_in_place_edit_snapback_rgba8(
     }
     let op = format!("{}::edit_snapback", snapback.model_label);
     let src = load_full_res_edit_snapback_source(req, primary_ref_id, snapback.edit_frame, &op).await?;
-    apply_in_place_edit_snapback_rgba8(&src, output_rgba, width, height, snapback.model_label)
+    apply_in_place_edit_snapback_rgba8(req, &src, output_rgba, width, height, snapback.model_label)
 }
 
 #[cfg(test)]
@@ -761,6 +772,25 @@ mod tests {
         let framed_rgba = prepare_conditioned_edit_frame_rgba(&rgba, (64, 64), (128, 64), (128, 64), &ef, false, "test").unwrap();
         assert_eq!((framed_rgba.vlm_rgb.len(), framed_rgba.vae_rgba.len()), (128 * 64 * 3, 128 * 64 * 4));
         assert!(framed_rgba.outpaint_mask.is_some() && framed_rgba.edit_source.is_none());
+    }
+
+    #[test]
+    fn an_edit_that_changed_nothing_says_so_once() {
+        use strassen::author::facade::{SessionRequestHost, with_request};
+        use strassen::author::{AuthorSession, OperationId, RequestSpec};
+        let (w, h) = (256u32, 192u32);
+        let budget = strassen::exec::HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 0.1 };
+        let scene: Vec<u8> = (0..w * h).flat_map(|i| [(i % w) as u8, (i / w) as u8, if i / 16 % 2 == i / (16 * w) % 2 { 60 } else { 180 }]).collect();
+        let source = SourceImage::rgb8(w as usize, h as usize, scene.clone()).unwrap();
+        let brighter: Vec<u8> = scene.iter().map(|v| v.saturating_add(12)).collect();
+        for (made, says) in [(scene, true), (brighter, false)] {
+            let mut session = AuthorSession::new(strassen::engine::Engine::cpu(strassen::SmArch::Sm120), RequestSpec::new(1, OperationId::new("test", "idle"), budget.clone()));
+            let mut host = SessionRequestHost::new(&mut session);
+            let out = with_request(&mut host, |req| apply_in_place_edit_snapback_rgb8(req, &source, made.clone(), w, h, "test")).unwrap();
+            assert_eq!(out, made);
+            let warned = host.take_warnings();
+            assert_eq!(warned.iter().filter(|w| w["reason"].as_str().is_some_and(|r| r.starts_with("The model changed next to nothing."))).count(), usize::from(says), "{warned:?}");
+        }
     }
 
     #[test]

@@ -756,7 +756,7 @@ async fn run_ideogram_entrypoint<'r>(
             "ideogram_4_6::edit_snapback",
         )
         .await?;
-        apply_in_place_edit_snapback_rgba8(&src, rgba_full, eff_w, eff_h, "ideogram-4-6")?
+        apply_in_place_edit_snapback_rgba8(req, &src, rgba_full, eff_w, eff_h, "ideogram-4-6")?
     } else {
         rgba_full
     };
