@@ -861,7 +861,8 @@ jobs:
       group: kernel-blobs-${{ needs.plan.outputs.release }}-${{ needs.plan.outputs.hash12 }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # 3.4 GB for all systems, and GitHub takes 1.5 to 20 MB a second.
+    timeout-minutes: 120
     permissions:
       contents: write
       attestations: write
