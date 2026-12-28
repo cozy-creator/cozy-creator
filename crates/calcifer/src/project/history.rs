@@ -1564,6 +1564,7 @@ fn kept(method: &Method, path: &str) -> bool {
         ("POST", ["functions", _]) => true,
         ("PATCH" | "DELETE", ["assets", _]) => true,
         ("PATCH" | "DELETE", ["assets", _, "versions", _]) => true,
+        ("DELETE", ["assets", _, "films", _]) => true,
         ("PATCH", ["canvas"]) => true,
         ("POST", ["deleted", _]) => true,
         _ => false,

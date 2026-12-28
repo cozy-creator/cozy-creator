@@ -679,7 +679,7 @@ impl Asset {
 
     /// Its versions, those discarded and its shots' films.
     pub(crate) fn on_record(&self) -> impl Iterator<Item = &Version> {
-        self.own_takes().chain(&self.films)
+        self.versions.iter().chain(&self.discarded).chain(&self.films)
     }
 
     /// Its versions and those discarded: what the box itself had made.

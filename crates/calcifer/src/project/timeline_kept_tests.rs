@@ -274,6 +274,12 @@ fn an_older_film_is_chosen_and_a_deleted_one_comes_back() {
         film.plays_what_is_there(3, 3).await;
         film.asks(Method::DELETE, &at(&first[0]), json!({})).await;
         assert_eq!(film.films("s1").len(), 1);
+        let kept = {
+            let (doc, lock) = (super::Doc::load(&film.project.folder).unwrap(), film.project.folder.lock().unwrap());
+            let video = lock.asset("Movie").unwrap().discarded[0].files["video"].clone();
+            super::purge::kept(&doc, &lock, &[], &Default::default()).contains(&video)
+        };
+        assert!(kept, "the file of a film that can come back stays");
         let gone = film.asks(Method::GET, "deleted", json!({})).await["items"].clone();
         assert_eq!([&gone[0]["name"], &gone[0]["take"], &gone[0]["noun"]], [&json!("Movie"), &json!(1), &json!("film")], "{gone}");
         film.asks(Method::POST, &format!("deleted/{}", gone[0]["id"].as_str().unwrap()), json!({})).await;
