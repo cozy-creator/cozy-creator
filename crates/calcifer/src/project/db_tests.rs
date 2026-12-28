@@ -105,10 +105,10 @@ fn current_native_append_and_committed_wal_reload_remain_authoritative() {
     let path = temp.path().join(DB);
     let mut writer = current(&path);
     let before = load(&writer, &path).unwrap();
-    let old: Vec<u8> = writer.query_row("SELECT snapshot FROM crdt_document WHERE id=1", [], |row| row.get(0)).unwrap();
+    let old = stream(&writer, &path).unwrap().bytes;
     let mut after = changed(&before, "current native words");
     assert!(commit(&mut writer, &path, &before, &mut after, &Extra::default(), vec![], || (), || ()).unwrap().is_some());
-    let appended: Vec<u8> = writer.query_row("SELECT snapshot FROM crdt_document WHERE id=1", [], |row| row.get(0)).unwrap();
+    let appended = stream(&writer, &path).unwrap().bytes;
     assert!(appended.len() > old.len() && appended.starts_with(&old));
     writer.execute("UPDATE fields SET value='\"projection only\"'", []).unwrap();
     let reader = open(&path).unwrap();
@@ -150,7 +150,7 @@ fn native_corruption_and_missing_identity_never_fall_back_to_sql() {
     let mut native = read_document(&fresh_conn, &fresh).unwrap();
     native.doc.delete(automerge::ROOT, "identity").unwrap();
     let tx = fresh_conn.unchecked_transaction().unwrap();
-    save_document(&tx, &fresh, &mut native, 0, None).unwrap();
+    save_document(&tx, &fresh, &mut native, None).unwrap();
     tx.commit().unwrap();
     set_meta(&fresh_conn, &fresh, "id", Some("sql-only")).unwrap();
     assert!(load(&fresh_conn, &fresh).is_ok(), "the native stream and its recorded heads still match");
@@ -180,8 +180,7 @@ fn local_only_mutations_do_not_commit_automerge_or_break_integrity() {
     commit(&mut conn, &path, &before, &mut after, &Extra::default(), vec![], || (), || ()).unwrap();
     assert!(integrity(&conn, &path).unwrap().is_empty());
 
-    let heads_before: String = conn.query_row("SELECT heads FROM crdt_document WHERE id = 1", [], |r| r.get(0)).unwrap();
-    let snap_before: Vec<u8> = conn.query_row("SELECT snapshot FROM crdt_document WHERE id = 1", [], |r| r.get(0)).unwrap();
+    let Stream { bytes: snap_before, heads: heads_before, .. } = stream(&conn, &path).unwrap();
 
     // Mutate only local-only fields: Asset.tried, Asset.failed, Asset.numbered, Version.run,
     // plus a pure local-only remnant asset with no versions.
@@ -205,8 +204,7 @@ fn local_only_mutations_do_not_commit_automerge_or_break_integrity() {
     }
     commit(&mut conn, &path, &loaded, &mut local_only, &Extra::default(), vec![], || (), || ()).unwrap();
 
-    let heads_after: String = conn.query_row("SELECT heads FROM crdt_document WHERE id = 1", [], |r| r.get(0)).unwrap();
-    let snap_after: Vec<u8> = conn.query_row("SELECT snapshot FROM crdt_document WHERE id = 1", [], |r| r.get(0)).unwrap();
+    let Stream { bytes: snap_after, heads: heads_after, .. } = stream(&conn, &path).unwrap();
     assert_eq!(heads_after, heads_before, "local-only mutations must not advance Automerge heads");
     assert_eq!(snap_after, snap_before, "local-only mutations must not append Automerge bytes");
     assert!(integrity(&conn, &path).unwrap().is_empty(), "local-only mutations must not break db::integrity");
@@ -275,18 +273,18 @@ fn lazy_migration_of_legacy_db_expands_delta_text_on_first_write_and_keeps_load_
         legacy_doc.doc.commit();
         let kept = rows_kept(&conn, &path).unwrap().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-        save_document(&tx, &path, &mut legacy_doc, 10, None).unwrap();
+        save_document(&tx, &path, &mut legacy_doc, None).unwrap();
         keep_rows_at(&tx, &path, kept).unwrap();
         tx.commit().unwrap();
     }
     assert!(!read_document(&conn, &path).unwrap().has_assets_namespace());
 
     // Read-only load() must succeed without mutating crdt_document.
-    let snap_before_load: Vec<u8> = conn.query_row("SELECT snapshot FROM crdt_document WHERE id = 1", [], |r| r.get(0)).unwrap();
+    let snap_before_load = stream(&conn, &path).unwrap().bytes;
     let loaded = load(&conn, &path).unwrap();
     assert_eq!(loaded.lock.asset("art").unwrap().versions.len(), 3);
     assert_eq!(loaded.lock.asset("art").unwrap().text_of(2), Some("shared fox prompt"));
-    let snap_after_load: Vec<u8> = conn.query_row("SELECT snapshot FROM crdt_document WHERE id = 1", [], |r| r.get(0)).unwrap();
+    let snap_after_load = stream(&conn, &path).unwrap().bytes;
     assert_eq!(snap_before_load, snap_after_load, "db::load must stay non-mutating");
     assert!(!read_document(&conn, &path).unwrap().has_assets_namespace());
 
@@ -315,4 +313,153 @@ fn lazy_migration_of_legacy_db_expands_delta_text_on_first_write_and_keeps_load_
     assert_eq!(art_proj.text_of(3), Some("second prompt"));
     assert_eq!(art_proj.numbered, 3);
     assert!(integrity(&conn, &path).unwrap().is_empty());
+}
+
+fn count(conn: &Connection, of: &str) -> i64 {
+    conn.query_row(&format!("SELECT COUNT(*) FROM {of}"), [], |row| row.get(0)).unwrap()
+}
+
+fn edited(conn: &mut Connection, path: &Path, words: &str) -> Stored {
+    let before = load(conn, path).unwrap();
+    let mut after = changed(&before, words);
+    commit(conn, path, &before, &mut after, &Extra::default(), vec![], || (), || ()).unwrap();
+    after
+}
+
+/// Words that don't get shorter as they're stored.
+fn noise(of: usize, bytes: usize) -> String {
+    (0..bytes / 64).map(|n| hex::encode(Sha256::digest([of.to_le_bytes(), n.to_le_bytes()].concat()))).collect()
+}
+
+#[test]
+fn an_edit_writes_a_row_and_leaves_the_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(DB);
+    let mut conn = current(&path);
+    edited(&mut conn, &path, &noise(0, 40_000));
+    let snapshot = |conn: &Connection| conn.query_row("SELECT format, snapshot, heads FROM crdt_document", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, String>(2)?))).unwrap();
+    let (was, rows) = (snapshot(&conn), count(&conn, "crdt_tail"));
+    let mut held = load(&conn, &path).unwrap();
+    for n in 1..=5 {
+        let mut after = held.clone();
+        Arc::make_mut(&mut after.written).boxes[0].fields.push((format!("seed{n}"), serde_json::json!(n)));
+        commit(&mut conn, &path, &held, &mut after, &Extra::default(), vec![], || (), || ()).unwrap();
+        held = after;
+    }
+    assert_eq!(snapshot(&conn), was);
+    assert_eq!(count(&conn, "crdt_tail"), rows + 5);
+    let longest: i64 = conn.query_row("SELECT MAX(length(bytes)) FROM (SELECT bytes FROM crdt_tail ORDER BY n DESC LIMIT 5)", [], |row| row.get(0)).unwrap();
+    assert!(longest < 2_000, "{longest} bytes for a number in a box");
+    assert_eq!(load(&open(&path).unwrap(), &path).unwrap().written, held.written);
+    assert_eq!(integrity(&conn, &path).unwrap(), Vec::<String>::new());
+
+    // A row that's missing is said, and never read as an older project.
+    conn.execute("DELETE FROM crdt_tail WHERE n = (SELECT MAX(n) - 1 FROM crdt_tail)", []).unwrap();
+    assert!(read_document(&conn, &path).is_err());
+}
+
+#[test]
+fn a_project_of_v0_1_0_stays_as_it_is_until_its_first_edit() {
+    for missing in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(DB);
+        let mut conn = current(&path);
+        edited(&mut conn, &path, "written in v0.1.0");
+        as_v0_1_0(&conn, &path);
+        conn.execute("INSERT INTO ops (id, seq, at_ms, by, words, edits, changes) VALUES (1, 1, 1, 'page', ?1, '[]', '[]')", [format!("juniper lantern {}", noise(0, 20_000))]).unwrap();
+        if missing {
+            conn.execute("INSERT INTO crdt_changes (hash, seq, actor, bytes) VALUES (?1, 1, 'x', X'00')", ["ab".repeat(32)]).unwrap();
+        }
+        let old = stream(&conn, &path).unwrap();
+        assert_eq!((old.format, old.added), (WHOLE, old.bytes.len() as i64));
+        drop(conn);
+
+        let mut conn = open(&path).unwrap();
+        assert_eq!(load(&conn, &path).unwrap().written.boxes[0].fields[0].1, serde_json::json!("written in v0.1.0"));
+        assert_eq!(identity(&conn), Some(("project-current".into(), "Current".into())));
+        assert_eq!(integrity(&conn, &path).unwrap(), Vec::<String>::new());
+        assert_eq!((stored_as(&conn).unwrap(), has_table(&conn, "crdt_changes").unwrap(), has_table(&conn, "crdt_tail").unwrap()), (WHOLE, true, false), "read, and nothing else");
+
+        edited(&mut conn, &path, "written since");
+        assert_eq!((stored_as(&conn).unwrap(), count(&conn, "crdt_tail")), (TAILED, 1));
+        let snapshot: Vec<u8> = conn.query_row("SELECT snapshot FROM crdt_document", [], |row| row.get(0)).unwrap();
+        assert!(snapshot == old.bytes, "its document is stored as it was");
+        for table in ["crdt_changes", "ops", "run_files", "project_diagnostics", "project_headers", "journal_migrations"] {
+            assert!(!has_table(&conn, table).unwrap(), "{table}");
+        }
+        assert_eq!(has_table(&conn, "crdt_changes_apart").unwrap(), missing);
+        assert_eq!(load(&conn, &path).unwrap().written.boxes[0].fields[0].1, serde_json::json!("written since"));
+        assert_eq!(integrity(&conn, &path).unwrap(), Vec::<String>::new());
+        // The words its tables had aren't left in the file.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        let file = std::fs::read(&path).unwrap();
+        let last = noise(0, 20_000);
+        for words in ["juniper lantern", &last[last.len() - 64..]] {
+            assert!(!file.windows(words.len()).any(|at| at == words.as_bytes()), "{words}");
+        }
+    }
+}
+
+#[test]
+fn a_long_tail_is_written_whole_at_the_first_edit_after_it_was_read() {
+    for old in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(DB);
+        let mut conn = current(&path);
+        let mut held = edited(&mut conn, &path, "short");
+        for n in 0..4 {
+            let mut after = changed(&held, &noise(n, 45_000));
+            commit(&mut conn, &path, &held, &mut after, &Extra::default(), vec![], || (), || ()).unwrap();
+            held = after;
+        }
+        assert!(count(&conn, "crdt_tail") >= 5, "none in the middle of the work");
+        if old {
+            as_v0_1_0(&conn, &path);
+        }
+        let long = stream(&conn, &path).unwrap();
+        assert!(long.added > FOLD, "{}", long.added);
+        let heads = held.heads.clone();
+        drop(conn);
+
+        let mut conn = open(&path).unwrap();
+        let mut before = load(&conn, &path).unwrap();
+        before.crdt = Some(Arc::new(read_document(&conn, &path).unwrap()));
+        // Somebody else is writing: it stays as it is, and nobody waited.
+        let other = open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(fold(&conn, &path, before.crdt.as_deref().unwrap()).is_err());
+        other.execute_batch("ROLLBACK").unwrap();
+        assert!(stream(&conn, &path).unwrap().bytes == long.bytes);
+        // Nor is it written whole where there's only room for the edit, which goes on. (What a project of v0.1.0 drops makes room.)
+        if !old {
+            let full = temp.path().join("full.db");
+            conn.execute("VACUUM INTO ?1", [full.to_str().unwrap()]).unwrap();
+            let mut tight = open(&full).unwrap();
+            let pages: i64 = tight.pragma_query_value(None, "page_count", |row| row.get(0)).unwrap();
+            tight.pragma_update(None, "max_page_count", pages + 8).unwrap();
+            let mut after = changed(&before, "with little room");
+            commit(&mut tight, &full, &before, &mut after, &Extra::default(), vec![], || (), || ()).unwrap();
+            let now = stream(&tight, &full).unwrap();
+            assert!(now.bytes.starts_with(&long.bytes) && now.bytes.len() > long.bytes.len());
+            assert_eq!(load(&tight, &full).unwrap().written, after.written);
+        }
+
+        // What isn't an edit of it leaves it alone, too.
+        let mut after = before.clone();
+        Arc::make_mut(&mut after.lock).asset_mut("art", "image").numbered = 7;
+        commit(&mut conn, &path, &before, &mut after, &Extra::default(), vec![], || (), || ()).unwrap();
+        assert!(stream(&conn, &path).unwrap().bytes == long.bytes);
+        before = after;
+
+        let mut after = changed(&before, "after the opening");
+        commit(&mut conn, &path, &before, &mut after, &Extra::default(), vec![], || (), || ()).unwrap();
+        let now = stream(&conn, &path).unwrap();
+        assert_eq!((now.format, count(&conn, "crdt_tail")), (TAILED, 1));
+        assert!(now.added < 10_000, "{}", now.added);
+        assert_eq!(after.crdt.as_deref().unwrap().added, 0);
+        let mut doc = read_document(&conn, &path).unwrap();
+        assert!(doc.has(&heads), "with all that was written before");
+        assert_eq!(load(&conn, &path).unwrap().written, after.written);
+        assert_eq!(integrity(&conn, &path).unwrap(), Vec::<String>::new());
+    }
 }
