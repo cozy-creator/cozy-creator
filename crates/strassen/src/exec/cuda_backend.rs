@@ -18531,6 +18531,8 @@ impl LiveExecBackend {
                     .map_err(|e| map_strassen_err(&node.name, 0, e))
                 }
             }
+            // `kernels` has none for a card, so no plan gets here.
+            OpKind::ToRam | OpKind::FromRam { .. } => Err(ExecError::Backend { context: node.name.clone(), detail: "no value waits in RAM on a card yet".to_owned() }),
             OpKind::WriteSlice { axes, const_starts } => {
                 let base_desc = input_descs[0];
                 let upd_desc = input_descs[1];
