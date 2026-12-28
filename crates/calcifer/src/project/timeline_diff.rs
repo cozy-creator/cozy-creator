@@ -35,8 +35,12 @@ fn fmt_continue(cf: Option<&ContinueFrom>) -> String {
 fn fmt_ref(r: &ShotRef) -> String {
     match r {
         ShotRef::Mention { mention, .. } => mention.clone(),
-        ShotRef::ShotFrame { shot_id, selector, .. } => {
-            format!("<{shot_id}:{}>", selector.selector_text())
+        ShotRef::ShotFrame { shot_id, selector, label, subject, .. } => {
+            let at = format!("<{shot_id}:{}>", selector.selector_text());
+            match (label, subject) {
+                (Some(name), Some(looks)) => format!("{name} ({looks}) out of {at}"),
+                _ => at,
+            }
         }
         ShotRef::Digest { sha256, .. } => sha256.chars().take(18).collect(),
     }

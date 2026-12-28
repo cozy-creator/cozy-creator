@@ -69,6 +69,14 @@ Every shot is one concrete MiniMax-H3 invocation at `24 fps` with a hard ceiling
 
 Establish shared room geometry, props, and lighting in a **Master Shot** (`shot-master`), then cite exact moments (`<shot-master:2.0s>`, `<shot-master:172>`, `<shot-master:last>`) in dependent close-ups or reverse shots' `refs[]` or `keyframes[]`. Editorial playback order is decoupled from generation order: Calcifer topologically sorts all `continue_motion`, `refs[]`, `keyframes[]`, and prompt `<shotId:t>` edges automatically, so a close-up at `0:00` may legally depend on a Master Shot placed at `0:15` — as long as the dependency graph has **zero cycles** and no shot references itself.
 
+**Keep people, room and light the same across shots.** H3 makes every shot from its own prompt and references alone and remembers nothing of the others.
+
+- **Notes first:** with the first plan, write down in `continuity_ledger` the place, the light, the colors and each person's looks (hair, age, build, every piece of clothing with its color). Repeat those words in every shot they hold for. The notes are the user's as well: change one only when the user asks for that change.
+- **Somebody with a box** (`<Paul>`): reference the box in every shot they're in. Nothing else is needed.
+- **Somebody without a box who is in more than one shot:** in every later shot they're in, add `{ "target": "<shot-1:0s>", "role": "character", "name": "Mara", "looks": "a woman of about 30, short black hair, red wool coat" }` to `refs[]`, and write `<Mara>` in the prompt where she acts, but no line of your own for her in `subject_definitions:` and `retention_analysis:` (keep both headers): Cozy writes those. Cozy finds her in that shot's film, from the given second to its end, and cuts her out, so she keeps her face. `target` is the shot that shows her face best, never the shot before by default; a later second if she changed clothes.
+- **A place that a later shot returns to:** the same with `"role": "background"`, `"name": "Kitchen"` and what the place looks like in `looks`: Cozy takes a part of it with nobody in it. Not needed with `continue_motion: true` from that place.
+- Only who is really in the shot: H3 shows everybody it's given.
+
 ### 3.4 Shot vs. Clip Slicing & V2 Cutaways
 
 The common case is 1 `Shot` to 1 full-length `Clip` on `track: "V1"`. For **Razor intercutting**, place multiple non-overlapping `Clip` slices of ONE `Shot` (`[0.0, 8.0)` then cutaway then `[8.0, 14.0)`) so both slices share one render. For **V2 Cutaways**, stack a `Clip` on `track: "V2"` over an unbroken `V1` clip for reaction inserts or B-roll without breaking `V1`'s motion or audio continuity. Clips on the same track (`V1` or `V2`) must never overlap.
@@ -120,7 +128,7 @@ Call `edit_video_timeline` with `{ "summary": "<short Undo label, 1..=120 chars>
 
 - `ShotSpec`: `{ "id": "[A-Za-z0-9_-]{1,48}", "label"?: string, "duration_s": 5.0..=15.0, "prompt": string, "refs"?: RefSpec[], "keyframes"?: KeyframeSpec[], "hear_source_audio"?: bool, "generate_audio"?: bool, "edit_mode"?: "vfx_edit"|"character_swap"|"head_swap"|"motion_transfer"|"style_transfer", "edit_source_id"?: string, "continue_motion"?: bool, "carried_frames"?: 0|22|39|56 }`.
 - `ClipSpec`: `{ "id": string, "shot_id": string, "track": "V1"|"V2", "at_s": f64, "in_s"?: f64, "out_s"?: f64, "continue_motion"?: bool, "carried_frames"?: 0|22|39|56, "audio_mode"?: "use_shot"|"mute"|"replace"|"mix", "audio_gain_db"?: f64 }`.
-- `RefSpec`: either a bare string shorthand (`"<Paul>"`, `"<shot-master:2.0s>"`, `"<shot-master:last>"`, `"<Video1:48-120>"`) OR `{ "target": string, "role"?: "character"|"prop"|"background"|"subject"|"video"|"audio"|"voice_reference"|"world_state", "voice_owner"?: "<Paul>" }`.
+- `RefSpec`: either a bare string shorthand (`"<Paul>"`, `"<shot-master:2.0s>"`, `"<shot-master:last>"`, `"<Video1:48-120>"`) OR `{ "target": string, "role"?: "character"|"prop"|"background"|"subject"|"video"|"audio"|"voice_reference"|"world_state", "voice_owner"?: "<Paul>", "name"?: string, "looks"?: string }`. `name` and `looks` go together and only with a moment of another shot as `target` (3.3): not that frame, but who or what is described.
 - `KeyframeSpec`: `{ "image": "<StartImg>" | "<shot-1:last>" | "<Video1:7.2s>", "at_s": f64 }`.
 - `EditSourceSpec`: `{ "id": string, "source": "<Video1>", "at_s": f64, "in_s": f64, "out_s": f64, "retain_audio"?: bool }`.
 - `AudioTrackSpec`: `{ "id": string, "source": "<Song1>", "at_s": f64, "in_s": f64, "out_s": f64, "lane"?: 0..=3, "feed_to_model"?: bool, "gain_db"?: f64, "muted"?: bool }`.

@@ -316,7 +316,8 @@ pub fn schema(tools: &[Tool]) -> Value {
                         ]
                     },
                     "label": {"type": ["string", "null"]},
-                    "subject": {"type": ["string", "null"]}
+                    "subject": {"type": ["string", "null"], "maxLength": 400},
+                    "place": {"type": "boolean"}
                 }
             },
             {

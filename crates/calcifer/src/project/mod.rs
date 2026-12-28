@@ -21,6 +21,7 @@ mod db;
 mod deleted;
 mod crdt;
 mod crop;
+mod cutouts;
 mod director_chat;
 mod director_sync;
 mod timeline_diff;
@@ -5355,6 +5356,8 @@ struct Walk {
     stays: Mutex<BTreeSet<String>>,
     /// Runs being sent, by key: recorded as owed before they go, and nothing to follow until they have gone.
     on_the_way: Mutex<HashSet<String>>,
+    /// Held while a shot looks for whom it takes over from another (`cutouts`).
+    looking: tokio::sync::Mutex<()>,
     /// What it did not make, for its last word.
     missed: Mutex<Missed>,
     /// How many runs failed each way on each machine: (machine, code, message).
@@ -5791,6 +5794,7 @@ impl Walk {
             cut: Mutex::default(),
             stays: Mutex::default(),
             on_the_way: Mutex::default(),
+            looking: Default::default(),
             missed: Mutex::default(),
             faults: Mutex::default(),
             stopped: Mutex::default(),
@@ -8871,6 +8875,7 @@ impl Walk {
                         None => false,
                     };
 
+                    let (cutouts, unfound) = self.cut_out(&key_clone, &name_clone, &timeline_snap, &shot, &target_clone, priority).await?;
                     let prep = {
                         let access = vault::admit_work(&self.project).await?;
                         let _row = self.films(&name_clone, &format!("preparing shot {}", shot.id));
@@ -8890,6 +8895,7 @@ impl Walk {
                                 stand,
                                 shot_seed,
                                 allow_pickup_latents,
+                                &cutouts,
                             )
                         })?
                     };
@@ -8939,6 +8945,7 @@ impl Walk {
 
                     let mut payload = bound.payload;
                     let mut shot_warnings = prep.warnings;
+                    shot_warnings.extend(unfound);
                     shot_warnings.extend(bound.warnings);
 
                     // Stamp `voice_owner` from `ShotRef::Mention` onto bound audio references.
@@ -8976,7 +8983,13 @@ impl Walk {
                                     .entry("references".to_owned())
                                     .or_insert_with(|| json!([]));
                                 if let Some(arr) = refs.as_array_mut() {
-                                    arr.extend(prep.extra_prompt_refs);
+                                    for more in prep.extra_prompt_refs {
+                                        // One the words name is bound already: this says the rest of it.
+                                        match arr.iter_mut().find(|held| held["key"] == more["key"]).and_then(Value::as_object_mut) {
+                                            Some(held) => held.extend(more.as_object().cloned().unwrap_or_default()),
+                                            None => arr.push(more),
+                                        }
+                                    }
                                 }
                             }
                             _ => {}

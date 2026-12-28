@@ -36,6 +36,11 @@ fn two_shots() -> Value {
 impl Film {
     async fn of(root: &std::path::Path) -> Self {
         let (api, project, _) = plain_tests::stage(root).await;
+        Self::within(api, project, root).await
+    }
+
+    /// What it's made of lies in `root`.
+    async fn within(api: Arc<Api>, project: Arc<Project>, root: &std::path::Path) -> Self {
         let told = silent_machine(&api, "rental", root.join("rental.key")).await;
         let clip = root.join("clip.mp4");
         filmed(&clip, "testsrc2=", 5);
@@ -310,5 +315,210 @@ fn a_film_is_no_take_of_a_box_that_has_none() {
         let files = doc.version_files(doc.find("Performer").unwrap(), 1, &lock);
         assert_eq!(files.as_ref().and_then(super::folder::main_of), Some(&sha));
         api.down().await.unwrap();
+    });
+}
+
+impl Film {
+    async fn run(&self, number: u64) -> crate::store::RunRow {
+        self.accepted(number).await;
+        self.api.projects.store(&self.api, &self.project.id).await.unwrap().run_by_number(number).unwrap().unwrap()
+    }
+
+    /// What run `number` was sent.
+    async fn sent(&self, number: u64) -> Value { serde_json::from_str(self.run(number).await.spec.payload.as_ref().unwrap().get()).unwrap() }
+
+    /// Its machine has searched for run `number`: with `picture`, it's of the first it was asked for; with none, nobody is in the film. Err: it failed.
+    async fn searched(&self, number: u64, picture: Result<Option<&std::path::Path>, ()>) {
+        let run = self.run(number).await;
+        let outcome = match picture {
+            Err(()) => json!({"status": "failed"}),
+            Ok(None) => json!({"status": "succeeded", "result": {"of": []}, "outputs": []}),
+            Ok(Some(picture)) => {
+                let bytes = std::fs::read(picture).unwrap();
+                self.told.made.lock().unwrap().insert((run.sent_id().as_str().to_owned(), "pictures".to_owned()), bytes.clone().into());
+                let still = json!({"output": "pictures", "index": 1, "rev": 1, "length": bytes.len(), "digest": super::folder::hash(picture).unwrap(), "media_type": "image/png"});
+                json!({"status": "succeeded", "result": {"of": [0]}, "outputs": [still]})
+            }
+        };
+        let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
+        let events = store.settle(run.id.as_str(), &serde_json::from_value(outcome).unwrap(), 1).unwrap();
+        self.api.calcifer.publish(&run.id, events);
+        self.api.calcifer.wake(&run.id);
+    }
+
+    fn warnings(&self) -> Vec<String> { self.project.folder.lock().unwrap().asset("Movie").unwrap().versions.last().unwrap().warnings.clone() }
+}
+
+const MARA: &str = "a woman of about 30, short black hair, red wool coat";
+
+/// The second shot takes Mara over from the first, as she is after its first second.
+fn with_mara(plan: &mut Value) {
+    plan["shots"][1]["prompt"] = json!("<Mara> walks back onto the quay.");
+    plan["shots"][1]["refs"] = json!([{"kind": "shot_frame", "shot_id": "s1", "selector": {"by": "seconds", "at_s": 1.0}, "label": "Mara", "subject": MARA}]);
+}
+
+fn still_at(root: &std::path::Path) -> PathBuf {
+    let still = root.join("still.png");
+    let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"]).arg(&still).status().unwrap();
+    assert!(made.success());
+    still
+}
+
+/// Whom a shot takes over is looked for in the film of the shot they were in, shown to H3 by their name, and not looked for again while neither changed.
+/// The picture isn't left among the project's files.
+#[test]
+fn whom_a_shot_takes_over_is_cut_out_of_the_other_shots_film() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let still = still_at(root.path());
+        let picture = super::folder::hash(&still).unwrap();
+        film.changes(with_mara).await;
+        film.renders().await;
+        film.makes(1).await;
+        assert!(film.run(2).await.target.contains("character/find_in_video"), "{}", film.run(2).await.target);
+        let look = json!([{"looks": format!("Mara: {MARA}"), "place": false, "from_s": 1.0, "until_s": 5.0}]);
+        let asked = film.sent(2).await;
+        assert_eq!((&asked["video"], &asked["look_for"]), (&json!(super::folder::hash(&film.clip).unwrap()), &look));
+        film.searched(2, Ok(Some(&still))).await;
+
+        let shown = |sent: &Value| {
+            let of: Vec<Value> = sent["prompt"]["references"].as_array().unwrap().iter().map(|one| json!([one["key"], one["file"], one["asset_type"], one["role"], one["description"]])).collect();
+            assert_eq!(of, [json!(["Mara", picture, "character", "returns", MARA])]);
+            assert!(sent["prompt"]["text"].as_str().unwrap().starts_with("<Mara> walks back"), "{}", sent["prompt"]["text"]);
+        };
+        shown(&film.sent(3).await);
+        assert!(film.run(3).await.inputs.iter().any(|(input, _)| input.to_string() == picture), "the picture isn't sent along");
+        film.makes(3).await;
+        film.lands(1).await;
+        assert_eq!((film.runs().await, film.warnings()), (3, Vec::<String>::new()));
+        assert!(!film.project.folder.lock().unwrap().files.contains_key(&picture), "the picture stays among the project's files");
+
+        film.changes(|plan| plan["shots"][1]["prompt"] = json!("<Mara> walks back onto the quay, in the rain.")).await;
+        film.renders().await;
+        shown(&film.sent(4).await);
+        film.makes(4).await;
+        film.lands(2).await;
+        assert_eq!(film.runs().await, 4, "she was looked for again");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Of an encrypted project, neither the picture of whom a shot takes over nor what's said of them is outside of it, while it's made and after.
+#[test]
+fn whom_a_shot_takes_over_stays_in_an_encrypted_project() {
+    use super::vault::locking_tests::{VAULT_TEST_SERIAL, clocks_off, make_api, open_test_vault};
+    if without_ffmpeg() { return }
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let (temp, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = platform::durable::canonical(temp.path()).unwrap();
+        let api = make_api(&root);
+        let vault = open_test_vault(&api, &root, "film", "one");
+        clocks_off(&vault.root);
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        let film = Film::within(api, project, own.path()).await;
+        let still = still_at(own.path());
+        let picture = std::fs::read(&still).unwrap();
+        let outside = || {
+            let (mut dirs, mut found, mut inside) = (vec![root.clone()], vec![], 0);
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path()) {
+                    if entry.is_dir() { dirs.push(entry); continue }
+                    let held = std::fs::read(&entry).unwrap_or_default();
+                    let has = |what: &[u8]| held.windows(what.len()).any(|part| part == what);
+                    if !has(&picture) && !has(MARA.as_bytes()) { continue }
+                    if entry.starts_with(&film.project.folder.dir) { inside += 1 } else { found.push(entry) }
+                }
+            }
+            (found, inside > 0)
+        };
+        film.changes(with_mara).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.searched(2, Ok(Some(&still))).await;
+        film.accepted(3).await;
+        assert_eq!(outside(), (vec![], true), "while the shot is made");
+        film.makes(3).await;
+        film.lands(1).await;
+        assert_eq!(outside(), (vec![], true), "once it's made");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Who isn't found is said so, and the shot is made without them.
+#[test]
+fn a_shot_is_made_without_whom_nobody_finds() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(with_mara).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.searched(2, Ok(None)).await;
+        let sent = film.sent(3).await;
+        assert!(sent["prompt"]["references"].as_array().is_none_or(Vec::is_empty), "{sent}");
+        assert!(sent["prompt"].to_string().contains("Mara walks back") && !sent["prompt"].to_string().contains("<Mara>"), "{sent}");
+        film.makes(3).await;
+        film.lands(1).await;
+        assert!(film.warnings().iter().any(|said| said.starts_with("No picture of Mara was found in the shot they were in")), "{:?}", film.warnings());
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A search that failed isn't one that found nobody: the shot isn't made without her, the finished one stays, and the next render looks again. Her
+/// picture is kept by its film's hash, and goes with that film.
+#[test]
+fn a_failed_search_makes_no_shot_and_a_picture_goes_with_its_film() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let still = still_at(root.path());
+        film.changes(with_mara).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.searched(2, Err(())).await;
+        let why = || film.project.folder.lock().unwrap().asset("Movie").and_then(|held| held.failed.as_ref().map(|failed| failed.error.message.clone()));
+        let fails = async { while why().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(60), fails).await.expect("the render goes on");
+        assert!(why().unwrap().contains("couldn't look for Mara in another shot"), "{:?}", why());
+        assert_eq!((film.runs().await, film.takes(), film.versions().len()), (2, [1, 0], 0), "the shot was made and paid without her");
+
+        film.renders().await;
+        film.searched(3, Ok(Some(&still))).await;
+        film.makes(4).await;
+        film.lands(1).await;
+        assert_eq!((film.runs().await, film.takes()), (4, [1, 1]));
+
+        let clips = film.project.folder.dir.join(".vault-calcifer").join("clips");
+        let of = super::folder::hash(&film.clip).unwrap();
+        let kept = || std::fs::read_dir(&clips).unwrap().flatten().filter(|file| file.file_name().to_string_lossy().starts_with(of.trim_start_matches("sha256:"))).count();
+        assert_eq!(kept(), 1);
+        super::purge::forget_derived(&film.project.folder.dir, &std::collections::BTreeSet::from([of.clone()]), &super::purge::caches(&film.api));
+        assert_eq!(kept(), 0, "her picture outlives its film");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Stopped while it looks for somebody, a render ends the search too, and makes nothing more.
+#[test]
+fn a_stop_ends_the_search_too() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(with_mara).await;
+        film.renders().await;
+        film.makes(1).await;
+        let search = film.run(2).await;
+        film.asks(Method::POST, "cancel", json!({"names": ["Movie"]})).await;
+        let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
+        let ends = async { while !store.run(search.id.as_str()).unwrap().unwrap().cancel_requested { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(60), ends).await.expect("the search goes on");
+        assert_eq!((film.runs().await, film.takes()), (2, [1, 0]));
+        film.api.down().await.unwrap();
     });
 }

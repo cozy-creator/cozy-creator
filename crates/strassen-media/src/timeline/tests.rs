@@ -308,6 +308,7 @@ fn dag_topological_wave_sort_renders_forward_referenced_master_before_opening_cl
         selector: FrameSelector::Seconds { at_s: 2.0 },
         label: Some("Room lighting".into()),
         subject: None,
+        place: false,
     });
     cu_open.keyframes.push(ShotKeyframe {
         image: "<master:last>".into(),
@@ -322,6 +323,7 @@ fn dag_topological_wave_sort_renders_forward_referenced_master_before_opening_cl
         selector: FrameSelector::Frame { frame: 24 },
         label: None,
         subject: None,
+        place: false,
     });
 
     let tl = Timeline {
@@ -487,6 +489,7 @@ fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
                     selector: FrameSelector::Last,
                     label: None,
                     subject: None,
+                    place: false,
                 }],
                 ..shot("s2", 120, "Shot 2")
             },

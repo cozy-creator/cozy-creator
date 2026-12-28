@@ -492,13 +492,15 @@ pub(super) fn takes(project: &Project, edit: &str, name: &str, arguments: &Value
 /// What a call of `edit_video_timeline` on `box_name` would take from a person: deleting existing
 /// shots (unless created for this same message with no rendered films), overwriting non-empty
 /// shot prompts not authored during this same message, or removing/replacing existing clips/cuts,
-/// source videos, audio tracks, per-shot references, or pinned keyframes.
+/// source videos, audio tracks, per-shot references, or pinned keyframes, or
+/// writing over notes on the continuity that aren't this message's own (`own_notes`).
 pub(super) fn timeline_takes(
     box_name: &str,
     current: Option<&strassen_media::timeline::Timeline>,
     ops: &[super::timeline_edit::TimelineOp],
     own_created_shots: &BTreeSet<String>,
     own_authored_prompts: &BTreeMap<String, String>,
+    own_notes: &super::timeline_edit::Notes,
     rendered_shots: &BTreeSet<String>,
 ) -> Option<Takes> {
     use super::timeline_edit::{
@@ -512,6 +514,7 @@ pub(super) fn timeline_takes(
             || !tl.clips.is_empty()
             || !tl.edit_sources.is_empty()
             || !tl.audio_tracks.is_empty()
+            || tl.continuity.is_some()
     })?;
     let existing: BTreeMap<String, &strassen_media::timeline::Shot> = current
         .shots
@@ -709,6 +712,7 @@ pub(super) fn timeline_takes(
         }
     }
 
+    let noted = super::timeline_edit::notes_taken(current, ops, own_notes);
     if deleted.is_empty()
         && overwritten.is_empty()
         && removed_clips.is_empty()
@@ -716,6 +720,7 @@ pub(super) fn timeline_takes(
         && removed_audio.is_empty()
         && removed_refs.is_empty()
         && removed_keyframes.is_empty()
+        && noted.is_empty()
     {
         return None;
     }
@@ -748,10 +753,14 @@ pub(super) fn timeline_takes(
     if !removed_keyframes.is_empty() {
         parts.push(format!("remove keyframes from {}", all(&removed_keyframes)));
     }
+    if !noted.is_empty() {
+        parts.push(format!("write over the notes on {}", all(&noted)));
+    }
 
     let prep = if overwritten.is_empty()
         && removed_refs.is_empty()
         && removed_keyframes.is_empty()
+        && noted.is_empty()
     {
         "from"
     } else {
