@@ -44,7 +44,7 @@ async fn a_file_that_comes_after_undo_ended_goes_too() {
         let deletes = || drop(assets::deleted(&api, &project, &project.id, "Boat").map_err(|refused| refused.0).unwrap());
         if !listed_first { deletes() }
         let coming = walk.land(&key, &run).unwrap();
-        folder.update_walk(|walk| drop(walk.pending.remove(&key))).unwrap();
+        folder.update_walk(|walk| walk.over(&key)).unwrap();
         assert_eq!(coming.is_some(), listed_first);
         if listed_first { deletes() }
         let deleted = || folder.lock().unwrap().assets.iter().filter(|(at, held)| at.starts_with(&name_key("Boat")) && held.holds()).count();
@@ -98,7 +98,7 @@ async fn a_deleted_box_waits_only_for_a_render_that_uses_it() {
     folder.act(|| {
         folder.keep_snapshot(&digest, &snapshot)?;
         folder.update_walk(|walk| {
-            walk.walk.asks.push(folder::Ask { id: "waits".into(), digest: digest.clone(), takes: vec![take.clone()], ..Default::default() });
+            walk.walk.asks.push(folder::Ask { id: "waits".into(), digest: digest.clone(), takes: vec![take.clone()].into(), ..Default::default() });
             walk.walk.runs.insert(42, None);
         })
     }).unwrap();
@@ -290,7 +290,7 @@ async fn a_take_of_a_box_deleted_twice_has_the_time_of_the_second() {
         })).unwrap());
         let walk = Walk::new(&api, &project);
         let coming = walk.land(&key, &run).unwrap();
-        folder.update_walk(|walk| drop(walk.pending.remove(&key))).unwrap();
+        folder.update_walk(|walk| walk.over(&key)).unwrap();
         let landing = root.path().join("landing.png");
         std::fs::write(&landing, "a second boat").unwrap();
         let made = Landed { run_id: &run.id, run: 42, target: "org/pkg/fn", output: "image", index: 0, digest: &digest, measured: None };

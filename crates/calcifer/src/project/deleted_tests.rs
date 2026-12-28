@@ -245,7 +245,7 @@ async fn a_take_that_a_waiting_render_reads_stays() {
     let take = Take { key: super::new_key(), asset: "Boat".into(), number: 1, ..Default::default() };
     folder.act(|| {
         folder.keep_snapshot(&digest, &snapshot)?;
-        folder.update_walk(|walk| walk.walk.asks.push(Ask { id: "waits".into(), digest: digest.clone(), takes: vec![take.clone()], ..Default::default() }))
+        folder.update_walk(|walk| walk.walk.asks.push(Ask { id: "waits".into(), digest: digest.clone(), takes: vec![take.clone()].into(), ..Default::default() }))
     }).unwrap();
     page.ask("DELETE", "assets/Performer/versions/1", Value::Null).await;
     let item = page.deleted().await.items.remove(0);
