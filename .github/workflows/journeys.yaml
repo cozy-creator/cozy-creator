@@ -266,17 +266,17 @@ jobs:
                 PINS_FILE="$RUNNER_TEMP/kernel-pins.toml"
                 scripts/ci/fetch-verified-kernel-pins.sh "$PINS_FILE" linux-x86_64
                 COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --release -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
-                cargo build --locked --release -p cozy-journeys --bin cozy-journeys
+                cargo build --locked --bin cozy-journeys
                 COZY_BIN="$PWD/target/release/cozy"
-                JOURNEYS_BIN="$PWD/target/release/cozy-journeys"
+                JOURNEYS_BIN="$PWD/target/debug/cozy-journeys"
                 ;;
               rc-dev)
                 PINS_FILE="$RUNNER_TEMP/kernel-pins.toml"
                 scripts/ci/fetch-verified-kernel-pins.sh "$PINS_FILE" linux-x86_64
                 COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --profile rc-dev -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
-                cargo build --locked --profile rc-dev -p cozy-journeys --bin cozy-journeys
+                cargo build --locked --bin cozy-journeys
                 COZY_BIN="$PWD/target/rc-dev/cozy"
-                JOURNEYS_BIN="$PWD/target/rc-dev/cozy-journeys"
+                JOURNEYS_BIN="$PWD/target/debug/cozy-journeys"
                 ;;
               *)
                 cargo build --locked --bin cozy --bin cozy-journeys
@@ -554,9 +554,9 @@ jobs:
             [ -n "$COZY_BIN" ] && [ -f "$COZY_BIN" ] || { echo "::error::could not locate cozy binary in release_binary_url"; exit 1; }
             chmod +x "$COZY_BIN"
             "$COZY_BIN" --version
-            cargo build --locked --profile rc-dev --bin cozy-journeys --bin cozy-eval
-            JOURNEYS_BIN="$PWD/target/rc-dev/cozy-journeys"
-            EVAL_BIN="$PWD/target/rc-dev/cozy-eval"
+            cargo build --locked --bin cozy-journeys --bin cozy-eval
+            JOURNEYS_BIN="$PWD/target/debug/cozy-journeys"
+            EVAL_BIN="$PWD/target/debug/cozy-eval"
           elif [ -n "$TAG" ] && gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Downloading exact candidate release binary for tag $TAG"
             gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p cozy-x86_64-unknown-linux-gnu.tar.gz -D "$CAND_DIR" --clobber
@@ -574,9 +574,9 @@ jobs:
             COZY_BIN="$CAND_DIR/cozy-x86_64-unknown-linux-gnu/cozy"
             chmod +x "$COZY_BIN"
             "$COZY_BIN" --version
-            cargo build --locked --profile rc-dev --bin cozy-journeys --bin cozy-eval
-            JOURNEYS_BIN="$PWD/target/rc-dev/cozy-journeys"
-            EVAL_BIN="$PWD/target/rc-dev/cozy-eval"
+            cargo build --locked --bin cozy-journeys --bin cozy-eval
+            JOURNEYS_BIN="$PWD/target/debug/cozy-journeys"
+            EVAL_BIN="$PWD/target/debug/cozy-eval"
           else
             pnpm --dir web/app install --frozen-lockfile
             pnpm --dir web/app build
@@ -585,10 +585,10 @@ jobs:
             case "$BUILD_PROFILE" in
               release)
                 COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --release -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
-                cargo build --locked --release --bin cozy-journeys --bin cozy-eval
+                cargo build --locked --bin cozy-journeys --bin cozy-eval
                 COZY_BIN="$PWD/target/release/cozy"
-                JOURNEYS_BIN="$PWD/target/release/cozy-journeys"
-                EVAL_BIN="$PWD/target/release/cozy-eval"
+                JOURNEYS_BIN="$PWD/target/debug/cozy-journeys"
+                EVAL_BIN="$PWD/target/debug/cozy-eval"
                 ;;
               debug)
                 COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
@@ -599,10 +599,10 @@ jobs:
                 ;;
               *)
                 COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --profile rc-dev -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
-                cargo build --locked --profile rc-dev --bin cozy-journeys --bin cozy-eval
+                cargo build --locked --bin cozy-journeys --bin cozy-eval
                 COZY_BIN="$PWD/target/rc-dev/cozy"
-                JOURNEYS_BIN="$PWD/target/rc-dev/cozy-journeys"
-                EVAL_BIN="$PWD/target/rc-dev/cozy-eval"
+                JOURNEYS_BIN="$PWD/target/debug/cozy-journeys"
+                EVAL_BIN="$PWD/target/debug/cozy-eval"
                 ;;
             esac
           fi
