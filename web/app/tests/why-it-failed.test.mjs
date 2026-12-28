@@ -27,6 +27,8 @@ it("a box says why its last render failed after a reload too, until it's asked a
     assert.deepEqual(says(), [FAILURE.message, "failed"], "as the page opens")
     read({ failure: FAILURE, fields: { prompt: "other words" } })
     assert.deepEqual(says(), [FAILURE.message, "failed"], "its words changed")
+    read({ failure: FAILURE, pinned: true, prefixes: [{ number: 1, id: "take-1" }] })
+    assert.deepEqual(says(), [FAILURE.message, "failed"], "with an approved take too")
     read({ failure: FAILURE, standing: "making" })
     assert.deepEqual(says(), [undefined, "queued"], "asked again, by whoever it was")
     read({})
