@@ -1530,7 +1530,7 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.backend().engine().model_ceiling_bytes()
     }
 
-    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>, ram: u64) -> AuthorResult<(u64, u64, bool)> {
+    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>, ram: u64) -> AuthorResult<[u64; 3]> {
         self.session.step_bytes(graph, head, ram)
     }
 

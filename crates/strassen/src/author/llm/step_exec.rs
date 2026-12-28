@@ -1203,7 +1203,7 @@ pub struct Room {
     pub fits: usize,
     /// A chat is best summed up before it's longer than this.
     pub target: usize,
-    /// It's no longer because RAM is short: experts of its model stay on the card that would make room for it there.
+    /// With more RAM it would be longer: experts of its model stay on the card that would make room for it there.
     pub short_of_ram: bool,
 }
 
@@ -1260,8 +1260,7 @@ pub(super) fn room_on_card<'r>(
     drafts: bool,
     wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<(usize, bool)> {
-    let mut lacks_ram = false;
-    let mut takes = |room: usize| -> AuthorResult<(usize, [f64; 2])> {
+    let mut takes = |room: usize| -> AuthorResult<(usize, [f64; 3])> {
         let (ids, positions) = ([0; PROMPT_PIECE], [0; PROMPT_PIECE]);
         let step = Step {
             ids: &ids,
@@ -1280,12 +1279,11 @@ pub(super) fn room_on_card<'r>(
             true => drafted_round(host, session, model, false, room, recorded.in_place, wrap)?.1,
             false => None,
         };
-        let (whole, least, lacks) = host.step_bytes(&recorded.graph, head.as_ref().map(|head| &head.graph), ram)?;
-        lacks_ram |= lacks;
+        let bytes = host.step_bytes(&recorded.graph, head.as_ref().map(|head| &head.graph), ram)?;
         // Twice: a question during a summary needs a state of its own beside the summary's.
         let kept = recorded.kept.iter().chain(head.iter().flat_map(|head| &head.kept));
         let states = 2.0 * kept.map(|kept| kept.with_room(room).byte_len().unwrap_or(0)).sum::<u64>() as f64;
-        Ok((room, [whole as f64 + states, least as f64 + states]))
+        Ok((room, bytes.map(|bytes| bytes as f64 + states)))
     };
     let far = kv_bucket_capacity(limit.min(LONGEST_CHAT));
     let mut points = vec![takes(far)?];
@@ -1297,8 +1295,17 @@ pub(super) fn room_on_card<'r>(
             points.insert(0, takes(PROMPT_PIECE)?);
         }
     }
-    let room = most_tokens(&points, card, limit);
-    Ok((room, lacks_ram && room < limit.min(LONGEST_CHAT)))
+    Ok(most_tokens_now(&points, card, limit))
+}
+
+/// [`most_tokens`] by the first two of what each of `points` takes, and whether a chat would be let grow longer by the last in place of
+/// the first: with RAM for all experts that can leave the card.
+pub(super) fn most_tokens_now(points: &[(usize, [f64; 3])], card: u64, limit: usize) -> (usize, bool) {
+    let [now, with_ram] = [0, 2].map(|whole| {
+        let points: Vec<_> = points.iter().map(|&(tokens, takes)| (tokens, [takes[whole], takes[1]])).collect();
+        most_tokens(&points, card, limit)
+    });
+    (now, now < with_ram.min(LONGEST_CHAT))
 }
 
 /// How many tokens fit in `card` bytes, up to `limit`, by what each of `points` takes with all of the

@@ -802,6 +802,26 @@ mod mtp_auto_tests {
         assert_eq!(most_tokens(&[takes(40_960)], 30e9 as u64, 40_960), 40_960);
     }
 
+    /// RAM would take 8 GB of experts off the card.
+    #[test]
+    fn a_conversation_is_short_for_want_of_ram_only_if_more_would_make_it_longer() {
+        let takes = |tokens: usize| {
+            let all = 2e9 + 57e3 * tokens as f64;
+            (tokens, [20e9 + all, 1e9 + all, 12e9 + all])
+        };
+        let points = [4096, 65_536, 131_072].map(takes);
+        for (card, expected) in [
+            (24e9, (34_816, true)),
+            (60e9, (262_144, false)),
+            // The weights don't fit here even with the RAM, so they're streamed either way.
+            (8e9, (86_016, false)),
+            // Here they would with it, but that leaves less than streaming does.
+            (15e9, (208_896, false)),
+        ] {
+            assert_eq!(most_tokens_now(&points, card as u64, 262_144), expected, "{card}");
+        }
+    }
+
     /// A conversation longer than fits its card is read all the same, and says what does fit. Once there's no memory for it,
     /// it's refused with that number, and a shorter one with what happened.
     #[test]
