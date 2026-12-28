@@ -78,7 +78,7 @@ impl GpuRecord {
     /// GPU limits nothing, and what's free lacks those already.
     fn leased_room(&self, lease: &ExternalGpuLease) -> u64 {
         let whole = self.total_vram > 0 && lease.vram_cap_bytes >= self.total_vram;
-        if whole { lease.vram_cap_bytes } else { lease.vram_cap_bytes.saturating_sub(LEAST_VRAM_BYTES) }
+        if whole { self.total_vram } else { lease.vram_cap_bytes.saturating_sub(LEAST_VRAM_BYTES) }
     }
     pub(super) fn is_live(&self) -> bool {
         self.registered && !matches!(self.state, GpuState::Out { .. })
@@ -4653,6 +4653,14 @@ mod tests {
         let (_, least, ..) = c.external_lease_request_spec().unwrap();
         assert_eq!(least, 24 * GIB);
         assert_eq!(dispatched(&c.apply(Tick(6), of(least))), [JobId(2)]);
+
+        // A limit above what a small GPU has is no room there: 11.8 GiB fit neither its 8 nor the 11.5 that 12 leave on the other.
+        let mut c = leased(2, 2, 12);
+        c.gpus.values_mut().find(|r| r.ordinal == 0).unwrap().total_vram = 8 * GIB;
+        let mut between = job(3, Priority::Normal, "h3", vec![1]);
+        (between.per_rank_vram_bytes, between.needs_vram_bytes) = (12_083 * MIB, Some(12_083 * MIB));
+        assert!(dispatched(&c.apply(Tick(4), Event::SubmitJob(between))).is_empty());
+        assert!(c.held_external_lease_insufficient_for_waiting());
     }
 
     /// The GPU is asked back while a run waits for one that it called: both end first, with what it calls after that, and nothing else starts.
