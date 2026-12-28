@@ -154,7 +154,7 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, item)): Path<(
     let project = api.projects.get(&api, &id)?;
     let folder = &project.folder;
     let ended = now_ms() - purge::window_ms() - 1;
-    let entries = folder.act(|| {
+    let done = folder.act(|| {
         let There { of, item: is } = one(folder, &item)?;
         if is.id != item {
             return Err(Error::new(Kind::Conflict, "deleted_changed", format!("{} has another take since you looked, so nothing was deleted.", is.name)));
@@ -169,9 +169,13 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, item)): Path<(
             Gone::Box { back, .. } => lock.end(&back.name, &back.id, files, ended),
             Gone::Take { .. } => lock.end_take(&is.name, is.take.unwrap_or_default(), ended),
         })?;
-        Ok(entries)
+        Ok((entries, of.gone))
     });
-    history::committed(folder, Some(entries.map_err(Refusal)?));
+    let (entries, gone) = done.map_err(Refusal)?;
+    history::committed(folder, Some(entries));
+    if let Gone::Box { back, .. } = &gone {
+        super::draft_takes::end(&project, back);
+    }
     purge::deleted(&project.id, now_ms());
     Ok(StatusCode::NO_CONTENT)
 }

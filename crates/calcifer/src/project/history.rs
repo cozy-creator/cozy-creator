@@ -560,15 +560,17 @@ fn named_by(rows: impl IntoIterator<Item = db::OpRow>) -> Option<Named> {
     Some(named)
 }
 
-/// The files that `gone`, changes that left the history, named, and that nothing in the project does any more: no edit in `left`, box or draft.
-fn only_in(folder: &Folder, gone: &[Change], left: &[Entry]) -> Result<BTreeSet<String>, Error> {
+/// The files that `gone`, changes that left the history with `ended`, named, and that nothing in the project does any more: no edit in `left`, box or
+/// draft of another.
+fn only_in(folder: &Folder, ended: &Gone, gone: &[Change], left: &[Entry]) -> Result<BTreeSet<String>, Error> {
     let mut files: BTreeSet<String> = gone.iter().flat_map(super::media_refs::of_change).collect();
     if files.is_empty() || folder.ops_unread()? {
         return Ok(BTreeSet::new());
     }
     let Some(mut named) = named_by(left.iter().map(Entry::row)) else { return Ok(BTreeSet::new()) };
+    let of_box = match ended { Gone::Box { back, .. } => Some(back), Gone::Take { .. } => None };
     folder.written()?.boxes.iter().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value));
-    super::draft_takes::stored(folder)?.into_iter().for_each(|draft| named.add("", &draft.into()));
+    super::draft_takes::stored(folder, of_box)?.into_iter().for_each(|draft| named.add("", &draft.into()));
     files.retain(|file| !named.has(file));
     Ok(files)
 }
@@ -715,7 +717,7 @@ pub(super) fn without(folder: &Folder, ended: &Gone) -> Result<(Vec<Entry>, BTre
         true
     });
     folder.write_ops(rows, gone)?;
-    let files = only_in(folder, &out, &entries)?;
+    let files = only_in(folder, ended, &out, &entries)?;
     Ok((entries, files))
 }
 

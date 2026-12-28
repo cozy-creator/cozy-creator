@@ -159,6 +159,7 @@ async fn the_films_of_a_deleted_box_go_only_once_it_is_gone_for_good() {
         ask("POST", "assets", json!({"name": "Cut", "exact": true, "kind": "video", "fields": {}})).await;
         ask("PATCH", "assets/Cut", json!({"fields": shows(&first)})).await;
         ask("PATCH", "assets/Cut", json!({"fields": shows(&second)})).await;
+        ask("PUT", "assets/Cut/drafts/a", json!({"number": 1, "at_ms": 1, "active": false, "tool": "fixture/video", "fields": shows(&first)})).await;
         if shared {
             ask("POST", "assets", json!({"name": "Other", "exact": true, "kind": "video", "fields": {}})).await;
             ask("PATCH", "assets/Other", json!({"fields": shows(&first)})).await;
@@ -175,6 +176,7 @@ async fn the_films_of_a_deleted_box_go_only_once_it_is_gone_for_good() {
         purge::purge(folder, now_ms(), &[]).unwrap();
         assert_eq!((named(&first), named(&second)), (shared, false));
         assert_eq!((left(), past.exists(), last.exists()), (vec![], shared, false));
+        assert!(draft_takes::stored(folder, None).unwrap().is_empty(), "its drafts went with it");
         server.abort();
     }
 }
