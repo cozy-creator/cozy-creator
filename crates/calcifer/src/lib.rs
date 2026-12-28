@@ -187,17 +187,25 @@ impl Here {
         }
     }
 
-    /// `work` of the run, which can be stopped at `row` while it lasts: the run is canceled then as anywhere, and its driver drops it.
-    pub(crate) async fn stopped_at<T>(&self, row: &doing::Listed<&Calcifer>, work: impl Future<Output = T>) -> T {
+    /// `work` of the run, which can be stopped at `row` while it lasts: the run is canceled then as anywhere, and Err says so. What follows
+    /// `work` never begins then, also if both came at the same moment.
+    pub(crate) async fn stopped_at<T>(&self, row: &doing::Listed<&Calcifer>, work: impl Future<Output = Result<T, ::api::error::Error>>) -> Result<T, ::api::error::Error> {
         tokio::pin!(work);
-        tokio::select! {
-            done = &mut work => return done,
-            () = row.stopped() => {}
+        let done = tokio::select! {
+            biased;
+            () = row.stopped() => None,
+            done = &mut work => Some(done),
+        };
+        if !row.asked() && let Some(done) = done {
+            return done;
         }
-        if let Err(e) = self.calcifer.cancel(&self.id) {
-            self.say(&format!("It couldn't be canceled: {e}"));
+        match self.calcifer.cancel(&self.id) {
+            Ok(_) => Err(::api::error::Error::new(::api::error::Kind::Conflict, "canceled", "canceled")),
+            Err(e) => {
+                self.say(&format!("It couldn't be canceled: {e}"));
+                match done { Some(done) => done, None => work.await }
+            }
         }
-        work.await
     }
 }
 

@@ -112,15 +112,14 @@ pub(crate) async fn run(api: &Arc<Api>, ask: CozyUpdate, here: &Here) -> Result<
         .is_ok_and(|out| out.is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == format!("cozy {}", ask.to)));
     let installed = match in_place {
         true => ask.to.clone(),
-        // Nothing of the installed one changes before the new one is whole, and then all of it at once.
-        false => here.stopped_at(&listed, async {
+        false => {
             let download = api.machines.download_url.as_deref();
             let dir = api::update::dir(download, Some(&ask.to))?;
             let latest = api::update::release(&dir, Some(&ask.to)).await.map_err(|e| {
                 Error::new(Kind::Unavailable, "cozy_unreachable", format!("Cozy couldn't download cozy {} for {}: {}", ask.to, ask.needed_by, e.message)).next("cozy update")
             })?;
-            Ok::<_, Error>(api::update::install(&api.machines.home, &dir, download, &latest, &binary, &mut |done| listed.moved(done)).await.map_err(by_hand)?.to)
-        }).await?,
+            api::update::install(&api.machines.home, &dir, download, &latest, &binary, &mut |done| listed.moved(done)).await.map_err(by_hand)?.to
+        }
     };
     listed.stage("waiting for what's running");
     loop {
