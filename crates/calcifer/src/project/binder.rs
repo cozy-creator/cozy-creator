@@ -56,7 +56,7 @@ pub(crate) struct Call<'a> {
     pub own: Option<usize>,
     pub lock: &'a Lock,
     pub stand: &'a [Standing],
-    /// Files kept by a machine that's gone: nothing reads them.
+    /// Files that no machine has any more. Naming one is refused; what a take left to be gone on from is done without.
     pub gone: &'a BTreeSet<String>,
     /// Pick up from here, the one way a box's pickup is filled.
     pub pickup: Option<&'a Pickup>,
@@ -186,6 +186,8 @@ struct Binder<'a> {
     inline_overflow: Option<String>,
     /// A bad Character selection is never silently omitted from a shot.
     character_error: Option<String>,
+    /// The first box named here whose file can't be had, and why: what a person put in is never left out of a run.
+    lost: Option<(String, String)>,
     selected_looks: HashMap<usize, (String, bool)>,
 }
 
@@ -213,6 +215,7 @@ impl<'a> Binder<'a> {
             used_inline: BTreeSet::new(),
             inline_overflow: None,
             character_error: None,
+            lost: None,
             selected_looks: HashMap::new(),
         }
     }
@@ -314,6 +317,9 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     binder.fields()?;
     if let Some(message) = binder.character_error {
         return Err(Error::new(Kind::Validation, "character_reference", message));
+    }
+    if let Some((name, message)) = binder.lost {
+        return Err(Error::new(Kind::NotFound, "file_missing", message).remedy(format!("Render {name} again, or take it out of {}.", call.name)));
     }
     binder.apply_slot_bindings();
     let declared = &call.callable.request;
@@ -1109,7 +1115,7 @@ impl<'a> Binder<'a> {
             }
             let words = self.named(&mention).flatten().filter(|named| named.kind == TEXT).and_then(|named| self.words_of(&named));
             if words.is_none() {
-                said.push(self.no_file(at, inner));
+                said.extend(self.no_file(at, &mention, "Cozy sends its name instead"));
             }
             PromptAction::Words(words.unwrap_or_else(|| mention.name.to_owned()))
         });
@@ -1293,7 +1299,7 @@ impl<'a> Binder<'a> {
                         });
                     }
                 } else {
-                    state.said.push(format!("{}'s {slot_name}: <{inner}> has no file on this computer, so Cozy left it empty.", self.call.name));
+                    state.said.extend(self.no_file(&slot_name, &mention, "Cozy left it empty"));
                 }
                 return PromptAction::Strip;
             };
@@ -1398,7 +1404,7 @@ impl<'a> Binder<'a> {
             }
             let should_warn = is_edited || mention.version.is_some() || self.box_has_takes(&mention);
             if should_warn {
-                state.said.push(self.no_file(at, inner));
+                state.said.extend(self.no_file(at, &mention, "Cozy sends its name instead"));
             }
             return PromptAction::Words(mention.name.to_owned());
         };
@@ -1419,7 +1425,7 @@ impl<'a> Binder<'a> {
             }
             let words = self.words_of(&named);
             if words.is_none() {
-                state.said.push(self.no_file(at, inner));
+                state.said.extend(self.no_file(at, &mention, "Cozy sends its name instead"));
             }
             return PromptAction::Words(words.unwrap_or_else(|| mention.name.to_owned()));
         }
@@ -1601,9 +1607,27 @@ impl<'a> Binder<'a> {
         Value::Object(request)
     }
 
-    /// What's said of `<inner>`, written at `at`, whose file isn't here: its name goes instead.
-    fn no_file(&self, at: &str, inner: &str) -> String {
-        format!("{}'s {at}: <{inner}> has no file on this computer, so Cozy sends its name instead.", self.call.name)
+    /// What's said of the box `mention` names at `at` that has no file yet, and what is done `instead`. One that had a file is `lost`.
+    fn no_file(&mut self, at: &str, mention: &graph::Mention, instead: &str) -> Option<String> {
+        let (name, call) = (mention.spelled(mention.name), self.call);
+        if self.box_has_takes(mention) {
+            let file = self.found(mention).flatten().and_then(|named| call.lock.files.get(&named.file));
+            let what = match file.map(folder::File::field) {
+                Some("image") => "picture",
+                Some("audio") => "sound",
+                Some("video") => "video",
+                _ => "file",
+            };
+            let why = match file.filter(|file| file.stays()) {
+                Some(file) if call.gone.contains(&file.sha256) => format!("was only on {}, and Cozy can't get it from there", file.machine),
+                Some(file) => format!("is only on {}", file.machine),
+                None => "isn't on this computer".into(),
+            };
+            let message = format!("{}: <{name}>'s {what} {why}.", call.name);
+            self.lost.get_or_insert((mention.name.to_owned(), message));
+            return None;
+        }
+        Some(format!("{}'s {at}: <{name}> has no file yet, so {instead}.", call.name))
     }
 
     /// The words a version of words holds (xs-204): what a mention of it says in place, as a Text box's do. None: its file isn't here.
@@ -1657,7 +1681,9 @@ impl<'a> Binder<'a> {
             ));
             return None;
         }
-        let Some(mut named) = self.found(mention)? else { return Some(None) };
+        let gone = self.call.gone;
+        let Some(mut named) = self.found(mention)?.filter(|named| !gone.contains(&named.file)) else { return Some(None) };
+        named.files.retain(|_, sha256| !gone.contains(sha256));
         let cut = match mention.span {
             None => return Some(Some(named)),
             Some(Span::Frames(from, to)) => self.range(&named, from, to).map(|cut| Some((cut, named.kind.clone()))),
@@ -1699,7 +1725,7 @@ impl<'a> Binder<'a> {
 
     /// What `mention` names, before any part of it is cut. None: it names nothing; Some(None): its box has no file.
     fn found(&self, mention: &graph::Mention) -> Option<Option<Named>> {
-        let Call { doc, lock, stand, gone, .. } = self.call;
+        let Call { doc, lock, stand, .. } = self.call;
         let Some(j) = self.box_of(mention) else { return self.inline(mention).map(Some) };
         let asset = &doc.assets[j];
         let (files, number) = match mention.version {
@@ -1712,11 +1738,6 @@ impl<'a> Binder<'a> {
                 },
             },
         };
-        let files: Files = files.into_iter().filter(|(_, sha256)| !gone.contains(sha256)).collect();
-        // All it has stays on a machine that's gone: the function does without it, as with a box that has no version.
-        if files.is_empty() {
-            return Some(None);
-        }
         let (kind, file) = match mention.part {
             Some(part) => (part.to_owned(), files.get(part)?.clone()),
             None => {
@@ -1893,7 +1914,10 @@ impl<'a> Binder<'a> {
                         own: false,
                         asset_type: self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.clone()),
                     }),
-                    None => self.warn(format!("{}'s {at}: <{inner}> has no file on this computer, so Cozy left it empty.", self.call.name)),
+                    None => {
+                        let said = self.no_file(at, &mention, "Cozy left it empty");
+                        said.into_iter().for_each(|line| self.warn(line));
+                    }
                     Some(named) if kind != "file" && named.kind != kind => {
                         let why = self.unusable(&[kind], &named.kind).unwrap_or_default();
                         self.left_out(at, inner, why);
@@ -5185,6 +5209,7 @@ mod tests {
         );
         let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
         let stand = doc.stand(&lock);
+        lock.away(&vega_sha, "pod", 9, "vega.png", false);
         let gone = BTreeSet::from([vega_sha]);
         let qwen = api::builtins::find("qwen-image-2").unwrap().interface();
         let callable = qwen.callables.iter().find(|c| c.name == "image").unwrap();
@@ -5213,10 +5238,10 @@ mod tests {
         assert_eq!(bound_mio.payload["prompt"]["text"], json!("Design sheet of mio"));
         assert!(bound_mio.warnings.is_empty(), "expected no warning for zero-take character node, got {:?}", bound_mio.warnings);
 
-        // 2. Mentioning `<vega>` whose take exists but whose file is missing/gone DOES still warn.
+        // 2. `<vega>` had a picture, and no machine has it any more: nothing is sent without it.
         let fields_vega: Map<String, Value> =
             serde_json::from_value(json!({ "prompt": "Portrait of <vega>" })).unwrap();
-        let bound_vega = bind(&Call {
+        let refused = bind(&Call {
             name: "vega_sheet",
             tool: "qwen-image-2/image",
             package: "_/qwen-image-2",
@@ -5233,12 +5258,9 @@ mod tests {
             inline: &[],
             enhanced: None,
         })
+        .err()
         .unwrap();
-        assert!(
-            bound_vega.warnings.iter().any(|w| w.contains("<vega> has no file on this computer")),
-            "expected warning for missing take file, got {:?}",
-            bound_vega.warnings
-        );
+        assert_eq!((refused.code.as_str(), refused.message.as_str()), ("file_missing", "vega_sheet: <vega>'s picture was only on pod, and Cozy can't get it from there."));
     }
 
     #[test]

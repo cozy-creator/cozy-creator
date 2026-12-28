@@ -123,7 +123,7 @@ struct Coming<'a> {
 
 impl Exports {
     /// The turn of output `key` to come here, and whether another's was waited for, which may have brought it.
-    async fn coming(&self, key: Key, length: u64) -> (Coming<'_>, bool) {
+    async fn coming(&self, key: Key, length: u64, bytes: Arc<AtomicU64>) -> (Coming<'_>, bool) {
         let mut waited = false;
         loop {
             // Heard from before it's looked at.
@@ -131,7 +131,6 @@ impl Exports {
             tokio::pin!(gone);
             gone.as_mut().enable();
             if let std::collections::hash_map::Entry::Vacant(free) = lock(&self.moving).entry(key.clone()) {
-                let bytes = Arc::new(AtomicU64::new(0));
                 free.insert((bytes.clone(), length));
                 return (Coming { exports: self, key, bytes }, waited);
             }
@@ -336,7 +335,12 @@ impl Calcifer {
     /// Whether `machine` still has what stays on it, a byte of it read as `bring` reads it, or it's on its way here. Only its saying
     /// it holds that no more is a no: one out of reach may have it yet.
     pub(crate) async fn still_holds(&self, digest: &str, machine: &str) -> bool {
-        let Ok(Some((run, item))) = self.making_scoped(digest, machine) else { return false };
+        let (run, item) = match self.making_scoped(digest, machine) {
+            Ok(Some(made)) => made,
+            Ok(None) => return false,
+            // Not known now: whoever fetches it hears why.
+            Err(_) => return true,
+        };
         // Its export going: `bring` waits for it, so a reader bound now has it (cl-815).
         let owed = self.row_store(&run).and_then(|store|store.outputs_to_export(run.id.as_str())).unwrap_or_default();
         if owed.iter().any(|owed| owed.name == item.name && owed.index == item.index) {
@@ -384,10 +388,11 @@ impl Calcifer {
             machines.local_up().await.map_err(|e| e.into_message())?;
         }
         let mut backoff = tensorfs::fetch::Backoff::background();
+        let (came, mut most) = (Arc::new(AtomicU64::new(0)), 0);
         loop {
             let mut changed = None;
             let done = match self.reach(&run, &mut changed).await {
-                Ok(link) => self.export_item(&run, &item, &link, changed).await,
+                Ok(link) => self.export_item(&run, &item, &link, changed, came.clone()).await,
                 Err(failure) => Err(failure),
             };
             let why = match done {
@@ -396,7 +401,10 @@ impl Calcifer {
                 Err(Failure::Lost { why: message, .. } | Failure::Refused(message)) => return Err(message),
                 Err(Failure::Again(message) | Failure::Unstored(message) | Failure::Wrong(message)) => message,
             };
-            let Some((wait, said)) = backoff.again(&why, false, None) else { return Err(why) };
+            // However slow and broken the way is, it goes on as long as some of the file comes.
+            let now = came.load(Ordering::Relaxed);
+            let Some((wait, said)) = backoff.again(&why, now > most, None) else { return Err(why) };
+            most = most.max(now);
             if !private_run(&run) { info!(run = %run.id, output = %item.name, "bringing it here: {said}"); }
             tokio::time::sleep(wait).await;
         }
@@ -411,7 +419,7 @@ impl Calcifer {
         for item in items {
             let key = (id.to_owned(), item.name.clone(), item.index);
             if lock(lost).contains(&key) { continue; }
-            let fetched = async { self.export_item(&run, &item, &self.reach(&run, &mut None).await?, None).await };
+            let fetched = async { self.export_item(&run, &item, &self.reach(&run, &mut None).await?, None, Arc::default()).await };
             match fetched.await {
                 Ok(()) => came = true,
                 Err(Failure::Lost { .. } | Failure::Refused(_) | Failure::Wrong(_)) => { lock(lost).insert(key); }
@@ -470,7 +478,7 @@ impl Calcifer {
             let exported = match reached {
                 Ok(link) => {
                     let exports = (items.iter())
-                        .map(|item| self.export_item(&run, item, &link, changed.clone()));
+                        .map(|item| self.export_item(&run, item, &link, changed.clone(), Arc::default()));
                     futures_util::future::join_all(exports).await
                 }
                 Err(failure) => items.iter().map(|_| Err(failure.clone())).collect(),
@@ -764,17 +772,18 @@ impl Calcifer {
     }
 
     /// Makes the item's file (a directory for a tree) this revision's bytes. A newer revision
-    /// stops it; so does its machine's end (`changed` tells of it), which loses it.
+    /// stops it; so does its machine's end (`changed` tells of it), which loses it. `came`: how much of it is here.
     async fn export_item(
         &self,
         run: &RunRow,
         item: &OutputRow,
         link: &Link,
         mut changed: Option<watch::Receiver<()>>,
+        came: Arc<AtomicU64>,
     ) -> Result<(), Failure> {
         // Let go after `coming`, however this ends: its row in the machine's queue (`results_from`) is gone then, which a view that found it hears.
         let tells = run.machine.as_deref().is_some_and(|on| !on.eq_ignore_ascii_case("local")).then(|| Tells(self));
-        let (coming, waited) = self.exports.coming((run.id.clone(), item.name.clone(), item.index), item.length).await;
+        let (coming, waited) = self.exports.coming((run.id.clone(), item.name.clone(), item.index), item.length, came).await;
         if waited && crate::project::of_landing(&run.out_dir).is_some_and(|project| crate::project::has_file(project, &item.digest)) { return Ok(()); }
         let mut events = self.subscribe();
         let superseded = || -> Result<bool, Failure> {
@@ -1575,6 +1584,8 @@ async fn resume_tree_from_vault_objects(
     else {
         return Ok(None);
     };
+    // Each try begins with nothing.
+    moved.store(0, Ordering::Relaxed);
     let (stage, manifest) = (suffixed(dest, ".part"), suffixed(dest, ".manifest.part"));
     let unwritable =
         |e: std::io::Error| Failure::Again(format!("couldn't write {}: {e}", stage.display()));
@@ -1889,6 +1900,8 @@ async fn fetch_tree(
     moved: &Arc<AtomicU64>,
     gate: &Option<crate::project::RunOwner>,
 ) -> Result<PathBuf, Failure> {
+    // Each try begins with nothing.
+    moved.store(0, Ordering::Relaxed);
     let (stage, manifest) = (suffixed(dest, ".part"), suffixed(dest, ".manifest.part"));
     let unwritable =
         |e: std::io::Error| Failure::Again(format!("couldn't write {}: {e}", stage.display()));

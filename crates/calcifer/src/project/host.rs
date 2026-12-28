@@ -488,17 +488,22 @@ impl Host {
         None
     }
 
-    /// Whether `machine` is there to fetch `sha256` from: it hasn't ended, its Hub isn't ending it, and it hasn't evicted them.
-    pub(crate) async fn fetchable(&self, sha256: &str, machine: &str) -> bool {
+    /// Whether `machine` is there to fetch `sha256` of the project in `folder` from: it hasn't ended, its Hub isn't ending it, and it
+    /// hasn't evicted them.
+    pub(crate) async fn fetchable(&self, folder: &Path, sha256: &str, machine: &str) -> bool {
         let machines = &self.api.machines;
+        // A project that's closing says nothing of what the machine has.
+        let Ok(scope) = crate::private_io::of_path(folder) else { return true };
         machines.named(machine).is_ok_and(|row| row.is_some_and(|row| row.state != MachineState::Ended))
             && machines.closing(machine).is_none()
-            && self.api.calcifer.still_holds(sha256, machine).await
+            && crate::private_io::context(scope, self.api.calcifer.still_holds(sha256, machine)).await
     }
 
-    /// `sha256`, which `machine` keeps, brought here now as an export brings an output: into its project's `files/`. Err: why not.
-    pub(crate) async fn fetch(&self, sha256: &str, machine: &str) -> Result<(), String> {
-        self.api.calcifer.bring(sha256, machine).await
+    /// `sha256`, which `machine` keeps for the project in `folder`, brought here now as an export brings an output: into its `files/`.
+    /// Err: why not.
+    pub(crate) async fn fetch(&self, folder: &Path, sha256: &str, machine: &str) -> Result<(), String> {
+        let scope = crate::private_io::of_path(folder).map_err(|e| e.into_message())?;
+        crate::private_io::context(scope, self.api.calcifer.bring(sha256, machine)).await
     }
 
     /// One file of `project`, a take of box `name`, from `hub`, when it holds it. Err: why not.

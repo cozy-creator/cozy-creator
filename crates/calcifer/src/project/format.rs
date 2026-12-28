@@ -1083,7 +1083,7 @@ impl Doc {
     }
 
     /// What `mention` in asset `i`'s text names: a box, and a version of it.
-    fn mentioned(&self, i: usize, mention: &str) -> Option<(usize, Option<u32>)> {
+    pub(super) fn mentioned(&self, i: usize, mention: &str) -> Option<(usize, Option<u32>)> {
         let (_, stripped) = graph::strip_role(mention);
         if let Some(j) = self.dotted_box(stripped) {
             return Some((j, None));

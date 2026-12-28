@@ -11,6 +11,8 @@ pub(super) struct Away {
     told: Arc<crate::compute_machine::tests::Told>,
     bytes: Vec<u8>,
     pub(super) digest: String,
+    /// Its run's id there.
+    sent: String,
     _temp: tempfile::TempDir,
 }
 
@@ -29,9 +31,10 @@ impl Away {
         store.accept(run.as_str(), "away", &::api::machine::RunState { id: run.to_string(), number: 1, state: "running".into(), ..Default::default() }).unwrap();
         let kept = ::api::machine::Product { output: "kept".into(), rev: 1, length: bytes.len() as u64, digest: digest.clone(), media_type: media_type.into(), ..Default::default() };
         store.settle(run.as_str(), &::api::machine::Outcome { status: "succeeded".into(), outputs: vec![kept], ..Default::default() }, 1).unwrap();
+        let sent = store.run(run.as_str()).unwrap().unwrap().sent_id().as_str().to_owned();
         drop(store);
         api.calcifer.note_stays(&run).unwrap();
-        Self { api, open, told, bytes, digest, _temp: temp }
+        Self { api, open, told, bytes, digest, sent, _temp: temp }
     }
 
     /// Four MiB without a zero byte, so that a hole shows.
@@ -186,4 +189,125 @@ async fn a_file_named_by_its_hash_is_found_as_it_lands() {
     let found = crate::private_io::context(away.scope(), holding.file(&away.digest)).await.unwrap().unwrap();
     assert!(found.extension().is_some() && std::fs::read(&found).is_ok_and(|here| here == away.bytes), "{}", found.display());
     off(&away.api).await;
+}
+
+/// A project whose box `Source` is of `kind`, its one version the file, and in which `made` makes `fields` with `tool`.
+async fn read_by(id: &str, (kind, media_type, bytes): (&str, &str, Vec<u8>), tool: &str, fields: serde_json::Value) -> Away {
+    let away = Away::of(id, media_type, bytes).await;
+    away.told.made.lock().unwrap().insert((away.sent.clone(), "kept".to_owned()), away.bytes.clone().into());
+    files_room_tests::rental(&away.api, "rental", 1, Some(64 << 30));
+    chat_tests::make(&away.api, &away.open, serde_json::json!({"name": "Source", "exact": true, "kind": kind})).await;
+    chat_tests::make(&away.api, &away.open, serde_json::json!({"name": "made", "exact": true, "tool": tool, "fields": fields})).await;
+    let files = Files::from([(kind.to_owned(), away.digest.clone())]);
+    away.open.folder.update_lock(|lock| lock.asset_mut("Source", kind).versions.push(Version { number: 1, files, ..Default::default() })).unwrap();
+    away
+}
+
+impl Away {
+    async fn asked(&self) {
+        let ask = serde_json::json!({"names": ["made"], "on": ["rental"], "no_enhance": true});
+        render(&self.api, &self.open.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{}", refused.0.message));
+    }
+
+    /// `made` rendered: the references of the run it was sent as or, if it's made here, its version. Err: why neither came of it.
+    async fn renders(&self) -> Result<(Vec<serde_json::Value>, Option<Version>), String> {
+        self.asked().await;
+        let ended = async {
+            loop {
+                let sent = self.open.folder.walk_now().unwrap().pending.values().map(|pending| pending.run).find(|run| *run > 0);
+                if let Some(run) = sent {
+                    let run = RunOwner::of(&self.open, &self.api.calcifer).store().unwrap().run_by_number(run).unwrap().unwrap();
+                    let payload: serde_json::Value = serde_json::from_str(run.spec.payload.unwrap().get()).unwrap();
+                    return Ok((payload["prompt"]["references"].as_array().cloned().unwrap_or_default(), None));
+                }
+                let made = self.open.folder.lock().unwrap().asset("made").cloned().unwrap_or_default();
+                if let Some(failed) = made.failed { return Err(failed.error.message.clone()); }
+                if let Some(version) = made.versions.into_iter().next() { return Ok((vec![], Some(version))); }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(120), ended).await.unwrap_or_else(|_| panic!("nothing came of it: {:?}", self.open.jobs.board()))
+    }
+}
+
+/// A render brings what it reads from the machine that has it: a box's picture, a part of a video, the video of a frame, a cut's clip.
+#[test]
+fn a_render_brings_what_it_reads() {
+    if !strassen_media::ffmpeg_available() || !strassen_media::ffprobe_available() {
+        eprintln!("Skipping what a render reads, requires ffmpeg and ffprobe.");
+        return;
+    }
+    plain_tests::deep(async {
+        let temp = tempfile::tempdir().unwrap();
+        let film = temp.path().join("clip.mp4");
+        video_timeline_tests::filmed(&film, "testsrc2=", 1);
+        let clip = || ("video", "video/mp4", std::fs::read(&film).unwrap());
+
+        let away = read_by("a-picture", ("image", "image/png", b"a face".to_vec()), "minimax-h3/generate", serde_json::json!({"prompt": "<Source> turns to the camera."})).await;
+        let (references, _) = away.renders().await.unwrap();
+        assert_eq!(references.iter().map(|reference| reference["file"].as_str().unwrap()).collect::<Vec<_>>(), [away.digest.as_str()]);
+        away.whole();
+        off(&away.api).await;
+
+        for (id, prompt, whole) in [("a-part", "<Source:0-12> goes on.", 0), ("a-part-of-a-version", "Unlike <Source.1>, <Source.1:0-12> goes on.", 1)] {
+            let away = read_by(id, clip(), "minimax-h3/generate", serde_json::json!({"prompt": prompt})).await;
+            let (references, _) = away.renders().await.unwrap();
+            let (all, parts): (Vec<_>, Vec<_>) = references.iter().partition(|reference| reference["file"] == away.digest.as_str());
+            assert_eq!((all.len(), parts.len()), (whole, 1), "{references:?}");
+            away.whole();
+            off(&away.api).await;
+        }
+
+        for (tool, fields) in [("cozy/frame", serde_json::json!({"video": "<Source>", "at": 0.5})), ("cozy/edit", serde_json::json!({"fps": 24, "tracks": [{"clips": ["<Source>"]}]}))] {
+            let away = read_by(&tool.replace('/', "-"), clip(), tool, fields).await;
+            let version = away.renders().await.unwrap().1.unwrap();
+            assert!(version.main().is_some() && version.without.is_empty(), "{tool}: {version:?}");
+            away.whole();
+            off(&away.api).await;
+        }
+    });
+}
+
+/// A picture that no machine has any more ends its render before anything is sent, and it's said where the picture was.
+#[test]
+fn a_box_isnt_sent_without_its_picture() {
+    plain_tests::deep(async {
+        let away = read_by("a-lost-picture", ("image", "image/png", b"a face".to_vec()), "minimax-h3/generate", serde_json::json!({"prompt": "<Source> turns to the camera."})).await;
+        let store = away.api.calcifer.maintenance_store();
+        let machine = store.machine("away").unwrap().unwrap();
+        store.put_machine(&crate::store::MachineRow { state: ::api::calcifer::MachineState::Ended, ..machine }).unwrap();
+        assert_eq!(away.renders().await.unwrap_err(), "made: <Source>'s picture was only on away, and Cozy can't get it from there.");
+        assert!(RunOwner::of(&away.open, &away.api.calcifer).store().unwrap().run_by_number(2).unwrap().is_none());
+        off(&away.api).await;
+    });
+}
+
+/// While a render waits for a file from another machine its row says so, and stopping it ends that at once: nothing is made or failed.
+#[test]
+fn a_render_that_waits_for_a_file_says_so_and_stops() {
+    if !strassen_media::ffmpeg_available() || !strassen_media::ffprobe_available() {
+        eprintln!("Skipping a render that waits for a file, requires ffmpeg and ffprobe.");
+        return;
+    }
+    plain_tests::deep(async {
+        for (tool, fields) in [
+            ("minimax-h3/generate", serde_json::json!({"prompt": "<Source> goes on."})),
+            ("cozy/frame", serde_json::json!({"video": "<Source>", "at": 0.5})),
+            ("cozy/edit", serde_json::json!({"fps": 24, "tracks": [{"clips": ["<Source>"]}]})),
+        ] {
+            let away = read_by(&tool.replace('/', "-"), ("video", "video/mp4", vec![7; FOUR]), tool, fields).await;
+            away.told.slow.send_modify(|slow| drop(slow.insert((away.sent.clone(), "kept".to_owned()))));
+            away.asked().await;
+            until(|| away.open.jobs.board().jobs.iter().any(|job| job.why.as_deref() == Some("downloading Source from away"))).await;
+            until(|| away.part().is_some()).await;
+            cancelled(&away.api, &away.open, &["made".to_owned()], &[], &|name| format!("{name}: stopped")).unwrap_or_else(|refused| panic!("{}", refused.0.message));
+            until(|| !*away.open.walking.lock().unwrap()).await;
+            let made = away.open.folder.lock().unwrap().asset("made").cloned().unwrap_or_default();
+            assert!(made.versions.is_empty() && made.failed.is_none(), "{tool}: {made:?}");
+            let ended: Vec<_> = away.open.jobs.board().jobs.into_iter().map(|job| (job.asset, job.state)).collect();
+            assert_eq!(ended, [("made".to_owned(), ::api::calcifer::project::JobState::Canceled)], "{tool}");
+            assert!(away.open.fetching.lock().unwrap().is_empty());
+            off(&away.api).await;
+        }
+    });
 }

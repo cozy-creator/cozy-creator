@@ -8,7 +8,7 @@ use super::{Landed, apply, assets, divide, files_room_tests::stage, folder::Vers
 use crate::store::{MachineRow, RunFilter, RunJournal as _};
 
 /// A clip of `seconds` that shows `pattern`.
-fn filmed(at: &std::path::Path, pattern: &str, seconds: u32) {
+pub(super) fn filmed(at: &std::path::Path, pattern: &str, seconds: u32) {
     let source = format!("{pattern}s=128x72:r=24:d={seconds}");
     let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", &source, "-pix_fmt", "yuv420p", "-c:v", "libx264", "-threads", "1"]).arg(at).output().unwrap();
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));

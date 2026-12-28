@@ -303,6 +303,8 @@ pub(crate) struct Project {
     canceled_ids: Mutex<Canceled>,
     /// The takes that wait for rewrites, their own prompt's or those of others they go with, by id.
     rewriting: Mutex<HashSet<String>>,
+    /// What jobs download before they begin, by key: `Source from desk`.
+    fetching: Mutex<BTreeMap<String, String>>,
     /// Whose turn it is to rewrite a box's prompt ahead, by the box's name: one at a time (cl-1766).
     ahead: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Held while a cut is made.
@@ -710,6 +712,7 @@ impl Projects {
                     canceled: Notify::new(),
                     canceled_ids: Mutex::default(),
                     rewriting: Mutex::default(),
+                    fetching: Mutex::default(),
                     ahead: Mutex::default(),
                     cutting: Arc::default(),
                     rendering: Arc::default(),
@@ -1942,7 +1945,9 @@ fn sync_jobs(project: &Project, run: impl Fn(u64) -> Option<Run>) -> Result<(), 
         .map(|id| {
             let job = &graph.jobs[id];
             let waits = graph.waits_for(id);
+            let fetching = project.fetching.lock().expect("fetching lock").get(&job.key).map(|what| format!("downloading {what}"));
             let why = match waits.as_slice() {
+                [] if fetching.is_some() => fetching.unwrap_or_default(),
                 [] if project.rewriting.lock().expect("rewriting lock").contains(&job.key) => "prompts are being rewritten".to_owned(),
                 [] => "next".to_owned(),
                 [a, b, c] => format!("after {a}, {b}, {c}"),
@@ -4521,7 +4526,8 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
         let missed = walker.missed.get(&job.key).map(|missed| format!("{} ", missed.line)).unwrap_or_default();
         let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: format!("{missed}{}", placement::unable_line(offer, "render")) });
         let rewriting = run.is_none_or(|run| run == 0) && project.rewriting.lock().expect("rewriting lock").contains(&job.key);
-        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine, rewriting }
+        let fetching = project.fetching.lock().expect("fetching lock").get(&job.key).cloned();
+        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine, rewriting, fetching }
     };
     // A stopped one is over, though its sender may be a moment behind. Its run, if it has one, goes until its machine ends it.
     let over = |id: &usize| graph.jobs[*id].canceled && runs.get(graph.jobs[*id].key.as_str()).is_none_or(|run| *run == 0);
@@ -7749,19 +7755,39 @@ impl Walk {
             let now = self.folder().lock()?;
             let explicit_seed = next.take.as_ref().and_then(|take| take.seed);
             let pickup = next.take.as_ref().and_then(|take| take.pickup.clone());
-            // What stays on a machine that's gone isn't read: a function does without it.
-            let mut gone = BTreeSet::new();
-            let taken = pickup.iter().flat_map(|pickup| self.take_files(doc, lock, stand, &pickup.take));
-            for sha256 in standing.reads.iter().flat_map(|read| read.files.values().cloned()).chain(taken) {
-                if let Some(file) = lock.files.get(&sha256)
-                    && matches!(self.reach(file, &target.on).await, Reach::Gone)
-                {
-                    gone.insert(sha256);
+            let base_fields = doc.inputs_of(i);
+            // Words go into the prompt here, and a part of a video is cut here, so both have to be here first.
+            let mentions = graph::mentions_in(&Value::Object(base_fields.clone()));
+            let parts: BTreeSet<usize> = mentions.iter().filter(|inner| graph::mention(inner).is_some_and(|mention| mention.span.is_some())).filter_map(|inner| doc.mentioned(i, inner)).map(|(j, _)| j).collect();
+            let (mut gone, mut came) = (BTreeSet::new(), false);
+            let mut reads: Vec<(Option<usize>, String)> = vec![];
+            for read in &standing.reads {
+                reads.extend(read.files.values().map(|sha256| (Some(read.asset), sha256.clone())));
+            }
+            reads.extend(pickup.iter().flat_map(|pickup| self.take_files(doc, lock, stand, &pickup.take)).map(|sha256| (None, sha256)));
+            for (read, sha256) in reads {
+                let Some(file) = lock.files.get(&sha256) else { continue };
+                match (self.reach(file, &target.on).await, read) {
+                    (Reach::Gone, _) => drop(gone.insert(sha256)),
+                    (Reach::Fetch | Reach::There(_), Some(read)) if file.media() == Some(format::TEXT) || file.media() == Some("video") && parts.contains(&read) => {
+                        self.fetching(&key, &name, &doc.assets[read].name, &sha256, &file.machine).await?;
+                        came |= file.media() == Some("video");
+                    }
+                    _ => {}
                 }
             }
+            let measured = match came {
+                true => {
+                    self.host.ffmpeg().await?;
+                    let mut lock = self.folder().lock()?;
+                    self.folder().measure(&mut lock)?;
+                    Some(lock)
+                }
+                false => None,
+            };
+            let lock = measured.as_ref().unwrap_or(lock);
             let unknown = || Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {}.", package.name, maker.function));
             let callable = package.callable(&maker.function).ok_or_else(unknown)?;
-            let base_fields = doc.inputs_of(i);
             let fields = match &auto_plan {
                 Some(plan) => build_auto_effective_fields(
                     &base_fields,
@@ -8229,14 +8255,35 @@ impl Walk {
         on.flat_map(|target| &target.on).any(|on| !matches!(on, On::Machine(name) if name.eq_ignore_ascii_case("local")))
     }
 
-    /// `sha256` from `machine`, here. This computer with no network says nothing of whether it can be had: that waits for the network.
-    async fn fetching(&self, sha256: &str, machine: &str) -> Result<(), String> {
-        loop {
-            match self.host.fetch(sha256, machine).await {
-                Err(_) if self.elsewhere() && !self.host.online().await => tokio::time::sleep(OFFLINE).await,
-                fetched => return fetched,
-            }
+    /// `what` job `key` reads, `sha256`, from `machine`, here, which its row says meanwhile. This computer with no network says nothing of
+    /// whether it can be had: that waits for the network. Err: why it can't.
+    async fn brought(&self, key: &str, what: &str, sha256: &str, machine: &str) -> Result<(), String> {
+        struct Shown<'a>(&'a Project, &'a str);
+        impl Drop for Shown<'_> {
+            fn drop(&mut self) { self.0.fetching.lock().expect("fetching lock").remove(self.1); }
         }
+        let tells = || {
+            self.sync();
+            crate::events::project_settled(&self.folder().dir);
+        };
+        self.project.fetching.lock().expect("fetching lock").insert(key.to_owned(), format!("{what} from {machine}"));
+        let shown = Shown(&self.project, key);
+        tells();
+        let brought = loop {
+            match self.host.fetch(&self.folder().dir, sha256, machine).await {
+                Err(_) if self.elsewhere() && !self.host.online().await => tokio::time::sleep(OFFLINE).await,
+                fetched => break fetched,
+            }
+        };
+        drop(shown);
+        tells();
+        brought
+    }
+
+    /// [`Self::brought`] for box `name`, which can't render without it.
+    async fn fetching(&self, key: &str, name: &str, what: &str, sha256: &str, machine: &str) -> Result<(), Error> {
+        let brought = self.brought(key, what, sha256, machine).await;
+        brought.map_err(|why| cannot(name, format!("couldn't download {what} from {machine}: {}", inner(&why))))
     }
 
     /// The files of the take a pickup names, `<shot_1.3>`.
@@ -8297,7 +8344,7 @@ impl Walk {
         if let Some(machine) = self.host.holding(&file.sha256, file.length, on).await {
             return Reach::There(machine);
         }
-        match self.host.fetchable(&file.sha256, &file.machine).await {
+        match self.host.fetchable(&self.folder().dir, &file.sha256, &file.machine).await {
             true => Reach::Fetch,
             false => Reach::Gone,
         }
@@ -8351,6 +8398,8 @@ impl Walk {
                 staged.push(StagedInput { path, digest: digest.parse().map_err(|why: &str| Error::new(Kind::Internal, "digest", why))?, length });
                 continue;
             };
+            let of = lock.assets.values().find(|asset| asset.versions.iter().any(|version| version.files.values().any(|sha256| *sha256 == digest)));
+            let what = of.map_or(field.as_str(), |asset| asset.name.as_str());
             match self.reach(file, holder.as_ref().map_or(on.as_slice(), std::slice::from_ref)).await {
                 Reach::Here => {}
                 Reach::There(machine) => {
@@ -8359,13 +8408,12 @@ impl Walk {
                     on_machine = true;
                 }
                 Reach::Fetch => {
-                    self.say(Told::Said { message: format!("{name}: downloading {field} from {}.", file.machine), name: Some(name.clone()) });
                     let began = std::time::Instant::now();
-                    let fetched = self.fetching(&digest, &file.machine).await;
+                    let fetched = self.fetching(job, &name, what, &digest, &file.machine).await;
                     crate::private_io::diagnose(&self.folder().dir, || format!("{key} waited {} ms for {field} from {}", began.elapsed().as_millis(), file.machine));
-                    fetched.map_err(|why| cannot(&name, format!("couldn't download {field} from {}: {}", file.machine, inner(&why))))?;
+                    fetched?;
                 }
-                Reach::Gone => return Err(cannot(&name, format!("{field} was on {}, which no longer has it", file.machine))),
+                Reach::Gone => return Err(cannot(&name, format!("{what} was only on {}, and Cozy can't get it from there", file.machine))),
             }
             let length = match on_machine {
                 true => file.length,
@@ -9078,7 +9126,11 @@ impl Walk {
             Tool::Cut => {
                 // Once a walk: what it cuts stands, or says why not.
                 self.tried(&ask.id, &name)?;
-                let Some((files, without)) = self.cut_tool(doc, asset, standing, &ask.target, &version.inputs).await? else {
+                let cut = match self.cut_tool(&version.id, doc, asset, standing, &ask.target, &version.inputs).await {
+                    Err(error) if error.code == CANCELED => return Ok(()),
+                    cut => cut?,
+                };
+                let Some((files, without)) = cut else {
                     self.say_cut(doc, stand, &self.folder().lock()?, i).await;
                     return Ok(());
                 };
@@ -9104,8 +9156,10 @@ impl Walk {
                 let file = folder::main_of(&read.files).and_then(|sha256| lock.files.get(sha256));
                 let Some(file) = file else { return Err(cannot(&name, format!("{} has no file", read.name))) };
                 if file.stays() && !self.folder().file_exists(&file.path) {
-                    let brought = self.host.fetch(&file.sha256, &file.machine).await;
-                    brought.map_err(|why| cannot(&name, format!("{} can't be had: {why}", read.name)))?;
+                    tokio::select! {
+                        fetched = self.fetching(&version.id, &name, &doc.assets[read.asset].name, &file.sha256, &file.machine) => fetched?,
+                        () = self.canceled(&version.id) => return Ok(()),
+                    }
                 }
                 let at = asset.inputs.get("at").and_then(Value::as_f64);
                 let Some(path) = self.folder().path(&file.path) else {
@@ -9140,7 +9194,7 @@ impl Walk {
     /// and said with the film (Paul: "it'd generate the edit without them", "why would it ever fail the cut?"), and the film before it
     /// stays a version. None: the same edit stands, or no clip can be used, so there is no new version and the film that stands stays. Err is
     /// what isn't a clip's doing: ffmpeg that can't be had, or a full disk.
-    async fn cut_tool(&self, doc: &Doc, asset: &format::Asset, standing: &Standing, target: &Target, inputs: &str) -> Result<Option<(Files, Vec<folder::Without>)>, Error> {
+    async fn cut_tool(&self, key: &str, doc: &Doc, asset: &format::Asset, standing: &Standing, target: &Target, inputs: &str) -> Result<Option<(Files, Vec<folder::Without>)>, Error> {
         let folder = self.folder();
         let mut said = vec![];
         let canvas = Canvas::of(&asset.inputs, &mut said);
@@ -9150,7 +9204,10 @@ impl Walk {
         let (pieces, _) = tools::pieces(&asset.inputs, &standing.reads, folder, &lock);
         let name = cut_name(&asset.name);
         let on = target.on.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
-        let mut without = self.bring_pieces(asset, &pieces, &lock, target, &ffprobe, &on).await?;
+        let mut without = tokio::select! {
+            without = self.bring_pieces(key, asset, &pieces, &lock, target, &ffprobe, &on) => without?,
+            () = self.canceled(key) => return Err(Error::new(Kind::Validation, CANCELED, format!("{name} was canceled."))),
+        };
         let mut lock = folder.lock()?;
         folder.measure(&mut lock)?;
         let (mut pieces, skips) = tools::pieces(&asset.inputs, &standing.reads, folder, &lock);
@@ -9325,7 +9382,8 @@ impl Walk {
 
     /// Each of `pieces` not on this computer, or whose bytes aren't its hash, fetched: from the machine that keeps it while that lives, else
     /// the Hub. What can't be had, warned of with what to run, is what the cut goes without; one whose bytes changed says what ffprobe says of it.
-    async fn bring_pieces(&self, asset: &format::Asset, pieces: &[tools::Piece], lock: &Lock, target: &Target, ffprobe: &FsPath, on: &str) -> Result<Vec<folder::Without>, Error> {
+    #[allow(clippy::too_many_arguments)]
+    async fn bring_pieces(&self, key: &str, asset: &format::Asset, pieces: &[tools::Piece], lock: &Lock, target: &Target, ffprobe: &FsPath, on: &str) -> Result<Vec<folder::Without>, Error> {
         let (mut without, mut seen) = (vec![], BTreeSet::new());
         for piece in pieces.iter().filter(|piece| seen.insert(name_key(&piece.asset))) {
             let Some(file) = lock.files.get(&piece.digest) else { continue };
@@ -9348,9 +9406,14 @@ impl Walk {
             let why = if changed { "its bytes changed" } else { "not on this computer" };
             let which = if changed { "changed on disk" } else { "isn't on this computer" };
             self.say(Told::Said { message: format!("{}: downloading {}, which {which}.", asset.name, piece.asset), name: Some(asset.name.clone()) });
-            let brought = match file.stays() && self.host.fetchable(&file.sha256, &file.machine).await {
-                true => self.host.fetch(&file.sha256, &file.machine).await,
-                false => self.host.pull_one(&self.project, &target.hub, file.clone(), &piece.asset).await,
+            let mut tried = None;
+            if file.stays() && self.host.fetchable(&self.folder().dir, &file.sha256, &file.machine).await {
+                tried = Some(self.brought(key, &piece.asset, &file.sha256, &file.machine).await);
+            }
+            // The Hub may have what its machine can't hand over now. Why it can't is what's said.
+            let brought = match tried {
+                Some(Ok(())) => Ok(()),
+                tried => self.host.pull_one(&self.project, &target.hub, file.clone(), &piece.asset).await.map_err(|hub| tried.and_then(Result::err).unwrap_or(hub)),
             };
             let Err(reason) = brought else { continue };
             let answer = changed.then(|| tools::unread(ffprobe, &piece.path)).flatten().map_or(String::new(), |answer| format!(" ({answer})"));
