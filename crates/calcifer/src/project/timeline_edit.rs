@@ -21,10 +21,10 @@ use api::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use strassen_media::timeline::{
-    AudioTrackClip, BlockingState, CONTINUITY_LEDGER_V1, Clip, ClipAudioMode, ContinueFrom,
+    AudioTrackClip, BlockingState, CONTINUITY_LEDGER_VERSION, Clip, ClipAudioMode, ContinueFrom,
     ContinuityLedger, DepKind, EditSourceClip, EntityKind, EntityOrigin, EntityState,
     MAX_SHOT_FRAMES_H3, MAX_SHOT_KEYFRAMES, PropState, Rate, RefMediaKind,
-    ScreenSide, SettingState, Shot, ShotEditMode, ShotKeyframe, ShotRef, ShotRefRole, TIMELINE_V2,
+    ScreenSide, Shot, ShotEditMode, ShotKeyframe, ShotRef, ShotRefRole, TIMELINE_V2,
     Timeline, VALID_CARRIED_FRAMES, VideoTrack, extract_bracketed_mentions, is_valid_sha256,
     is_valid_shot_id, name_key, parse_inline_frame_mention,
 };
@@ -547,11 +547,13 @@ struct WorkingShot {
     duration_s: f64,
     /// Optional explicit edit_source binding (`edit_source_id`).
     edit_source_id: Option<String>,
-    /// Optional shot-level continuation shorthand (used when `clips` omitted in `replace_plan`).
+    /// Optional shot-level continuation shorthand (honored by `replace_plan` and `upsert_clip`).
     shorthand_continue: Option<bool>,
     shorthand_carried: Option<u32>,
-    /// Authored ref metadata for modality & citation checks.
-    authored_refs: Vec<RefSpec>,
+    /// Explicitly authored refs to resolve & replace `shot.refs`; `None` preserves existing
+    /// typed `ShotRef` entries (including `Digest { media, take_id, label }`, `ShotFrame { label, subject }`,
+    /// and `Mention { label, role, voice_owner }`) untouched.
+    authored_refs: Option<Vec<RefSpec>>,
 }
 
 /// Parse raw JSON text or `Value`, apply all `ops` atomically against `base` (cloned in memory),
@@ -927,6 +929,13 @@ fn precheck_op_json(oi: usize, item: &Value, errors: &mut Vec<TimelineValidation
                     }
                 }
             }
+            if let Some(patch_val) = obj.get("continuity_ledger").filter(|v| !v.is_null()) {
+                precheck_continuity_patch_json(
+                    patch_val,
+                    &format!("{prefix}.continuity_ledger"),
+                    errors,
+                );
+            }
         }
         "upsert_shot" => {
             let mut allowed = Vec::with_capacity(SHOT_KEYS.len() + 1);
@@ -1006,8 +1015,61 @@ fn precheck_op_json(oi: usize, item: &Value, errors: &mut Vec<TimelineValidation
         }
         "update_continuity_ledger" => {
             check_unknown_keys(obj, &["op", "patch"], &prefix, errors);
+            if let Some(patch_val) = obj.get("patch") {
+                precheck_continuity_patch_json(patch_val, &format!("{prefix}.patch"), errors);
+            }
         }
         _ => {}
+    }
+}
+
+fn precheck_continuity_patch_json(
+    val: &Value,
+    path: &str,
+    errors: &mut Vec<TimelineValidationError>,
+) {
+    const PATCH_KEYS: [&str; 7] = [
+        "location",
+        "room_geometry",
+        "lighting",
+        "palette",
+        "audio_ambience",
+        "props",
+        "entities",
+    ];
+    const PROP_KEYS: [&str; 4] = ["id", "name", "position", "state"];
+    const ENTITY_KEYS: [&str; 8] = [
+        "id",
+        "name",
+        "kind",
+        "mention",
+        "appearance",
+        "position",
+        "screen_side",
+        "facing",
+    ];
+    let Some(pobj) = val.as_object() else {
+        return;
+    };
+    check_unknown_keys(pobj, &PATCH_KEYS, path, errors);
+    if let Some(Value::Array(props)) = pobj.get("props") {
+        for (pi, prop) in props.iter().enumerate() {
+            if let Some(prop_obj) = prop.as_object() {
+                check_unknown_keys(prop_obj, &PROP_KEYS, &format!("{path}.props[{pi}]"), errors);
+            }
+        }
+    }
+    if let Some(Value::Array(entities)) = pobj.get("entities") {
+        for (ei, entity) in entities.iter().enumerate() {
+            if let Some(ent_obj) = entity.as_object() {
+                check_unknown_keys(
+                    ent_obj,
+                    &ENTITY_KEYS,
+                    &format!("{path}.entities[{ei}]"),
+                    errors,
+                );
+            }
+        }
     }
 }
 
@@ -1070,16 +1132,9 @@ fn apply_continuity_patch(
     patch: &ContinuityLedgerPatch,
     warnings: &mut Vec<String>,
 ) -> ContinuityLedger {
-    let mut ledger = existing.unwrap_or_else(|| ContinuityLedger {
-        version: CONTINUITY_LEDGER_V1,
-        setting: SettingState::default(),
-        entities: Vec::new(),
-        state_log: Vec::new(),
-        manual_notes: String::new(),
-        revision: 0,
-    });
+    let mut ledger = existing.unwrap_or_default();
     if ledger.version == 0 {
-        ledger.version = CONTINUITY_LEDGER_V1;
+        ledger.version = CONTINUITY_LEDGER_VERSION;
     }
     let locked = &ledger.setting.user_locked;
     let mut set_setting_field = |field: &str, dest: &mut String, val: Option<&String>| {
@@ -1192,41 +1247,19 @@ pub(super) fn apply_and_validate(
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
-    // Seed working state from `base`.
+    // Seed working state from `base`, keeping existing `Shot.refs` intact unless explicitly
+    // replaced by an op (`authored_refs: None`).
     let mut shots: Vec<WorkingShot> = base
         .map(|t| {
             t.shots
                 .iter()
-                .map(|s| {
-                    let authored_refs = s
-                        .refs
-                        .iter()
-                        .map(|r| match r {
-                            ShotRef::Mention { mention, role, voice_owner, .. } => RefSpec {
-                                target: mention.clone(),
-                                role: role.map(|x| format!("{x:?}").to_lowercase()),
-                                voice_owner: voice_owner.clone(),
-                            },
-                            ShotRef::ShotFrame { shot_id, selector, .. } => RefSpec {
-                                target: format!("<{shot_id}:{}>", selector.selector_text()),
-                                role: None,
-                                voice_owner: None,
-                            },
-                            ShotRef::Digest { sha256, .. } => RefSpec {
-                                target: sha256.clone(),
-                                role: None,
-                                voice_owner: None,
-                            },
-                        })
-                        .collect();
-                    WorkingShot {
-                        duration_s: f64::from(s.frames) / fps.as_f64(),
-                        shot: s.clone(),
-                        edit_source_id: None,
-                        shorthand_continue: None,
-                        shorthand_carried: None,
-                        authored_refs,
-                    }
+                .map(|s| WorkingShot {
+                    duration_s: f64::from(s.frames) / fps.as_f64(),
+                    shot: s.clone(),
+                    edit_source_id: None,
+                    shorthand_continue: None,
+                    shorthand_carried: None,
+                    authored_refs: None,
                 })
                 .collect()
         })
@@ -1574,6 +1607,21 @@ pub(super) fn apply_and_validate(
                 continue_motion: cm,
                 carried_frames: cf,
             })
+        } else if in_f == 0 {
+            shots_ref
+                .iter()
+                .find(|s| name_key(&s.shot.id) == name_key(&spec.shot_id))
+                .filter(|ws| ws.shorthand_continue.is_some() || ws.shorthand_carried.is_some())
+                .map(|ws| {
+                    let cm = ws
+                        .shorthand_continue
+                        .unwrap_or_else(|| ws.shorthand_carried.is_some_and(|c| c > 0));
+                    let cf = ws.shorthand_carried.unwrap_or(if cm { 22 } else { 0 });
+                    ClipBoundaryIntent {
+                        continue_motion: cm,
+                        carried_frames: cf,
+                    }
+                })
         } else {
             None
         };
@@ -1592,6 +1640,8 @@ pub(super) fn apply_and_validate(
         )
     };
 
+    let mut pruned_shots = false;
+
     // Execute every op in sequence.
     for (oi, op) in args.ops.iter().enumerate() {
         let op_path = format!("ops[{oi}]");
@@ -1603,6 +1653,7 @@ pub(super) fn apply_and_validate(
                 audio_tracks: at_specs,
                 continuity_ledger,
             } => {
+                pruned_shots = true;
                 shots.clear();
                 clips.clear();
                 clip_intents.clear();
@@ -1671,7 +1722,7 @@ pub(super) fn apply_and_validate(
                         edit_source_id: spec.edit_source_id.clone(),
                         shorthand_continue: spec.continue_motion,
                         shorthand_carried: spec.carried_frames,
-                        authored_refs: spec.refs.clone(),
+                        authored_refs: Some(spec.refs.clone()),
                     });
                 }
 
@@ -1762,7 +1813,7 @@ pub(super) fn apply_and_validate(
                         ws.shot.prompt = p.clone();
                     }
                     if let Some(r) = refs {
-                        ws.authored_refs = r.clone();
+                        ws.authored_refs = Some(r.clone());
                     }
                     if let Some(kfs) = keyframes {
                         ws.shot.keyframes = kfs
@@ -1802,9 +1853,16 @@ pub(super) fn apply_and_validate(
                         ws.edit_source_id = es_id.clone();
                     }
                     if continue_motion.is_some() || carried_frames.is_some() {
-                        let cm = continue_motion
-                            .unwrap_or_else(|| carried_frames.is_some_and(|c| c > 0));
-                        let cf = carried_frames.unwrap_or(if cm { 22 } else { 0 });
+                        if continue_motion.is_some() {
+                            ws.shorthand_continue = *continue_motion;
+                        }
+                        if carried_frames.is_some() {
+                            ws.shorthand_carried = *carried_frames;
+                        }
+                        let cm = ws
+                            .shorthand_continue
+                            .unwrap_or_else(|| ws.shorthand_carried.is_some_and(|c| c > 0));
+                        let cf = ws.shorthand_carried.unwrap_or(if cm { 22 } else { 0 });
                         for c in &clips {
                             if name_key(&c.shot_id) == name_key(id) && c.start == 0 {
                                 clip_intents.insert(
@@ -1888,11 +1946,12 @@ pub(super) fn apply_and_validate(
                         edit_source_id: edit_source_id.clone().flatten(),
                         shorthand_continue: *continue_motion,
                         shorthand_carried: *carried_frames,
-                        authored_refs: refs.clone().unwrap_or_default(),
+                        authored_refs: Some(refs.clone().unwrap_or_default()),
                     });
                 }
             }
             TimelineOp::DeleteShot { id, cascade_clips } => {
+                pruned_shots = true;
                 let key = name_key(id);
                 let before = shots.len();
                 shots.retain(|s| name_key(&s.shot.id) != key);
@@ -1916,9 +1975,6 @@ pub(super) fn apply_and_validate(
                         clip_intents.remove(&cid);
                     }
                     clips.retain(|c| name_key(&c.shot_id) != key);
-                }
-                if let Some(ledger) = &mut continuity {
-                    ledger.state_log.retain(|e| name_key(&e.shot_id) != key);
                 }
             }
             TimelineOp::UpsertClip { clip: cspec } => {
@@ -1995,7 +2051,7 @@ pub(super) fn apply_and_validate(
             }
             TimelineOp::SetRefs { shot_id, refs } => {
                 if let Some(ws) = shots.iter_mut().find(|s| name_key(&s.shot.id) == name_key(shot_id)) {
-                    ws.authored_refs = refs.clone();
+                    ws.authored_refs = Some(refs.clone());
                 } else {
                     errors.push(TimelineValidationError::simple(
                         "clip_missing_shot",
@@ -2512,73 +2568,326 @@ pub(super) fn apply_and_validate(
         let continues = ws.shot.continue_from.is_some();
         let is_edit = shot_is_edit.contains(&self_key);
 
-        // 1. Validate & convert `authored_refs` -> `ws.shot.refs` + count modalities.
-        let mut resolved_refs = Vec::new();
+        // 1. Validate refs & count modalities.
+        // When `authored_refs` is `Some(specs)`, resolve and replace `ws.shot.refs`.
+        // When `authored_refs` is `None` (untouched shot or non-ref patch), validate existing
+        // `ws.shot.refs` in place WITHOUT overwriting `ShotRef::Digest { media, take_id, label }`,
+        // `ShotRef::ShotFrame { label, subject }`, or `ShotRef::Mention { label, role, voice_owner }`.
         let mut ref_images = 0usize;
         let mut ref_videos = usize::from(is_edit);
         let mut ref_audios = 0usize;
         let mut named_ref_chips: Vec<String> = Vec::new();
 
-        for (ri, rspec) in ws.authored_refs.iter().enumerate() {
-            let rpath = format!("shots[{si}].refs[{ri}]");
-            let raw = rspec.target.trim();
-            if raw.is_empty() {
-                errors.push(TimelineValidationError::simple(
-                    "ref_selector_syntax_invalid",
-                    rpath,
-                    Some(json!(raw)),
-                    Some("Reference like `<Paul>`, `<shot-1:2.0s>`, `<shot-1:last>`, or `<Video1:48-120>`"),
-                    "Reference target cannot be empty.",
-                    None,
-                ));
-                continue;
-            }
-            if is_valid_sha256(raw) {
-                let media = match rspec.role.as_deref() {
-                    Some("video") => {
-                        ref_videos += 1;
-                        RefMediaKind::Video
-                    }
-                    Some("audio" | "voice_reference" | "voice") => {
-                        ref_audios += 1;
-                        RefMediaKind::Audio
-                    }
-                    _ => {
-                        ref_images += 1;
-                        RefMediaKind::Image
-                    }
-                };
-                resolved_refs.push(ShotRef::Digest {
-                    sha256: raw.to_owned(),
-                    media,
-                    take_id: None,
-                    label: None,
-                });
-                continue;
-            }
-            let normalized = normalize_mention_target(raw);
-            let inner = strip_angles(&normalized);
-            let parsed_inline = parse_inline_frame_mention(inner);
-            let parsed_graph = graph::mention(inner);
-
-            // Check if target refers to a shot inside this timeline.
-            if let Some(p) = &parsed_inline
-                && let Some((target_id, target_frames, target_dur)) = shot_durations.get(&name_key(p.name))
-            {
-                if name_key(target_id) == self_key {
+        if let Some(authored) = ws.authored_refs.take() {
+            let mut resolved_refs = Vec::new();
+            for (ri, rspec) in authored.iter().enumerate() {
+                let rpath = format!("shots[{si}].refs[{ri}]");
+                let raw = rspec.target.trim();
+                if raw.is_empty() {
                     errors.push(TimelineValidationError::simple(
-                        "ref_self_reference",
+                        "ref_selector_syntax_invalid",
                         rpath,
-                        Some(json!(normalized)),
-                        Some("Reference a different shot ID"),
-                        format!("Shot `{}` cannot reference itself ({normalized}).", ws.shot.id),
+                        Some(json!(raw)),
+                        Some("Reference like `<Paul>`, `<shot-1:2.0s>`, `<shot-1:last>`, or `<Video1:48-120>`"),
+                        "Reference target cannot be empty.",
                         None,
                     ));
                     continue;
                 }
-                match p.selector {
-                    Some(sel) => {
-                        if let Err(e) = sel.resolve_editorial_frame(*target_frames, fps) {
+                if is_valid_sha256(raw) {
+                    let prev_digest = ws.shot.refs.iter().find_map(|r| match r {
+                        ShotRef::Digest { sha256, media, take_id, label }
+                            if sha256.eq_ignore_ascii_case(raw) =>
+                        {
+                            Some((*media, take_id.clone(), label.clone()))
+                        }
+                        _ => None,
+                    });
+                    let (media, take_id, label) = match rspec.role.as_deref() {
+                        Some("video") => (RefMediaKind::Video, None, None),
+                        Some("audio" | "voice_reference" | "voice") => {
+                            (RefMediaKind::Audio, None, None)
+                        }
+                        Some(_) => (RefMediaKind::Image, None, None),
+                        None => prev_digest.unwrap_or((RefMediaKind::Image, None, None)),
+                    };
+                    match media {
+                        RefMediaKind::Image => ref_images += 1,
+                        RefMediaKind::Video => ref_videos += 1,
+                        RefMediaKind::Audio => ref_audios += 1,
+                    }
+                    resolved_refs.push(ShotRef::Digest {
+                        sha256: raw.to_owned(),
+                        media,
+                        take_id,
+                        label,
+                    });
+                    continue;
+                }
+                let normalized = normalize_mention_target(raw);
+                let inner = strip_angles(&normalized);
+                let parsed_inline = parse_inline_frame_mention(inner);
+                let parsed_graph = graph::mention(inner);
+
+                // Check if target refers to a shot inside this timeline.
+                if let Some(p) = &parsed_inline
+                    && let Some((target_id, target_frames, target_dur)) =
+                        shot_durations.get(&name_key(p.name))
+                {
+                    if name_key(target_id) == self_key {
+                        errors.push(TimelineValidationError::simple(
+                            "ref_self_reference",
+                            rpath,
+                            Some(json!(normalized)),
+                            Some("Reference a different shot ID"),
+                            format!("Shot `{}` cannot reference itself ({normalized}).", ws.shot.id),
+                            None,
+                        ));
+                        continue;
+                    }
+                    match p.selector {
+                        Some(sel) => {
+                            if let Err(e) = sel.resolve_editorial_frame(*target_frames, fps) {
+                                errors.push(TimelineValidationError::simple(
+                                    "ref_selector_out_of_bounds",
+                                    rpath,
+                                    Some(json!(normalized)),
+                                    Some(format!(
+                                        "Timestamp within 0.0..={:.2}s or `:last`",
+                                        target_dur
+                                    )),
+                                    format!("{normalized}: {e}"),
+                                    Some(json!({ "op": "set_refs", "shot_id": ws.shot.id, "refs": [format!("<{target_id}:last>")] })),
+                                ));
+                                continue;
+                            }
+                            ref_images += 1;
+                            named_ref_chips.push(format!("<{target_id}:{}>", sel.selector_text()));
+                            resolved_refs.push(ShotRef::ShotFrame {
+                                shot_id: target_id.clone(),
+                                selector: sel,
+                                label: None,
+                                subject: None,
+                            });
+                        }
+                        None => {
+                            errors.push(TimelineValidationError::simple(
+                                "ref_selector_syntax_invalid",
+                                rpath,
+                                Some(json!(normalized)),
+                                Some(format!(
+                                    "<{target_id}:2.0s>, <{target_id}:48>, or <{target_id}:last>"
+                                )),
+                                format!("Cross-shot reference `{normalized}` must specify a single-frame selector (`:2.0s`, `:48`, or `:last`)."),
+                                None,
+                            ));
+                        }
+                    }
+                    continue;
+                }
+
+                // Otherwise, resolve against project canvas boxes.
+                let Some(m) = parsed_graph else {
+                    errors.push(TimelineValidationError::simple(
+                        "ref_selector_syntax_invalid",
+                        rpath,
+                        Some(json!(normalized)),
+                        Some("Valid `<BoxName>`, `<BoxName:7.2s>`, `<BoxName:48-120>`, or `<shotId:last>`"),
+                        format!("Reference `{normalized}` has invalid selector syntax."),
+                        None,
+                    ));
+                    continue;
+                };
+
+                let Some(box_info) = ctx.get(m.name) else {
+                    let closest = ctx.closest_names(m.name);
+                    errors.push(TimelineValidationError::simple(
+                        "ref_target_not_found",
+                        rpath,
+                        Some(json!(normalized)),
+                        Some(if closest.is_empty() {
+                            "An existing box in this project or shot in this timeline".to_owned()
+                        } else {
+                            format!("Closest project boxes: {}", closest.join(", "))
+                        }),
+                        format!(
+                            "Reference `{normalized}` names no box in this project or shot in this timeline.{}",
+                            if closest.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" Closest matches: {}.", closest.join(", "))
+                            }
+                        ),
+                        None,
+                    ));
+                    continue;
+                };
+
+                // Validate media kind & span bounds against project box.
+                let slot_kind = match box_info.kind.as_str() {
+                    "image" | "character" => {
+                        if m.span.is_some() {
+                            errors.push(TimelineValidationError::simple(
+                                "ref_selector_syntax_invalid",
+                                rpath,
+                                Some(json!(normalized)),
+                                Some(format!("<{}> (no time/frame selector on image box)", box_info.name)),
+                                format!("Image box <{}> does not support time/frame selector `{normalized}`.", box_info.name),
+                                None,
+                            ));
+                            continue;
+                        }
+                        ref_images += 1;
+                        "image"
+                    }
+                    "video" => {
+                        if let Some(span) = m.span {
+                            let out_of_bounds = match span {
+                                Span::Frame(f) => box_info.frames > 0 && u64::from(f) >= box_info.frames,
+                                Span::Second(s) => {
+                                    !s.is_finite()
+                                        || s < 0.0
+                                        || (box_info.duration_ms > 0
+                                            && s > (box_info.duration_ms as f64) / 1000.0 + 0.05)
+                                }
+                                Span::Frames(a, b) => {
+                                    b.is_some_and(|end| end <= a || (box_info.frames > 0 && u64::from(end) > box_info.frames))
+                                        || (box_info.frames > 0 && u64::from(a) >= box_info.frames)
+                                }
+                                _ => false,
+                            };
+                            if out_of_bounds {
+                                errors.push(TimelineValidationError::simple(
+                                    "ref_selector_out_of_bounds",
+                                    rpath,
+                                    Some(json!(normalized)),
+                                    Some(format!(
+                                        "Within <{}>'s duration ({:.2}s / {} frames)",
+                                        box_info.name,
+                                        (box_info.duration_ms as f64) / 1000.0,
+                                        box_info.frames
+                                    )),
+                                    format!("Selector `{normalized}` is out of bounds for video <{}>.", box_info.name),
+                                    None,
+                                ));
+                                continue;
+                            }
+                            if span.is_single_frame() {
+                                ref_images += 1;
+                                "image"
+                            } else {
+                                ref_videos += 1;
+                                "video"
+                            }
+                        } else {
+                            ref_videos += 1;
+                            "video"
+                        }
+                    }
+                    "audio" => {
+                        ref_audios += 1;
+                        "audio"
+                    }
+                    other => {
+                        errors.push(TimelineValidationError::simple(
+                            "ref_wrong_media_kind",
+                            rpath,
+                            Some(json!({ "target": normalized, "kind": other })),
+                            Some("image, character, video, or audio box"),
+                            format!(
+                                "Box <{}> has kind `{other}` and cannot be attached to a MiniMax-H3 visual/audio Reference Tray slot.",
+                                box_info.name
+                            ),
+                            None,
+                        ));
+                        continue;
+                    }
+                };
+
+                if let Some(role_str) = &rspec.role {
+                    let role_ok = match role_str.trim().to_ascii_lowercase().as_str() {
+                        "audio" | "voice_reference" | "voice" => {
+                            slot_kind == "audio" || slot_kind == "video"
+                        }
+                        "video" => slot_kind == "video",
+                        "character" | "prop" | "background" | "subject" | "world_state"
+                        | "reference" | "style" | "motion" => true,
+                        _ => false,
+                    };
+                    if !role_ok {
+                        errors.push(TimelineValidationError::simple(
+                            "ref_wrong_media_kind",
+                            format!("shots[{si}].refs[{ri}].role"),
+                            Some(json!(role_str)),
+                            Some("Role compatible with box media kind"),
+                            format!(
+                                "Reference <{}> (`{slot_kind}`) is incompatible with role `{role_str}`.",
+                                box_info.name
+                            ),
+                            None,
+                        ));
+                    }
+                }
+
+                named_ref_chips.push(format!("<{}>", box_info.name));
+                resolved_refs.push(ShotRef::Mention {
+                    mention: normalized,
+                    label: None,
+                    role: rspec.role.as_deref().and_then(parse_ref_role),
+                    voice_owner: rspec.voice_owner.clone(),
+                });
+            }
+            ws.shot.refs = resolved_refs;
+        } else {
+            // Untouched shot refs: validate and count modalities without mutating `ws.shot.refs`.
+            for (ri, existing_ref) in ws.shot.refs.iter().enumerate() {
+                let rpath = format!("shots[{si}].refs[{ri}]");
+                match existing_ref {
+                    ShotRef::Digest { sha256, media, .. } => {
+                        if !is_valid_sha256(sha256) {
+                            errors.push(TimelineValidationError::simple(
+                                "ref_selector_syntax_invalid",
+                                rpath,
+                                Some(json!(sha256)),
+                                Some("Valid `sha256:<64 hex>` digest"),
+                                format!("Reference digest `{sha256}` is invalid."),
+                                None,
+                            ));
+                            continue;
+                        }
+                        match media {
+                            RefMediaKind::Image => ref_images += 1,
+                            RefMediaKind::Video => ref_videos += 1,
+                            RefMediaKind::Audio => ref_audios += 1,
+                        }
+                    }
+                    ShotRef::ShotFrame { shot_id, selector, .. } => {
+                        let normalized = format!("<{shot_id}:{}>", selector.selector_text());
+                        let Some((target_id, target_frames, target_dur)) =
+                            shot_durations.get(&name_key(shot_id))
+                        else {
+                            errors.push(TimelineValidationError::simple(
+                                "ref_target_not_found",
+                                rpath,
+                                Some(json!(normalized)),
+                                Some("An existing shot ID in this timeline"),
+                                format!("Reference `{normalized}` names removed or unknown shot `{shot_id}`."),
+                                None,
+                            ));
+                            continue;
+                        };
+                        if name_key(target_id) == self_key {
+                            errors.push(TimelineValidationError::simple(
+                                "ref_self_reference",
+                                rpath,
+                                Some(json!(normalized)),
+                                Some("Reference a different shot ID"),
+                                format!("Shot `{}` cannot reference itself ({normalized}).", ws.shot.id),
+                                None,
+                            ));
+                            continue;
+                        }
+                        if let Err(e) = selector.resolve_editorial_frame(*target_frames, fps) {
                             errors.push(TimelineValidationError::simple(
                                 "ref_selector_out_of_bounds",
                                 rpath,
@@ -2590,178 +2899,65 @@ pub(super) fn apply_and_validate(
                             continue;
                         }
                         ref_images += 1;
-                        named_ref_chips.push(format!("<{target_id}:{}>", sel.selector_text()));
-                        resolved_refs.push(ShotRef::ShotFrame {
-                            shot_id: target_id.clone(),
-                            selector: sel,
-                            label: None,
-                            subject: None,
-                        });
+                        named_ref_chips.push(format!("<{target_id}:{}>", selector.selector_text()));
                     }
-                    None => {
-                        errors.push(TimelineValidationError::simple(
-                            "ref_selector_syntax_invalid",
-                            rpath,
-                            Some(json!(normalized)),
-                            Some(format!("<{target_id}:2.0s>, <{target_id}:48>, or <{target_id}:last>")),
-                            format!("Cross-shot reference `{normalized}` must specify a single-frame selector (`:2.0s`, `:48`, or `:last`)."),
-                            None,
-                        ));
-                    }
-                }
-                continue;
-            }
-
-            // Otherwise, resolve against project canvas boxes.
-            let Some(m) = parsed_graph else {
-                errors.push(TimelineValidationError::simple(
-                    "ref_selector_syntax_invalid",
-                    rpath,
-                    Some(json!(normalized)),
-                    Some("Valid `<BoxName>`, `<BoxName:7.2s>`, `<BoxName:48-120>`, or `<shotId:last>`"),
-                    format!("Reference `{normalized}` has invalid selector syntax."),
-                    None,
-                ));
-                continue;
-            };
-
-            let Some(box_info) = ctx.get(m.name) else {
-                let closest = ctx.closest_names(m.name);
-                errors.push(TimelineValidationError::simple(
-                    "ref_target_not_found",
-                    rpath,
-                    Some(json!(normalized)),
-                    Some(if closest.is_empty() {
-                        "An existing box in this project or shot in this timeline".to_owned()
-                    } else {
-                        format!("Closest project boxes: {}", closest.join(", "))
-                    }),
-                    format!(
-                        "Reference `{normalized}` names no box in this project or shot in this timeline.{}",
-                        if closest.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" Closest matches: {}.", closest.join(", "))
-                        }
-                    ),
-                    None,
-                ));
-                continue;
-            };
-
-            // Validate media kind & span bounds against project box.
-            let slot_kind = match box_info.kind.as_str() {
-                "image" | "character" => {
-                    if m.span.is_some() {
-                        errors.push(TimelineValidationError::simple(
-                            "ref_selector_syntax_invalid",
-                            rpath,
-                            Some(json!(normalized)),
-                            Some(format!("<{}> (no time/frame selector on image box)", box_info.name)),
-                            format!("Image box <{}> does not support time/frame selector `{normalized}`.", box_info.name),
-                            None,
-                        ));
-                        continue;
-                    }
-                    ref_images += 1;
-                    "image"
-                }
-                "video" => {
-                    if let Some(span) = m.span {
-                        let out_of_bounds = match span {
-                            Span::Frame(f) => box_info.frames > 0 && u64::from(f) >= box_info.frames,
-                            Span::Second(s) => {
-                                !s.is_finite()
-                                    || s < 0.0
-                                    || (box_info.duration_ms > 0
-                                        && s > (box_info.duration_ms as f64) / 1000.0 + 0.05)
+                    ShotRef::Mention { mention, .. } => {
+                        let normalized = normalize_mention_target(mention);
+                        let inner = strip_angles(&normalized);
+                        if let Some(p) = parse_inline_frame_mention(inner)
+                            && let Some((target_id, target_frames, target_dur)) =
+                                shot_durations.get(&name_key(p.name))
+                        {
+                            if name_key(target_id) == self_key {
+                                errors.push(TimelineValidationError::simple(
+                                    "ref_self_reference",
+                                    rpath,
+                                    Some(json!(normalized)),
+                                    Some("Reference a different shot ID"),
+                                    format!("Shot `{}` cannot reference itself ({normalized}).", ws.shot.id),
+                                    None,
+                                ));
+                                continue;
                             }
-                            Span::Frames(a, b) => {
-                                b.is_some_and(|end| end <= a || (box_info.frames > 0 && u64::from(end) > box_info.frames))
-                                    || (box_info.frames > 0 && u64::from(a) >= box_info.frames)
+                            if let Some(sel) = p.selector {
+                                if let Err(e) = sel.resolve_editorial_frame(*target_frames, fps) {
+                                    errors.push(TimelineValidationError::simple(
+                                        "ref_selector_out_of_bounds",
+                                        rpath,
+                                        Some(json!(normalized)),
+                                        Some(format!("Timestamp within 0.0..={:.2}s or `:last`", target_dur)),
+                                        format!("{normalized}: {e}"),
+                                        None,
+                                    ));
+                                    continue;
+                                }
+                                ref_images += 1;
+                                named_ref_chips
+                                    .push(format!("<{target_id}:{}>", sel.selector_text()));
                             }
-                            _ => false,
-                        };
-                        if out_of_bounds {
-                            errors.push(TimelineValidationError::simple(
-                                "ref_selector_out_of_bounds",
-                                rpath,
-                                Some(json!(normalized)),
-                                Some(format!(
-                                    "Within <{}>'s duration ({:.2}s / {} frames)",
-                                    box_info.name,
-                                    (box_info.duration_ms as f64) / 1000.0,
-                                    box_info.frames
-                                )),
-                                format!("Selector `{normalized}` is out of bounds for video <{}>.", box_info.name),
-                                None,
-                            ));
                             continue;
                         }
-                        if span.is_single_frame() {
-                            ref_images += 1;
-                            "image"
-                        } else {
-                            ref_videos += 1;
-                            "video"
+                        if let Some(m) = graph::mention(inner)
+                            && let Some(box_info) = ctx.get(m.name)
+                        {
+                            match box_info.kind.as_str() {
+                                "image" | "character" => ref_images += 1,
+                                "video" => {
+                                    if m.span.is_some_and(Span::is_single_frame) {
+                                        ref_images += 1;
+                                    } else {
+                                        ref_videos += 1;
+                                    }
+                                }
+                                "audio" => ref_audios += 1,
+                                _ => {}
+                            }
+                            named_ref_chips.push(format!("<{}>", box_info.name));
                         }
-                    } else {
-                        ref_videos += 1;
-                        "video"
                     }
                 }
-                "audio" => {
-                    ref_audios += 1;
-                    "audio"
-                }
-                other => {
-                    errors.push(TimelineValidationError::simple(
-                        "ref_wrong_media_kind",
-                        rpath,
-                        Some(json!({ "target": normalized, "kind": other })),
-                        Some("image, character, video, or audio box"),
-                        format!(
-                            "Box <{}> has kind `{other}` and cannot be attached to a MiniMax-H3 visual/audio Reference Tray slot.",
-                            box_info.name
-                        ),
-                        None,
-                    ));
-                    continue;
-                }
-            };
-
-            if let Some(role_str) = &rspec.role {
-                let role_ok = match role_str.trim().to_ascii_lowercase().as_str() {
-                    "audio" | "voice_reference" | "voice" => slot_kind == "audio" || slot_kind == "video",
-                    "video" => slot_kind == "video",
-                    "character" | "prop" | "background" | "subject" | "world_state" | "reference"
-                    | "style" | "motion" => true,
-                    _ => false,
-                };
-                if !role_ok {
-                    errors.push(TimelineValidationError::simple(
-                        "ref_wrong_media_kind",
-                        format!("shots[{si}].refs[{ri}].role"),
-                        Some(json!(role_str)),
-                        Some("Role compatible with box media kind"),
-                        format!(
-                            "Reference <{}> (`{slot_kind}`) is incompatible with role `{role_str}`.",
-                            box_info.name
-                        ),
-                        None,
-                    ));
-                }
             }
-
-            named_ref_chips.push(format!("<{}>", box_info.name));
-            resolved_refs.push(ShotRef::Mention {
-                mention: normalized,
-                label: None,
-                role: rspec.role.as_deref().and_then(parse_ref_role),
-                voice_owner: rspec.voice_owner.clone(),
-            });
         }
-        ws.shot.refs = resolved_refs;
 
         // Modality caps (`<= 9` images, `<= 3` videos, `<= 3` audios, `<= 12` total).
         let total_refs = ref_images + ref_videos + ref_audios;
@@ -3020,6 +3216,15 @@ pub(super) fn apply_and_validate(
                 ));
             }
         }
+    }
+
+    // Prune stale `continuity.state_log` and provenance shot IDs after `ReplacePlan` / `DeleteShot`.
+    if pruned_shots
+        && let Some(ledger) = &mut continuity
+    {
+        let valid_shot_keys: BTreeSet<String> =
+            shots.iter().map(|ws| name_key(&ws.shot.id)).collect();
+        ledger.prune_deleted_shots(&valid_shot_keys);
     }
 
     // Assemble candidate `Timeline` for DAG cycle detection & `Timeline::validate_detailed`.

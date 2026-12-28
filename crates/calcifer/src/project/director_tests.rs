@@ -9,31 +9,43 @@
 //!   cross-node/canvas leakage, unchanged fast-path, and node rename resilience.
 use std::{
     collections::VecDeque,
+    path::PathBuf,
     sync::Mutex,
 };
 
 use api::{
     calcifer::project::{Called, Rename},
-    error::Error,
+    error::{Error, Kind},
 };
 use axum::{
     body::Bytes,
     extract::{Path, State},
     http::HeaderMap,
 };
+use base64::Engine as _;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use strassen_media::timeline::{
+    BlockingState, CONTINUITY_LEDGER_VERSION, Clip, ContinueFrom, ContinuityLedger, EntityKind,
+    EntityOrigin, EntityState, EntrySource, FrameSelector, PropState, Rate, RefMediaKind,
+    SettingState, Shot, ShotRef, ShotRefRole, StateLogEntry, TIMELINE_V2, Timeline, VideoTrack,
+};
 
 use super::{
-    assets, canvas, db,
+    Holding, assets, canvas, db,
     director_chat::{
         self, MAX_SELF_CORRECTION_RETRIES, DirectorModel, DirectorModelReply, DirectorModelRequest,
     },
+    folder,
     format::VIDEO_TIMELINE,
     history,
     plain_tests::{self, deep},
-    rename_now, timeline_edit,
+    rename_now, timeline_edit, vault,
 };
-use crate::compute_machine::BoxFuture;
+use crate::{
+    compute_machine::BoxFuture,
+    runs::{bind, clip::Clips},
+};
 
 /// Deterministic mock Qwen-4 Director backend recording every request and returning scripted replies.
 struct ScriptedDirector {
@@ -141,6 +153,11 @@ fn director_guide_mentions_every_op_cap_and_canonical_header() {
         "at_s",
         "in_s",
         "out_s",
+        "ContinuityLedgerPatch",
+        "PropPatch",
+        "EntityPatch",
+        "room_geometry",
+        "screen_side",
     ] {
         assert!(guide.contains(key), "DIRECTOR_GUIDE.md missing key `{key}`");
     }
@@ -890,6 +907,730 @@ fn director_sync_detects_in_place_undo_manual_edits_unchanged_fast_path_and_node
         let conn = db::open(&project.folder.db()).unwrap();
         let issues = db::integrity(&conn, &project.folder.db()).unwrap();
         assert!(issues.is_empty(), "db integrity after director clear failed: {issues:?}");
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn qwen4_ask_binds_look_at_image_and_video_turns_and_history_replay() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+
+        let create_scene = json!({ "name": "Scene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_scene.to_string())))
+            .await
+            .unwrap();
+
+        // Stage a real 1x1 PNG (`RefPhoto`) and a real MP4 header (`RefClip`) into the project CAS.
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==")
+            .unwrap();
+        let png_sha = format!("sha256:{}", hex::encode(Sha256::digest(&png_bytes)));
+        let png_path = format!("{}/{}.png", folder::FILES, hex::encode(Sha256::digest(&png_bytes)));
+        std::fs::write(project.folder.dir.join(&png_path), &png_bytes).unwrap();
+
+        let mp4_bytes: &[u8] = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2";
+        let mp4_sha = format!("sha256:{}", hex::encode(Sha256::digest(mp4_bytes)));
+        let mp4_path = format!("{}/{}.mp4", folder::FILES, hex::encode(Sha256::digest(mp4_bytes)));
+        std::fs::write(project.folder.dir.join(&mp4_path), mp4_bytes).unwrap();
+
+        for (name, kind) in [("RefPhoto", "image"), ("RefClip", "video")] {
+            let body = json!({ "name": name, "exact": true, "kind": kind });
+            assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(body.to_string())))
+                .await
+                .unwrap();
+        }
+        project.folder.update_lock(|lock| {
+            lock.files.insert(
+                png_sha.clone(),
+                folder::File { sha256: png_sha.clone(), path: png_path, here: true, width: 1, height: 1, ..Default::default() },
+            );
+            lock.asset_mut("RefPhoto", "image").versions.push(folder::Version {
+                number: 1,
+                files: folder::Files::from([("image".into(), png_sha.clone())]),
+                ..Default::default()
+            });
+            lock.files.insert(
+                mp4_sha.clone(),
+                folder::File { sha256: mp4_sha.clone(), path: mp4_path, here: true, width: 64, height: 64, fps: 24.0, frames: 24, ..Default::default() },
+            );
+            lock.asset_mut("RefClip", "video").versions.push(folder::Version {
+                number: 1,
+                files: folder::Files::from([("video".into(), mp4_sha.clone())]),
+                ..Default::default()
+            });
+        }).unwrap();
+
+        // Turn 1: Qwen-4 invokes `look_at` on both an image box and a video box.
+        let m1 = ScriptedDirector::new([
+            DirectorModelReply {
+                calls: vec![
+                    call("look_img", "look_at", json!({ "name": "RefPhoto" })),
+                    call("look_vid", "look_at", json!({ "name": "RefClip" })),
+                ],
+                ..Default::default()
+            },
+            DirectorModelReply {
+                answer_text: "Inspected both RefPhoto and RefClip.".to_owned(),
+                ..Default::default()
+            },
+        ]);
+        director_chat::run_director_turn(&api, &project, "Scene", "Look at RefPhoto and RefClip", &[], &m1)
+            .await
+            .unwrap();
+
+        let qwen4 = ::api::builtins::find("qwen4").expect("qwen4 builtin");
+        let iface = qwen4.interface();
+        let ask_callable = iface
+            .callables
+            .iter()
+            .find(|c| c.name == "ask")
+            .expect("qwen4/ask callable");
+
+        let bind_req = |req: DirectorModelRequest, key: &str| {
+            let api = api.clone();
+            let project = project.clone();
+            let root_path = root.path().to_path_buf();
+            let iface = &iface;
+            let summary = qwen4.summary;
+            let key = key.to_owned();
+            async move {
+                let input = director_chat::build_qwen4_ask_input(req);
+                for (mi, msg) in input["messages"].as_array().unwrap().iter().enumerate() {
+                    assert!(
+                        msg["text"].is_string(),
+                        "messages[{mi}].text must be a plain string for qwen4/ask, got: {msg}"
+                    );
+                }
+                let terms = bind::Terms {
+                    input: Some(input),
+                    inputs: Vec::new(),
+                    input_text: None,
+                    assets: Vec::new(),
+                    fidelities: Vec::new(),
+                    loras: Vec::new(),
+                    key,
+                    paths: Default::default(),
+                    digests: None,
+                    clips: Clips {
+                        dir: root_path.join("clips"),
+                        home: api.machines.hubs.home().clone(),
+                    },
+                    project: Some(Holding::new(api.calcifer.clone(), project.root.clone()).plain(true)),
+                    artifacts: bind::ArtifactResolver::None,
+                };
+                bind::bind("qwen4/ask", None, summary, iface, ask_callable, &terms).await
+            }
+        };
+
+        // 1. Live second-round request after `look_at` must pass `runs::bind::bind("qwen4/ask", ...)`!
+        let live_req = m1.requests()[1].clone();
+        let bound_live = bind_req(live_req, "director-look-at-live")
+            .await
+            .expect("live look_at tool turn must bind cleanly for qwen4/ask");
+        assert!(
+            bound_live.files.iter().any(|f| f.digest.to_string() == png_sha && f.field.contains(".images.")),
+            "expected staged RefPhoto image in bound.files: {:?}",
+            bound_live.files
+        );
+        assert!(
+            bound_live.files.iter().any(|f| f.digest.to_string() == mp4_sha && f.field.contains(".videos.")),
+            "expected staged RefClip video in bound.files: {:?}",
+            bound_live.files
+        );
+
+        // 2. Follow-up turn replaying persisted `director_turns` via `build_history_messages` must ALSO bind!
+        let m2 = ScriptedDirector::new([DirectorModelReply {
+            answer_text: "Ready to plan.".to_owned(),
+            ..Default::default()
+        }]);
+        director_chat::run_director_turn(&api, &project, "Scene", "Now summarize what you saw", &[], &m2)
+            .await
+            .unwrap();
+        let replay_req = m2.requests()[0].clone();
+        let bound_replay = bind_req(replay_req, "director-look-at-replay")
+            .await
+            .expect("replayed look_at history turn must bind cleanly for qwen4/ask");
+        assert!(
+            bound_replay.files.iter().any(|f| f.digest.to_string() == png_sha && f.field.contains(".images.")),
+            "expected replayed RefPhoto image in bound.files: {:?}",
+            bound_replay.files
+        );
+        assert!(
+            bound_replay.files.iter().any(|f| f.digest.to_string() == mp4_sha && f.field.contains(".videos.")),
+            "expected replayed RefClip video in bound.files: {:?}",
+            bound_replay.files
+        );
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn director_turn_releases_j8_vault_gate_during_model_complete() {
+    struct VaultGateCheckingDirector {
+        project_root: PathBuf,
+        replies: Mutex<VecDeque<DirectorModelReply>>,
+        checks_passed: Mutex<usize>,
+    }
+
+    impl DirectorModel for VaultGateCheckingDirector {
+        fn complete<'a>(
+            &'a self,
+            _req: DirectorModelRequest,
+        ) -> BoxFuture<'a, Result<DirectorModelReply, Error>> {
+            Box::pin(async move {
+                // `try_transition` succeeds ONLY when zero read guards hold the J8 vault gate.
+                let transition = vault::try_transition(&self.project_root);
+                assert!(
+                    transition.is_some(),
+                    "J8 vault transition gate must NOT be held while awaiting model.complete()"
+                );
+                drop(transition);
+                *self.checks_passed.lock().unwrap() += 1;
+                Ok(self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| DirectorModelReply {
+                        answer_text: "Done.".to_owned(),
+                        ..Default::default()
+                    }))
+            })
+        }
+    }
+
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let create_body = json!({ "name": "VaultCheckScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
+            .await
+            .unwrap();
+
+        let plan = json!({
+            "summary": "Vault-safe 1-shot plan",
+            "ops": [{
+                "op": "replace_plan",
+                "shots": [{ "id": "shot-1", "duration_s": 6.0, "prompt": valid_base_prompt("Quiet alley rain.") }]
+            }]
+        });
+        let model = VaultGateCheckingDirector {
+            project_root: project.root.clone(),
+            replies: Mutex::new(VecDeque::from([
+                DirectorModelReply {
+                    calls: vec![call("c1", "edit_video_timeline", plan)],
+                    ..Default::default()
+                },
+                DirectorModelReply {
+                    answer_text: "Planned cleanly without blocking vault lock.".to_owned(),
+                    ..Default::default()
+                },
+            ])),
+            checks_passed: Mutex::new(0),
+        };
+
+        let reply = director_chat::run_director_turn(
+            &api,
+            &project,
+            "VaultCheckScene",
+            "Plan one 6s shot",
+            &[],
+            &model,
+        )
+        .await
+        .unwrap();
+        assert!(reply.timeline_committed);
+        assert_eq!(*model.checks_passed.lock().unwrap(), 2);
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn timeline_edit_preserves_untouched_shot_ref_digest_media_and_metadata() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let paul = json!({ "name": "Paul", "exact": true, "kind": "image" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(paul.to_string())))
+            .await
+            .unwrap();
+
+        let snap = project.folder.node_snapshot().unwrap();
+        let ctx = timeline_edit::ProjectContext::from_snapshot(
+            &project.folder,
+            &snap.written,
+            &snap.lock,
+        );
+
+        let vid_sha = format!("sha256:{}", "a".repeat(64));
+        let aud_sha = format!("sha256:{}", "b".repeat(64));
+        let original_refs = vec![
+            ShotRef::Digest {
+                sha256: vid_sha,
+                media: RefMediaKind::Video,
+                take_id: Some("take-video-7".into()),
+                label: Some("Motion Guide".into()),
+            },
+            ShotRef::Digest {
+                sha256: aud_sha,
+                media: RefMediaKind::Audio,
+                take_id: Some("take-audio-3".into()),
+                label: Some("Paul Voice".into()),
+            },
+            ShotRef::Mention {
+                mention: "<Paul>".into(),
+                label: Some("Lead Character".into()),
+                role: Some(ShotRefRole::Reference),
+                voice_owner: None,
+            },
+            ShotRef::ShotFrame {
+                shot_id: "shot-2".into(),
+                selector: FrameSelector::Last,
+                label: Some("Room Master".into()),
+                subject: Some("paul".into()),
+            },
+        ];
+
+        let base = Timeline {
+            version: TIMELINE_V2,
+            fps: Rate { num: 24, den: 1 },
+            frames: 336,
+            shots: vec![
+                Shot {
+                    id: "shot-1".into(),
+                    label: Some("Ref Shot".into()),
+                    color: None,
+                    frames: 168,
+                    prompt: valid_ref_prompt(&["<Paul>", "<shot-2:last>"], "Paul turns in the alley."),
+                    continue_from: None,
+                    refs: original_refs.clone(),
+                    keyframes: Vec::new(),
+                    edit_mode: None,
+                    hear_source_audio: Some(false),
+                    generate_audio: Some(true),
+                    seed: None,
+                    quality: None,
+                    turbo: None,
+                    take: None,
+                    take_history: Vec::new(),
+                },
+                Shot {
+                    id: "shot-2".into(),
+                    label: Some("Master".into()),
+                    color: None,
+                    frames: 168,
+                    prompt: valid_base_prompt("Wide alley establishing shot."),
+                    continue_from: None,
+                    refs: Vec::new(),
+                    keyframes: Vec::new(),
+                    edit_mode: None,
+                    hear_source_audio: Some(false),
+                    generate_audio: Some(true),
+                    seed: None,
+                    quality: None,
+                    turbo: None,
+                    take: None,
+                    take_history: Vec::new(),
+                },
+            ],
+            clips: vec![
+                Clip {
+                    id: "clip-shot-1".into(),
+                    shot_id: "shot-1".into(),
+                    track: VideoTrack::V1,
+                    at: 0,
+                    start: 0,
+                    end: 168,
+                    audio_mode: None,
+                    audio_gain_db: None,
+                },
+                Clip {
+                    id: "clip-shot-2".into(),
+                    shot_id: "shot-2".into(),
+                    track: VideoTrack::V1,
+                    at: 168,
+                    start: 0,
+                    end: 168,
+                    audio_mode: None,
+                    audio_gain_db: None,
+                },
+            ],
+            edit_sources: Vec::new(),
+            audio_tracks: Vec::new(),
+            continuity: None,
+        };
+
+        // Edit `shot-2` AND patch `shot-1`'s `label` without touching `shot-1.refs`.
+        let edit_other = json!({
+            "summary": "Updated shot-2 prompt and shot-1 label",
+            "ops": [
+                { "op": "upsert_shot", "id": "shot-2", "prompt": valid_base_prompt("Wider rain-slicked alley.") },
+                { "op": "upsert_shot", "id": "shot-1", "label": "Ref Shot v2" }
+            ]
+        })
+        .to_string();
+        let applied = timeline_edit::parse_apply_and_validate(&edit_other, Some(&base), &ctx)
+            .expect("editing another shot must succeed cleanly");
+        assert_eq!(
+            applied.timeline.shot("shot-1").unwrap().refs,
+            original_refs,
+            "untouched ShotRef::Digest media kind, take_id, label, and ShotFrame subject must stay verbatim"
+        );
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn replace_plan_and_delete_shot_prune_stale_continuity_shot_ids_and_precheck_patch_keys() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let snap = project.folder.node_snapshot().unwrap();
+        let ctx = timeline_edit::ProjectContext::from_snapshot(
+            &project.folder,
+            &snap.written,
+            &snap.lock,
+        );
+
+        let base = Timeline {
+            version: TIMELINE_V2,
+            fps: Rate { num: 24, den: 1 },
+            frames: 288,
+            shots: vec![
+                Shot {
+                    id: "old-1".into(),
+                    label: None,
+                    color: None,
+                    frames: 144,
+                    prompt: valid_base_prompt("Old opener."),
+                    continue_from: None,
+                    refs: Vec::new(),
+                    keyframes: Vec::new(),
+                    edit_mode: None,
+                    hear_source_audio: None,
+                    generate_audio: None,
+                    seed: None,
+                    quality: None,
+                    turbo: None,
+                    take: None,
+                    take_history: Vec::new(),
+                },
+                Shot {
+                    id: "old-2".into(),
+                    label: None,
+                    color: None,
+                    frames: 144,
+                    prompt: valid_base_prompt("Old follow-up."),
+                    continue_from: None,
+                    refs: Vec::new(),
+                    keyframes: Vec::new(),
+                    edit_mode: None,
+                    hear_source_audio: None,
+                    generate_audio: None,
+                    seed: None,
+                    quality: None,
+                    turbo: None,
+                    take: None,
+                    take_history: Vec::new(),
+                },
+            ],
+            clips: vec![
+                Clip { id: "c-old-1".into(), shot_id: "old-1".into(), track: VideoTrack::V1, at: 0, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
+                Clip { id: "c-old-2".into(), shot_id: "old-2".into(), track: VideoTrack::V1, at: 144, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
+            ],
+            edit_sources: Vec::new(),
+            audio_tracks: Vec::new(),
+            continuity: Some(ContinuityLedger {
+                version: CONTINUITY_LEDGER_VERSION,
+                setting: SettingState {
+                    location: "Brick alley".into(),
+                    props: vec![PropState {
+                        id: "crate".into(),
+                        name: "Wooden Crate".into(),
+                        position: "left wall".into(),
+                        state: "wet".into(),
+                        last_updated_shot_id: Some("old-1".into()),
+                    }],
+                    ..SettingState::default()
+                },
+                entities: vec![EntityState {
+                    id: "paul".into(),
+                    name: "Paul".into(),
+                    kind: EntityKind::Character,
+                    origin: EntityOrigin::Planned,
+                    appearance: "dark coat".into(),
+                    blocking: BlockingState::default(),
+                    last_seen_shot_id: Some("old-2".into()),
+                    best_anchor_key: None,
+                    user_locked: false,
+                }],
+                state_log: vec![
+                    StateLogEntry {
+                        shot_id: "old-1".into(),
+                        take_id: "t1".into(),
+                        observed_at_ms: 1000,
+                        summary: "Entered alley.".into(),
+                        deltas: vec!["rain intensifies".into()],
+                        visible_entities: vec!["paul".into()],
+                        ending_entities: vec!["paul".into()],
+                        setting_changed: false,
+                        source: EntrySource::VlmObserved,
+                    },
+                    StateLogEntry {
+                        shot_id: "old-2".into(),
+                        take_id: "t2".into(),
+                        observed_at_ms: 2000,
+                        summary: "Walked past crate.".into(),
+                        deltas: vec![],
+                        visible_entities: vec!["paul".into()],
+                        ending_entities: vec!["paul".into()],
+                        setting_changed: false,
+                        source: EntrySource::VlmObserved,
+                    },
+                ],
+                manual_notes: "Preserve neon puddles.".into(),
+                revision: 2,
+            }),
+        };
+
+        // 1. `replace_plan` with completely new shot IDs must prune stale `state_log` and provenance pointers.
+        let replaced_payload = json!({
+            "summary": "Replaced with fresh 1-shot plan",
+            "ops": [{
+                "op": "replace_plan",
+                "shots": [{ "id": "fresh-1", "duration_s": 6.0, "prompt": valid_base_prompt("Fresh rooftop scene.") }]
+            }]
+        })
+        .to_string();
+        let replaced = timeline_edit::parse_apply_and_validate(&replaced_payload, Some(&base), &ctx)
+            .expect("replace_plan on timeline with continuity state_log must succeed");
+        let ledger = replaced.timeline.continuity.as_ref().expect("ledger preserved");
+        assert!(ledger.state_log.is_empty(), "stale state_log entries must be pruned");
+        assert_eq!(ledger.setting.props[0].last_updated_shot_id, None);
+        assert_eq!(ledger.entities[0].last_seen_shot_id, None);
+        assert_eq!(ledger.manual_notes, "Preserve neon puddles.");
+
+        // 2. `delete_shot` on `old-1` prunes `old-1` while keeping `old-2` provenance intact.
+        let del_payload = json!({
+            "summary": "Removed old-1",
+            "ops": [{ "op": "delete_shot", "id": "old-1" }]
+        })
+        .to_string();
+        let deleted = timeline_edit::parse_apply_and_validate(&del_payload, Some(&base), &ctx)
+            .expect("delete_shot must prune removed shot from continuity ledger");
+        let dledger = deleted.timeline.continuity.as_ref().unwrap();
+        assert_eq!(dledger.state_log.len(), 1);
+        assert_eq!(dledger.state_log[0].shot_id, "old-2");
+        assert_eq!(dledger.setting.props[0].last_updated_shot_id, None);
+        assert_eq!(dledger.entities[0].last_seen_shot_id.as_deref(), Some("old-2"));
+
+        // 3. `precheck_op_json` catches typos inside `update_continuity_ledger.patch` with near suggestions.
+        let bad_patch = json!({
+            "summary": "Typo continuity patch",
+            "ops": [{
+                "op": "update_continuity_ledger",
+                "patch": { "locaton": "Alley" }
+            }]
+        })
+        .to_string();
+        let errs = timeline_edit::parse_apply_and_validate(&bad_patch, Some(&base), &ctx).unwrap_err();
+        let unknown = errs
+            .iter()
+            .find(|e| e.code == "schema_unknown_field" && e.path.ends_with(".patch.locaton"))
+            .expect("expected schema_unknown_field for patch.locaton");
+        assert!(
+            unknown.message.contains("location"),
+            "expected suggestion `location`, got: {}",
+            unknown.message
+        );
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn upsert_shot_followed_by_upsert_clip_honors_continue_motion_and_carried_frames() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let snap = project.folder.node_snapshot().unwrap();
+        let ctx = timeline_edit::ProjectContext::from_snapshot(
+            &project.folder,
+            &snap.written,
+            &snap.lock,
+        );
+
+        let initial = json!({
+            "summary": "Initial 8s shot",
+            "ops": [{
+                "op": "replace_plan",
+                "shots": [{ "id": "shot-1", "duration_s": 8.0, "prompt": valid_base_prompt("Continuous walk.") }]
+            }]
+        })
+        .to_string();
+        let base = timeline_edit::parse_apply_and_validate(&initial, None, &ctx)
+            .unwrap()
+            .timeline;
+
+        // Add `shot-2` via `upsert_shot` with `continue_motion: true, carried_frames: 39`,
+        // then place it via `upsert_clip` WITHOUT repeating boundary fields.
+        let extend = json!({
+            "summary": "Extended with continued shot-2",
+            "ops": [
+                {
+                    "op": "upsert_shot",
+                    "id": "shot-2",
+                    "duration_s": 8.0,
+                    "continue_motion": true,
+                    "carried_frames": 39,
+                    "prompt": valid_base_prompt("Continuous walk around corner.")
+                },
+                {
+                    "op": "upsert_clip",
+                    "clip": { "id": "clip-shot-2", "shot_id": "shot-2", "track": "V1", "at_s": 8.0 }
+                }
+            ]
+        })
+        .to_string();
+        let applied = timeline_edit::parse_apply_and_validate(&extend, Some(&base), &ctx)
+            .expect("upsert_shot + upsert_clip must honor shot continuation shorthand");
+        assert_eq!(
+            applied.timeline.shot("shot-2").unwrap().continue_from,
+            Some(ContinueFrom {
+                shot_id: "shot-1".into(),
+                carried_frames: 39,
+                out_frame: None,
+            })
+        );
+
+        // Explicit clip-level `continue_motion: false` overrides shot-level shorthand cleanly.
+        let override_hard = json!({
+            "summary": "Clip overrides shot shorthand to Hard Cut",
+            "ops": [
+                {
+                    "op": "upsert_shot",
+                    "id": "shot-2",
+                    "duration_s": 8.0,
+                    "continue_motion": true,
+                    "carried_frames": 39,
+                    "prompt": valid_base_prompt("Hard-cut follow-up.")
+                },
+                {
+                    "op": "upsert_clip",
+                    "clip": {
+                        "id": "clip-shot-2",
+                        "shot_id": "shot-2",
+                        "track": "V1",
+                        "at_s": 8.0,
+                        "continue_motion": false
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let hard = timeline_edit::parse_apply_and_validate(&override_hard, Some(&base), &ctx)
+            .expect("explicit clip continue_motion=false must override shot shorthand");
+        assert_eq!(hard.timeline.shot("shot-2").unwrap().continue_from, None);
+
+        api.down().await.unwrap();
+    });
+}
+
+#[test]
+fn mid_turn_failure_after_timeline_commit_persists_director_turn_and_undo_link() {
+    struct FailOnSecondRoundDirector {
+        first: Mutex<Option<DirectorModelReply>>,
+    }
+
+    impl DirectorModel for FailOnSecondRoundDirector {
+        fn complete<'a>(
+            &'a self,
+            _req: DirectorModelRequest,
+        ) -> BoxFuture<'a, Result<DirectorModelReply, Error>> {
+            Box::pin(async move {
+                if let Some(reply) = self.first.lock().unwrap().take() {
+                    Ok(reply)
+                } else {
+                    Err(Error::new(
+                        Kind::Unavailable,
+                        "vlm_run_failed",
+                        "GPU pod disconnected mid-turn",
+                    ))
+                }
+            })
+        }
+    }
+
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let create_body = json!({ "name": "CrashScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
+            .await
+            .unwrap();
+
+        let plan = json!({
+            "summary": "Committed 1-shot alley draft",
+            "ops": [{
+                "op": "replace_plan",
+                "shots": [{ "id": "shot-1", "duration_s": 6.0, "prompt": valid_base_prompt("Rainy neon alley.") }]
+            }]
+        });
+        let model = FailOnSecondRoundDirector {
+            first: Mutex::new(Some(DirectorModelReply {
+                calls: vec![call("c1", "edit_video_timeline", plan)],
+                ..Default::default()
+            })),
+        };
+
+        let err = director_chat::run_director_turn(
+            &api,
+            &project,
+            "CrashScene",
+            "Draft a 6s alley opener",
+            &[],
+            &model,
+        )
+        .await
+        .expect_err("second-round model failure must propagate error");
+        assert_eq!(err.code, "vlm_run_failed");
+
+        // Even though Round 2 failed, the committed Round 1 turn MUST be persisted in `director_turns`!
+        let thread = director_chat::read(
+            State(api.clone()),
+            Path((project.id.clone(), "CrashScene".to_owned())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(thread.turns.len(), 1);
+        let saved = &thread.turns[0];
+        assert!(saved.timeline_committed);
+        assert_eq!(saved.user_text, "Draft a 6s alley opener");
+        assert!(
+            saved.ended.contains("GPU pod disconnected mid-turn"),
+            "expected error note in ended, got: {}",
+            saved.ended
+        );
+        assert_eq!(saved.calls.len(), 1);
+        assert_eq!(saved.calls[0].name, "edit_video_timeline");
+
+        // Verify ops history contains the committed undo entry linked to `director_chat:{turn_id}`.
+        let ops = project.folder.ops().unwrap();
+        assert!(
+            ops.iter().any(|o| o.words == "Committed 1-shot alley draft"),
+            "expected committed undo op in ops: {ops:?}"
+        );
+
+        let conn = db::open(&project.folder.db()).unwrap();
+        let issues = db::integrity(&conn, &project.folder.db()).unwrap();
+        assert!(issues.is_empty(), "db integrity failed after mid-turn flush: {issues:?}");
 
         api.down().await.unwrap();
     });

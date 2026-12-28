@@ -18,12 +18,12 @@ pub const MAX_SHOT_KEYFRAMES: usize = 16;
 pub const MAX_ASSEMBLY_PIECES: usize = 64;
 pub const MAX_AUDIO_LANES: u8 = 4;
 pub const VALID_CARRIED_FRAMES: [u32; 3] = [22, 39, 56];
-pub const CONTINUITY_LEDGER_V1: u32 = 1;
+pub const CONTINUITY_LEDGER_VERSION: u32 = 1;
 pub const MAX_CONTINUITY_ENTITIES: usize = 32;
 pub const MAX_CONTINUITY_PROPS: usize = 32;
 pub const MAX_CONTINUITY_STATE_LOG: usize = 128;
-pub const MAX_CONTINUITY_DELTAS_PER_ENTRY: usize = 12;
-pub const MAX_CONTINUITY_LEDGER_BYTES: usize = 32 * 1024;
+pub const MAX_STATE_LOG_DELTAS: usize = 12;
+pub const MAX_CONTINUITY_JSON_BYTES: usize = 32 * 1024;
 
 /// Default MiniMax-H3 go cadence: 24 fps, `17n + 5` grid in `124..=362`, carrying 22 frames.
 pub const H3_DEFAULT_GOES: Goes = Goes {
@@ -420,11 +420,16 @@ impl AudioTrackClip {
     }
 }
 
+fn default_ledger_version() -> u32 {
+    CONTINUITY_LEDGER_VERSION
+}
+
 /// VLM-observed & human-editable spatial/state continuity ledger for a video timeline (`cl-1846`/`cl-1848`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContinuityLedger {
     /// Schema version (must be `1`).
+    #[serde(default = "default_ledger_version")]
     pub version: u32,
     /// Persistent environment, room geometry, lighting, and prop placement.
     pub setting: SettingState,
@@ -440,6 +445,45 @@ pub struct ContinuityLedger {
     /// Monotonic revision bumped on every ledger commit.
     #[serde(default)]
     pub revision: u64,
+}
+
+impl Default for ContinuityLedger {
+    fn default() -> Self {
+        Self {
+            version: CONTINUITY_LEDGER_VERSION,
+            setting: SettingState::default(),
+            entities: Vec::new(),
+            state_log: Vec::new(),
+            manual_notes: String::new(),
+            revision: 0,
+        }
+    }
+}
+
+impl ContinuityLedger {
+    /// Prune `state_log` and shot provenance entries pointing to deleted shots (`cl-1848`).
+    pub fn prune_deleted_shots(&mut self, valid_shot_keys: &BTreeSet<String>) {
+        self.state_log
+            .retain(|entry| valid_shot_keys.contains(&name_key(&entry.shot_id)));
+        for prop in &mut self.setting.props {
+            if prop
+                .last_updated_shot_id
+                .as_deref()
+                .is_some_and(|id| !valid_shot_keys.contains(&name_key(id)))
+            {
+                prop.last_updated_shot_id = None;
+            }
+        }
+        for entity in &mut self.entities {
+            if entity
+                .last_seen_shot_id
+                .as_deref()
+                .is_some_and(|id| !valid_shot_keys.contains(&name_key(id)))
+            {
+                entity.last_seen_shot_id = None;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,7 +546,7 @@ pub enum EntityKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EntityOrigin {
     UserReferenced { mention: String },
     InventedInShot { shot_id: String, take_id: String },
@@ -2245,15 +2289,15 @@ fn validate_continuity_ledger(
     shot_by_key: &BTreeMap<String, (usize, &Shot)>,
     issues: &mut Vec<TimelineIssue>,
 ) {
-    if ledger.version != CONTINUITY_LEDGER_V1 {
+    if ledger.version != CONTINUITY_LEDGER_VERSION {
         issues.push(TimelineIssue::new(
             "continuity.version",
             "invalid_continuity_version",
             format!(
-                "Continuity ledger version must be {CONTINUITY_LEDGER_V1}, got {}.",
+                "Continuity ledger version must be {CONTINUITY_LEDGER_VERSION}, got {}.",
                 ledger.version
             ),
-            Some(format!("Set `continuity.version` to {CONTINUITY_LEDGER_V1}.")),
+            Some(format!("Set `continuity.version` to {CONTINUITY_LEDGER_VERSION}.")),
         ));
     }
     if ledger.entities.len() > MAX_CONTINUITY_ENTITIES {
@@ -2329,12 +2373,12 @@ fn validate_continuity_ledger(
                 None,
             ));
         }
-        if entry.deltas.len() > MAX_CONTINUITY_DELTAS_PER_ENTRY {
+        if entry.deltas.len() > MAX_STATE_LOG_DELTAS {
             issues.push(TimelineIssue::new(
                 format!("continuity.state_log[{li}].deltas"),
                 "too_many_continuity_deltas",
                 format!(
-                    "Continuity state_log[{li}] has {} deltas (max {MAX_CONTINUITY_DELTAS_PER_ENTRY}).",
+                    "Continuity state_log[{li}] has {} deltas (max {MAX_STATE_LOG_DELTAS}).",
                     entry.deltas.len()
                 ),
                 None,
@@ -2342,13 +2386,13 @@ fn validate_continuity_ledger(
         }
     }
     if let Ok(encoded) = serde_json::to_vec(ledger)
-        && encoded.len() > MAX_CONTINUITY_LEDGER_BYTES
+        && encoded.len() > MAX_CONTINUITY_JSON_BYTES
     {
         issues.push(TimelineIssue::new(
             "continuity",
             "continuity_ledger_too_large",
             format!(
-                "Continuity ledger serialized size is {} bytes (max {MAX_CONTINUITY_LEDGER_BYTES}).",
+                "Continuity ledger serialized size is {} bytes (max {MAX_CONTINUITY_JSON_BYTES}).",
                 encoded.len()
             ),
             Some("Keep continuity notes concise and prune stale state_log entries.".into()),

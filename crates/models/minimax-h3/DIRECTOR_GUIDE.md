@@ -124,6 +124,9 @@ Call `edit_video_timeline` with `{ "summary": "<short Undo label, 1..=120 chars>
 - `KeyframeSpec`: `{ "image": "<StartImg>" | "<shot-1:last>" | "<Video1:7.2s>", "at_s": f64 }`.
 - `EditSourceSpec`: `{ "id": string, "source": "<Video1>", "at_s": f64, "in_s": f64, "out_s": f64, "retain_audio"?: bool }`.
 - `AudioTrackSpec`: `{ "id": string, "source": "<Song1>", "at_s": f64, "in_s": f64, "out_s": f64, "lane"?: 0..=3, "feed_to_model"?: bool, "gain_db"?: f64, "muted"?: bool }`.
+- `ContinuityLedgerPatch`: `{ "location"?: string, "room_geometry"?: string, "lighting"?: string, "palette"?: string, "audio_ambience"?: string, "props"?: PropPatch[], "entities"?: EntityPatch[] }` (all fields optional; user-locked setting fields, props, and entities are preserved and never overwritten).
+- `PropPatch`: `{ "id": "[a-z0-9_-]{1,48}", "name": string, "position"?: string, "state"?: string }`.
+- `EntityPatch`: `{ "id": "[a-z0-9_-]{1,48}", "name": string, "kind"?: "character"|"animal"|"prop", "mention"?: "<Paul>", "appearance"?: string, "position"?: string, "screen_side"?: "left"|"center"|"right"|"offscreen", "facing"?: string }`.
 
 ### Self-Correction on Validation Failure
 

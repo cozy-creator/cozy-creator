@@ -827,3 +827,118 @@ fn assembly_plan_double_audio_suppression_matches_h3_generate_and_edit_defaults(
         ]
     );
 }
+
+#[test]
+fn continuity_ledger_defaults_to_v1_rejects_unknown_origin_fields_and_prunes_deleted_shots() {
+    let default_ledger = ContinuityLedger::default();
+    assert_eq!(default_ledger.version, CONTINUITY_LEDGER_VERSION);
+
+    let from_empty: ContinuityLedger = serde_json::from_str("{}").expect("empty JSON defaults cleanly");
+    assert_eq!(from_empty.version, CONTINUITY_LEDGER_VERSION);
+
+    let bad_origin = serde_json::from_str::<EntityOrigin>(
+        r#"{"kind":"planned","unexpected":"boom"}"#,
+    );
+    assert!(bad_origin.is_err(), "EntityOrigin must enforce deny_unknown_fields");
+
+    let mut ledger = ContinuityLedger {
+        version: CONTINUITY_LEDGER_VERSION,
+        setting: SettingState {
+            props: vec![
+                PropState {
+                    id: "mug".into(),
+                    name: "Ceramic Mug".into(),
+                    position: "counter".into(),
+                    state: "steaming".into(),
+                    last_updated_shot_id: Some("old-shot".into()),
+                },
+                PropState {
+                    id: "lamp".into(),
+                    name: "Desk Lamp".into(),
+                    position: "corner".into(),
+                    state: "lit".into(),
+                    last_updated_shot_id: Some("kept-shot".into()),
+                },
+            ],
+            ..SettingState::default()
+        },
+        entities: vec![
+            EntityState {
+                id: "paul".into(),
+                name: "Paul".into(),
+                kind: EntityKind::Character,
+                origin: EntityOrigin::Planned,
+                appearance: "wet coat".into(),
+                blocking: BlockingState::default(),
+                last_seen_shot_id: Some("old-shot".into()),
+                best_anchor_key: None,
+                user_locked: false,
+            },
+            EntityState {
+                id: "john".into(),
+                name: "John".into(),
+                kind: EntityKind::Character,
+                origin: EntityOrigin::Planned,
+                appearance: "hoodie".into(),
+                blocking: BlockingState::default(),
+                last_seen_shot_id: Some("kept-shot".into()),
+                best_anchor_key: None,
+                user_locked: false,
+            },
+        ],
+        state_log: vec![
+            StateLogEntry {
+                shot_id: "old-shot".into(),
+                take_id: "t1".into(),
+                observed_at_ms: 1000,
+                summary: "Old opener".into(),
+                deltas: vec![],
+                visible_entities: vec!["paul".into()],
+                ending_entities: vec!["paul".into()],
+                setting_changed: false,
+                source: EntrySource::VlmObserved,
+            },
+            StateLogEntry {
+                shot_id: "kept-shot".into(),
+                take_id: "t2".into(),
+                observed_at_ms: 2000,
+                summary: "Kept beat".into(),
+                deltas: vec![],
+                visible_entities: vec!["john".into()],
+                ending_entities: vec!["john".into()],
+                setting_changed: false,
+                source: EntrySource::VlmObserved,
+            },
+        ],
+        manual_notes: "Keep neon reflections.".into(),
+        revision: 3,
+    };
+
+    let valid: BTreeSet<String> = [name_key("kept-shot")].into_iter().collect();
+    ledger.prune_deleted_shots(&valid);
+
+    assert_eq!(ledger.state_log.len(), 1);
+    assert_eq!(ledger.state_log[0].shot_id, "kept-shot");
+    assert_eq!(ledger.setting.props[0].last_updated_shot_id, None);
+    assert_eq!(
+        ledger.setting.props[1].last_updated_shot_id.as_deref(),
+        Some("kept-shot")
+    );
+    assert_eq!(ledger.entities[0].last_seen_shot_id, None);
+    assert_eq!(
+        ledger.entities[1].last_seen_shot_id.as_deref(),
+        Some("kept-shot")
+    );
+
+    let tl = Timeline {
+        version: TIMELINE_V2,
+        fps: fps24(),
+        frames: 120,
+        shots: vec![shot("kept-shot", 120, "Kept shot")],
+        clips: vec![clip("c1", "kept-shot", VideoTrack::V1, 0, 0, 120)],
+        edit_sources: vec![],
+        audio_tracks: vec![],
+        continuity: Some(ledger),
+    };
+    tl.validate().expect("pruned continuity ledger validates cleanly");
+}

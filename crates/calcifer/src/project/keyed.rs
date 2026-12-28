@@ -123,7 +123,9 @@ pub(super) async fn answered(State(api): State<Arc<Api>>, mut request: Request, 
             let store=match api.projects.store(&api,&project.id).await {Ok(store)=>store,Err(error)=>return Refusal(error).into_response()};
             let root=store.execution_scope().1;
             let path = parts.uri.path();
-            let async_wait = path.ends_with("/runs/submit") || path.ends_with("/caption");
+            let async_wait = path.ends_with("/runs/submit")
+                || path.ends_with("/caption")
+                || (parts.method == Method::POST && path.ends_with("/director"));
             activity = Some(if async_wait { api.projects.track_submit(&api, root) } else { api.projects.track_request(&api, root) });
         }
         request=Request::from_parts(parts,body);
