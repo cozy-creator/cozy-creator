@@ -232,7 +232,6 @@ pub trait WeightByteSource: Send + Sync {
 
 /// What `take` gets for `bytes` of RAM that a step can't do without (cr-732). If there's no room, idle models let go of theirs first,
 /// and then this model of as much as the computer is `short` of: weights with a LoRA worked in that nobody reads, which are made again.
-#[cfg(any(test, feature = "cuda"))]
 pub(super) fn ram_for_a_step<T>(
     ram: &varena::PinnedHostBudget,
     bytes: usize,
@@ -2501,6 +2500,19 @@ impl LiveExecBackend {
         let victims = self.cpu_pinned.idle_victims_for(bytes, reads, stays);
         let (removed, freed) = self.cpu_pinned.evict_where(|key| victims.contains(key));
         self.count_evicted(removed.len(), freed)
+    }
+
+    /// A step whose values wait in RAM can't do without the other tensors leaving the card either, so idle models and merged weights make
+    /// way for them as for its values. If that isn't enough, moving them says what was lacking.
+    fn ram_for_leaving_tensors(&self, plan: &CompiledPlan) {
+        let Some(limit) = self.memory_limit().filter(|_| plan.arena.ram_bytes > 0) else { return };
+        let leave = plan.peak_total_vram_bytes.saturating_add(self.tensors_beside_plan()).saturating_sub(limit);
+        if leave > 0 {
+            let ram = self.tensor_store.host_ram_budget();
+            let bytes = leave as usize;
+            let short = || varena::live_host_shortage(leave.saturating_add(plan.arena.ram_bytes));
+            let _ = ram_for_a_step(ram, bytes, self.weight_source.as_deref(), short, || ram.try_reserve_live_for_alloc(bytes));
+        }
     }
 
     /// Planner-owned Q1 Option-B host-RAM tier admission BEFORE `Ready`: when persistent request
@@ -9829,6 +9841,7 @@ impl ExecBackend for LiveExecBackend {
         // Q1 Option-B: move coldest persistent request tensors to the planner-owned,
         // `PinnedHostBudget`-charged host-RAM tier before Ready if resident persistent tensors +
         // plan VRAM exceed the GPU cap (zero disk I/O, zero post-Ready allocations).
+        self.ram_for_leaving_tensors(plan);
         self.enforce_persistent_host_ram_tier(plan.peak_total_vram_bytes, 0, &BTreeSet::new())?;
 
         // Where the experts that stay were chosen, or the plan leaves them room, the weights of the model's other steps stay, and

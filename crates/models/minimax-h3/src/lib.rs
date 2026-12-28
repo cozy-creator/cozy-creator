@@ -1637,8 +1637,12 @@ mod tests {
                 let given = HardwareBudget { usable_vram_bytes: budget, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
                 let parts = strassen::exec::recommend_ffn_row_stripes(&given, rows, ff);
                 for (step, _, kernel) in steps(frames, clip, parts) {
-                    let needs = least_with_values_in_ram(&step, kernel);
-                    eprintln!("{frames} frames by {clip}, {rows} tokens, {} MiB, {parts} parts, {kernel}: {} MiB, tables {}, kept {}", budget / MIB, needs / MIB, tables / MIB, kept / MIB);
+                    // Its inputs leave the card if the step doesn't fit beside them, and then they take RAM.
+                    let bytes = |val: &strassen::exec::graph::ValId| step.value_desc(*val).unwrap().byte_len().unwrap();
+                    let inputs = step.inputs.iter().map(bytes).sum::<u64>();
+                    let on_the_card = least_in_groups(&step, kernel, 8) + kept + inputs <= budget;
+                    let needs = if on_the_card { least_in_groups(&step, kernel, 8) + inputs } else { least_with_values_in_ram(&step, kernel) };
+                    eprintln!("{frames} frames by {clip}, {rows} tokens, {} MiB, {parts} parts, {kernel}: {} MiB, tables {}, kept {}, inputs {}{}", budget / MIB, needs / MIB, tables / MIB, kept / MIB, inputs / MIB, if on_the_card { "" } else { " in RAM" });
                     if needs + kept > budget {
                         short.push(format!("{rows} tokens in {parts} parts need {} and {} of {} MiB", needs / MIB, kept / MIB, budget / MIB));
                     }

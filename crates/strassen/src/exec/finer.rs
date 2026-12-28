@@ -36,9 +36,14 @@ pub(crate) fn has_pieces(graph: &OpGraph, by_rows: bool) -> bool {
 /// and the room for which they are the right ones. They're given up for others only once there's a block's weights more room
 /// than those need, so that two steps don't make each other change plans. `compile` gives the plans of the whole, or of a graph
 /// cut into pieces.
+///
+/// Without `leaving` none of its values may wait in RAM. With it, so many bytes of what lies beside the step can leave the card:
+/// its inputs above all, which it copies in at its start from RAM just as well. They do as soon as the smallest plan has no room
+/// (`LiveExecBackend::prepare`), so the step's values only wait there if that isn't enough. The room is then given with those bytes.
 pub(crate) fn plans_that_fit(
     graph: &OpGraph,
     room: u64,
+    leaving: Option<u64>,
     by_rows: bool,
     compile: impl Fn(&OpGraph, Option<Pieces>) -> Result<PlanLadder, PlanError>,
 ) -> Result<(PlanLadder, Range<u64>), PlanError> {
@@ -73,6 +78,7 @@ pub(crate) fn plans_that_fit(
         }
     }
     if by_heads
+        && let Some(room) = leaving.map(|leaving| room.saturating_add(leaving))
         && let Some(needs) = least(&plans).filter(|&needs| needs > room)
         && let Some(waits) = plans_with_values_in_ram(graph, room, |cut, any_room| compile(cut, Some(Pieces::InRam { any_room })).ok())
     {
@@ -101,7 +107,7 @@ pub fn gets_through(graph: &OpGraph, said: u64, there: u64, by_rows: bool, space
             let policy = PlanSearchPolicy { tight: pieces.is_some(), over_operands: pieces.is_some_and(|pieces| pieces != Pieces::Heads), ..PlanSearchPolicy::default() };
             compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |node, _| Ok(space(graph, node)))
         };
-        let needs = plans_that_fit(graph, counted, by_rows, compile).ok()?.0.least_bytes().ok()?;
+        let needs = plans_that_fit(graph, counted, Some(0), by_rows, compile).ok()?.0.least_bytes().ok()?;
         if needs <= there {
             return Some(needs);
         }

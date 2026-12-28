@@ -32,7 +32,7 @@ use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats, step_bytes};
 use crate::exec::expert_slots::{ExpertFit, ExpertFitted, ExpertLayer, ExpertLimits, Reads, SlotLayers};
 use crate::exec::executor::{
-    ExecBackend, ExecError, ExecOutput, Fit, OomStepDownRunner, StepDownReceipt, planned_tensors, surviving_bytes,
+    ExecBackend, ExecError, ExecOutput, Fit, OomStepDownRunner, StepDownReceipt, planned_tensors, read_where_they_lie, surviving_bytes,
     tensors_of,
 };
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
@@ -107,6 +107,15 @@ pub struct CompiledForward {
     target: TargetInfo,
     /// The room these plans are the right ones for. With less a step goes in more groups of heads, and with more in fewer.
     room: Range<u64>,
+}
+
+/// Bytes of the tensors on the card that a step needn't have there beside it.
+#[derive(Clone, Copy, Debug, Default)]
+struct StepsOwn {
+    /// In its plans themselves.
+    planned: u64,
+    /// Read nowhere but in its arena, so they can leave for RAM and are copied from there at its start, or not read by it at all.
+    leaving: u64,
 }
 
 fn graph_used_slots(graph: &OpGraph) -> BTreeSet<String> {
@@ -2166,7 +2175,7 @@ impl AuthorSession {
     pub(crate) fn fits(&self, graph: &OpGraph) -> AuthorResult<bool> {
         let now = self.backend.room_for_model().unwrap_or(u64::MAX).saturating_sub(self.kept_beside(graph, 0));
         let room = self.room_beside(graph, 0).min(now);
-        match self.plans_for(graph, room) {
+        match self.plans_for(graph, room, None) {
             Ok((plans, _)) => Ok(plans.least_bytes()? <= room),
             Err(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }) => Ok(false),
             Err(err) => Err(err.into()),
@@ -2216,11 +2225,10 @@ impl AuthorSession {
     }
 
     fn resolve_compiled(&mut self, graph: &OpGraph) -> AuthorResult<(Arc<CompiledForward>, bool, ExecutableKey)> {
-        self.resolve_beside(graph, 0)
+        self.resolve_beside(graph, StepsOwn::default())
     }
 
-    /// `planned` bytes of the tensors on the card are in the plans of `graph` themselves.
-    fn resolve_beside(&mut self, graph: &OpGraph, planned: u64) -> AuthorResult<(Arc<CompiledForward>, bool, ExecutableKey)> {
+    fn resolve_beside(&mut self, graph: &OpGraph, own: StepsOwn) -> AuthorResult<(Arc<CompiledForward>, bool, ExecutableKey)> {
         if self.spec.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
@@ -2228,12 +2236,12 @@ impl AuthorSession {
         let target = self.target();
         let key = self.executable_key(graph);
         if let Some(hit) = self.plan_cache.get(&key)
-            && (hit.room == (0..u64::MAX) || hit.room.contains(&self.room_beside(graph, planned)))
+            && (hit.room == (0..u64::MAX) || hit.room.contains(&self.room_for(&hit.ladder, graph, own)))
         {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
             Ok((hit, true, key))
         } else {
-            let (ladder, room) = self.plans_that_fit(graph, planned)?;
+            let (ladder, room) = self.plans_that_fit(graph, own)?;
             let c = Arc::new(CompiledForward {
                 used_slots: graph_used_slots(graph),
                 ladder,
@@ -2269,12 +2277,15 @@ impl AuthorSession {
         }
         let key = self.executable_key(graph);
         let Some(needed) = self.plan_cache.get(&key).and_then(|failed| failed.ladder.least_bytes().ok()) else { return false };
-        let planned = self.bytes_planned(graph, inputs);
+        let own = self.steps_own(graph, inputs);
         let missing = short.asked.zip(short.free).map_or(0, |(asked, free)| asked.saturating_sub(free));
-        let Some(over) = finer::overcounted(self.room_beside(graph, planned), needed, missing) else { return false };
+        // Without room for it, what can leave the card was to do so.
+        let beside = self.room_beside(graph, own.planned);
+        let room = if needed > beside { beside.saturating_add(own.leaving) } else { beside };
+        let Some(over) = finer::overcounted(room, needed, missing) else { return false };
         let before = self.miscounted.get(&graph.fingerprint).copied().unwrap_or(0);
         self.miscounted.insert(graph.fingerprint, before + over);
-        let finer = self.resolve_beside(graph, planned).ok().and_then(|(plans, ..)| plans.ladder.least_bytes().ok()).filter(|&needs| needs < needed);
+        let finer = self.resolve_beside(graph, own).ok().and_then(|(plans, ..)| plans.ladder.least_bytes().ok()).filter(|&needs| needs < needed);
         match finer {
             Some(needs) => tracing::info!(needed_mib = needed >> 20, missing_mib = missing.div_ceil(1 << 20), needs_mib = needs >> 20, "a step found less room than was counted, and goes finer: {err}"),
             None => _ = self.miscounted.insert(graph.fingerprint, before),
@@ -2283,13 +2294,20 @@ impl AuthorSession {
     }
 
     /// The plans of `graph` for the room there is, whole or in pieces, and the room for which they are the right ones.
-    fn plans_that_fit(&self, graph: &OpGraph, planned: u64) -> Result<(PlanLadder, Range<u64>), PlanError> {
-        self.plans_for(graph, self.room_beside(graph, planned))
+    fn plans_that_fit(&self, graph: &OpGraph, own: StepsOwn) -> Result<(PlanLadder, Range<u64>), PlanError> {
+        self.plans_for(graph, self.room_beside(graph, own.planned), Some(own.leaving))
     }
 
-    fn plans_for(&self, graph: &OpGraph, room: u64) -> Result<(PlanLadder, Range<u64>), PlanError> {
+    /// The room that decides whether `plans` of `graph` are still the right ones. Those with values in RAM were chosen for what is
+    /// there once all that can has left the card.
+    fn room_for(&self, plans: &PlanLadder, graph: &OpGraph, own: StepsOwn) -> u64 {
+        let waits = plans.primary().is_ok_and(|plan| plan.arena.ram_bytes > 0);
+        self.room_beside(graph, own.planned).saturating_add(if waits { own.leaving } else { 0 })
+    }
+
+    fn plans_for(&self, graph: &OpGraph, room: u64, leaving: Option<u64>) -> Result<(PlanLadder, Range<u64>), PlanError> {
         let policy = self.spec.plan_search_policy_for(graph);
-        finer::plans_that_fit(graph, room, self.may_go_in_parts, |graph, pieces| {
+        finer::plans_that_fit(graph, room, leaving, self.may_go_in_parts, |graph, pieces| {
             let policy = match pieces {
                 Some(pieces) => PlanSearchPolicy { tight: true, over_operands: pieces != Pieces::Heads, ..policy },
                 None => policy,
@@ -2588,9 +2606,10 @@ impl AuthorSession {
         Err(err)
     }
 
-    /// The bytes on the card that the plans of `graph` have themselves. A plan may send them to RAM.
-    fn bytes_planned(&self, graph: &OpGraph, inputs: &BTreeMap<ValId, ExecInput<'_>>) -> u64 {
-        self.backend.tensor_store().bytes_on_device(&planned_tensors(graph, inputs))
+    fn steps_own(&self, graph: &OpGraph, inputs: &BTreeMap<ValId, ExecInput<'_>>) -> StepsOwn {
+        let store = self.backend.tensor_store();
+        let in_use = &read_where_they_lie(inputs) | &self.backend.running;
+        StepsOwn { planned: store.bytes_on_device(&planned_tensors(graph, inputs)), leaving: store.bytes_that_can_leave(&in_use) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2603,7 +2622,7 @@ impl AuthorSession {
         drafted: Drafted<'_>,
         mut parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
-        let (compiled, cache_hit, key) = self.resolve_beside(graph, self.bytes_planned(graph, inputs))?;
+        let (compiled, cache_hit, key) = self.resolve_beside(graph, self.steps_own(graph, inputs))?;
         let (ladder, graph) = (&compiled.ladder, &compiled.ladder.graph);
         let runner = self
             .runner(&key)
@@ -3032,6 +3051,71 @@ mod tests {
         }
     }
 
+    /// A step reads a large tensor only to cut some rows out of it at its start, as H3 does with a clip's (cr-732). Where it doesn't fit
+    /// beside that tensor, the tensor goes to RAM and the step goes as before; its own values only wait there if that isn't enough,
+    /// and then they're counted with the tensor gone. The next step takes the same plans.
+    #[test]
+    fn what_a_step_copies_in_leaves_the_card_before_its_values_wait_in_ram() {
+        use crate::exec::graph::{AttentionMask, AttentionParams};
+        const ROWS: usize = 128;
+        const HIDDEN: usize = 32;
+        const HEADS: usize = 128;
+        const WIDTH: usize = 128;
+        const MIB: u64 = 1 << 20;
+        let numbers = |count: usize, seed: u32| -> Vec<f32> { (0..count as u32).map(|i| ((i + 1).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 8) as f32 / (1 << 23) as f32 - 1.0).collect() };
+        let bytes = |count: usize, seed: u32| -> Vec<u8> { numbers(count, seed).iter().flat_map(|number| number.to_le_bytes()).collect() };
+        let store = Arc::new(CheckpointWeightStore::new());
+        for (seed, (name, shape)) in [("to_q", [HEADS * WIDTH, HIDDEN]), ("to_k", [HEADS * WIDTH, HIDDEN]), ("to_v", [HEADS * WIDTH, HIDDEN]), ("to_out", [HIDDEN, HEADS * WIDTH])].into_iter().enumerate() {
+            store.insert_f32("model", format!("blocks.0.{name}.weight"), shape, &numbers(HIDDEN * HEADS * WIDTH, seed as u32)).unwrap();
+        }
+        // 4 MiB, and 8 for each of Q, K, V and what the attention gives.
+        let (given, x) = (TensorDesc::contiguous([32_768, HIDDEN], crate::DType::F32), TensorDesc::contiguous([ROWS / 2, HIDDEN], crate::DType::F32));
+        let graph = Net::record(&[("given", given.clone()), ("x", x)], &store, |net, xs| {
+            let x = net.concat(&[net.slice(xs[0], 0, 64, ROWS / 2)?, xs[1]], 0)?;
+            net.block(0, "blocks", |net| {
+                let split = |name: &str| net.reshape(net.linear(name, x, HEADS * WIDTH)?, [1, ROWS, HEADS, WIDTH]);
+                let params = AttentionParams { heads: HEADS, kv_heads: HEADS, head_dim: WIDTH, mask: AttentionMask::Dense, scale: None };
+                let attended = net.reshape(net.attention(split("to_q")?, split("to_k")?, split("to_v")?, params)?, [ROWS, HEADS * WIDTH])?;
+                net.add(x, net.linear("to_out", attended, HIDDEN)?)
+            })
+        })
+        .unwrap();
+        let session = |limit: u64| {
+            let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+            session.rebind_weights(store.clone());
+            session.spec.hw_budget.usable_vram_bytes = limit;
+            session.backend_mut().config_mut().oom_limit_bytes = Some(limit);
+            session
+        };
+        let run = |limit: u64| {
+            let mut session = session(limit);
+            let tensor = session.backend_mut().import_tensor(given.clone(), &bytes(32_768 * HIDDEN, 7)).unwrap();
+            let x = bytes(ROWS / 2 * HIDDEN, 8);
+            let inputs = BTreeMap::from([(graph.inputs[0], ExecInput::Device(tensor.clone())), (graph.inputs[1], ExecInput::Host(&x))]);
+            let mut made = Vec::new();
+            for again in [false, true] {
+                let (done, receipt) = session.execute_graph_with_bindings(&graph, &inputs, &BTreeMap::new()).unwrap();
+                assert_eq!(receipt.cache_hit, again, "{} MiB", limit / MIB);
+                made.push(done.host_outputs[&graph.outputs[0]].clone());
+            }
+            assert!(made[0] == made[1]);
+            let own = session.steps_own(&graph, &inputs);
+            let waits = session.resolve_beside(&graph, own).unwrap().0.ladder.primary().unwrap().arena.ram_bytes;
+            (made.remove(0), session.backend().tensor_store().is_in_host_ram_tier(&tensor).unwrap(), waits)
+        };
+        let least = |room: u64, leaving: Option<u64>| session(1 << 30).plans_for(&graph, room, leaving).unwrap().0.least_bytes().unwrap();
+        let in_groups = least(0, None);
+        let with_values_in_ram = least(in_groups - 1, Some(0));
+        assert!(with_values_in_ram + 2 * MIB <= in_groups, "{with_values_in_ram} with values in RAM, {in_groups} without");
+        let (whole, away, waits) = run(1 << 30);
+        assert!(!away && waits == 0);
+        // 2 MiB more than the step needs, where the tensor beside it has 4.
+        let (made, away, waits) = run(in_groups + 2 * MIB);
+        assert!(made == whole && away && waits == 0, "away {away}, {waits} bytes wait");
+        let (made, away, waits) = run(with_values_in_ram + MIB);
+        assert!(made == whole && away && waits > 0, "away {away}, {waits} bytes wait");
+    }
+
     #[test]
     fn what_travels_with_blocks_leaves_a_steps_attention_whole() {
         let (graph, kept, store) = two_blocks_that_read_kept_rows();
@@ -3039,15 +3123,15 @@ mod tests {
 
         let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
         session.rebind_weights(store);
-        let whole = session.plans_that_fit(&graph, 0).unwrap().0;
+        let whole = session.plans_that_fit(&graph, StepsOwn::default()).unwrap().0;
         assert_eq!(whole.graph.nodes.len(), graph.nodes.len());
         // Its output, and 2 MiB to spare.
         session.spec.hw_budget.usable_vram_bytes = whole.least_bytes().unwrap() + (6 << 20);
         let tensors = [(); 4].map(|()| session.backend_mut().import_tensor(kept.clone(), &vec![0; 4 << 20]).unwrap());
-        let (beside, _) = session.plans_that_fit(&graph, 0).unwrap();
+        let (beside, _) = session.plans_that_fit(&graph, StepsOwn::default()).unwrap();
         assert!(beside.graph.nodes.len() > graph.nodes.len(), "beside as much of others' it doesn't");
         // While they lie on the card, the next step takes the same plans.
-        assert_eq!([(); 2].map(|()| session.resolve_beside(&graph, 16 << 20).unwrap().1), [false, true]);
+        assert_eq!([(); 2].map(|()| session.resolve_beside(&graph, StepsOwn { planned: 16 << 20, leaving: 0 }).unwrap().1), [false, true]);
         let bound = graph.inputs[1..].iter().copied().zip(tensors.map(ExecInput::DeviceDirect)).collect();
         // Without its first input the step is planned, but doesn't run.
         assert!(session.execute_planned(&graph, &bound, &BTreeMap::new(), false, Drafted::No, None).is_err());
