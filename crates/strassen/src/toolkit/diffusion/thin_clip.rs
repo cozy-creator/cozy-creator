@@ -2,7 +2,7 @@
 //!
 //! The clip is judged by its pixels, as the latents of a video encoder flicker where nothing moves. It's cut into tiles, and a tile of
 //! a latent frame stays if it has changed since it was last kept, so a slow drift comes through as well. How much stays depends on the
-//! clip alone: one in which everything moves is read whole.
+//! clip alone: one in which everything moves is read whole. Only a clip in which hardly anything moves is filled up, to about a fifth.
 //!
 //! Judged on H3's edits in its mode `standard` (eight clips, three seeds, 5 s at 1344 × 768, 27 December 2026): it keeps 31 to 87 % of a clip, 68 % on
 //! average, and a video takes 19 % less time. What it costs: things at rest vanish or are invented more often than if the whole clip is
@@ -35,6 +35,9 @@ const TILE_SAMPLES: usize = 8;
 /// A latent frame stays whole if it begins at least so many frames after the last whole one. That's a little over a second, and every
 /// 8th latent frame on H3, where one is 3.4 frames; on other models one is 8.
 const WHOLE_EVERY: usize = 26;
+/// Beside its last frame a clip keeps at least one in so many of its tokens. At 17 % trucks
+/// far away drove the wrong way in two of four edits of a still street by H3, at 20 % in none.
+const FEWEST: usize = 5;
 
 /// The tokens of a clip.
 #[derive(Debug, Clone, Copy)]
@@ -60,13 +63,21 @@ impl ClipGrid<'_> {
             })
             .collect()
     }
+
+    /// What a clip is filled up to if less of it has changed.
+    fn fewest(&self) -> usize {
+        let per_frame = self.rows * self.columns;
+        let all = per_frame * self.encoded_from.len();
+        (per_frame + all.div_ceil(FEWEST)).min(all)
+    }
 }
 
-/// The fewest and the most tokens that [`thin_clip`] keeps: the whole frames of a clip that stands still, and all of it.
+/// The fewest and the most tokens that [`thin_clip`] keeps: those of a clip that stands still, and all of it.
 pub fn thin_clip_range(grid: &ClipGrid) -> (usize, usize) {
     let whole = grid.whole();
     let per_frame = grid.rows * grid.columns;
-    (whole.iter().filter(|&&whole| whole).count() * per_frame, whole.len() * per_frame)
+    let in_whole_frames = whole.iter().filter(|&&whole| whole).count() * per_frame;
+    (in_whole_frames.max(grid.fewest()), whole.len() * per_frame)
 }
 
 /// The tokens to read of a clip. `rgb` holds its frames, `width` × `height` pixels of three bytes, as they went into the encoder.
@@ -90,6 +101,7 @@ pub fn thin_clip(grid: &ClipGrid, rgb: &[u8], width: usize, height: usize) -> Re
     let per_frame = rows * columns;
     let mut keep = vec![false; per_frame * encoded_from.len()];
     let mut last_kept = Vec::new();
+    let mut left_out: Vec<(f64, Vec<usize>)> = Vec::new();
     for (at, (frames, whole)) in encoded_from.iter().zip(grid.whole()).enumerate() {
         let kept = &mut keep[at * per_frame..][..per_frame];
         let looks = looks(rows * fine, columns * fine, &rgb[frames.start * frame_bytes..frames.end * frame_bytes], width, height);
@@ -106,12 +118,26 @@ pub fn thin_clip(grid: &ClipGrid, rgb: &[u8], width: usize, height: usize) -> Re
                     .collect();
                 let mut motions: Vec<f64> = samples.iter().map(|&sample| looks[sample].motion_since(&last_kept[sample])).collect();
                 let quantile = ((motions.len() - 1) as f64 * TILE_QUANTILE).round() as usize;
-                if *motions.select_nth_unstable_by(quantile, f64::total_cmp).1 > CHANGED {
+                let motion = *motions.select_nth_unstable_by(quantile, f64::total_cmp).1;
+                if motion > CHANGED {
                     down.for_each(|row| kept[row * columns..][across.clone()].fill(true));
                     samples.iter().for_each(|&sample| last_kept[sample] = looks[sample]);
+                } else {
+                    let first = at * per_frame;
+                    left_out.push((motion, down.flat_map(|row| across.clone().map(move |column| first + row * columns + column)).collect()));
                 }
             }
         }
+    }
+    // What moves most comes back first, of equal tiles the earlier.
+    left_out.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut kept = keep.iter().filter(|&&kept| kept).count();
+    for (_, tile) in left_out {
+        if kept >= grid.fewest() {
+            break;
+        }
+        kept += tile.len();
+        tile.into_iter().for_each(|token| keep[token] = true);
     }
     Ok(KeptTokens::from_mask(&keep))
 }
@@ -271,11 +297,11 @@ mod tests {
 
     #[test]
     fn only_a_tile_in_which_something_moves_stays() {
-        // In one tile of 8 × 8 tokens a corner of 5 × 5 moves; the first and the last frame are whole.
-        let moves = |frame: usize, row: usize, column: usize| if row < 5 && (11..16).contains(&column) { 100 + 60 * (frame % 2) as u8 } else { 100 };
+        // In each of three tiles of 8 × 8 tokens a corner of 5 × 5 moves; the first and the last frame are whole.
+        let moves = |frame: usize, row: usize, column: usize| if row < 5 && (8..32).contains(&column) && column % 8 >= 3 { 100 + 60 * (frame % 2) as u8 } else { 100 };
         let kept = thinned(&clip(10, moves), 24, 48, &one_by_one(10));
         let expected: Vec<u32> = (0..10 * 24 * 48)
-            .filter(|token| matches!(token / 1152, 0 | 9) || token % 1152 < 8 * 48 && (8..16).contains(&(token % 48)))
+            .filter(|token| matches!(token / 1152, 0 | 9) || token % 1152 < 8 * 48 && (8..32).contains(&(token % 48)))
             .collect();
         assert_eq!(kept.indices(), expected);
     }
@@ -294,10 +320,22 @@ mod tests {
     fn how_much_stays_is_the_clips_alone() {
         let encoded_from = one_by_one(60);
         let (fewest, most) = thin_clip_range(&ClipGrid { rows: 24, columns: 48, encoded_from: &encoded_from });
-        // Whole frames: 0, 26, 52 and the last.
-        assert_eq!((fewest, most), (4 * 1152, 60 * 1152));
+        // Beside the last frame a fifth, which is more than the whole frames 0, 26, 52 and the last.
+        assert_eq!((fewest, most), (1152 + 12 * 1152, 60 * 1152));
         assert_eq!(thinned(&clip(60, |_, _, _| 90), 24, 48, &encoded_from).len(), fewest);
         assert!(thinned(&clip(60, |frame, _, _| 60 + 60 * (frame % 2) as u8), 24, 48, &encoded_from).is_all());
+    }
+
+    #[test]
+    fn a_still_clip_is_filled_up_with_what_moves_most() {
+        // One tile changes by 8 of 255 with each frame, too little to count.
+        let moves = |frame: usize, row: usize, column: usize| if row >= 16 && column >= 40 { 100 + 8 * (frame % 2) as u8 } else { 100 };
+        let kept = thinned(&clip(10, moves), 24, 48, &one_by_one(10));
+        assert_eq!(kept.len(), 1152 + 10 * 1152 / 5);
+        // Frames 1, 3, 5 and 7 differ from the whole one before them; the rest is filled from the clip's start.
+        assert_eq!(of_each(&kept, 1152), [1152, 15 * 64, 0, 64, 0, 64, 0, 64, 0, 1152]);
+        let lowest_right = |frame: u32| kept.indices().contains(&(frame * 1152 + 23 * 48 + 47));
+        assert!([1, 3, 5, 7].into_iter().all(lowest_right));
     }
 
     #[test]

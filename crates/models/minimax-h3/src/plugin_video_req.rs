@@ -2283,12 +2283,13 @@ mod tests {
             MinimaxH3PreparedRequest::Standard(req).denoise_geometry(None).sol_steps
         };
         assert_eq!([has_sol(true, 8), has_sol(true, 4), has_sol(false, 10), has_sol(false, 11)], [true, false, false, true]);
-        // `fast` keeps from 3 of the clip's 12 latent frames to all, depending on what moves in it, also if only the profile is pinned.
+        // `fast` keeps from a fifth of the clip's 12 latent frames and the last one to all, depending on what moves in it, also if only the profile is pinned.
         let pinned = |profile| MinimaxH3PreparedRequest::Standard(req.clone()).denoise_geometry(Some(profile)).sequence_tokens;
         let beside = (laid_out - 12 * clip_rows) as u32;
-        assert_eq!(pinned(InferenceProfile::Aggressive), Some((beside + 3 * clip_rows as u32, laid_out as u32)));
+        let fewest = clip_rows + (12 * clip_rows).div_ceil(5);
+        assert_eq!(pinned(InferenceProfile::Aggressive), Some(((beside as usize + fewest) as u32, laid_out as u32)));
         req.profile = InferenceProfile::Aggressive;
-        assert_eq!(range(&req), (beside as usize + 3 * clip_rows, laid_out));
+        assert_eq!(range(&req), (beside as usize + fewest, laid_out));
         req.profile = InferenceProfile::Fast;
 
         // Beside the clip's own rows cr-595 measured 38,228: the same but for the prompt's words.
