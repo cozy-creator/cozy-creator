@@ -331,28 +331,28 @@ const ONCE_MORE_STRUCTURED: &str = "Your last answer could not be used. Respond 
 /// Why an answer isn't used, as its writer is told.
 struct Unused {
     why: String,
-    /// The answer is whole, and only not in its model's form, or the request again. Anything else is the rewriter's own failure.
-    unformed: bool,
+    /// The card had no room for the whole of it, which is the machine's failure and none of the answer's.
+    by_machine: bool,
 }
 
 impl From<ValidationError> for Unused {
     fn from(error: ValidationError) -> Self {
-        Self { why: error.to_string(), unformed: matches!(error, ValidationError::OnlyTheRequest | ValidationError::NotInForm(_)) }
+        Self { why: error.to_string(), by_machine: false }
     }
 }
 
 impl From<&str> for Unused {
     fn from(why: &str) -> Self {
-        Self { why: why.to_owned(), unformed: false }
+        Self { why: why.to_owned(), by_machine: false }
     }
 }
 
 impl Unused {
-    /// After the second one. The person is told an unformed one in these words (`AuthorError::Refused`).
+    /// After the second one. The person is told why in these words (`AuthorError::Refused`).
     fn ends(self, rewriter: &str) -> AuthorError {
-        match self.unformed {
-            true => AuthorError::Refused(format!("{rewriter} gave no usable answer, twice: {}.", self.why)),
-            false => AuthorError::InvalidOp { op: "enhance_invalid".into(), detail: format!("{rewriter}'s answer can't be used: {}", self.why) },
+        match self.by_machine {
+            false => AuthorError::Refused(format!("{rewriter} gave no usable answer, twice: {}.", self.why)),
+            true => AuthorError::InvalidOp { op: "enhance_failed".into(), detail: format!("{rewriter} failed: {}", self.why) },
         }
     }
 }
@@ -362,7 +362,10 @@ type Read = std::result::Result<(String, BTreeMap<String, Value>), Unused>;
 
 fn whole(answer: &ChildCallResponse) -> std::result::Result<&str, Unused> {
     if let Some(cut) = answer.finish_reason.as_deref().filter(|_| check_finish_reason(answer.finish_reason.as_deref()).is_err()) {
-        return Err(if cut.eq_ignore_ascii_case("capacity") { "the graphics card had no room for the whole answer" } else { "it was cut off at its token limit" }.into());
+        return Err(match cut.eq_ignore_ascii_case("capacity") {
+            true => Unused { why: "the graphics card had no room for the whole answer".into(), by_machine: true },
+            false => "it was cut off at its token limit".into(),
+        });
     }
     let raw = answer.raw_text();
     if api::think::has_unclosed_think_block(raw) {
@@ -1320,9 +1323,10 @@ mod tests {
         }
     }
 
-    /// A failure of the rewriter itself, as a full card, is none of the answer's: it isn't refused, so the render goes on with the words as typed.
+    /// Two answers that can't be used are a refusal, whatever is wrong with them. A full card is the machine's failure: after that a render goes on
+    /// with the words as typed.
     #[test]
-    fn only_an_answer_that_misses_the_form_is_refused() {
+    fn an_answer_that_cant_be_used_is_refused_and_a_full_card_is_not() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ask = |mode: &str, target: &str, answers: Value| {
             let request = json!({"prompt": "make the coat in <Picture 1> red", "mode": mode, "target_model": target, "media": [{"slot": 1, "role": "edit", "kind": "image", "label": "<Picture 1>", "asset": "sha256:1111"}]});
@@ -1330,15 +1334,17 @@ mod tests {
             (made.map(|made| made["prompt"].as_str().unwrap().to_owned()).map_err(|error| error.to_string()), calls.len())
         };
         let said = |text: &str, finish: &str| json!({"texts": [text], "finish_reason": finish});
-        for (mode, target, answer, why) in [
-            ("qwen4", "ideogram-4-6/generate", said("{\"instruction_caption\": {\"a", "capacity"), "no room for the whole answer"),
-            ("qwen4", "ideogram-4-6/generate", said("{\"instruction_caption\": {\"a", "length"), "its token limit"),
-            ("qwen4", "minimax-h3/generate", said("I cannot fulfill this request", "stop"), "it talks to the person"),
-            ("official", "p-h3-image/generate", said("The coat in <Picture 1> is red now, and so is the hat.", "stop"), "form P-H3-Image reads"),
+        let blind = json!({"instruction_caption": {"high_level_instruction": "Make the coat red."}}).to_string();
+        for (mode, target, answer, why, refused) in [
+            ("qwen4", "ideogram-4-6/generate", said("{\"instruction_caption\": {\"a", "capacity"), "no room for the whole answer", false),
+            ("qwen4", "ideogram-4-6/generate", said(&blind, "stop"), "it leaves out", true),
+            ("qwen4", "ideogram-4-6/generate", said("{\"instruction_caption\": {\"a", "length"), "its token limit", true),
+            ("qwen4", "minimax-h3/generate", said("I cannot fulfill this request", "stop"), "it talks to the person", true),
+            ("official", "p-h3-image/generate", said("The coat in <Picture 1> is red now, and so is the hat.", "stop"), "form P-H3-Image reads", true),
         ] {
             let (none, calls) = ask(mode, target, answer);
             let none = none.unwrap_err();
-            assert!(calls == 2 && none.contains(why) && !none.contains(AuthorError::REFUSED), "{target}: {none}");
+            assert!(calls == 2 && none.contains(why) && none.contains(AuthorError::REFUSED) == refused, "{target}: {none}");
         }
         let edit = "Edit <Picture 1>. Make the coat red. Keep everything else as it is.";
         let mut second = said("The coat in <Picture 1> is red now.", "stop");
