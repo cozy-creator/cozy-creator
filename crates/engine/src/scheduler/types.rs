@@ -1,7 +1,7 @@
 //! Pure deterministic value types for `Engine::NodeScheduler` (`cl-1443`, `cl-1444`, `cr-497`).
 //! ZERO I/O, ZERO `Instant`, ZERO `HashMap` (`BTreeMap`/`BTreeSet`/`VecDeque` only).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use api::machine::InterconnectClass;
 pub use api::machine::Priority;
@@ -316,12 +316,57 @@ pub struct PausedJob {
 }
 
 /// External GPU lease granted by an external coordinator (`--gpu-arbiter-socket`, `cr-721`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExternalGpuLease {
     pub lease_id: String,
     pub gpu_indices: Vec<u32>,
+    /// Minimum / default per-GPU VRAM cap across held GPUs.
     pub vram_cap_bytes: u64,
+    /// Optional per-GPU VRAM cap overrides keyed by container-local GPU ordinal (`cr-721` Phase 2/3).
+    /// When absent for a held GPU ordinal, `vram_cap_bytes` applies.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gpu_vram_caps: BTreeMap<u32, u64>,
     pub time_slice_ms: u64,
+}
+
+impl ExternalGpuLease {
+    /// Effective VRAM cap for container-local GPU `ordinal`.
+    pub fn vram_cap_for_gpu(&self, ordinal: u32) -> u64 {
+        self.gpu_vram_caps
+            .get(&ordinal)
+            .copied()
+            .unwrap_or(self.vram_cap_bytes)
+    }
+
+    /// Update the per-GPU VRAM cap for `ordinal` and refresh the summary `vram_cap_bytes`.
+    pub fn set_gpu_vram_cap(&mut self, ordinal: u32, cap_bytes: u64) {
+        self.set_gpu_vram_caps(&[ordinal], cap_bytes);
+    }
+
+    /// Update the per-GPU VRAM cap for `ordinals`, preserving existing caps on untouched GPUs,
+    /// and refresh the summary `vram_cap_bytes`.
+    pub fn set_gpu_vram_caps(&mut self, ordinals: &[u32], cap_bytes: u64) {
+        let fallback = self.vram_cap_bytes;
+        for &ord in &self.gpu_indices {
+            self.gpu_vram_caps.entry(ord).or_insert(fallback);
+        }
+        for &ord in ordinals {
+            self.gpu_vram_caps.insert(ord, cap_bytes);
+        }
+        self.sync_summary_cap();
+    }
+
+    /// Recompute `vram_cap_bytes` as the minimum cap across all currently held `gpu_indices`.
+    pub fn sync_summary_cap(&mut self) {
+        if let Some(min_cap) = self
+            .gpu_indices
+            .iter()
+            .map(|&ord| self.vram_cap_for_gpu(ord))
+            .min()
+        {
+            self.vram_cap_bytes = min_cap;
+        }
+    }
 }
 
 /// Pure input events processed by [`super::Core::apply`].
@@ -469,6 +514,31 @@ pub enum Event {
     ExternalLeaseYieldRequested {
         lease_id: String,
         reason: String,
+    },
+    /// Partial-GPU yield (`cr-721` Phase 2): marks `gpu_indices` draining and triggers
+    /// step-boundary `Resize(W -> K')` off them while keeping remaining GPUs active.
+    ExternalLeasePartialYieldRequested {
+        lease_id: String,
+        gpu_indices: Vec<u32>,
+        reason: String,
+    },
+    /// Commits a partial-GPU release (`cr-721` Phase 2), removing `released_gpu_indices` from the
+    /// active lease and aborting any idle NCCL communicators spanning them.
+    ExternalLeasePartialReleased {
+        lease_id: String,
+        released_gpu_indices: Vec<u32>,
+    },
+    /// Opportunistic multi-GPU lease expansion (`ServerMsg::ExpandAvailable`, `cr-721` Phase 2).
+    ExternalLeaseExpanded {
+        lease_id: String,
+        gpu_indices: Vec<u32>,
+        vram_cap_bytes: u64,
+    },
+    /// Live per-GPU VRAM cap update (`ServerMsg::ShrinkVram` / `ExpandVram`, `cr-721` Phase 3).
+    ExternalLeaseVramCapUpdated {
+        lease_id: String,
+        gpu_indices: Vec<u32>,
+        vram_cap_bytes: u64,
     },
     ExternalLeaseReleased {
         lease_id: String,

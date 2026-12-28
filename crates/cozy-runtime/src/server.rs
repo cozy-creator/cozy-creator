@@ -1029,6 +1029,8 @@ pub struct ExecutorSession {
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     yield_registry: Arc<ActiveYieldRegistry>,
+    /// Shared live VRAM cap controller (`Command::SetVramCap` -> step-boundary shrink/expand, `cr-721` Phase 3).
+    vram_cap_controller: Arc<strassen::LiveVramCapController>,
     /// Single authoritative per-GPU memory coordinator tracking model weight pools and
     /// registered ephemeral/cache pools (`VmmScratchPool`, cuDNN/graph mempools).
     vram_authority: Arc<GpuMemoryAuthority>,
@@ -1118,6 +1120,10 @@ impl ExecutorSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .forget_project(project)
         }));
+        let vram_cap_controller = strassen::LiveVramCapController::new_arc();
+        let yield_registry = Arc::new(ActiveYieldRegistry::with_vram_cap(Arc::clone(
+            &vram_cap_controller,
+        )));
         Self {
             config,
             started: false,
@@ -1147,7 +1153,8 @@ impl ExecutorSession {
             paused_state: None,
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
-            yield_registry: Arc::new(ActiveYieldRegistry::default()),
+            yield_registry,
+            vram_cap_controller,
             vram_authority,
             worker_state,
             #[cfg(feature = "cuda")]
@@ -1665,6 +1672,15 @@ impl ExecutorSession {
         Arc::clone(&self.yield_registry)
     }
 
+    /// Shared live VRAM cap controller (`cr-721` Phase 3).
+    pub(crate) fn vram_cap_controller(&self) -> Arc<strassen::LiveVramCapController> {
+        Arc::clone(&self.vram_cap_controller)
+    }
+
+    pub(crate) fn vram_authority(&self) -> Arc<GpuMemoryAuthority> {
+        Arc::clone(&self.vram_authority)
+    }
+
     /// Returns `true` once any CUDA device bound to this session (or the whole process for an
     /// unattributed/standalone fault) has been poisoned by a sticky fatal driver fault
     /// (`cl-1415` / RB-1). Healthy sibling GPU lanes in the same daemon return `false` so they
@@ -1792,6 +1808,12 @@ impl ExecutorSession {
                 }
                 Ok(None)
             }
+            Command::SetVramCap(cmd) => {
+                let cap = (cmd.gpu_memory_limit > 0).then_some(cmd.gpu_memory_limit);
+                self.vram_cap_controller.request_cap(cap, cmd.cap_seq);
+                self.on_drain_vram_cap(cmd, writer)?;
+                Ok(None)
+            }
             Command::Release(release) => {
                 self.on_release(&release.constructions);
                 self.emit_residency_report(writer, true)?;
@@ -1839,6 +1861,70 @@ impl ExecutorSession {
         if cmd.worker_incarnation != 0 && cmd.worker_incarnation != inc { return refusal("detach_shared_weight_slab", "stale_worker_incarnation", &format!("expected {inc}, got {}", cmd.worker_incarnation)); }
         let _ = self.worker_state.shared_slabs().detach_slab(&cmd.slab_id);
         Frame { reply: "detach_shared_weight_slab".into(), ok: true, quiescent: true, slab_id: cmd.slab_id, ..Frame::default() }
+    }
+
+    /// Update the session's cached VRAM cap policy from `cmd`, and if the pending cap was NOT
+    /// already claimed & applied at an active `Invoke` step boundary, apply it now while idle
+    /// (invalidating idle warm runners' CUDA graphs, reclaiming over-cap weights & `varena` slabs,
+    /// and emitting `Event::VramCapApplied` + `Event::ResidencyReport`).
+    fn on_drain_vram_cap<W: Write + Send>(
+        &mut self,
+        cmd: executor_api::SetVramCap,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        let cap = (cmd.gpu_memory_limit > 0).then_some(cmd.gpu_memory_limit);
+        self.start_gpu_memory_limit = cap;
+        self.refresh_live_vram_policy();
+
+        let Some(pending) = self.vram_cap_controller.take_pending() else {
+            return Ok(());
+        };
+
+        let mut max_runner_actual = 0u64;
+        for loaded in self.constructions.values() {
+            let (runner_actual, _) = loaded.warm_cache.apply_live_vram_cap(pending.cap_bytes);
+            max_runner_actual = max_runner_actual.max(runner_actual);
+        }
+
+        let effective_devs = parse_all_cuda_devices(&self.devices);
+        let target_devs: Vec<i32> = if effective_devs.is_empty() {
+            vec![first_device_ordinal(&self.devices).unwrap_or(0)]
+        } else {
+            effective_devs
+        };
+        let single_dev = target_devs.len() == 1;
+        let mut actual_vram_bytes = max_runner_actual;
+        for &dev in &target_devs {
+            let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
+            let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
+            record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, single_dev);
+            let (dev_actual, _) = ctx.apply_software_vram_cap_and_reclaim(pending.cap_bytes);
+            actual_vram_bytes = actual_vram_bytes.max(dev_actual);
+        }
+
+        let notified_via_sink = self.vram_cap_controller.mark_applied(
+            pending.cap_bytes,
+            actual_vram_bytes,
+            pending.cap_seq,
+        );
+        if !notified_via_sink {
+            let frame = Frame {
+                event: Some(Event::VramCapApplied),
+                ok: true,
+                vram_cap_bytes: pending.cap_bytes.unwrap_or(0),
+                actual_vram_bytes,
+                cap_seq: pending.cap_seq,
+                hello: executor_api::Hello {
+                    gpu_uuid: self.worker_state.gpu_uuid().0,
+                    worker_incarnation: self.worker_state.worker_incarnation(),
+                    ..executor_api::Hello::default()
+                },
+                ..Frame::default()
+            };
+            write_frame(writer, &frame)?;
+            self.emit_residency_report(writer, true)?;
+        }
+        Ok(())
     }
 
     fn emit_residency_report<W: Write + Send>(
@@ -10442,6 +10528,7 @@ impl ActiveYieldRegistryState {
 #[derive(Default)]
 pub(crate) struct ActiveYieldRegistry {
     state: Mutex<ActiveYieldRegistryState>,
+    vram_cap_controller: Option<Arc<strassen::LiveVramCapController>>,
 }
 
 thread_local! {
@@ -10468,6 +10555,12 @@ pub(crate) fn active_yield_gate(
 }
 
 impl ActiveYieldRegistry {
+    pub(crate) fn with_vram_cap(vram_cap_controller: Arc<strassen::LiveVramCapController>) -> Self {
+        Self {
+            state: Mutex::new(ActiveYieldRegistryState::default()),
+            vram_cap_controller: Some(vram_cap_controller),
+        }
+    }
     /// Record an incoming `Command::Invoke` read on the IPC thread before `on_invoke` registers
     /// its gate, clearing any stale clean-yield latch from an earlier attempt of `request_id`.
     pub(crate) fn note_queued_invoke(
@@ -10505,7 +10598,12 @@ impl ActiveYieldRegistry {
         request_id: &str,
         attempt_id: Option<executor_api::AttemptId>,
     ) -> Arc<strassen::yield_gate::StepYieldGate> {
-        let gate = strassen::yield_gate::StepYieldGate::new_arc();
+        let gate = match &self.vram_cap_controller {
+            Some(ctrl) => {
+                strassen::yield_gate::StepYieldGate::new_arc_with_vram_cap(Arc::clone(ctrl))
+            }
+            None => strassen::yield_gate::StepYieldGate::new_arc(),
+        };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.queued_attempts.remove(request_id);
         // Clear any stale latch for this `request_id`; only apply if it matches this attempt.
@@ -10776,9 +10874,56 @@ impl Drop for RunningCall {
     }
 }
 
+/// Until it drops, any live step-boundary `Command::SetVramCap` applied by an active session
+/// updates `GpuMemoryAuthority` and emits `Event::VramCapApplied` + `Event::ResidencyReport`
+/// immediately on the IPC stream (`cr-721` Phase 3).
+struct TellsVramCapApplied(Arc<strassen::LiveVramCapController>);
+
+impl TellsVramCapApplied {
+    fn through(
+        controller: Arc<strassen::LiveVramCapController>,
+        sink: Arc<dyn FrameSink>,
+        worker_state: Arc<WorkerState>,
+        vram_authority: Arc<GpuMemoryAuthority>,
+        device: i32,
+        places: Places,
+    ) -> Self {
+        controller.set_on_applied(Some(Arc::new(move |cap_bytes, actual_vram_bytes, cap_seq| {
+            let ctx = vram_authority.get_or_create_device(device, 0);
+            ctx.set_software_vram_cap(cap_bytes);
+            let frame = Frame {
+                event: Some(Event::VramCapApplied),
+                ok: true,
+                vram_cap_bytes: cap_bytes.unwrap_or(0),
+                actual_vram_bytes,
+                cap_seq,
+                hello: executor_api::Hello {
+                    gpu_uuid: worker_state.gpu_uuid().0,
+                    worker_incarnation: worker_state.worker_incarnation(),
+                    ..executor_api::Hello::default()
+                },
+                ..Frame::default()
+            };
+            if let Ok(val) = serde_json::to_value(&frame) {
+                let _ = sink.send_frame(&val);
+            }
+            let idle = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            ActiveYieldRegistry::emit_residency_to_sink(&worker_state, device, &places, &sink, idle);
+        })));
+        Self(controller)
+    }
+}
+
+impl Drop for TellsVramCapApplied {
+    fn drop(&mut self) {
+        self.0.set_on_applied(None);
+    }
+}
+
 /// Shared split-stream IPC reader/writer loop powering both [`serve_stream_split`] and
 /// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Yield`,
-/// and `Command::AbortNcclComm` out-of-band so active invokes never block control frames (`cr-497`).
+/// `Command::SetVramCap`, and `Command::AbortNcclComm` out-of-band so active invokes never
+/// block control frames (`cr-497`, `cr-721`).
 fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     mut reader: R,
     writer: &mut W,
@@ -10789,6 +10934,8 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
 ) -> Result<()> {
     enum ReaderMsg {
         Command(Command),
+        /// Drain a `SetVramCap` already registered on `vram_cap_controller` out-of-band.
+        DrainVramCap(executor_api::SetVramCap),
         /// The state for the `Invoke` right behind it to go on from.
         PausedState(SharedSlabRo),
         Reply(Frame),
@@ -10801,12 +10948,23 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let (tx, rx) = mpsc::channel::<ReaderMsg>();
     let cancel_reg = session.cancel_registry();
     let yield_reg = session.yield_registry();
+    let reader_vram_cap = session.vram_cap_controller();
     let reader_worker_state = session.worker_state();
     let reader_demux = Arc::clone(&demux);
     let (llm_yield_sink, state_sink, ram_sink) = (yield_sink.clone(), yield_sink.clone(), yield_sink.clone());
     let (places, device) = (session.places.clone(), first_device_ordinal(&session.devices).unwrap_or(0));
     let _tells = yield_sink.clone().map(TellsSlower::through);
     let _copies = yield_sink.clone().map(|sink| TellsCopies::through(sink, session.worker_state(), device, places.clone()));
+    let _vram_cap_applied = yield_sink.clone().map(|sink| {
+        TellsVramCapApplied::through(
+            session.vram_cap_controller(),
+            sink,
+            session.worker_state(),
+            session.vram_authority(),
+            device,
+            places.clone(),
+        )
+    });
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
         .spawn(move || {
@@ -10882,6 +11040,13 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 if give_back_ram(ram) && let Some(sink) = &ram_sink {
                                     let idle = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
                                     ActiveYieldRegistry::emit_residency_to_sink(&reader_worker_state, device, &places, sink, idle);
+                                }
+                            }
+                            Ok(Command::SetVramCap(cmd)) => {
+                                let cap = (cmd.gpu_memory_limit > 0).then_some(cmd.gpu_memory_limit);
+                                reader_vram_cap.request_cap(cap, cmd.cap_seq);
+                                if tx.send(ReaderMsg::DrainVramCap(cmd)).is_err() {
+                                    break;
                                 }
                             }
                             Ok(Command::ForgetProject(forget)) => {
@@ -10998,6 +11163,12 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     while let Ok(msg) = rx.recv() {
         match msg {
             ReaderMsg::PausedState(state) => session.resume_state = Some(state),
+            ReaderMsg::DrainVramCap(cmd) => {
+                if let Err(err) = session.on_drain_vram_cap(cmd, writer) {
+                    result = Err(Error::Io(err));
+                    break;
+                }
+            }
             ReaderMsg::Command(Command::Invoke(invoke))
                 if llm_yield_sink.is_some()
                     && session.invoke_concurrency_mode(&invoke) == ConcurrencyMode::Multiplexed =>
@@ -19615,5 +19786,114 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             lora_reply.code,
             lora_reply.detail
         );
+    }
+
+    #[test]
+    fn cr721_set_vram_cap_updates_residency_emits_applied_and_deduplicates_step_boundary_drain() {
+        const GIB: u64 = 1 << 30;
+        let mut session = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 96 * GIB,
+            ..ServerConfig::default()
+        })
+        .with_simulated_device_total_mem(Some(96 * GIB));
+
+        let start_reply = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "flux_3_klein:app".into(),
+                gpu_memory_limit: Some(94 * GIB),
+                ..Default::default()
+            }))
+            .expect("Start reply");
+        assert!(start_reply.ok);
+        assert_eq!(session.vram_cap_bytes(), Some(94 * GIB));
+
+        // 1. Live shrink while idle: emits Event::VramCapApplied + Event::ResidencyReport and
+        //    lowers both ExecutorSession::vram_cap_bytes and GpuDeviceResidency software cap.
+        let mut wire_buf = Vec::new();
+        let ret = session
+            .handle_command_with_writer(
+                Command::SetVramCap(executor_api::SetVramCap {
+                    gpu_memory_limit: 47 * GIB,
+                    cap_seq: 1,
+                }),
+                &mut wire_buf,
+            )
+            .expect("SetVramCap shrink");
+        assert!(ret.is_none());
+        assert_eq!(session.vram_cap_bytes(), Some(47 * GIB));
+        let dev0 = session.vram_authority().device(0).expect("device 0 context");
+        assert_eq!(dev0.snapshot().software_cap_bytes, Some(47 * GIB));
+
+        let mut cursor = std::io::Cursor::new(&wire_buf);
+        let mut frames = Vec::new();
+        while let Some(raw) = read_frame(&mut cursor).unwrap() {
+            frames.push(serde_json::from_slice::<Frame>(&raw).unwrap());
+        }
+        assert!(
+            frames.iter().any(|f| {
+                f.event == Some(Event::VramCapApplied)
+                    && f.ok
+                    && f.vram_cap_bytes == 47 * GIB
+                    && f.cap_seq == 1
+                    && f.actual_vram_bytes <= 47 * GIB
+            }),
+            "expected Event::VramCapApplied for cap_seq=1, got {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.event == Some(Event::ResidencyReport)),
+            "expected Event::ResidencyReport after SetVramCap"
+        );
+
+        // 2. Step-boundary application via ActiveYieldRegistry's shared LiveVramCapController:
+        //    when applied during an active invoke, the later post-invoke `on_drain_vram_cap`
+        //    updates session policy WITHOUT emitting a duplicate Event::VramCapApplied.
+        let ctrl = session.vram_cap_controller();
+        let gate = session.yield_registry().register("req-live-shrink", None);
+        assert!(gate.vram_cap_controller().is_some());
+        let applied_events: Arc<Mutex<Vec<(Option<u64>, u64, u64)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        {
+            let log = Arc::clone(&applied_events);
+            ctrl.set_on_applied(Some(Arc::new(move |cap, actual, seq| {
+                log.lock().unwrap().push((cap, actual, seq));
+            })));
+        }
+
+        // Simulate IPC reader receiving SetVramCap(94 GiB, seq=2) mid-invoke.
+        ctrl.request_cap(Some(94 * GIB), 2);
+        let pending = gate
+            .vram_cap_controller()
+            .unwrap()
+            .take_pending()
+            .expect("pending cap visible on active invoke gate");
+        assert_eq!(pending.cap_bytes, Some(94 * GIB));
+        assert_eq!(pending.cap_seq, 2);
+        assert!(ctrl.mark_applied(pending.cap_bytes, 12 * GIB, pending.cap_seq));
+
+        // Post-invoke drain updates session state with ZERO duplicate wire frames.
+        let mut drain_buf = Vec::new();
+        session
+            .on_drain_vram_cap(
+                executor_api::SetVramCap {
+                    gpu_memory_limit: 94 * GIB,
+                    cap_seq: 2,
+                },
+                &mut drain_buf,
+            )
+            .unwrap();
+        assert_eq!(session.vram_cap_bytes(), Some(94 * GIB));
+        assert!(
+            drain_buf.is_empty(),
+            "post-invoke drain must not emit duplicate VramCapApplied when already applied at step boundary"
+        );
+        assert_eq!(
+            *applied_events.lock().unwrap(),
+            vec![(Some(94 * GIB), 12 * GIB, 2)]
+        );
+        ctrl.set_on_applied(None);
+        session.yield_registry().unregister("req-live-shrink");
     }
 }

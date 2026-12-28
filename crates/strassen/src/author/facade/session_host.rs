@@ -543,6 +543,9 @@ impl<'a> SessionRequestHost<'a> {
     }
 
     pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        if let Some(ctrl) = gate.vram_cap_controller() {
+            self.session.set_vram_cap_controller(Some(ctrl));
+        }
         self.yield_gate = Some(gate);
         self
     }
@@ -2426,6 +2429,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn on_step(&mut self, step: usize, total: usize, message: &str) {
+        self.session.apply_pending_live_vram_cap();
         let copied = self.session.backend().stats().weights_copied();
         let weights_mib = copied.saturating_sub(std::mem::replace(&mut self.weights_copied, copied)) >> 20;
         if weights_mib > 0 {

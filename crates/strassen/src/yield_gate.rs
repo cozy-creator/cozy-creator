@@ -11,11 +11,141 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::{Error, Result};
+
+/// Pending live VRAM cap request delivered out-of-band (`cr-721` Phase 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingVramCap {
+    /// Target per-GPU software VRAM cap in bytes (`None` clears the software cap).
+    pub cap_bytes: Option<u64>,
+    /// Monotonic command sequence echoed back in `Event::VramCapApplied`.
+    pub cap_seq: u64,
+}
+
+/// Callback invoked once a live VRAM cap change has been applied at a step boundary (or while idle),
+/// reporting `(committed_cap_bytes, actual_vram_bytes, cap_seq)`.
+pub type VramCapAppliedCallback = Arc<dyn Fn(Option<u64>, u64, u64) + Send + Sync>;
+
+struct LiveVramCapState {
+    pending: Option<PendingVramCap>,
+    current_cap: Option<u64>,
+    last_applied_seq: u64,
+    on_applied: Option<VramCapAppliedCallback>,
+}
+
+/// Lock-free-fast-path live VRAM cap coordinator shared between `cozy-runtime` IPC and
+/// `strassen::author::AuthorSession` (`cr-721` Phase 3).
+///
+/// Checking [`Self::has_pending`] on every step or CUDA Graph replay is ONE atomic load (~1 ns)
+/// when no live shrink/expand is pending.
+pub struct LiveVramCapController {
+    pending_seq: AtomicU64,
+    applied_seq: AtomicU64,
+    state: Mutex<LiveVramCapState>,
+}
+
+impl std::fmt::Debug for LiveVramCapController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveVramCapController")
+            .field("pending_seq", &self.pending_seq.load(Ordering::Acquire))
+            .field("applied_seq", &self.applied_seq.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl Default for LiveVramCapController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveVramCapController {
+    pub fn new() -> Self {
+        Self {
+            pending_seq: AtomicU64::new(0),
+            applied_seq: AtomicU64::new(0),
+            state: Mutex::new(LiveVramCapState {
+                pending: None,
+                current_cap: None,
+                last_applied_seq: 0,
+                on_applied: None,
+            }),
+        }
+    }
+
+    pub fn new_arc() -> Arc<Self> {
+        Arc::new(Self::new())
+    }
+
+    /// Lock-free check (`2` atomic loads) whether a live VRAM cap change awaits application.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.pending_seq.load(Ordering::Acquire) != self.applied_seq.load(Ordering::Acquire)
+    }
+
+    /// Enqueue a new target live VRAM cap (`None` clears software cap), superseding any older
+    /// unapplied request.
+    pub fn request_cap(&self, cap_bytes: Option<u64>, cap_seq: u64) {
+        let normalized = cap_bytes.filter(|&c| c > 0);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if cap_seq > 0 && st.pending.is_some_and(|p| p.cap_seq > cap_seq) {
+            return;
+        }
+        st.pending = Some(PendingVramCap {
+            cap_bytes: normalized,
+            cap_seq,
+        });
+        let next = self.pending_seq.load(Ordering::Acquire).wrapping_add(1).max(1);
+        self.pending_seq.store(next, Ordering::Release);
+    }
+
+    /// Claim the latest pending live VRAM cap request (if any) for immediate application at a
+    /// safe step boundary (or while idle).
+    pub fn take_pending(&self) -> Option<PendingVramCap> {
+        if !self.has_pending() {
+            return None;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = st.pending.take()?;
+        let cur = self.pending_seq.load(Ordering::Acquire);
+        self.applied_seq.store(cur, Ordering::Release);
+        Some(pending)
+    }
+
+    /// Record completion of a claimed [`PendingVramCap`] and fire any installed `on_applied`
+    /// callback strictly off-lock. Returns `true` if a callback handled notification, or `false`
+    /// when no callback was installed.
+    pub fn mark_applied(&self, cap_bytes: Option<u64>, actual_vram_bytes: u64, cap_seq: u64) -> bool {
+        let cb = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.current_cap = cap_bytes.filter(|&c| c > 0);
+            if cap_seq > st.last_applied_seq {
+                st.last_applied_seq = cap_seq;
+            }
+            st.on_applied.clone()
+        };
+        if let Some(cb) = cb {
+            cb(cap_bytes.filter(|&c| c > 0), actual_vram_bytes, cap_seq);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Install or clear the callback notified whenever a live VRAM cap change is committed.
+    pub fn set_on_applied(&self, cb: Option<VramCapAppliedCallback>) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).on_applied = cb;
+    }
+
+    /// Most recently committed software VRAM cap (bytes), if any.
+    pub fn current_cap(&self) -> Option<u64> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).current_cap
+    }
+}
 
 /// Outcome of waiting for a single-rank pipeline to suspend at a step boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +187,7 @@ pub struct StepYieldGate {
     cancelled: AtomicBool,
     yield_requested: AtomicBool,
     clean_yield_requested: AtomicBool,
+    vram_cap: Option<Arc<LiveVramCapController>>,
     state: Mutex<YieldState>,
     cv: Condvar,
 }
@@ -87,6 +218,7 @@ impl StepYieldGate {
             cancelled: AtomicBool::new(false),
             yield_requested: AtomicBool::new(false),
             clean_yield_requested: AtomicBool::new(false),
+            vram_cap: None,
             state: Mutex::new(YieldState {
                 phase: WorkerPhase::Running,
                 pending_requests: 0,
@@ -98,9 +230,27 @@ impl StepYieldGate {
         }
     }
 
+    /// Attach a shared [`LiveVramCapController`] so active sessions check live VRAM cap updates
+    /// at step boundaries (`cr-721` Phase 3).
+    pub fn with_vram_cap_controller(mut self, controller: Arc<LiveVramCapController>) -> Self {
+        self.vram_cap = Some(controller);
+        self
+    }
+
+    /// Return the attached [`LiveVramCapController`], if any.
+    #[inline]
+    pub fn vram_cap_controller(&self) -> Option<Arc<LiveVramCapController>> {
+        self.vram_cap.as_ref().map(Arc::clone)
+    }
+
     /// Construct an `Arc<StepYieldGate>` ready to share between the runtime and a pipeline.
     pub fn new_arc() -> Arc<Self> {
         Arc::new(Self::new())
+    }
+
+    /// Construct an `Arc<StepYieldGate>` wired to a shared [`LiveVramCapController`].
+    pub fn new_arc_with_vram_cap(controller: Arc<LiveVramCapController>) -> Arc<Self> {
+        Arc::new(Self::new().with_vram_cap_controller(controller))
     }
 
     /// Lock-free cooperative request to pause the active invocation at its next natural step

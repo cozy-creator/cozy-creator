@@ -691,6 +691,8 @@ pub struct AuthorSession {
     reusable_cache_hits: u64,
     reusable_cache_misses: u64,
     next_child_seq: u64,
+    /// Optional out-of-band live VRAM cap controller (`cr-721` Phase 3).
+    vram_cap_controller: Option<Arc<crate::yield_gate::LiveVramCapController>>,
 }
 
 /// Exclusive borrow of the calling session during a nested text encode. An opaque
@@ -1024,7 +1026,134 @@ impl AuthorSession {
             reusable_cache_hits: 0,
             reusable_cache_misses: 0,
             next_child_seq: 0,
+            vram_cap_controller: None,
         }
+    }
+
+    /// Attach or replace a shared [`crate::yield_gate::LiveVramCapController`] so live
+    /// `ShrinkVram` / `ExpandVram` transitions apply cleanly at step boundaries (`cr-721` Phase 3).
+    pub fn set_vram_cap_controller(
+        &mut self,
+        controller: Option<Arc<crate::yield_gate::LiveVramCapController>>,
+    ) {
+        self.vram_cap_controller = controller;
+    }
+
+    /// Builder variant of [`Self::set_vram_cap_controller`].
+    pub fn with_vram_cap_controller(
+        mut self,
+        controller: Arc<crate::yield_gate::LiveVramCapController>,
+    ) -> Self {
+        self.vram_cap_controller = Some(controller);
+        self
+    }
+
+    /// Lock-free check (`2` atomic loads) whether a live VRAM cap change is waiting.
+    #[inline]
+    pub fn has_pending_live_vram_cap(&self) -> bool {
+        self.vram_cap_controller
+            .as_ref()
+            .is_some_and(|ctrl| ctrl.has_pending())
+    }
+
+    /// Apply any pending live VRAM cap request from `self.vram_cap_controller` at a safe step
+    /// boundary without pausing or aborting the active session (`cr-721` Phase 3).
+    pub fn apply_pending_live_vram_cap(&mut self) -> bool {
+        let Some(ctrl) = self.vram_cap_controller.as_ref().cloned() else {
+            return false;
+        };
+        let Some(pending) = ctrl.take_pending() else {
+            return false;
+        };
+        let (actual_vram_bytes, invalidated_graphs) = self.apply_live_vram_cap(pending.cap_bytes);
+        tracing::info!(
+            cap_seq = pending.cap_seq,
+            cap_mib = pending.cap_bytes.map(|b| b >> 20),
+            actual_mib = actual_vram_bytes >> 20,
+            invalidated_graphs,
+            "applied live step-boundary VRAM cap update"
+        );
+        ctrl.mark_applied(pending.cap_bytes, actual_vram_bytes, pending.cap_seq);
+        true
+    }
+
+    /// Apply a live VRAM cap change (`cr-721` Phase 3) at a safe step boundary:
+    /// - Updates `self.spec.hw_budget.vram_cap_bytes` so subsequent plans & streaming thresholds
+    ///   immediately reflect the tighter or wider budget.
+    /// - Clears cached compiled plans/fits/ways when the cap changes so stale full-resident or
+    ///   tight-streaming plans are never reused across regime changes.
+    /// - Invalidates captured CUDA Graphs and evicts excess pinned weights/scratch via
+    ///   [`LiveExecBackend::apply_live_vram_cap`].
+    /// - Demotes cached saved chats / idle tensors if still over cap.
+    /// - Under `cuda`, calls `varena::GpuMemoryManager::apply_vram_cap_and_reclaim` so VMM weight
+    ///   & persistent slabs drop `<= cap_bytes` and active `LoopPlan` prefixes re-partition cleanly.
+    ///
+    /// Returns `(actual_vram_bytes, invalidated_graphs)`.
+    pub fn apply_live_vram_cap(&mut self, cap_bytes: Option<u64>) -> (u64, u64) {
+        let normalized = cap_bytes.filter(|&c| c > 0);
+        let prev_cap = self.spec.hw_budget.vram_cap_bytes.filter(|&c| c > 0);
+        self.spec.hw_budget.vram_cap_bytes = normalized;
+
+        if prev_cap != normalized {
+            let _ = self.plan_cache.clear();
+            self.forget_fits();
+            self.ways.clear();
+            self.miscounted.clear();
+        }
+
+        let (invalidated_graphs, _) = self.backend.apply_live_vram_cap(normalized);
+
+        if let Some(cap) = normalized {
+            let held = self
+                .backend
+                .resident_pinned_bytes()
+                .saturating_add(self.backend.idle_scratch_bytes() as u64)
+                .saturating_add(self.tensor_store().resident_tensor_bytes());
+            if held > cap {
+                let excess = held.saturating_sub(cap);
+                self.leave_saved_chats(excess);
+                let after_chats = self
+                    .backend
+                    .resident_pinned_bytes()
+                    .saturating_add(self.backend.idle_scratch_bytes() as u64)
+                    .saturating_add(self.tensor_store().resident_tensor_bytes());
+                if after_chats > cap {
+                    let rem = usize::try_from(after_chats.saturating_sub(cap)).unwrap_or(usize::MAX);
+                    self.reclaim_idle_storage(rem);
+                }
+            }
+        }
+
+        #[cfg(feature = "cuda")]
+        if self.backend.engine().is_cuda() {
+            let dev = self.backend.engine().device_ordinal();
+            if dev >= 0
+                && let Some(mgr) = varena::GpuMemoryManager::get(dev)
+            {
+                let cap_usize = normalized.and_then(|c| usize::try_from(c).ok());
+                match mgr.apply_vram_cap_and_reclaim(cap_usize) {
+                    Ok(report) => {
+                        return (report.actual_vram_bytes as u64, invalidated_graphs);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            device = dev,
+                            cap_mib = normalized.map(|c| c >> 20),
+                            error = %err,
+                            "varena live apply_vram_cap_and_reclaim failed"
+                        );
+                        return (mgr.total_accounted_bytes() as u64, invalidated_graphs);
+                    }
+                }
+            }
+        }
+
+        let actual = self
+            .backend
+            .resident_pinned_bytes()
+            .saturating_add(self.backend.idle_scratch_bytes() as u64)
+            .saturating_add(self.tensor_store().resident_tensor_bytes());
+        (actual, invalidated_graphs)
     }
 
     /// Rebind request grant and cancellation scope before admitting a new request (`cr-434` §9).
@@ -2373,6 +2502,7 @@ impl AuthorSession {
         graph: &OpGraph,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> AuthorResult<(ExecOutput, ExecReceipt)> {
+        self.apply_pending_live_vram_cap();
         let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
         let (exec_out, step_down) =
             self.runner(&key).run_host(&compiled.ladder.graph, &compiled.ladder, &mut self.backend, inputs)?;
@@ -2440,6 +2570,7 @@ impl AuthorSession {
         drafted: Drafted<'_>,
         parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
+        self.apply_pending_live_vram_cap();
         self.give_back_idle();
         self.backend.tensor_store().host_ram_budget().next_graph();
         let planned = self.plan_cache.entries.contains_key(&self.executable_key(graph));
@@ -2894,8 +3025,10 @@ impl AuthorSession {
         if self.spec.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
-        // What this passes by is where RAM is given back.
-        if self.backend.tensor_store().host_ram_budget().owed_bytes().0 > 0 {
+        // What this passes by is where RAM or live VRAM cap is given back.
+        if self.has_pending_live_vram_cap()
+            || self.backend.tensor_store().host_ram_budget().owed_bytes().0 > 0
+        {
             return Ok(None);
         }
         self.sync_store_if_mutated();
@@ -4389,5 +4522,113 @@ mod tests {
                 "expected Unsupported for APG momentum resume at start_step=1, got {err_apg:?}"
             );
         });
+    }
+
+    #[test]
+    fn live_vram_cap_step_boundary_shrinks_resident_invalidates_graphs_and_expands_cleanly() {
+        use crate::yield_gate::{LiveVramCapController, StepYieldGate};
+
+        // 16 blocks x (512 * 512 * 4 = 1 MiB) = 16 MiB total weights (> 4 MiB planner floor).
+        const MIB: u64 = 1 << 20;
+        const DIM: usize = 512;
+        const BLOCKS: usize = 16;
+        const TOTAL_WEIGHT_BYTES: u64 = (BLOCKS * DIM * DIM * 4) as u64;
+        let store = Arc::new(CheckpointWeightStore::new());
+        for idx in 0..BLOCKS {
+            store
+                .insert_f32(
+                    "model",
+                    format!("blocks.{idx}.proj.weight"),
+                    [DIM, DIM],
+                    &vec![0.01f32; DIM * DIM],
+                )
+                .unwrap();
+        }
+        let state = [("x", TensorDesc::contiguous([DIM, DIM], crate::DType::F32))];
+        let g = Net::record(&state, &store, |net, xs| {
+            let row = net.slice(xs[0], 0, 0, 1)?;
+            (0..BLOCKS).try_fold(row, |h, i| {
+                net.block(i, "blocks", |b| b.linear("proj", h, DIM))
+            })
+        })
+        .unwrap();
+
+        let engine = Engine::cpu_with_vram_budget(SmArch::Sm120, 64 * MIB);
+        let spec = RequestSpec::new(
+            1,
+            OperationId::new("test", "live_vram_cap"),
+            HardwareBudget {
+                usable_vram_bytes: 64 * MIB,
+                vram_cap_bytes: Some(64 * MIB),
+                pcie_h2d_gbps: 25.0,
+                steps: 4,
+                block_compute_ms_hint: 1.0,
+            },
+        );
+        let mut session = AuthorSession::new(Arc::clone(&engine), spec);
+        session.rebind_weights(Arc::clone(&store));
+
+        // Execute the graph so all 16 block weights are pinned resident (16 MiB).
+        let x_bytes: Vec<u8> = vec![1.0f32; DIM * DIM]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let inputs = BTreeMap::from([(g.inputs[0], x_bytes)]);
+        let _ = session.execute_graph(&g, &inputs).unwrap();
+        assert_eq!(session.backend().resident_pinned_bytes(), TOTAL_WEIGHT_BYTES);
+        assert_eq!(session.backend().stats().cuda_graph_invalidations, 0);
+        assert!(session.plan_cache.len() >= 1);
+
+        // Attach LiveVramCapController via StepYieldGate and record applied callbacks.
+        let controller = LiveVramCapController::new_arc();
+        let applied_log: Arc<Mutex<Vec<(Option<u64>, u64, u64)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        {
+            let log = Arc::clone(&applied_log);
+            controller.set_on_applied(Some(Arc::new(move |cap, actual, seq| {
+                log.lock().unwrap().push((cap, actual, seq));
+            })));
+        }
+        let gate = StepYieldGate::new_arc_with_vram_cap(Arc::clone(&controller));
+
+        // Request live shrink to 8 MiB while session is active; apply at step boundary via `on_step`.
+        controller.request_cap(Some(8 * MIB), 7);
+        assert!(controller.has_pending());
+        {
+            let mut host = SessionRequestHost::new(&mut session).with_yield_gate(Arc::clone(&gate));
+            with_request(&mut host, |r| {
+                r.sampled(1, 4, "denoise", true);
+            });
+        }
+        assert!(!controller.has_pending());
+        assert_eq!(session.spec.hw_budget.vram_cap_bytes, Some(8 * MIB));
+        assert_eq!(engine.vram_budget_bytes(), 8 * MIB);
+        assert!(
+            session.backend().resident_pinned_bytes() <= 8 * MIB,
+            "resident pinned bytes must drop <= 8 MiB after live shrink (got {})",
+            session.backend().resident_pinned_bytes()
+        );
+        assert_eq!(session.backend().stats().cuda_graph_invalidations, 1);
+        assert_eq!(session.plan_cache.len(), 0);
+        {
+            let log = applied_log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0, Some(8 * MIB));
+            assert!(log[0].1 <= 8 * MIB);
+            assert_eq!(log[0].2, 7);
+        }
+
+        // Next step executes cleanly inside the tighter 8 MiB streaming cap without aborting!
+        let (out_shrunk, _) = session.execute_graph(&g, &inputs).unwrap();
+        assert_eq!(out_shrunk.outputs[&g.outputs[0]].len(), DIM * 4);
+
+        // Session stays alive and can immediately expand back to 64 MiB and keep computing!
+        controller.request_cap(Some(64 * MIB), 8);
+        assert!(session.apply_pending_live_vram_cap());
+        assert_eq!(session.spec.hw_budget.vram_cap_bytes, Some(64 * MIB));
+        assert_eq!(engine.vram_budget_bytes(), 64 * MIB);
+        assert_eq!(session.backend().stats().cuda_graph_invalidations, 2);
+        let (out, _) = session.execute_graph(&g, &inputs).unwrap();
+        assert_eq!(out.outputs[&g.outputs[0]].len(), DIM * 4);
     }
 }

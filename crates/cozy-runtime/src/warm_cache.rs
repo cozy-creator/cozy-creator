@@ -1301,12 +1301,43 @@ impl ConstructionWarmCache {
             Target::None => 0,
         }
     }
+
+    /// Apply a live VRAM cap change to an idle warm runner without blocking the warm cache mutex
+    /// across worker IPC (`cr-721` Phase 3). Returns `(actual_vram_bytes, invalidated_graphs)`.
+    pub(crate) fn apply_live_vram_cap(&self, cap_bytes: Option<u64>) -> (u64, u64) {
+        enum Target {
+            Worker(Arc<strassen_model::WorkerLlmHost>),
+            EntrypointDone((u64, u64)),
+            None,
+        }
+        let target = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *guard {
+                WarmSlot::Warm(entry) => match &mut entry.value {
+                    WarmRunner::LlmWorker(w) => Target::Worker(Arc::clone(w)),
+                    WarmRunner::Entrypoint(s) => {
+                        Target::EntrypointDone(s.host_mut().apply_live_vram_cap(cap_bytes))
+                    }
+                },
+                WarmSlot::Empty | WarmSlot::Leased(_) => Target::None,
+            }
+        };
+        match target {
+            Target::Worker(w) => w.apply_live_vram_cap(cap_bytes),
+            Target::EntrypointDone(out) => out,
+            Target::None => (0, 0),
+        }
+    }
 }
 
 #[cfg(not(any(feature = "cuda", feature = "metal")))]
 impl ConstructionWarmCache {
     pub(crate) fn forget_project(&self, _project: &str) -> usize {
         0
+    }
+
+    pub(crate) fn apply_live_vram_cap(&self, _cap_bytes: Option<u64>) -> (u64, u64) {
+        (0, 0)
     }
 }
 

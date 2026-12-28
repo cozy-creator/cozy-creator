@@ -85,8 +85,9 @@ pub mod manager;
 pub use manager::{
     AdaptiveOp, CaptureGuard, ExternalVramKind, GpuMemoryManager, NcclPinnedRangeGuard,
     OwnerHandle, ProtectedRegionsGuard, ReclaimProtect, ReclaimProtectGuard, ReclaimReport,
-    ReclaimRung, RegionId, ReplayGuard, Stats, WorkingScope, device_free_bytes, device_stats,
-    nvml_process_used_bytes, protect_reclaim_regions, run_adaptive,
+    ReclaimRung, RegionId, ReplayGuard, Stats, VramCapApplyReport, WorkingScope,
+    device_free_bytes, device_stats, nvml_process_used_bytes, protect_reclaim_regions,
+    run_adaptive,
 };
 
 #[cfg(all(test, feature = "cuda"))]

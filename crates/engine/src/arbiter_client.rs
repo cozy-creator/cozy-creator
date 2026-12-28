@@ -58,6 +58,10 @@ impl From<Priority> for LeasePriority {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Engine -> Arbiter wire message (`cozy-arbiter/1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -66,18 +70,56 @@ pub enum ClientMsg {
         protocol_version: u32,
         engine_version: String,
         pid: u32,
+        /// Optional capability opt-in for per-GPU partial yield & opportunistic multi-GPU
+        /// expansion (`ExpandAvailable`).
+        #[serde(default, skip_serializing_if = "is_false")]
+        supports_partial_yield: bool,
+        /// Optional capability opt-in for Stage 1 live elastic VRAM shrinking
+        /// (`ShrinkVram` / `VramShrunk` / `ExpandVram`).
+        #[serde(default, skip_serializing_if = "is_false")]
+        supports_vram_shrink: bool,
     },
     AcquireLease {
         request_id: String,
         min_vram_bytes: u64,
         ideal_vram_bytes: u64,
+        #[serde(default)]
         gpu_count: u32,
+        /// Optional minimum GPU count enabling immediate partial grant when fewer than
+        /// `ideal_gpus` are free (zero gang deadlock).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_gpus: Option<u32>,
+        /// Optional ideal GPU count for opportunistic multi-GPU burst & re-expansion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ideal_gpus: Option<u32>,
         priority: LeasePriority,
     },
     Released {
         lease_id: String,
         resumable: bool,
         vram_bytes_remaining: u64,
+    },
+    /// Cooperative acknowledgement after honoring a per-GPU partial [`ServerMsg::Yield`]
+    /// (`Resize(W -> W - K)`), releasing only the specified subset of GPUs while keeping the
+    /// remainder of `lease_id` active.
+    PartialReleased {
+        lease_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        released_gpu_uuids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        released_gpu_indices: Vec<u32>,
+        #[serde(default)]
+        vram_bytes_remaining: u64,
+    },
+    /// Cooperative acknowledgement after honoring [`ServerMsg::ShrinkVram`] (or voluntarily
+    /// lowering a lease's VRAM cap), committing `vram_cap_bytes` on the specified GPU(s).
+    VramShrunk {
+        lease_id: String,
+        vram_cap_bytes: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gpu_indices: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gpu_uuids: Vec<String>,
     },
     Release {
         lease_id: String,
@@ -119,6 +161,42 @@ pub enum ServerMsg {
         lease_id: String,
         deadline_ms: u64,
         reason: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gpu_indices: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gpu_uuids: Vec<String>,
+    },
+    /// Stage 1 cooperative VRAM shrink notice instructing the engine to reduce its live VRAM
+    /// footprint to at most `target_vram_cap_bytes` within `deadline_ms` and reply with
+    /// [`ClientMsg::VramShrunk`].
+    ShrinkVram {
+        lease_id: String,
+        target_vram_cap_bytes: u64,
+        deadline_ms: u64,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gpu_indices: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gpu_uuids: Vec<String>,
+    },
+    /// Opportunistic Stage 1 VRAM cap expansion raising the hard VRAM cap on the listed GPU(s)
+    /// (or all GPUs in `lease_id` when empty) to `new_vram_cap_bytes`.
+    ExpandVram {
+        lease_id: String,
+        new_vram_cap_bytes: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gpu_indices: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gpu_uuids: Vec<String>,
+    },
+    /// Opportunistic multi-GPU expansion grant notifying the engine that additional GPU(s)
+    /// have been reserved on `lease_id` for `Resize(W -> W + K)`.
+    ExpandAvailable {
+        lease_id: String,
+        gpu_uuids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gpu_indices: Vec<u32>,
+        vram_cap_bytes: u64,
     },
     ParkNow {
         reason: String,
@@ -251,6 +329,8 @@ pub struct LeaseRequest {
     pub min_vram_bytes: u64,
     pub ideal_vram_bytes: u64,
     pub gpu_count: u32,
+    pub min_gpus: Option<u32>,
+    pub ideal_gpus: Option<u32>,
     pub priority: LeasePriority,
 }
 
@@ -269,6 +349,7 @@ impl From<LeaseGrant> for ExternalGpuLease {
             lease_id: g.lease_id,
             gpu_indices: g.gpu_indices,
             vram_cap_bytes: g.vram_cap_bytes,
+            gpu_vram_caps: std::collections::BTreeMap::new(),
             time_slice_ms: g.time_slice_ms,
         }
     }
@@ -375,7 +456,7 @@ pub struct ArbiterRuntimeStatus {
     pub has_active_or_waiting_work: bool,
 }
 
-/// Outcome of handling a `ServerMsg::Yield` via scheduler `Resize(W -> 0)` + weight drop.
+/// Outcome of handling a full `ServerMsg::Yield` via scheduler `Resize(W -> 0)` + weight drop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct YieldReleaseOutcome {
     /// True if `lease_id` matched our currently held lease (so `ClientMsg::Released` is sent).
@@ -383,6 +464,25 @@ pub struct YieldReleaseOutcome {
     /// True when yielded GPU run(s) paused cleanly with resumable step-boundary checkpoints.
     pub resumable: bool,
     /// Observed VRAM bytes remaining after resident weights were dropped / scrubbed.
+    pub vram_bytes_remaining: u64,
+}
+
+/// Outcome of handling a per-GPU partial `ServerMsg::Yield` (`Resize(W -> W - K)`, `cr-721` Phase 2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartialYieldOutcome {
+    /// True if `lease_id` matched our currently held lease.
+    pub active_matched: bool,
+    /// True if no valid non-zero width remained so the entire lease was released (emit `Released`
+    /// instead of `PartialReleased`).
+    pub full_release: bool,
+    /// True when yielded GPU run(s) paused cleanly with resumable step-boundary checkpoints.
+    pub resumable: bool,
+    /// All container-local GPU indices actually released (may include extra GPUs dropped to hit a
+    /// discrete valid Ulysses width, e.g. `[2, 3]` when shrinking `[0, 1, 2, 3] -> [0, 1]`).
+    pub released_gpu_indices: Vec<u32>,
+    /// Physical GPU UUIDs corresponding to `released_gpu_indices`.
+    pub released_gpu_uuids: Vec<String>,
+    /// Observed VRAM bytes remaining on the released GPU(s) after eviction.
     pub vram_bytes_remaining: u64,
 }
 
@@ -395,13 +495,76 @@ pub trait ArbiterHooks: Send + Sync + 'static {
     /// is read. Implementations MUST NOT block.
     fn on_lease_granted(&self, _grant: &LeaseGrant) {}
 
-    /// Cooperative yield (`Resize(W -> 0)` + drop resident weights + optional VRAM scrub).
+    /// Cooperative full-lease yield (`Resize(W -> 0)` + drop resident weights + optional VRAM scrub).
     /// Must clear the active lease from scheduler state before returning, without re-acquiring yet.
     fn on_yield(&self, lease_id: &str, deadline_ms: u64, reason: &str) -> YieldReleaseOutcome;
+
+    /// Cooperative per-GPU partial yield (`Resize(W -> W - K)`, `cr-721` Phase 2).
+    /// Default implementation falls back cleanly to [`Self::on_yield`] with `full_release = true`.
+    fn on_partial_yield(
+        &self,
+        lease_id: &str,
+        deadline_ms: u64,
+        reason: &str,
+        _gpu_indices: &[u32],
+        _gpu_uuids: &[String],
+    ) -> PartialYieldOutcome {
+        let full = self.on_yield(lease_id, deadline_ms, reason);
+        PartialYieldOutcome {
+            active_matched: full.active_matched,
+            full_release: true,
+            resumable: full.resumable,
+            released_gpu_indices: Vec::new(),
+            released_gpu_uuids: Vec::new(),
+            vram_bytes_remaining: full.vram_bytes_remaining,
+        }
+    }
 
     /// Called strictly AFTER `ClientMsg::Released` or voluntary `ClientMsg::Release` has been
     /// written on the wire, allowing the scheduler to re-acquire a lease for paused/queued work.
     fn after_lease_released(&self) {}
+
+    /// Called strictly AFTER `ClientMsg::PartialReleased` has been written on the wire (`cr-721` Phase 2).
+    fn after_partial_yield_released(&self) {}
+
+    /// Called when `ServerMsg::ExpandAvailable` grants additional GPU(s) on an active lease
+    /// (`cr-721` Phase 2). Implementations MUST NOT block.
+    fn on_expand_available(
+        &self,
+        _lease_id: &str,
+        _gpu_indices: &[u32],
+        _gpu_uuids: &[String],
+        _vram_cap_bytes: u64,
+    ) {
+    }
+
+    /// Called when `ServerMsg::ShrinkVram` requests live step-boundary VRAM cap reduction
+    /// (`cr-721` Phase 3). Implementations MUST NOT block `arbiter-ops` (so any subsequent `Yield`
+    /// escalation is processed immediately); send [`ArbiterClient::send_vram_shrunk`] using
+    /// `conn_gen` once workers commit the new cap.
+    #[allow(clippy::too_many_arguments)]
+    fn on_shrink_vram(
+        &self,
+        _conn_gen: u64,
+        _lease_id: &str,
+        _target_vram_cap_bytes: u64,
+        _deadline_ms: u64,
+        _reason: &str,
+        _gpu_indices: &[u32],
+        _gpu_uuids: &[String],
+    ) {
+    }
+
+    /// Called when `ServerMsg::ExpandVram` raises the per-GPU VRAM cap (`cr-721` Phase 3).
+    /// Implementations MUST NOT block.
+    fn on_expand_vram(
+        &self,
+        _lease_id: &str,
+        _new_vram_cap_bytes: u64,
+        _gpu_indices: &[u32],
+        _gpu_uuids: &[String],
+    ) {
+    }
 
     /// Voluntary idle VRAM release. When idle with no active/queued/paused work, drops resident
     /// weights, clears any active lease, and returns `Some((released_lease_id, vram_remaining))`.
@@ -513,6 +676,8 @@ mod imp {
             protocol_version: PROTOCOL_VERSION,
             engine_version: config.engine_version.clone(),
             pid: std::process::id(),
+            supports_partial_yield: true,
+            supports_vram_shrink: true,
         };
         write_frame(&mut stream, &hello)?;
 
@@ -590,6 +755,31 @@ mod imp {
             lease_id: String,
             deadline_ms: u64,
             reason: String,
+            gpu_indices: Vec<u32>,
+            gpu_uuids: Vec<String>,
+        },
+        ExpandAvailable {
+            conn_gen: u64,
+            lease_id: String,
+            gpu_indices: Vec<u32>,
+            gpu_uuids: Vec<String>,
+            vram_cap_bytes: u64,
+        },
+        ShrinkVram {
+            conn_gen: u64,
+            lease_id: String,
+            target_vram_cap_bytes: u64,
+            deadline_ms: u64,
+            reason: String,
+            gpu_indices: Vec<u32>,
+            gpu_uuids: Vec<String>,
+        },
+        ExpandVram {
+            conn_gen: u64,
+            lease_id: String,
+            new_vram_cap_bytes: u64,
+            gpu_indices: Vec<u32>,
+            gpu_uuids: Vec<String>,
         },
         UpgradeRelease {
             conn_gen: u64,
@@ -1010,6 +1200,46 @@ mod imp {
             self.shared.state_cv.notify_all();
         }
 
+        /// Send cooperative [`ClientMsg::VramShrunk`] fenced by `conn_gen` (`cr-721` Phase 3).
+        /// Returns `true` if written on the live socket matching `conn_gen`.
+        pub fn send_vram_shrunk(
+            &self,
+            conn_gen: u64,
+            lease_id: String,
+            vram_cap_bytes: u64,
+            gpu_indices: Vec<u32>,
+            gpu_uuids: Vec<String>,
+        ) -> bool {
+            if !self.shared.is_gen_connected(conn_gen) {
+                return false;
+            }
+            match self.shared.send_msg_for_gen(
+                conn_gen,
+                &ClientMsg::VramShrunk {
+                    lease_id: lease_id.clone(),
+                    vram_cap_bytes,
+                    gpu_indices,
+                    gpu_uuids,
+                },
+            ) {
+                Ok(sent) => sent,
+                Err(err) => {
+                    tracing::warn!(
+                        target: crate::config::MACHINE,
+                        lease_id = %lease_id,
+                        error = %err,
+                        "failed to send VramShrunk to external GPU arbiter"
+                    );
+                    self.shared.trigger_disconnect(
+                        conn_gen,
+                        format!("external GPU arbiter VramShrunk send failed: {err}"),
+                        &self.ops_tx,
+                    );
+                    false
+                }
+            }
+        }
+
         /// Acquire a GPU lease from the external arbiter with bounded `Denied { retry_after_ms }`
         /// backoff and immediate wakeable cancellation.
         pub fn acquire_lease(
@@ -1061,6 +1291,8 @@ mod imp {
                     min_vram_mib = req.min_vram_bytes / (1 << 20),
                     ideal_vram_mib = req.ideal_vram_bytes / (1 << 20),
                     gpu_count = req.gpu_count.max(1),
+                    min_gpus = ?req.min_gpus,
+                    ideal_gpus = ?req.ideal_gpus,
                     priority = ?req.priority,
                     "waiting for external GPU arbiter lease grant"
                 );
@@ -1069,6 +1301,8 @@ mod imp {
                     min_vram_bytes: req.min_vram_bytes,
                     ideal_vram_bytes: req.ideal_vram_bytes,
                     gpu_count: req.gpu_count.max(1),
+                    min_gpus: req.min_gpus,
+                    ideal_gpus: req.ideal_gpus,
                     priority: req.priority,
                 };
                 match self.shared.send_msg_for_gen(conn_gen, &msg) {
@@ -1372,12 +1606,62 @@ mod imp {
                                 lease_id,
                                 deadline_ms,
                                 reason,
+                                gpu_indices,
+                                gpu_uuids,
                             } => {
                                 let _ = ops_tx.send(OpsMsg::Yield {
                                     conn_gen: cur_gen,
                                     lease_id,
                                     deadline_ms,
                                     reason,
+                                    gpu_indices,
+                                    gpu_uuids,
+                                });
+                            }
+                            ServerMsg::ExpandAvailable {
+                                lease_id,
+                                gpu_uuids,
+                                gpu_indices,
+                                vram_cap_bytes,
+                            } => {
+                                let _ = ops_tx.send(OpsMsg::ExpandAvailable {
+                                    conn_gen: cur_gen,
+                                    lease_id,
+                                    gpu_indices,
+                                    gpu_uuids,
+                                    vram_cap_bytes,
+                                });
+                            }
+                            ServerMsg::ShrinkVram {
+                                lease_id,
+                                target_vram_cap_bytes,
+                                deadline_ms,
+                                reason,
+                                gpu_indices,
+                                gpu_uuids,
+                            } => {
+                                let _ = ops_tx.send(OpsMsg::ShrinkVram {
+                                    conn_gen: cur_gen,
+                                    lease_id,
+                                    target_vram_cap_bytes,
+                                    deadline_ms,
+                                    reason,
+                                    gpu_indices,
+                                    gpu_uuids,
+                                });
+                            }
+                            ServerMsg::ExpandVram {
+                                lease_id,
+                                new_vram_cap_bytes,
+                                gpu_indices,
+                                gpu_uuids,
+                            } => {
+                                let _ = ops_tx.send(OpsMsg::ExpandVram {
+                                    conn_gen: cur_gen,
+                                    lease_id,
+                                    new_vram_cap_bytes,
+                                    gpu_indices,
+                                    gpu_uuids,
                                 });
                             }
                             ServerMsg::ParkNow { reason } => {
@@ -1537,6 +1821,8 @@ mod imp {
                     lease_id,
                     deadline_ms,
                     reason,
+                    gpu_indices,
+                    gpu_uuids,
                 } => {
                     if shared
                         .state
@@ -1549,36 +1835,159 @@ mod imp {
                     if !shared.is_gen_connected(conn_gen) {
                         continue;
                     }
-                    let outcome = shared.hooks.on_yield(&lease_id, deadline_ms, &reason);
-                    if outcome.active_matched && shared.is_gen_connected(conn_gen) {
-                        match shared.send_msg_for_gen(
-                            conn_gen,
-                            &ClientMsg::Released {
-                                lease_id: lease_id.clone(),
-                                resumable: outcome.resumable,
-                                vram_bytes_remaining: outcome.vram_bytes_remaining,
-                            },
-                        ) {
-                            Ok(true) => {
-                                // Call `after_lease_released` ONLY when this Yield matched AND
-                                // completed on the same live generation (`P0-4` + cross-gen P0).
-                                shared.hooks.after_lease_released();
-                            }
-                            Ok(false) => {}
-                            Err(err) => {
-                                tracing::warn!(
-                                    target: crate::config::MACHINE,
-                                    lease_id = %lease_id,
-                                    error = %err,
-                                    "failed to send Released to external GPU arbiter"
-                                );
-                                shared.trigger_disconnect(
-                                    conn_gen,
-                                    format!("external GPU arbiter Released send failed: {err}"),
-                                    &ops_tx,
-                                );
+                    if gpu_indices.is_empty() && gpu_uuids.is_empty() {
+                        let outcome = shared.hooks.on_yield(&lease_id, deadline_ms, &reason);
+                        if outcome.active_matched && shared.is_gen_connected(conn_gen) {
+                            match shared.send_msg_for_gen(
+                                conn_gen,
+                                &ClientMsg::Released {
+                                    lease_id: lease_id.clone(),
+                                    resumable: outcome.resumable,
+                                    vram_bytes_remaining: outcome.vram_bytes_remaining,
+                                },
+                            ) {
+                                Ok(true) => {
+                                    // Call `after_lease_released` ONLY when this Yield matched AND
+                                    // completed on the same live generation (`P0-4` + cross-gen P0).
+                                    shared.hooks.after_lease_released();
+                                }
+                                Ok(false) => {}
+                                Err(err) => {
+                                    tracing::warn!(
+                                        target: crate::config::MACHINE,
+                                        lease_id = %lease_id,
+                                        error = %err,
+                                        "failed to send Released to external GPU arbiter"
+                                    );
+                                    shared.trigger_disconnect(
+                                        conn_gen,
+                                        format!("external GPU arbiter Released send failed: {err}"),
+                                        &ops_tx,
+                                    );
+                                }
                             }
                         }
+                    } else {
+                        let outcome = shared.hooks.on_partial_yield(
+                            &lease_id,
+                            deadline_ms,
+                            &reason,
+                            &gpu_indices,
+                            &gpu_uuids,
+                        );
+                        if outcome.active_matched && shared.is_gen_connected(conn_gen) {
+                            if outcome.full_release {
+                                match shared.send_msg_for_gen(
+                                    conn_gen,
+                                    &ClientMsg::Released {
+                                        lease_id: lease_id.clone(),
+                                        resumable: outcome.resumable,
+                                        vram_bytes_remaining: outcome.vram_bytes_remaining,
+                                    },
+                                ) {
+                                    Ok(true) => shared.hooks.after_lease_released(),
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            target: crate::config::MACHINE,
+                                            lease_id = %lease_id,
+                                            error = %err,
+                                            "failed to send fallback Released to external GPU arbiter"
+                                        );
+                                        shared.trigger_disconnect(
+                                            conn_gen,
+                                            format!(
+                                                "external GPU arbiter fallback Released send failed: {err}"
+                                            ),
+                                            &ops_tx,
+                                        );
+                                    }
+                                }
+                            } else if !outcome.released_gpu_indices.is_empty()
+                                || !outcome.released_gpu_uuids.is_empty()
+                            {
+                                match shared.send_msg_for_gen(
+                                    conn_gen,
+                                    &ClientMsg::PartialReleased {
+                                        lease_id: lease_id.clone(),
+                                        released_gpu_uuids: outcome.released_gpu_uuids,
+                                        released_gpu_indices: outcome.released_gpu_indices,
+                                        vram_bytes_remaining: outcome.vram_bytes_remaining,
+                                    },
+                                ) {
+                                    Ok(true) => shared.hooks.after_partial_yield_released(),
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            target: crate::config::MACHINE,
+                                            lease_id = %lease_id,
+                                            error = %err,
+                                            "failed to send PartialReleased to external GPU arbiter"
+                                        );
+                                        shared.trigger_disconnect(
+                                            conn_gen,
+                                            format!(
+                                                "external GPU arbiter PartialReleased send failed: {err}"
+                                            ),
+                                            &ops_tx,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                OpsMsg::ExpandAvailable {
+                    conn_gen,
+                    lease_id,
+                    gpu_indices,
+                    gpu_uuids,
+                    vram_cap_bytes,
+                } => {
+                    if !shared.is_stopped_or_parked() && shared.is_gen_connected(conn_gen) {
+                        shared.hooks.on_expand_available(
+                            &lease_id,
+                            &gpu_indices,
+                            &gpu_uuids,
+                            vram_cap_bytes,
+                        );
+                    }
+                }
+                OpsMsg::ShrinkVram {
+                    conn_gen,
+                    lease_id,
+                    target_vram_cap_bytes,
+                    deadline_ms,
+                    reason,
+                    gpu_indices,
+                    gpu_uuids,
+                } => {
+                    if !shared.is_stopped_or_parked() && shared.is_gen_connected(conn_gen) {
+                        shared.hooks.on_shrink_vram(
+                            conn_gen,
+                            &lease_id,
+                            target_vram_cap_bytes,
+                            deadline_ms,
+                            &reason,
+                            &gpu_indices,
+                            &gpu_uuids,
+                        );
+                    }
+                }
+                OpsMsg::ExpandVram {
+                    conn_gen,
+                    lease_id,
+                    new_vram_cap_bytes,
+                    gpu_indices,
+                    gpu_uuids,
+                } => {
+                    if !shared.is_stopped_or_parked() && shared.is_gen_connected(conn_gen) {
+                        shared.hooks.on_expand_vram(
+                            &lease_id,
+                            new_vram_cap_bytes,
+                            &gpu_indices,
+                            &gpu_uuids,
+                        );
                     }
                 }
                 OpsMsg::UpgradeRelease { conn_gen, lease_id } => {
@@ -1897,6 +2306,17 @@ mod imp {
 
         pub fn notify_idle_changed(&self) {}
 
+        pub fn send_vram_shrunk(
+            &self,
+            _conn_gen: u64,
+            _lease_id: String,
+            _vram_cap_bytes: u64,
+            _gpu_indices: Vec<u32>,
+            _gpu_uuids: Vec<String>,
+        ) -> bool {
+            false
+        }
+
         pub fn acquire_lease(
             &self,
             _req: LeaseRequest,
@@ -1922,18 +2342,38 @@ mod tests {
 
     #[test]
     fn wire_protocol_json_matches_cozy_arbiter_v1_byte_for_byte() {
-        let hello = ClientMsg::Hello {
+        let hello_legacy = ClientMsg::Hello {
             protocol_version: 1,
             engine_version: "0.30.0-dev".into(),
             pid: 4242,
+            supports_partial_yield: false,
+            supports_vram_shrink: false,
         };
         assert_eq!(
-            serde_json::to_value(&hello).unwrap(),
+            serde_json::to_value(&hello_legacy).unwrap(),
             serde_json::json!({
                 "type": "hello",
                 "protocol_version": 1,
                 "engine_version": "0.30.0-dev",
                 "pid": 4242
+            })
+        );
+        let hello_elastic = ClientMsg::Hello {
+            protocol_version: 1,
+            engine_version: "0.30.0-dev".into(),
+            pid: 4242,
+            supports_partial_yield: true,
+            supports_vram_shrink: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&hello_elastic).unwrap(),
+            serde_json::json!({
+                "type": "hello",
+                "protocol_version": 1,
+                "engine_version": "0.30.0-dev",
+                "pid": 4242,
+                "supports_partial_yield": true,
+                "supports_vram_shrink": true
             })
         );
 
@@ -1942,6 +2382,8 @@ mod tests {
             min_vram_bytes: 6 << 30,
             ideal_vram_bytes: 16 << 30,
             gpu_count: 1,
+            min_gpus: None,
+            ideal_gpus: None,
             priority: LeasePriority::High,
         };
         assert_eq!(
@@ -1953,6 +2395,76 @@ mod tests {
                 "ideal_vram_bytes": 16u64 << 30,
                 "gpu_count": 1,
                 "priority": "high"
+            })
+        );
+        let acquire_range = ClientMsg::AcquireLease {
+            request_id: "req-range".into(),
+            min_vram_bytes: 6 << 30,
+            ideal_vram_bytes: 40 << 30,
+            gpu_count: 4,
+            min_gpus: Some(1),
+            ideal_gpus: Some(4),
+            priority: LeasePriority::Regular,
+        };
+        assert_eq!(
+            serde_json::to_value(&acquire_range).unwrap(),
+            serde_json::json!({
+                "type": "acquire_lease",
+                "request_id": "req-range",
+                "min_vram_bytes": 6u64 << 30,
+                "ideal_vram_bytes": 40u64 << 30,
+                "gpu_count": 4,
+                "min_gpus": 1,
+                "ideal_gpus": 4,
+                "priority": "regular"
+            })
+        );
+
+        let partial_released = ClientMsg::PartialReleased {
+            lease_id: "lease-7".into(),
+            released_gpu_uuids: vec!["GPU-2".into(), "GPU-3".into()],
+            released_gpu_indices: vec![2, 3],
+            vram_bytes_remaining: 0,
+        };
+        assert_eq!(
+            serde_json::to_value(&partial_released).unwrap(),
+            serde_json::json!({
+                "type": "partial_released",
+                "lease_id": "lease-7",
+                "released_gpu_uuids": ["GPU-2", "GPU-3"],
+                "released_gpu_indices": [2, 3],
+                "vram_bytes_remaining": 0
+            })
+        );
+
+        let vram_shrunk = ClientMsg::VramShrunk {
+            lease_id: "lease-7".into(),
+            vram_cap_bytes: 47 << 30,
+            gpu_indices: vec![0],
+            gpu_uuids: vec!["GPU-0".into()],
+        };
+        assert_eq!(
+            serde_json::to_value(&vram_shrunk).unwrap(),
+            serde_json::json!({
+                "type": "vram_shrunk",
+                "lease_id": "lease-7",
+                "vram_cap_bytes": 47u64 << 30,
+                "gpu_indices": [0],
+                "gpu_uuids": ["GPU-0"]
+            })
+        );
+        let vram_shrunk_all = ClientMsg::VramShrunk {
+            lease_id: "lease-7".into(),
+            vram_cap_bytes: 47 << 30,
+            gpu_indices: vec![],
+            gpu_uuids: vec![],
+        };
+        assert_eq!(
+            serde_json::to_value(&vram_shrunk_all).unwrap(),
+            serde_json::json!({
+                "type": "vram_shrunk",
+                "lease_id": "lease-7",
+                "vram_cap_bytes": 47u64 << 30
             })
         );
 
@@ -2042,6 +2554,47 @@ mod tests {
                     lease_id: "L1".into(),
                     deadline_ms: 5000,
                     reason: "higher_priority_peer".into(),
+                    gpu_indices: vec![],
+                    gpu_uuids: vec![],
+                },
+            ),
+            (
+                r#"{"type":"yield","lease_id":"L1","deadline_ms":2000,"reason":"partial_preempt","gpu_indices":[3],"gpu_uuids":["GPU-3"]}"#,
+                ServerMsg::Yield {
+                    lease_id: "L1".into(),
+                    deadline_ms: 2000,
+                    reason: "partial_preempt".into(),
+                    gpu_indices: vec![3],
+                    gpu_uuids: vec!["GPU-3".into()],
+                },
+            ),
+            (
+                r#"{"type":"expand_available","lease_id":"L1","gpu_uuids":["GPU-2","GPU-3"],"gpu_indices":[2,3],"vram_cap_bytes":50465865728}"#,
+                ServerMsg::ExpandAvailable {
+                    lease_id: "L1".into(),
+                    gpu_uuids: vec!["GPU-2".into(), "GPU-3".into()],
+                    gpu_indices: vec![2, 3],
+                    vram_cap_bytes: 47 << 30,
+                },
+            ),
+            (
+                r#"{"type":"shrink_vram","lease_id":"L1","target_vram_cap_bytes":50465865728,"deadline_ms":2000,"reason":"elastic_vram_fair_share","gpu_indices":[0],"gpu_uuids":["GPU-0"]}"#,
+                ServerMsg::ShrinkVram {
+                    lease_id: "L1".into(),
+                    target_vram_cap_bytes: 47 << 30,
+                    deadline_ms: 2000,
+                    reason: "elastic_vram_fair_share".into(),
+                    gpu_indices: vec![0],
+                    gpu_uuids: vec!["GPU-0".into()],
+                },
+            ),
+            (
+                r#"{"type":"expand_vram","lease_id":"L1","new_vram_cap_bytes":100931731456,"gpu_indices":[0],"gpu_uuids":["GPU-0"]}"#,
+                ServerMsg::ExpandVram {
+                    lease_id: "L1".into(),
+                    new_vram_cap_bytes: 94 << 30,
+                    gpu_indices: vec![0],
+                    gpu_uuids: vec!["GPU-0".into()],
                 },
             ),
             (
@@ -2082,6 +2635,8 @@ mod tests {
             protocol_version: 1,
             engine_version: "x".repeat(MAX_FRAME_BYTES),
             pid: 1,
+            supports_partial_yield: true,
+            supports_vram_shrink: true,
         };
         let err = encode_frame(&huge).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -2306,6 +2861,8 @@ mod tests {
                 min_vram_bytes: 4 << 30,
                 ideal_vram_bytes: 8 << 30,
                 gpu_count: 1,
+                min_gpus: None,
+                ideal_gpus: None,
                 priority: LeasePriority::Regular,
             };
 
@@ -2617,6 +3174,8 @@ mod tests {
                 min_vram_bytes: 4 << 30,
                 ideal_vram_bytes: 8 << 30,
                 gpu_count: 1,
+                min_gpus: None,
+                ideal_gpus: None,
                 priority: LeasePriority::Regular,
             };
 
@@ -2934,6 +3493,8 @@ mod tests {
                         min_vram_bytes: 4 << 30,
                         ideal_vram_bytes: 8 << 30,
                         gpu_count: 1,
+                        min_gpus: None,
+                        ideal_gpus: None,
                         priority: LeasePriority::Regular,
                     },
                     &CancelHandle::new(),
@@ -2995,6 +3556,8 @@ mod tests {
                             lease_id: "lease-gen1".into(),
                             deadline_ms: 5_000,
                             reason: "preempt".into(),
+                            gpu_indices: vec![],
+                            gpu_uuids: vec![],
                         },
                     )
                     .unwrap();
@@ -3110,6 +3673,8 @@ mod tests {
                 min_vram_bytes: 4 << 30,
                 ideal_vram_bytes: 8 << 30,
                 gpu_count: 1,
+                min_gpus: None,
+                ideal_gpus: None,
                 priority: LeasePriority::Regular,
             };
 
@@ -3156,6 +3721,259 @@ mod tests {
                 )),
                 "stale gen1 Released/Release MUST NEVER leak onto gen2 socket: {msgs:?}"
             );
+        }
+
+        #[test]
+        fn phase23_uds_roundtrip_hello_caps_partial_yield_expand_and_live_vram_shrink() {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("arbiter-phase23.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let hello: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+                assert!(
+                    matches!(
+                        hello,
+                        ClientMsg::Hello {
+                            protocol_version: 1,
+                            supports_partial_yield: true,
+                            supports_vram_shrink: true,
+                            ..
+                        }
+                    ),
+                    "Hello must advertise supports_partial_yield=true & supports_vram_shrink=true, got {hello:?}"
+                );
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Welcome {
+                        protocol_version: 1,
+                        server_version: "arbiter/phase23".into(),
+                        heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: Some(24 << 30),
+                    },
+                )
+                .unwrap();
+
+                let acq: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+                let req_id = match acq {
+                    ClientMsg::AcquireLease {
+                        request_id,
+                        gpu_count: 4,
+                        min_gpus: Some(1),
+                        ideal_gpus: Some(4),
+                        ..
+                    } => request_id,
+                    other => panic!("expected AcquireLease min_gpus=1 ideal_gpus=4, got {other:?}"),
+                };
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Grant {
+                        request_id: req_id,
+                        lease_id: "lease-p23".into(),
+                        gpu_indices: vec![0, 1, 2, 3],
+                        vram_cap_bytes: 94 << 30,
+                        time_slice_ms: 15_000,
+                    },
+                )
+                .unwrap();
+
+                // 1. Partial Yield([3]) -> expect PartialReleased([2, 3])
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Yield {
+                        lease_id: "lease-p23".into(),
+                        deadline_ms: 2_000,
+                        reason: "peer_arrived".into(),
+                        gpu_indices: vec![3],
+                        gpu_uuids: vec!["GPU-3".into()],
+                    },
+                )
+                .unwrap();
+                let partial: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+                assert_eq!(
+                    partial,
+                    ClientMsg::PartialReleased {
+                        lease_id: "lease-p23".into(),
+                        released_gpu_uuids: vec!["GPU-2".into(), "GPU-3".into()],
+                        released_gpu_indices: vec![2, 3],
+                        vram_bytes_remaining: 0,
+                    }
+                );
+
+                // 2. ExpandAvailable([2, 3])
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::ExpandAvailable {
+                        lease_id: "lease-p23".into(),
+                        gpu_uuids: vec!["GPU-2".into(), "GPU-3".into()],
+                        gpu_indices: vec![2, 3],
+                        vram_cap_bytes: 94 << 30,
+                    },
+                )
+                .unwrap();
+
+                // 3. ShrinkVram(47 GiB on [0]) -> expect VramShrunk(47 GiB on [0])
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::ShrinkVram {
+                        lease_id: "lease-p23".into(),
+                        target_vram_cap_bytes: 47 << 30,
+                        deadline_ms: 2_000,
+                        reason: "elastic_vram_fair_share".into(),
+                        gpu_indices: vec![0],
+                        gpu_uuids: vec!["GPU-0".into()],
+                    },
+                )
+                .unwrap();
+                let shrunk: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+                assert_eq!(
+                    shrunk,
+                    ClientMsg::VramShrunk {
+                        lease_id: "lease-p23".into(),
+                        vram_cap_bytes: 47 << 30,
+                        gpu_indices: vec![0],
+                        gpu_uuids: vec!["GPU-0".into()],
+                    }
+                );
+
+                // 4. ExpandVram(94 GiB on [0])
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::ExpandVram {
+                        lease_id: "lease-p23".into(),
+                        new_vram_cap_bytes: 94 << 30,
+                        gpu_indices: vec![0],
+                        gpu_uuids: vec!["GPU-0".into()],
+                    },
+                )
+                .unwrap();
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            struct Phase23Hooks {
+                expand_avail_tx: mpsc::Sender<(String, Vec<u32>, u64)>,
+                shrink_tx: mpsc::Sender<(u64, String, u64, Vec<u32>, Vec<String>)>,
+                expand_vram_tx: mpsc::Sender<(String, u64, Vec<u32>)>,
+            }
+            impl ArbiterHooks for Phase23Hooks {
+                fn runtime_status(&self) -> ArbiterRuntimeStatus {
+                    ArbiterRuntimeStatus::default()
+                }
+                fn on_yield(&self, _: &str, _: u64, _: &str) -> YieldReleaseOutcome {
+                    YieldReleaseOutcome::default()
+                }
+                fn on_partial_yield(
+                    &self,
+                    _lease_id: &str,
+                    _deadline_ms: u64,
+                    _reason: &str,
+                    gpu_indices: &[u32],
+                    _gpu_uuids: &[String],
+                ) -> PartialYieldOutcome {
+                    assert_eq!(gpu_indices, &[3]);
+                    PartialYieldOutcome {
+                        active_matched: true,
+                        full_release: false,
+                        resumable: true,
+                        released_gpu_indices: vec![2, 3],
+                        released_gpu_uuids: vec!["GPU-2".into(), "GPU-3".into()],
+                        vram_bytes_remaining: 0,
+                    }
+                }
+                fn on_expand_available(
+                    &self,
+                    lease_id: &str,
+                    gpu_indices: &[u32],
+                    _gpu_uuids: &[String],
+                    vram_cap_bytes: u64,
+                ) {
+                    let _ = self.expand_avail_tx.send((
+                        lease_id.to_owned(),
+                        gpu_indices.to_vec(),
+                        vram_cap_bytes,
+                    ));
+                }
+                fn on_shrink_vram(
+                    &self,
+                    conn_gen: u64,
+                    lease_id: &str,
+                    target_vram_cap_bytes: u64,
+                    _deadline_ms: u64,
+                    _reason: &str,
+                    gpu_indices: &[u32],
+                    gpu_uuids: &[String],
+                ) {
+                    let _ = self.shrink_tx.send((
+                        conn_gen,
+                        lease_id.to_owned(),
+                        target_vram_cap_bytes,
+                        gpu_indices.to_vec(),
+                        gpu_uuids.to_vec(),
+                    ));
+                }
+                fn on_expand_vram(
+                    &self,
+                    lease_id: &str,
+                    new_vram_cap_bytes: u64,
+                    gpu_indices: &[u32],
+                    _gpu_uuids: &[String],
+                ) {
+                    let _ = self.expand_vram_tx.send((
+                        lease_id.to_owned(),
+                        new_vram_cap_bytes,
+                        gpu_indices.to_vec(),
+                    ));
+                }
+                fn on_idle_vram_release(&self) -> Option<(Option<String>, u64)> {
+                    None
+                }
+                fn on_park_now(&self, _: &str) -> bool {
+                    true
+                }
+            }
+
+            let (ea_tx, ea_rx) = mpsc::channel();
+            let (sh_tx, sh_rx) = mpsc::channel();
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let hooks = Arc::new(Phase23Hooks {
+                expand_avail_tx: ea_tx,
+                shrink_tx: sh_tx,
+                expand_vram_tx: ev_tx,
+            });
+            let client = ArbiterClient::connect(ArbiterClientConfig::new(&sock), hooks).unwrap();
+            let grant = client
+                .acquire_lease(
+                    LeaseRequest {
+                        min_vram_bytes: 6 << 30,
+                        ideal_vram_bytes: 40 << 30,
+                        gpu_count: 4,
+                        min_gpus: Some(1),
+                        ideal_gpus: Some(4),
+                        priority: LeasePriority::Regular,
+                    },
+                    &CancelHandle::new(),
+                )
+                .unwrap();
+            assert_eq!(grant.gpu_indices, vec![0, 1, 2, 3]);
+
+            assert_eq!(
+                ea_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                ("lease-p23".into(), vec![2, 3], 94 << 30)
+            );
+            let (conn_gen, lid, target, idxs, uuids) =
+                sh_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!((lid.as_str(), target, idxs.as_slice()), ("lease-p23", 47 << 30, &[0][..]));
+            assert!(client.send_vram_shrunk(conn_gen, lid, target, idxs, uuids));
+            assert_eq!(
+                ev_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                ("lease-p23".into(), 94 << 30, vec![0])
+            );
+            let _ = done_tx.send(());
+
+            client.stop();
+            srv.join().unwrap();
         }
     }
 }

@@ -301,6 +301,13 @@ enum WorkerCmd {
     Demote {
         reply_tx: mpsc::Sender<()>,
     },
+    SetVramCapController {
+        controller: Option<Arc<strassen::LiveVramCapController>>,
+    },
+    ApplyLiveVramCap {
+        cap_bytes: Option<u64>,
+        reply_tx: mpsc::Sender<(u64, u64)>,
+    },
     TryReclaimIdle {
         target_bytes: usize,
         reply_tx: mpsc::Sender<WorkerReclaimReport>,
@@ -715,6 +722,33 @@ impl WorkerLlmHost {
             let _ = rx.recv();
         }
     }
+
+    /// Attach or clear a shared [`strassen::LiveVramCapController`] on this LLM worker (`cr-721` Phase 3).
+    pub fn set_vram_cap_controller(
+        &self,
+        controller: Option<Arc<strassen::LiveVramCapController>>,
+    ) {
+        let _ = self
+            .cmd_tx
+            .send(WorkerCmd::SetVramCapController { controller });
+    }
+
+    /// Apply a live VRAM cap change on this LLM worker when idle (`cr-721` Phase 3).
+    pub fn apply_live_vram_cap(&self, cap_bytes: Option<u64>) -> (u64, u64) {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(WorkerCmd::ApplyLiveVramCap {
+                cap_bytes,
+                reply_tx: tx,
+            })
+            .is_ok()
+        {
+            rx.recv().unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        }
+    }
 }
 
 impl Drop for WorkerLlmHost {
@@ -813,6 +847,18 @@ fn handle_idle_cmd(
         WorkerCmd::Demote { reply_tx } => {
             state.core.demote();
             let _ = reply_tx.send(());
+            None
+        }
+        WorkerCmd::SetVramCapController { controller } => {
+            state.core.set_vram_cap_controller(controller);
+            None
+        }
+        WorkerCmd::ApplyLiveVramCap {
+            cap_bytes,
+            reply_tx,
+        } => {
+            let out = state.core.apply_live_vram_cap(cap_bytes);
+            let _ = reply_tx.send(out);
             None
         }
         WorkerCmd::TryReclaimIdle {

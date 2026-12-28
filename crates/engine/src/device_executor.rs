@@ -1506,7 +1506,8 @@ impl DeviceExecutor {
                     | Event::NcclUniqueIdMinted
                     | Event::NcclCommReady
                     | Event::NcclInitFailed
-                    | Event::NcclCommAborted,
+                    | Event::NcclCommAborted
+                    | Event::VramCapApplied,
                 ) => {
                     if frame.malformed.is_empty() {
                         services.event(&frame);
@@ -1903,6 +1904,7 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
         Some("nccl_comm_ready") => Some(Event::NcclCommReady),
         Some("nccl_init_failed") => Some(Event::NcclInitFailed),
         Some("nccl_comm_aborted") => Some(Event::NcclCommAborted),
+        Some("vram_cap_applied") => Some(Event::VramCapApplied),
         _ => None,
     };
     let seq = fields.get("seq").and_then(Value::as_u64);
@@ -1930,7 +1932,8 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
                 | Event::NcclUniqueIdMinted
                 | Event::NcclCommReady
                 | Event::NcclInitFailed
-                | Event::NcclCommAborted,
+                | Event::NcclCommAborted
+                | Event::VramCapApplied,
             ),
             _,
         ) => Ok(Frame {

@@ -899,6 +899,26 @@ impl ExecHostCore {
         let _ = self.engine.flush_pending_persistent_vram();
     }
 
+    /// Attach or clear a shared [`strassen::LiveVramCapController`] on the underlying
+    /// `AuthorSession` so step-boundary `ShrinkVram` / `ExpandVram` transitions apply live
+    /// (`cr-721` Phase 3).
+    pub fn set_vram_cap_controller(
+        &mut self,
+        controller: Option<Arc<strassen::LiveVramCapController>>,
+    ) {
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        sess.set_vram_cap_controller(controller);
+    }
+
+    /// Immediately apply a live VRAM cap change on an idle session, returning
+    /// `(actual_vram_bytes, invalidated_graphs)` (`cr-721` Phase 3).
+    pub fn apply_live_vram_cap(&mut self, cap_bytes: Option<u64>) -> (u64, u64) {
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let out = sess.apply_live_vram_cap(cap_bytes);
+        self.residency.sync_from_session(&sess);
+        out
+    }
+
     /// Deterministically reclaim idle pinned weights, arena/scratch buffers and cached prefix
     /// tensors, returning the exact freed-byte breakdown.
     pub(crate) fn reclaim_idle(&mut self, target_bytes: usize) -> IdleReclaimReport {

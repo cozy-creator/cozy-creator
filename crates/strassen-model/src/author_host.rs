@@ -916,6 +916,20 @@ impl HostAuthorSession {
         self.core.demote();
     }
 
+    /// Attach or clear a shared [`strassen::LiveVramCapController`] on this session (`cr-721` Phase 3).
+    pub fn set_vram_cap_controller(
+        &mut self,
+        controller: Option<Arc<strassen::LiveVramCapController>>,
+    ) {
+        self.core.set_vram_cap_controller(controller);
+    }
+
+    /// Immediately apply a live VRAM cap change while idle, returning
+    /// `(actual_vram_bytes, invalidated_graphs)` (`cr-721` Phase 3).
+    pub fn apply_live_vram_cap(&mut self, cap_bytes: Option<u64>) -> (u64, u64) {
+        self.core.apply_live_vram_cap(cap_bytes)
+    }
+
     /// Execute a declarative [`EntrypointMountPlan`] against `weights`, mounting checkpoints,
     /// unified `AutoencoderKLFlux2` VAEs, and native `strassen-llm` text encoders into this
     /// session's single shared [`CheckpointWeightStore`].

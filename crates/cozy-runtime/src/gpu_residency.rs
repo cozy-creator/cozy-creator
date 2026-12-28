@@ -552,6 +552,39 @@ impl GpuDeviceResidency {
         }
     }
 
+    /// Update this GPU's software VRAM cap AND cooperatively reclaim any over-cap `varena`
+    /// allocation (`cr-721` Phase 3), returning `(actual_vram_bytes, reclaimed_bytes)`.
+    pub fn apply_software_vram_cap_and_reclaim(&self, cap_bytes: Option<u64>) -> (u64, u64) {
+        let normalized = cap_bytes.filter(|&c| c > 0);
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.software_cap_bytes = normalized;
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(mgr) = varena::GpuMemoryManager::get(self.gpu_id) {
+            let cap_usize = normalized.and_then(|c| usize::try_from(c).ok());
+            match mgr.apply_vram_cap_and_reclaim(cap_usize) {
+                Ok(report) => {
+                    return (
+                        report.actual_vram_bytes as u64,
+                        report.reclaimed_bytes as u64,
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        gpu_id = self.gpu_id,
+                        cap_mib = normalized.map(|c| c >> 20),
+                        error = %err,
+                        "varena apply_vram_cap_and_reclaim failed"
+                    );
+                    return (mgr.total_accounted_bytes() as u64, 0);
+                }
+            }
+        }
+        let snap = self.snapshot();
+        (snap.total_model_weight_vram_bytes, 0)
+    }
+
     pub fn snapshot(&self) -> GpuResidencySnapshot {
         self.state
             .lock()

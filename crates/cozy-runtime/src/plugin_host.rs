@@ -2068,6 +2068,9 @@ impl PluginHost {
                         Ok(Arc::new(host))
                     },
                 )?;
+                if let Some(ctrl) = run_ctx.yield_gate().and_then(|g| g.vram_cap_controller()) {
+                    worker.set_vram_cap_controller(Some(ctrl));
+                }
 
                 let lora_slots = crate::lora_slots::extract_plugin_lora_slots(
                     &active_dit,

@@ -13622,6 +13622,7 @@ mod option_b_pool_tests {
                 gpu_indices: vec![0],
                 vram_cap_bytes: 6 * GIB,
                 time_slice_ms: 10_000,
+                ..Default::default()
             },
         ));
         assert_eq!(
@@ -13682,6 +13683,7 @@ mod option_b_pool_tests {
                 gpu_indices: vec![0],
                 vram_cap_bytes: 16 * GIB,
                 time_slice_ms: 10_000,
+                ..Default::default()
             },
         ));
 
