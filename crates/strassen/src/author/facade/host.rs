@@ -260,8 +260,8 @@ pub(crate) trait RequestHost {
     /// What the expert slots were chosen for.
     fn expert_fit(&self, step: GraphFingerprint) -> ExpertFitted;
     /// Chooses the expert slots anew if `steps`, each with whether it is the draft head's, and `more` bytes of state don't
-    /// fit beside them. True if they changed.
-    fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], more: u64) -> AuthorResult<bool>;
+    /// fit beside them. `prompt`: the first of them reads one. True if they changed.
+    fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], prompt: bool, more: u64) -> AuthorResult<bool>;
     /// Fewer expert slots, if a step failed with `err` for want of memory. False if there can't be fewer.
     fn fewer_expert_slots(&mut self, err: &AuthorError) -> bool;
     fn lookup_recorded_lm_graph(

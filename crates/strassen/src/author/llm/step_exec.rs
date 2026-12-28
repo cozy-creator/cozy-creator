@@ -525,15 +525,15 @@ pub(super) fn fit_experts<'r>(
     }
     let first_drafted = step.hidden && !counted.draft_head && model.draft.is_some();
     if head || !first_drafted || recorded.graph.expert_layers().is_empty() {
-        return host.fit_experts(&[(&recorded.graph, head)], more);
+        return host.fit_experts(&[(&recorded.graph, head)], step.prompt, more);
     }
     let (verify, reads) = drafted_round(host, session, model, step.mrope_4d, cap, direct, wrap)?;
     more = more.max(missing_state(host, Some(&session.state.target), &session.copies, &verify.kept, cap)?);
     let Some(reads) = reads else {
-        return host.fit_experts(&[(&recorded.graph, false)], more);
+        return host.fit_experts(&[(&recorded.graph, false)], step.prompt, more);
     };
     more += missing_state(host, None, &BTreeMap::new(), &reads.kept, cap)?;
-    host.fit_experts(&[(&recorded.graph, false), (&verify.graph, false), (&reads.graph, true)], more)
+    host.fit_experts(&[(&recorded.graph, false), (&verify.graph, false), (&reads.graph, true)], step.prompt, more)
 }
 
 /// The steps of a drafted round, recorded: `model` checks the drafted tokens, and its draft head reads one, if it's handed anything.

@@ -1388,7 +1388,7 @@ impl AuthorSession {
         let counted = |it: bool| fixed || (current && it);
         let stays = fit.layers.is_empty() || fit.resident;
         let owed = !fixed && self.backend.tensor_store().host_ram_budget().owed_bytes().0 > 0;
-        let step = counted(stays && fit.seen.contains(&step)) && !(owed && fit.slots.is_some());
+        let step = counted(stays && fit.has_counted(&step)) && !(owed && fit.slots.is_some());
         ExpertFitted { step, due: !fixed && fit.is_due(), draft_head: counted(fit.draft_head) }
     }
 
@@ -1402,7 +1402,7 @@ impl AuthorSession {
     /// Counts what `steps` of a language model, each with whether it is its draft head's, need on the card beside what the
     /// running chats keep, `kept` now and `more` with these steps, and chooses the expert slots anew if that no longer
     /// fits. True if they changed.
-    pub(crate) fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], kept: u64, more: u64) -> AuthorResult<bool> {
+    pub(crate) fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], prompt: bool, kept: u64, more: u64) -> AuthorResult<bool> {
         let state = kept + more;
         let Some(limits) = self.expert_limits() else { return Ok(false) };
         self.sync_store_if_mutated();
@@ -1411,10 +1411,13 @@ impl AuthorSession {
             self.expert_fit = ExpertFit::of(Vec::new(), weights);
         }
         self.expert_fit.loaded = loaded;
+        if !prompt {
+            self.expert_fit.prompt_is_read();
+        }
         // Then nothing asks for memory, so no experts leave: another program may have it just now.
         let mut only_due = more == 0 && self.expert_fit.is_due();
         for &(graph, draft_head) in steps {
-            if self.expert_fit.seen.contains(&graph.fingerprint) {
+            if self.expert_fit.has_counted(&graph.fingerprint) {
                 continue;
             }
             only_due = false;
@@ -1438,7 +1441,7 @@ impl AuthorSession {
                 }
                 Err(err) => return Err(err),
             };
-            self.expert_fit.count(graph, step, draft_head);
+            self.expert_fit.count(graph, step, draft_head, prompt);
         }
         if self.expert_fit.layers.is_empty() {
             return Ok(false);

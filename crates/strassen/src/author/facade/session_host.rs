@@ -1566,13 +1566,13 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.fewer_expert_slots(err)
     }
 
-    fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], more: u64) -> AuthorResult<bool> {
+    fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], prompt: bool, more: u64) -> AuthorResult<bool> {
         self.reclaim_dropped_handles();
         // What running chats keep; saved prefixes nobody reads have no handle, and leave the card before experts do.
         let mut live: Vec<_> = self.handles.values().map(|t| (t.id(), t.byte_len())).collect();
         live.sort_unstable();
         live.dedup();
-        self.session.fit_experts(steps, live.iter().map(|&(_, bytes)| bytes).sum(), more)
+        self.session.fit_experts(steps, prompt, live.iter().map(|&(_, bytes)| bytes).sum(), more)
     }
 
     fn lookup_recorded_lm_graph(
