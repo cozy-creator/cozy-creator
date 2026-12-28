@@ -742,9 +742,9 @@ fn a_shot_of_a_picture_described_anew_is_another() {
 async fn decided(project: &Project, take: &str) -> Option<folder::Pending> {
     let decided = async {
         loop {
-            let mut walk = project.folder.walk_now().unwrap();
+            let walk = project.folder.walk_now().unwrap();
             let owed = walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|owed| owed.key == take);
-            let pending = walk.pending.remove(take);
+            let pending = walk.pending.get(take).cloned();
             if !owed && pending.as_ref().is_none_or(|pending| pending.run > 0) {
                 return pending;
             }

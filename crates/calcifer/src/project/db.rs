@@ -1686,7 +1686,7 @@ fn walk_renamed(tx: &Transaction<'_>, names: Vec<(String, String)>, held: &BTree
     let asks = lock.walk.asks.clone();
     (walk.pending, walk.walk) = (lock.pending, lock.walk);
     save_walk(tx, &walk)?;
-    Ok(Some(Moved { names, asks, read }))
+    Ok(Some(Moved { names, asks: asks.into_iter().collect(), read }))
 }
 
 /// Merges remote Automerge change chunks and file metadata atomically into `project.db`,

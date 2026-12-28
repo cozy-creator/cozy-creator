@@ -639,7 +639,7 @@ async fn a_question_noted_as_sent_without_a_run_is_owed_again() {
     super::owe_unsent(&store).unwrap();
     let walk = project.folder.walk_now().unwrap();
     assert_eq!(walk.pending.keys().collect::<Vec<_>>(), [&keys[0].0]);
-    let owed: Vec<_> = walk.walk.asks.iter().map(|ask| (ask.takes.clone(), ask.sent.len())).collect();
+    let owed: Vec<_> = walk.walk.asks.iter().map(|ask| (ask.takes.to_vec(), ask.sent.len())).collect();
     assert_eq!(owed, [(vec![], 1), (vec![keys[1].1.clone()], 0)]);
 
     // The recorded one has its number again (cl-1513), so a cancel reaches it.

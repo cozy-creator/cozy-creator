@@ -32,7 +32,7 @@ async fn a_file_that_comes_after_undo_ended_goes_too() {
         let deletes = || drop(assets::deleted(&api, &project, &project.id, "Boat").map_err(|refused| refused.0).unwrap());
         if !listed_first { deletes() }
         let coming = walk.land(&key, &run).unwrap();
-        folder.update_walk(|walk| drop(walk.pending.remove(&key))).unwrap();
+        folder.update_walk(|walk| walk.over(&key)).unwrap();
         assert_eq!(coming.is_some(), listed_first);
         if listed_first { deletes() }
         let deleted = || folder.lock().unwrap().assets.iter().filter(|(at, held)| at.starts_with(&name_key("Boat")) && held.holds()).count();

@@ -607,7 +607,7 @@ async fn resolve_install_input(
             Ok((wasm_bytes, interface_doc))
         })
         .await
-        .map_err(|e| Error::internal("package_read_local", e.to_string()))??;
+        .map_err(|e| crate::project::unfinished(&e, "package_read_local"))??;
 
         return Ok(InstallInput {
             package: asked.package,
