@@ -46,8 +46,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::edit_preserve::{
-    edge_map, euclidean_distance_transform_sq, gaussian_blur_chw, linear_to_srgb, match_edges,
-    mean_rgb_gray, srgb_to_linear,
+    NEW_DELTA_E, SAME_DELTA_E, apart, edge_map, euclidean_distance_transform_sq, fades,
+    gaussian_blur_chw, linear_to_srgb, match_edges, mean_rgb_gray, srgb_to_linear,
 };
 #[cfg(feature = "ffmpeg")]
 use crate::mux::{
@@ -523,7 +523,68 @@ struct PerFrameRaw {
     raw_soft: Vec<f32>,
     cleaned_core: Vec<bool>,
     de_corr: Vec<f32>,
+    /// How much of a place is the source's ground or what goes on from it ([`ground_goes_on`]).
+    ground: Vec<f32>,
     stats: FrameStats,
+}
+
+/// How much, from 0 to 1, a place of the generated picture is still the source's ground, or goes on from there without an edge:
+/// the wall behind a thing that was taken away. `lab` is the picture's colour, `off` how far each place is from the source. What a
+/// way from the nearest ground costs is each step in colour on it, so a little noise changes it a little.
+fn ground_goes_on(lab: &[f32], off: &[f32], w: usize, h: usize) -> Vec<f32> {
+    /// Steps up to here, in ΔE, are the ground's own grain.
+    const GRAIN: f32 = 1.0;
+    let hw = w * h;
+    let at = |i: usize| [lab[i], lab[hw + i], lab[2 * hw + i]];
+    let reach = VIDEO_COMPOSITE_CHANGED_DELTA_E - SAME_DELTA_E;
+    let mut far: Vec<f32> = off
+        .iter()
+        .map(|&d| if d < VIDEO_COMPOSITE_CHANGED_DELTA_E { (d - SAME_DELTA_E).max(0.0) } else { f32::INFINITY })
+        .collect();
+    let closer = |far: &mut [f32], i: usize, from: usize| {
+        if far[from] < reach && far[from] < far[i] {
+            far[i] = far[i].min(far[from] + (apart(at(i), at(from)) - GRAIN).max(0.0));
+        }
+    };
+    for _ in 0..2 {
+        for i in 0..hw {
+            if i % w > 0 { closer(&mut far, i, i - 1); }
+            if i >= w { closer(&mut far, i, i - w); }
+        }
+        for i in (0..hw).rev() {
+            if i % w + 1 < w { closer(&mut far, i, i + 1); }
+            if i + w < hw { closer(&mut far, i, i + w); }
+        }
+    }
+    far.iter().map(|&d| fades(d, 0.0, reach)).collect()
+}
+
+/// Where a frame takes the drift out of the generated picture (`u8` per place): 0 where all of it is new, so that it keeps the
+/// colour that was asked for; else 1 and up to 254 more for the ground. What else is still the source's, its pixels tell
+/// ([`composite_single_frame_native_roi`]). Smoothed over the frames in which a place looks the same.
+fn drift_map(window: &[PerFrameRaw], center: usize, radius: usize, mw: usize, mh: usize) -> Vec<u8> {
+    let cur = &window[center];
+    let frames = center.saturating_sub(radius)..=(center + radius).min(window.len() - 1);
+    let map: Vec<u8> = (0..mw * mh)
+        .map(|i| {
+            let (mut ground, mut weight) = (0.0_f32, 0.0_f32);
+            for k in frames.clone().filter(|&k| k == center || source_pixel_is_stable(&cur.gen_rgb, &window[k].gen_rgb, i)) {
+                let w = 0.65_f32.powi(k.abs_diff(center) as i32);
+                ground += w * window[k].ground[i];
+                weight += w;
+            }
+            let ground = (ground / weight * 254.0 + 0.5) as u8;
+            if ground > 0 || cur.de_corr[i] < NEW_DELTA_E { 1 + ground } else { 0 }
+        })
+        .collect();
+    // An outline is softer here than in the full picture: its neighbours are looked at pixel by pixel too.
+    (0..mw * mh)
+        .map(|i| {
+            let (x, y) = (i % mw, i / mw);
+            let beside = || (y.saturating_sub(1)..(y + 2).min(mh)).any(|y| map[y * mw + x.saturating_sub(1)..y * mw + (x + 2).min(mw)].iter().any(|&m| m > 0));
+            if map[i] == 0 && beside() { 1 } else { map[i] }
+        })
+        .collect()
 }
 
 #[inline]
@@ -981,6 +1042,7 @@ fn analyze_measurement_frame(
         raw_core
     };
 
+    let ground = ground_goes_on(&gen_lab, &de_corr, mw, mh);
     Ok(PerFrameRaw {
         orig_rgb,
         gen_rgb,
@@ -988,6 +1050,7 @@ fn analyze_measurement_frame(
         raw_soft,
         cleaned_core,
         de_corr,
+        ground,
         stats: FrameStats {
             changed_fraction: changed_count as f64 / hw as f64,
             still_fraction: still_count as f64 / hw as f64,
@@ -1046,7 +1109,7 @@ fn finalize_window_frame(
     mw: usize,
     mh: usize,
     cfg: &VideoCompositeConfig,
-) -> (Vec<u8>, FrameGrade, Option<[f32; 3]>, f64) {
+) -> (Vec<u8>, Vec<u8>, FrameGrade, Option<[f32; 3]>, f64) {
     let hw = mw * mh;
     let n = window.len();
     let r_mask = cfg.temporal_mask_radius;
@@ -1111,7 +1174,7 @@ fn finalize_window_frame(
 
     let smoothed_grade = smooth_grade_window(window, center, cfg.color_ema_radius);
     if core_count == 0 {
-        return (vec![0u8; hw], smoothed_grade, None, 0.0);
+        return (vec![0u8; hw], vec![0u8; hw], smoothed_grade, None, 0.0);
     }
 
     // 2. Gentle isotropic L2 morphological closing (fills interior holes inside edited subjects
@@ -1254,7 +1317,7 @@ fn finalize_window_frame(
         }
     };
 
-    (alpha_u8, smoothed_grade, raw_ring, edited_frac)
+    (alpha_u8, drift_map(window, center, r_mask, mw, mh), smoothed_grade, raw_ring, edited_frac)
 }
 
 /// Compute frame `t`'s exact bidirectional `±radius` EMA-smoothed annular Lab boundary-ring
@@ -1308,6 +1371,7 @@ fn smooth_ring_lab_sequence(raw: &[Option<[f32; 3]>], radius: usize) -> Vec<Opti
 
 struct Pass1Result {
     alpha_maps: Vec<Vec<u8>>,
+    drift_maps: Vec<Vec<u8>>,
     grades: Vec<FrameGrade>,
     ring_labs: Vec<Option<[f32; 3]>>,
     stats: Vec<FrameStats>,
@@ -1323,6 +1387,7 @@ struct Pass1Runner {
     /// Index inside `window` of the next frame waiting to be finalized.
     next_to_finalize: usize,
     alpha_maps: Vec<Vec<u8>>,
+    drift_maps: Vec<Vec<u8>>,
     grades: Vec<FrameGrade>,
     raw_rings: Vec<Option<[f32; 3]>>,
     stats: Vec<FrameStats>,
@@ -1344,6 +1409,7 @@ impl Pass1Runner {
             window: VecDeque::with_capacity(cap),
             next_to_finalize: 0,
             alpha_maps: Vec::new(),
+            drift_maps: Vec::new(),
             grades: Vec::new(),
             raw_rings: Vec::new(),
             stats: Vec::new(),
@@ -1383,13 +1449,14 @@ impl Pass1Runner {
         let mw = self.mw;
         let mh = self.mh;
         let cfg = self.cfg;
-        let results: Vec<(Vec<u8>, FrameGrade, Option<[f32; 3]>, f64)> = (self.next_to_finalize
+        let results: Vec<(Vec<u8>, Vec<u8>, FrameGrade, Option<[f32; 3]>, f64)> = (self.next_to_finalize
             ..ready_end)
             .into_par_iter()
             .map(|center| finalize_window_frame(slice, center, mw, mh, &cfg))
             .collect();
-        for (alpha, grade, ring, efrac) in results {
+        for (alpha, drift, grade, ring, efrac) in results {
             self.alpha_maps.push(alpha);
+            self.drift_maps.push(drift);
             self.grades.push(grade);
             self.raw_rings.push(ring);
             self.edited_frac_sum += efrac;
@@ -1415,6 +1482,7 @@ impl Pass1Runner {
         };
         Pass1Result {
             alpha_maps: self.alpha_maps,
+            drift_maps: self.drift_maps,
             grades: self.grades,
             ring_labs,
             stats: self.stats,
@@ -1604,6 +1672,7 @@ fn composite_single_frame_native_roi(
     orig_rgb: &[u8],
     gen_rgb: &[u8],
     alpha_small: &[u8],
+    drift_small: &[u8],
     grade: FrameGrade,
     lab_shift: Option<[f32; 3]>,
     geom: &CompositeGeometry,
@@ -1729,6 +1798,7 @@ fn composite_single_frame_native_roi(
             continue;
         }
 
+        let (d_row0, d_row1) = (&drift_small[my0 * mw..(my0 + 1) * mw], &drift_small[my1 * mw..(my1 + 1) * mw]);
         let wy = luts.y_lut.w[ry];
         let orig_row = &orig_rgb[y * src_row_bytes..y * src_row_bytes + out_row_bytes];
         let out_row = &mut out_rgb[y * out_row_bytes..(y + 1) * out_row_bytes];
@@ -1766,23 +1836,17 @@ fn composite_single_frame_native_roi(
 
             let op = x * 3;
             let in_x = x >= r.x && x < rx_end;
-            let mut gen_lin = if in_x && in_y {
+            let drift = [d_row0[mx0], d_row0[mx1], d_row1[mx0], d_row1[mx1]];
+            let has_drift = !identity_color && drift != [0; 4];
+            // The model's own colour in linear light, and the same without the grade's part of the drift.
+            let (mut gen_lin, graded) = if in_x && in_y {
                 let gp = (rx - gen_x_off) * 3;
-                let gr = gen_row[gp];
-                let gg = gen_row[gp + 1];
-                let gb = gen_row[gp + 2];
-
-                if alpha >= 1.0 && identity_color {
-                    out_row[op] = gr;
-                    out_row[op + 1] = gg;
-                    out_row[op + 2] = gb;
+                let px = [gen_row[gp], gen_row[gp + 1], gen_row[gp + 2]];
+                if alpha >= 1.0 && !has_drift {
+                    out_row[op..op + 3].copy_from_slice(&px);
                     continue;
                 }
-                [
-                    gen_lin_luts[0][usize::from(gr)],
-                    gen_lin_luts[1][usize::from(gg)],
-                    gen_lin_luts[2][usize::from(gb)],
-                ]
+                (px.map(|v| srgb_lin[usize::from(v)]), std::array::from_fn(|c| gen_lin_luts[c][usize::from(px[c])]))
             } else {
                 // Outer CoverCrop strip where an edited subject crosses the crop boundary:
                 // average 2–3 innermost border pixels along the edge normal in linear light
@@ -1794,25 +1858,40 @@ fn composite_single_frame_native_roi(
                 } else {
                     (rx, rx + 1)
                 };
-                let (mut sr, mut sg, mut sb) = (0.0_f32, 0.0_f32, 0.0_f32);
+                let (mut own, mut graded) = ([0.0_f32; 3], [0.0_f32; 3]);
                 let mut cnt = 0usize;
                 for sy in sy_start..sy_end {
                     let row_base = (sy - gen_y_off) * gen_row_bytes;
                     for sx in sx_start..sx_end {
                         let gp = row_base + (sx - gen_x_off) * 3;
-                        sr += gen_lin_luts[0][usize::from(gen_buf[gp])];
-                        sg += gen_lin_luts[1][usize::from(gen_buf[gp + 1])];
-                        sb += gen_lin_luts[2][usize::from(gen_buf[gp + 2])];
+                        for c in 0..3 {
+                            own[c] += srgb_lin[usize::from(gen_buf[gp + c])];
+                            graded[c] += gen_lin_luts[c][usize::from(gen_buf[gp + c])];
+                        }
                         cnt += 1;
                     }
                 }
                 let inv_cnt = 1.0 / (cnt.max(1) as f32);
-                [sr * inv_cnt, sg * inv_cnt, sb * inv_cnt]
+                (own.map(|v| v * inv_cnt), graded.map(|v| v * inv_cnt))
             };
 
-            if let Some([dl, da, db]) = lab_shift {
-                let lab = linear_rgb_to_lab(gen_lin);
-                gen_lin = lab_to_linear_rgb([lab[0] + dl, lab[1] + da, lab[2] + db]);
+            // The drift goes out of what is still the source's and of the ground that goes on from it. What was painted anew keeps
+            // the model's colour: it's the one that was asked for.
+            if has_drift {
+                let [d00, d01, d10, d11] = drift.map(|d| f32::from(d.saturating_sub(1)) / 254.0);
+                let (top, bot) = (d00 + (d01 - d00) * wx, d10 + (d11 - d10) * wx);
+                let mut without = linear_rgb_to_lab(graded);
+                if let Some(shift) = lab_shift {
+                    for c in 0..3 { without[c] += shift[c]; }
+                }
+                let source = linear_rgb_to_lab(std::array::from_fn(|c| srgb_lin[usize::from(orig_row[op + c])]));
+                let part = (top + (bot - top) * wy).max(fades(apart(without, source), VIDEO_COMPOSITE_CHANGED_DELTA_E, NEW_DELTA_E));
+                if part >= 1.0 {
+                    gen_lin = lab_to_linear_rgb(without);
+                } else if part > 0.0 {
+                    let own = linear_rgb_to_lab(gen_lin);
+                    gen_lin = lab_to_linear_rgb(std::array::from_fn(|c| own[c] + (without[c] - own[c]) * part));
+                }
             }
 
             let out_lin = if alpha >= 1.0 {
@@ -2037,6 +2116,7 @@ pub fn composite_video_rgb8_frames(
                     orig_frames[t],
                     gen_frames[t],
                     &p1.alpha_maps[t],
+                    &p1.drift_maps[t],
                     p1.grades[t],
                     p1.ring_labs[t],
                     &geom,
@@ -2977,6 +3057,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
         orig: Arc<Vec<u8>>,
         gen_rgb: Vec<u8>,
         alpha: Vec<u8>,
+        drift: Vec<u8>,
         grade: FrameGrade,
         ring_lab: Option<[f32; 3]>,
     }
@@ -3008,6 +3089,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
                     ))
                 })?;
                 let alpha = std::mem::take(&mut pass1.alpha_maps[t]);
+                let drift = std::mem::take(&mut pass1.drift_maps[t]);
                 let grade = pass1.grades[t];
                 let ring_lab = smooth_ring_lab_at(&pass1.raw_rings, t, color_ema_radius);
                 smoothed_ring_labs.push(ring_lab);
@@ -3015,6 +3097,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
                     orig,
                     gen_rgb,
                     alpha,
+                    drift,
                     grade,
                     ring_lab,
                 });
@@ -3032,6 +3115,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
                         &item.orig,
                         &item.gen_rgb,
                         &item.alpha,
+                        &item.drift,
                         item.grade,
                         item.ring_lab,
                         &geom,
@@ -3475,6 +3559,30 @@ mod tests {
             "expected positive ring ΔL* compensation for local -5 L* halo, got {:?}",
             report.mean_ring_lab_shift
         );
+    }
+
+    /// The model darkens the whole picture. A square was painted in red, another thing was taken away.
+    #[test]
+    fn what_was_asked_for_keeps_the_models_colour_and_the_ground_gets_the_sources() {
+        let (w, h, frames) = (384usize, 224usize, 7usize);
+        let ground = |x: usize, y: usize| [150 + (x * 30 / w) as u8, 140 + (y * 20 / h) as u8, 120];
+        let within = |x: usize, y: usize, [x0, x1, y0, y1]: [usize; 4]| (x0..x1).contains(&x) && (y0..y1).contains(&y);
+        let (dress, gone) = ([60, 130, 60, 170], [240, 300, 70, 160]);
+        let picture = |of: &dyn Fn(usize, usize) -> [u8; 3]| -> Vec<u8> { (0..w * h).flat_map(|i| of(i % w, i / w)).collect() };
+        let source = picture(&|x, y| if within(x, y, dress) { [40, 60, 120] } else if within(x, y, gone) { [20, 60, 40] } else { ground(x, y) });
+        let red = [190, 24, 30];
+        let made = picture(&|x, y| if within(x, y, dress) { red } else { ground(x, y).map(|v| (f32::from(v) * 1.05 - 18.0) as u8) });
+        let (sources, mades) = (vec![source.as_slice(); frames], vec![made.as_slice(); frames]);
+        let dims = (w as u32, h as u32);
+        let (out, report) = composite_video_rgb8_frames(&sources, dims, &mades, dims, &VideoCompositeConfig::auto()).unwrap();
+        let out = out.unwrap_or_else(|| panic!("{:?}", report.bypass_reason));
+        let off = |x: usize, y: usize, from: [u8; 3]| (0..3).map(|c| out[3][(y * w + x) * 3 + c].abs_diff(from[c])).max().unwrap();
+        for (x, y) in [(64, 64), (95, 115), (126, 166)] {
+            assert_eq!(off(x, y, red), 0, "the red at {x}, {y}");
+        }
+        for (x, y) in [(56, 115), (134, 115), (244, 74), (270, 115), (296, 156)] {
+            assert!(off(x, y, ground(x, y)) <= 3, "the ground at {x}, {y} is {} off", off(x, y, ground(x, y)));
+        }
     }
 
     #[test]
@@ -4608,6 +4716,7 @@ mod tests {
                     alpha[my * geom.mw + mx] = if edge { 112 } else { 255 };
                 }
             }
+            let drift: Vec<u8> = (0..geom.mw * geom.mh).map(|i| [0, 1, 128, 255][(i / 7 + i / geom.mw / 5) % 4]).collect();
             let grade = FrameGrade {
                 gain: [0.91, 0.94, 0.96],
                 bias: [0.05, 0.03, 0.02],
@@ -4623,6 +4732,7 @@ mod tests {
                 &orig,
                 &gen_full,
                 &alpha,
+                &drift,
                 grade,
                 lab_shift,
                 &geom,
@@ -4639,6 +4749,7 @@ mod tests {
                 &orig,
                 &gen_native,
                 &alpha,
+                &drift,
                 grade,
                 lab_shift,
                 &geom,
@@ -4655,6 +4766,7 @@ mod tests {
                 &orig,
                 &gen_native,
                 &alpha,
+                &drift,
                 grade,
                 lab_shift,
                 &geom,
@@ -4686,6 +4798,7 @@ mod tests {
                 &orig,
                 &gen_native,
                 &zero_alpha,
+                &drift,
                 grade,
                 lab_shift,
                 &geom,

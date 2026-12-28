@@ -52,9 +52,9 @@ pub const KEEP_FITS_DELTA_E: f32 = 3.0;
 const FADES_DELTA_E: f32 = 5.3;
 /// So far, in ΔE, from what the even change makes of the original's, a colour has nothing of it any more. From [`KEEP_CHANGED_DELTA_E`] up to here the
 /// original's light fades out: over less, the glow around a lamp would get a ring.
-const NEW_DELTA_E: f32 = 30.0;
+pub(crate) const NEW_DELTA_E: f32 = 30.0;
 /// So far off, in ΔE, a colour is still the ground's. From here up to [`KEEP_CHANGED_DELTA_E`] the ground's light fades out.
-const SAME_DELTA_E: f32 = 3.0;
+pub(crate) const SAME_DELTA_E: f32 = 3.0;
 /// A colour this far, in ΔE, from what the even change makes of the original's is one of its own: something was painted.
 const OWN_COLOUR_DELTA_E: f32 = 16.0;
 /// CIE76 ΔE threshold above which a blurred region counts as edited (`keep.py::CHANGED_DELTA_E`).
@@ -2051,7 +2051,7 @@ impl Shade {
     }
 }
 
-fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(crate) fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|c| (a[c] - b[c]).powi(2)).sum::<f32>().sqrt()
 }
 
@@ -2074,7 +2074,7 @@ fn at_most(by: [f32; 3], most: f32) -> [f32; 3] {
 }
 
 /// 1 up to `from`, 0 at `to`.
-fn fades(off: f32, from: f32, to: f32) -> f32 {
+pub(crate) fn fades(off: f32, from: f32, to: f32) -> f32 {
     ((to - off) / (to - from)).clamp(0.0, 1.0)
 }
 
