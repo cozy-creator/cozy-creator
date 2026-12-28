@@ -1676,7 +1676,7 @@ impl LoopExecutor for CalciferLoopExecutor {
                                 film_id: None,
                                 video_sha256: None,
                                 metered_usd_micros: Some(cutout_metered_total),
-                                failed_message: Some(err.message),
+                                failed_message: Some(err.message.clone()),
                                 canceled,
                             });
                         }
@@ -1937,12 +1937,12 @@ impl LoopExecutor for CalciferLoopExecutor {
                 Err(err) => {
                     let canceled = *cancel.borrow() || err.code == "canceled";
                     let metered = dispatched_run_id
-                        .as_deref()
+                        .as_ref()
                         .map(|rid| {
                             cutout_metered_total.saturating_add(meter_run_usd_micros(
                                 api,
                                 project,
-                                rid,
+                                rid.as_str(),
                                 quote.estimated_per_render_usd_micros,
                             ))
                         })
@@ -1952,7 +1952,7 @@ impl LoopExecutor for CalciferLoopExecutor {
                         film_id: None,
                         video_sha256: None,
                         metered_usd_micros: metered,
-                        failed_message: Some(err.message),
+                        failed_message: Some(err.message.clone()),
                         canceled,
                     })
                 }
@@ -2085,11 +2085,11 @@ impl LoopExecutor for CalciferLoopExecutor {
                 }
                 Err(err) => {
                     let canceled = *cancel.borrow() || err.code == "canceled";
-                    let metered = dispatched_run_id.as_deref().map(|rid| {
+                    let metered = dispatched_run_id.as_ref().map(|rid| {
                         meter_run_usd_micros(
                             api,
                             project,
-                            rid,
+                            rid.as_str(),
                             quote.estimated_per_cutout_usd_micros,
                         )
                     });
@@ -2098,7 +2098,7 @@ impl LoopExecutor for CalciferLoopExecutor {
                         sha256: None,
                         cached: false,
                         metered_usd_micros: metered,
-                        failed_message: Some(err.message),
+                        failed_message: Some(err.message.clone()),
                         canceled,
                     })
                 }
@@ -3000,6 +3000,7 @@ pub(super) async fn execute_autonomous_loop(
                 Err(err) => {
                     state.status = DirectorLoopStatus::Paused;
                     state.status_message = format!("Director model error: {}", err.message);
+                    let after = last_turn_id.clone();
                     let _ = persist_loop_and_turn(
                         &project,
                         &box_id,
@@ -3008,7 +3009,7 @@ pub(super) async fn execute_autonomous_loop(
                         &mut next_ord,
                         &mut last_turn_id,
                         Turn {
-                            after: last_turn_id.clone(),
+                            after,
                             ended: state.status_message.clone(),
                             functions: fn_names.clone(),
                             ..Turn::default()
@@ -3488,7 +3489,7 @@ pub(super) async fn execute_autonomous_loop(
                             watch_images_for_msg = Some((sk, film_id, digests));
                             did
                         }
-                        Err(err) => Did::failed(err.message, "Could not watch shot"),
+                        Err(err) => Did::failed(err.message.clone(), "Could not watch shot"),
                     }
                 }
                 ACCEPT_SHOT_TOOL => match serde_json::from_str::<AcceptShotArgs>(&call.arguments) {
@@ -3715,7 +3716,7 @@ pub(super) async fn execute_autonomous_loop(
                                 };
 
                                 match prep {
-                                    Err(err) => Did::failed(err.message, "Cannot extract cutout"),
+                                    Err(err) => Did::failed(err.message.clone(), "Cannot extract cutout"),
                                     Ok((live_name, src_shot_id, video_sha, at_s, from_s, until_s, is_cached)) => {
                                         let est = if is_cached {
                                             0
@@ -3787,7 +3788,7 @@ pub(super) async fn execute_autonomous_loop(
                                                     if project.require_view().is_ok() {
                                                         let _ = save_state(&project, &state);
                                                     }
-                                                    Did::failed(err.message, "Cutout failed")
+                                                    Did::failed(err.message.clone(), "Cutout failed")
                                                 }
                                                 Ok(outcome) => {
                                                     let actual = match outcome.metered_usd_micros {
