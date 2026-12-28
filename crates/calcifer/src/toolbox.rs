@@ -325,7 +325,11 @@ pub(crate) fn build_tool_catalog(
             let fields: Vec<CatalogToolField> = tool
                 .fields
                 .iter()
-                .filter(|f| !f.hidden)
+                .filter(|f| {
+                    !f.hidden
+                        || (f.inferable && f.when.is_none())
+                        || matches!(f.field.as_str(), "first_frame" | "last_frame")
+                })
                 .map(|f| CatalogToolField {
                     field: f.field.clone(),
                     ty: f.ty,
