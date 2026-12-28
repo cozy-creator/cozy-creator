@@ -2514,7 +2514,7 @@ esac
             r#"#!/bin/sh
 cd "{}" || exit 1
 case "$1 $2" in
-  "run show") [ -e no-record ] && exit 4; echo "{{\"id\": \"$3\", \"status\": \"completed\"}}" ;;
+  "run show") [ -e no-record ] && exit 4; echo "{{\"id\": \"$3\", \"status\": \"completed\", \"measurements\": {{\"attribution\": {{\"stages\": {{\"encoding prompt\": {{\"total_ms\": 1250.0}}}}}}}}}}" ;;
   "run "*)
     n=$(ls sent-*.json 2>/dev/null | wc -l | tr -d ' ')
     while [ $# -gt 0 ]; do
@@ -2538,7 +2538,8 @@ esac
         assert_eq!([0, 1, 2].map(|run| sent(run)["seed"].as_u64().unwrap()), [case.seed, case.seed + 1, case.seed + 2]);
         let prompts = [0, 1, 2].map(|run| sent(run)["prompt"].clone());
         assert_eq!(prompts, [0, 1, 2].map(|run| json!(words::of_run(&case.prompt, run))));
-        assert_eq!(saved.metadata[words::PICTURES].as_array().unwrap().iter().map(|picture| &picture["prompt"]).collect::<Vec<_>>(), prompts.iter().collect::<Vec<_>>());
+        let kept = saved.metadata[words::PICTURES].as_array().unwrap().iter().map(|picture| (picture["prompt"].clone(), picture["text_encoded_s"].as_f64()));
+        assert_eq!(kept.collect::<Vec<_>>(), prompts.map(|prompt| (prompt, Some(1.25))));
         assert_eq!((saved.seed, saved.run_id.as_deref(), saved.width, saved.height), (Some(case.seed), Some("R-0"), Some(32), Some(32)));
         let kept = cache.blob_abs_path(saved.output_blob.as_deref().unwrap());
         assert_eq!(fs::read(kept).unwrap(), fs::read(dir.path().join("out-0.png")).unwrap());

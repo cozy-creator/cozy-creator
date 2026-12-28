@@ -1972,6 +1972,7 @@ mod tests {
             height: Some(12),
             stages_s: BTreeMap::new(),
             steps_ms: vec![450.0, 310.0],
+            pictures: vec![json!({"prompt": "a fox", "seed": 1}), json!({"prompt": "Take 2: a fox", "seed": 2}), json!({"prompt": "Take 3: a fox", "seed": 3})],
             comfy_fingerprint: fp.clone(),
             tries: Vec::new(),
         };
@@ -1995,6 +1996,9 @@ mod tests {
         .unwrap();
 
         assert!(still_counts(&rec));
+        let mut same_words = rec.clone();
+        same_words.metadata.remove(super::super::words::PICTURES);
+        assert!(!still_counts(&same_words));
         // Under a limit, one from before the three tries doesn't.
         let mut limited = CacheRecord { gpu_memory_limit: Some(6 << 30), ..rec.clone() };
         assert!(!still_counts(&limited));

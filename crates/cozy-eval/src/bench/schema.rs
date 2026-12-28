@@ -1049,6 +1049,8 @@ impl KernelTelemetry {
                 .filter(|&bytes| bytes != 0)
                 .max())
             .map(|bytes| bytes as f64 / 1048576.0);
+        let stages = root.pointer("/measurements/attribution/stages").and_then(Value::as_object);
+        tel.stages_ms = stages.into_iter().flatten().filter_map(|(name, stage)| Some((name.clone(), stage["total_ms"].as_f64()?))).collect();
         let sources: Vec<&Value> = [
             Some(root),
             root.get("telemetry"),
