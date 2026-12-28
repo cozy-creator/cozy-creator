@@ -307,12 +307,22 @@ impl PromptBundle {
         hex::encode(hasher.finalize())
     }
 
-    /// Look up one available asset by normalized [`asset_key`].
+    /// Look up one selectable (non-`slot_only`) available asset by normalized [`asset_key`].
+    /// Skipping `slot_only` entries ensures synthetic context slots (`plate`, `first_frame`,
+    /// `last_frame`, `source_image`) can never shadow a user reference of the same name.
     pub fn find_asset(&self, id: &str) -> Option<&AvailableAsset> {
         let wanted = asset_key(id);
         self.available_assets
             .iter()
-            .find(|a| asset_key(&a.id) == wanted)
+            .find(|a| a.is_selectable_reference() && asset_key(&a.id) == wanted)
+    }
+
+    /// Whether a context-only (`slot_only: true`) asset matches `id` by normalized [`asset_key`].
+    pub fn has_slot_only_asset(&self, id: &str) -> bool {
+        let wanted = asset_key(id);
+        self.available_assets
+            .iter()
+            .any(|a| a.slot_only && asset_key(&a.id) == wanted)
     }
 
     /// All selectable (non-slot-only) assets whose `group` matches `group_name`.
@@ -563,9 +573,7 @@ pub fn resolve_plan_references<'a>(
                     continue;
                 }
                 if let Some(asset) = bundle.find_asset(raw_id) {
-                    if asset.is_selectable_reference() {
-                        push_asset(asset, item.role.clone(), &mut selected, &mut seen_keys);
-                    }
+                    push_asset(asset, item.role.clone(), &mut selected, &mut seen_keys);
                     continue;
                 }
                 let group_members = bundle.group_assets(raw_id);
@@ -573,6 +581,9 @@ pub fn resolve_plan_references<'a>(
                     for member in group_members {
                         push_asset(member, item.role.clone(), &mut selected, &mut seen_keys);
                     }
+                    continue;
+                }
+                if bundle.has_slot_only_asset(raw_id) {
                     continue;
                 }
                 if !unknown_ids.iter().any(|u| u == &item.id) {
@@ -586,9 +597,7 @@ pub fn resolve_plan_references<'a>(
             for raw_tag in collect_cited_tags(prompt_body) {
                 let target = strip_semantic_prefix(&raw_tag);
                 if let Some(asset) = bundle.find_asset(target) {
-                    if asset.is_selectable_reference() {
-                        push_asset(asset, None, &mut selected, &mut seen_keys);
-                    }
+                    push_asset(asset, None, &mut selected, &mut seen_keys);
                     continue;
                 }
                 let group_members = bundle.group_assets(target);
@@ -704,10 +713,14 @@ pub fn expand_semantic_tags(
     selected_order: &[&AvailableAsset],
     label_by_id: &HashMap<String, String>,
 ) {
-    // Pre-index normalized asset ID -> label and normalized group -> ordered selected labels.
+    // Pre-index normalized selectable asset ID -> label and normalized group -> ordered selected labels.
+    // Skip `slot_only` entries so synthetic context slots can never shadow a user reference of the same name.
     let mut label_by_key: HashMap<String, &str> = HashMap::new();
     let mut asset_by_key: HashMap<String, &AvailableAsset> = HashMap::new();
     for asset in &bundle.available_assets {
+        if !asset.is_selectable_reference() {
+            continue;
+        }
         let key = asset_key(&asset.id);
         asset_by_key.insert(key.clone(), asset);
         if let Some(label) = label_by_id.get(&asset.id) {
@@ -718,6 +731,9 @@ pub fn expand_semantic_tags(
     let mut group_labels: HashMap<String, Vec<String>> = HashMap::new();
     let mut group_meta: HashMap<String, (String, Option<String>)> = HashMap::new();
     for asset in &bundle.available_assets {
+        if !asset.is_selectable_reference() {
+            continue;
+        }
         if let Some(group) = &asset.group {
             let gkey = asset_key(group);
             group_meta
@@ -1032,5 +1048,106 @@ mod tests {
         let selected_refs: Vec<&AvailableAsset> = resolved.selected.iter().map(|(a, _)| *a).collect();
         expand_semantic_tags(&mut body, &bundle, &selected_refs, &labels);
         assert_eq!(body.as_text().unwrap(), "<image1> stands in snowfall.");
+    }
+
+    #[test]
+    fn slot_only_plate_never_shadows_selectable_user_asset_named_plate() {
+        let bundle = PromptBundle {
+            human_prompt: "Place the dinner <plate> on the table.".into(),
+            available_assets: vec![
+                AvailableAsset {
+                    id: "plate".into(),
+                    group: None,
+                    kind: "video".into(),
+                    role: AssetRole::Edit,
+                    asset: "sha256:video_edit_slot".into(),
+                    description: None,
+                    mentioned: true,
+                    locked_edit: true,
+                    locked_include: true,
+                    slot_only: true,
+                    asset_type: None,
+                    metadata: Map::new(),
+                },
+                AvailableAsset {
+                    id: "plate".into(),
+                    group: None,
+                    kind: "image".into(),
+                    role: AssetRole::Reference,
+                    asset: "sha256:ceramic_dinner_plate".into(),
+                    description: Some("Blue ceramic dinner plate".into()),
+                    mentioned: true,
+                    locked_edit: false,
+                    locked_include: false,
+                    slot_only: false,
+                    asset_type: None,
+                    metadata: Map::new(),
+                },
+                AvailableAsset {
+                    id: "first_frame".into(),
+                    group: None,
+                    kind: "image".into(),
+                    role: AssetRole::FirstFrame,
+                    asset: "sha256:slot_first_frame".into(),
+                    description: None,
+                    mentioned: true,
+                    locked_edit: false,
+                    locked_include: false,
+                    slot_only: true,
+                    asset_type: None,
+                    metadata: Map::new(),
+                },
+            ],
+            target_model: "minimax-h3/edit".into(),
+            prompt_form: PromptFormKind::H3Sections,
+            locked_params: BTreeMap::new(),
+            inferable_params: vec![],
+            ref_limits: None,
+            edit_mode: None,
+            negative_prompt: None,
+            aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
+            preserve_blank_edit: false,
+        };
+
+        // `find_asset` skips `slot_only` entries and returns the selectable user asset.
+        let found = bundle.find_asset("plate").expect("user plate asset found");
+        assert!(!found.slot_only);
+        assert_eq!(found.asset, "sha256:ceramic_dinner_plate");
+        assert!(bundle.find_asset("first_frame").is_none());
+        assert!(bundle.has_slot_only_asset("first_frame"));
+
+        // Explicit selection keeps user `"plate"` and ignores purely `slot_only` `"first_frame"`
+        // without flagging it as an unknown ID.
+        let mut body = PromptBody::Text("Set <plate> gently on the oak table.".into());
+        let resolved = resolve_plan_references(
+            &bundle,
+            Some(&[SelectedRef::new("plate"), SelectedRef::new("first_frame")]),
+            &body,
+        );
+        assert_eq!(resolved.selected_ids, vec!["plate"]);
+        assert_eq!(resolved.selected[0].0.asset, "sha256:ceramic_dinner_plate");
+        assert!(resolved.omitted_ids.is_empty());
+        assert!(resolved.unknown_ids.is_empty());
+
+        let selected_refs: Vec<&AvailableAsset> = resolved.selected.iter().map(|(a, _)| *a).collect();
+        let labels = HashMap::from([("plate".to_owned(), "<Picture 1>".to_owned())]);
+        expand_semantic_tags(&mut body, &bundle, &selected_refs, &labels);
+        assert_eq!(body.as_text().unwrap(), "Set <Picture 1> gently on the oak table.");
+
+        // Implicit citation safety net also rescues the user `"plate"` when omitted from `references`.
+        let cited_body = PromptBody::Text("Close-up of <plate>.".into());
+        let cited = resolve_plan_references(&bundle, Some(&[]), &cited_body);
+        assert_eq!(cited.selected_ids, vec!["plate"]);
+        assert_eq!(cited.selected[0].0.asset, "sha256:ceramic_dinner_plate");
+
+        // When the user `"plate"` is omitted, `expand_semantic_tags` degrades `<plate>` cleanly
+        // rather than letting the `slot_only` entry overwrite it and leak `<plate>`.
+        let mut omitted_body = PromptBody::Text("Serve pasta on <plate>.".into());
+        expand_semantic_tags(&mut omitted_body, &bundle, &[], &HashMap::new());
+        assert!(!omitted_body.as_text().unwrap().contains("<plate>"));
+        assert!(omitted_body.as_text().unwrap().contains("Plate"));
     }
 }

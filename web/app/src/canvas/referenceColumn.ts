@@ -1,6 +1,12 @@
 import { characterOf, resolveLook } from "./character/model"
 import type { Tool } from "../api/calcifer"
-import { activeEnhancedModelKey, type EnhancedEntry, lookupTool } from "./autoRoute"
+import {
+  activeEnhancedModelKey,
+  lookupTool,
+  readEnhancedMap,
+  resolveEnhancerMode,
+  selectActiveEnhancedEntry,
+} from "./autoRoute"
 import type { CanvasStore } from "./CanvasStore"
 import { isRenderAsked, type NodeRecord } from "./state"
 import { fieldsOf, mainText, shapeNear } from "./controls"
@@ -54,7 +60,8 @@ export interface TakeReferencesOverride {
 /**
  * Matches a Focus reference chip (`targetName` + optional character `look`) against Qwen-4's
  * `omitted_references` list (`cl-1851`), returning a concise chip badge label (`"Skipped"`,
- * `"Face skipped"`, or `"Body skipped"`).
+ * `"Face skipped"`, or `"Body skipped"`). Normalizes via `nameKey` (folding `_`/`-`/spaces)
+ * and ignores `look === "default"` to match Rust `character.rs`.
  */
 export function matchOmittedReferenceLabel(
   omittedReferences: readonly string[] | null | undefined,
@@ -65,10 +72,12 @@ export function matchOmittedReferenceLabel(
   const omittedSet = new Set(
     omittedReferences
       .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
-      .map((id) => id.trim().toLowerCase()),
+      .map((id) => nameKey(id)),
   )
   if (omittedSet.size === 0) return undefined
-  const base = (look ? `${targetName}.${look}` : targetName).trim().toLowerCase()
+  const cleanLook = look ? nameKey(look) : ""
+  const useLook = cleanLook.length > 0 && cleanLook !== "default"
+  const base = nameKey(useLook ? `${targetName}.${look}` : targetName)
   if (!base) return undefined
   if (omittedSet.has(base)) return "Skipped"
   const faceSkipped = omittedSet.has(`${base}.face`)
@@ -79,29 +88,18 @@ export function matchOmittedReferenceLabel(
   return undefined
 }
 
-function readDraftOmittedReferences(
-  store: CanvasStore,
+export function readDraftOmittedReferences(
+  store: Pick<CanvasStore, "valueOf">,
   name: string,
-  asset: NonNullable<NodeRecord["asset"]>,
+  asset: Pick<NonNullable<NodeRecord["asset"]>, "tool" | "basis">,
+  rewriterSetting = "qwen4",
 ): string[] {
-  const rewriter = String(store.valueOf(name, "rewriter") ?? "").trim().toLowerCase()
-  if (/^(off|raw|none)$/.test(rewriter)) return []
-  const rawEnhanced = store.valueOf(name, "enhanced")
-  if (!rawEnhanced || typeof rawEnhanced !== "object" || Array.isArray(rawEnhanced)) return []
+  const enhancerMode = resolveEnhancerMode(store.valueOf(name, "rewriter"), rewriterSetting)
+  if (enhancerMode === "off") return []
+  const enhancedMap = readEnhancedMap(store.valueOf(name, "enhanced"))
   const modelKey = activeEnhancedModelKey(asset.tool, store.valueOf(name, "models") ?? null)
-  if (!modelKey) return []
-  const enhancedMap = rawEnhanced as Record<string, EnhancedEntry>
-  const stripPrefix = (k: string) => k.trim().replace(/^(_\/|local\/)/, "")
-  const entry =
-    enhancedMap[modelKey] ??
-    Object.entries(enhancedMap).find(([k]) => stripPrefix(k) === modelKey)?.[1]
-  if (!entry || entry.active !== true) return []
-  const basis = asset.basis
-  if (basis) {
-    const plus = basis.indexOf("+")
-    const legacyBasis = plus > 0 ? basis.slice(0, plus) : null
-    if (!entry.basis || (entry.basis !== basis && entry.basis !== legacyBasis)) return []
-  }
+  const entry = selectActiveEnhancedEntry(enhancedMap, modelKey, asset.basis, enhancerMode)
+  if (!entry) return []
   return Array.isArray(entry.omitted_references)
     ? entry.omitted_references.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
     : []
@@ -190,6 +188,7 @@ export function collectFocusReferences(
   view: NodeRecord,
   tools: Map<string, Tool>,
   takeOverride?: TakeReferencesOverride,
+  rewriterSetting = "qwen4",
 ): FocusReferenceItem[] {
   const asset = view.asset
   if (!asset) return []
@@ -244,7 +243,7 @@ export function collectFocusReferences(
   const includeEditTargets = Boolean(takeOverride?.includeEditTargets)
   const omittedRefs = isTakeScoped
     ? (takeOverride.omittedReferences ?? [])
-    : readDraftOmittedReferences(store, name, asset)
+    : readDraftOmittedReferences(store, name, asset, rewriterSetting)
   const plate = toolFields.find(isEditPlate)
   const seen = new Set<string>()
   const editItems: FocusReferenceItem[] = []

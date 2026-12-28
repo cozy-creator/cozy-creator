@@ -1737,17 +1737,11 @@ impl<'a> Binder<'a> {
                 true,
             );
 
-            // Enforce `spec.max` on final post-selection references (never refusing a valid
-            // Qwen-4 subset that already pruned down to `<= spec.max`!).
-            if let Some(max_refs) = spec.max
-                && bound_plan.references.len() > max_refs
-            {
-                let dropped = bound_plan.references.split_off(max_refs);
-                bound_plan.selected_ids.truncate(max_refs);
-                for r in &dropped {
-                    if let Some(key) = r.get("key").and_then(Value::as_str) {
-                        self.left_out(at, key, format!("{} takes {}", self.call.title, at_most(max_refs)));
-                    }
+            // Record `left_out` warnings for any overflow references truncated by `spec.max`
+            // inside Stage 3 (never refusing a valid Qwen-4 subset already pruned to `<= spec.max`).
+            if let Some(max_refs) = spec.max {
+                for id in &bound_plan.truncated_ids {
+                    self.left_out(at, id, format!("{} takes {}", self.call.title, at_most(max_refs)));
                 }
             }
 
@@ -1846,7 +1840,7 @@ impl<'a> Binder<'a> {
                 }
             }
 
-            if is_primary && has_selection {
+            if is_primary && (has_selection || !bound_plan.omitted_ids.is_empty()) {
                 self.bound.selected_references = bound_plan.selected_ids;
                 self.bound.omitted_references = bound_plan.omitted_ids;
             }

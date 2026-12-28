@@ -1256,6 +1256,34 @@ pub(crate) fn compile_bound_bundle(
     Some((bundle, canon))
 }
 
+/// Pick a unique ID for a synthetic `slot_only` context asset so it never collides with a
+/// selectable user reference asset (or character group) of the same normalized name (`cl-1851`).
+fn unique_slot_only_id(existing: &[AvailableAsset], preferred: &str) -> String {
+    let collides = |candidate: &str| {
+        let key = ::api::invocation_plan::asset_key(candidate);
+        existing.iter().any(|a| {
+            ::api::invocation_plan::asset_key(&a.id) == key
+                || a.group
+                    .as_deref()
+                    .is_some_and(|g| ::api::invocation_plan::asset_key(g) == key)
+        })
+    };
+    if !collides(preferred) {
+        return preferred.to_owned();
+    }
+    let prefixed = format!("slot.{preferred}");
+    if !collides(&prefixed) {
+        return prefixed;
+    }
+    for n in 2usize.. {
+        let candidate = format!("slot.{preferred}.{n}");
+        if !collides(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_prompt_bundle(
     package: &str,
@@ -1288,10 +1316,12 @@ fn build_prompt_bundle(
     // Top-level slot assets (`plate`, `image`, `first_frame`, `last_frame`) are shown to Qwen-4
     // for visual context with `slot_only: true` without entering `prompt.references[]`.
     if let Some((kind, asset)) = edits {
+        let preferred = if kind == "video" { "plate" } else { "source_image" };
+        let id = unique_slot_only_id(&available_assets, preferred);
         available_assets.insert(
             0,
             AvailableAsset {
-                id: if kind == "video" { "plate" } else { "source_image" }.to_owned(),
+                id,
                 group: None,
                 kind: kind.to_owned(),
                 role: AssetRole::Edit,
@@ -1315,8 +1345,9 @@ fn build_prompt_bundle(
                 .iter()
                 .any(|a| a.asset == asset && a.role == role)
         {
+            let id = unique_slot_only_id(&available_assets, slot_name);
             available_assets.push(AvailableAsset {
-                id: slot_name.to_owned(),
+                id,
                 group: None,
                 kind: "image".to_owned(),
                 role,

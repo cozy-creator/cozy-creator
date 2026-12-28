@@ -253,7 +253,7 @@ impl PromptForm {
                 PromptBody::JsonObject(obj)
             }
             Self::H3Sections => {
-                if self.missed_by(trimmed, with_media).is_none() {
+                if trimmed.lines().any(|l| parse_section_line(l).is_some()) {
                     return PromptBody::Text(human_prompt.to_owned());
                 }
                 let shot = if trimmed.starts_with("[Shot ") {
@@ -434,6 +434,28 @@ mod tests {
         assert_eq!(
             PromptForm::H3Sections.render_direct(pre_h3, &refs, false),
             PromptBody::Text(pre_h3.into())
+        );
+
+        // 8. Partial H3 section prompts (e.g. starting with `subject_definitions:` or `summary:`
+        // without `detailed_description:`) pass through untouched without double-wrapping.
+        let partial_summary = "summary:\nA hero walks down a sunlit street.";
+        assert_eq!(
+            PromptForm::H3Sections.render_direct(partial_summary, &[], false),
+            PromptBody::Text(partial_summary.into())
+        );
+        assert_eq!(
+            PromptForm::H3Sections.render_direct(partial_summary, &refs, false),
+            PromptBody::Text(partial_summary.into())
+        );
+        let partial_subjects = "subject_definitions:\n<Subject 1> is <Picture 1>.\n\nsummary:\nWalks.";
+        assert_eq!(
+            PromptForm::H3Sections.render_direct(partial_subjects, &refs, false),
+            PromptBody::Text(partial_subjects.into())
+        );
+        let bracket_summary = "[summary] A train crosses a bridge.";
+        assert_eq!(
+            PromptForm::H3Sections.render_direct(bracket_summary, &[], false),
+            PromptBody::Text(bracket_summary.into())
         );
     }
 }

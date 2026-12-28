@@ -3,12 +3,20 @@ import { useConnection } from "../app/Connection"
 import { AsWritten, useRewriterSetting } from "../panels/common"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
-import { activeEnhancedModelKey, lookupTool, type EnhancedEntry } from "./autoRoute"
+import {
+  activeEnhancedModelKey,
+  lookupEnhancedForModelKey,
+  lookupTool,
+  readEnhancedMap,
+  resolveEnhancerMode,
+  selectActiveEnhancedEntry,
+  type EnhancedEntry,
+} from "./autoRoute"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { formatInferredParamChips } from "./inferredParams"
 
-export { activeEnhancedModelKey, type EnhancedEntry }
+export { activeEnhancedModelKey, resolveEnhancerMode, selectActiveEnhancedEntry, type EnhancedEntry }
 
 const IDLE_ENHANCE_MS = 1800
 
@@ -38,63 +46,11 @@ export function mergePinnedReferences(existing: readonly string[] | null | undef
   return out
 }
 
-function readEnhancedMap(raw: unknown): Record<string, EnhancedEntry> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
-  return raw as Record<string, EnhancedEntry>
-}
-
 function stripKeyPrefix(raw: string): string {
   const trimmed = raw.trim()
   if (trimmed.startsWith("_/")) return trimmed.slice(2).trim()
   if (trimmed.startsWith("local/")) return trimmed.slice(6).trim()
   return trimmed
-}
-
-function lookupEnhancedForModelKey(
-  enhancedMap: Record<string, EnhancedEntry>,
-  modelKey: string | null,
-): EnhancedEntry | undefined {
-  if (!modelKey) return undefined
-  if (Object.prototype.hasOwnProperty.call(enhancedMap, modelKey)) {
-    return enhancedMap[modelKey]
-  }
-  const match = Object.entries(enhancedMap).find(([k]) => stripKeyPrefix(k) === modelKey)
-  return match?.[1]
-}
-
-/**
- * Selects ONLY the active model's enhanced entry (never leaking an entry written for a different
- * model such as `minimax-h3-image` after switching the card to `qwen-image-2`, `cl-1740`).
- */
-export function selectActiveEnhancedEntry(
-  enhancedMap: Record<string, EnhancedEntry>,
-  modelKey: string | null,
-  basis: string | null | undefined,
-  enhancerMode: string,
-): EnhancedEntry | undefined {
-  if (!modelKey || !basis || enhancerMode === "off") return undefined
-  const held = lookupEnhancedForModelKey(enhancedMap, modelKey)
-  if (!held || held.active !== true) return undefined
-  if (held.rewriter !== enhancerMode) return undefined
-  // One saved without a length and sound stands for any (`basis_holds`, cr-675).
-  const plus = basis.indexOf("+")
-  const legacyBasis = plus > 0 ? basis.slice(0, plus) : null
-  if (!held.basis || (held.basis !== basis && held.basis !== legacyBasis)) return undefined
-  return held
-}
-
-/** Matches `api::canonical_prompt::is_valid_custom_target` (`<org>/<pkg>/<fn>[@rel]`). */
-function isCustomEnhancerTarget(raw: string): boolean {
-  if (!raw || raw.length > 256 || raw.includes("..")) return false
-  const at = raw.indexOf("@")
-  const base = at >= 0 ? raw.slice(0, at) : raw
-  const rel = at >= 0 ? raw.slice(at + 1) : null
-  if (rel !== null && !/^[A-Za-z0-9._+-]+$/.test(rel)) return false
-  const parts = base.split("/")
-  return (
-    parts.length === 3 &&
-    parts.every((seg) => seg.length > 0 && !/^\.+$/.test(seg) && /^[A-Za-z0-9._-]+$/.test(seg))
-  )
 }
 
 /** What it mentions has a box with nothing in it yet: then a rewrite can't say what it was written from, and no render would send it. */
@@ -124,18 +80,9 @@ export function EnhancedPromptDrawer({
 
   // The box's own choice as a render reads it (`EnhancerMode::parse_lenient`), else Settings'.
   const own = String(store.valueOf(name, "rewriter") ?? "").trim()
-  const ownLower = own.toLowerCase()
-  const skips = /^(off|raw|none)$/.test(ownLower)
+  const skips = /^(off|raw|none)$/.test(own.toLowerCase())
   const setting = useRewriterSetting()
-  const enhancerMode = skips
-    ? "off"
-    : /^(native|official)$/.test(ownLower)
-      ? "official"
-      : /^(qwen-?4|auto|default|(_\/)?prompt-enhancer\/enhance)$/.test(ownLower)
-        ? "qwen4"
-        : isCustomEnhancerTarget(own)
-          ? own
-          : setting
+  const enhancerMode = resolveEnhancerMode(own, setting)
   const off = enhancerMode === "off"
   const tool = view.asset?.tool ?? null
   const serverTool = view.serverAsset?.tool ?? null

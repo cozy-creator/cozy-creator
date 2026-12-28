@@ -66,7 +66,7 @@ const {
   selectActiveEnhancedEntry,
   skippedRefsPillText,
 } = await import("../src/canvas/EnhancedPromptDrawer.tsx")
-const { matchOmittedReferenceLabel } = await import("../src/canvas/referenceColumn.ts")
+const { matchOmittedReferenceLabel, readDraftOmittedReferences } = await import("../src/canvas/referenceColumn.ts")
 
 describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-1740)", () => {
   it("matches Rust format::model_key across prefixes, releases, primary checkpoints, and auxiliary slots", () => {
@@ -246,8 +246,59 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
     assert.equal(matchOmittedReferenceLabel(["ashlyn.face"], "Ashlyn"), "Face skipped")
     assert.equal(matchOmittedReferenceLabel(["ashlyn.body"], "Ashlyn"), "Body skipped")
     assert.equal(matchOmittedReferenceLabel(["ashlyn.body", "ashlyn.face"], "Ashlyn"), "Skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.face"], "Ashlyn", "default"), "Face skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.face"], "Ashlyn", "Default"), "Face skipped")
     assert.equal(matchOmittedReferenceLabel(["ashlyn.winter.face"], "Ashlyn", "winter"), "Face skipped")
-    assert.equal(matchOmittedReferenceLabel(["beach_ref"], "Beach_Ref"), "Skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn_girl.winter-coat.body"], "Ashlyn-Girl", "Winter_Coat"), "Body skipped")
+    assert.equal(matchOmittedReferenceLabel(["beach-ref"], "Beach_Ref"), "Skipped")
     assert.equal(matchOmittedReferenceLabel(["ashlyn.face"], "Other"), undefined)
+  })
+
+  it("respects global Settings rewriter mode and entry.rewriter in readDraftOmittedReferences (cl-1851)", () => {
+    const makeStore = (fields) => ({
+      valueOf(_name, field) {
+        return fields[field]
+      },
+    })
+    const enhanced = {
+      "ideogram-4-6/generate": {
+        prompt: "{\"instruction_caption\":{\"high_level_instruction\":\"...\"}}",
+        active: true,
+        basis: "basis-1",
+        rewriter: "qwen4",
+        omitted_references: ["ashlyn.face"],
+      },
+    }
+    const asset = { tool: "ideogram-4-6/generate", basis: "basis-1" }
+
+    // Active qwen4 entry with global Settings = "qwen4" reports omitted refs.
+    assert.deepEqual(
+      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", asset, "qwen4"),
+      ["ashlyn.face"],
+    )
+    // Switching global Settings to "off" or "official" clears stale qwen4 skipped badges!
+    assert.deepEqual(
+      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", asset, "off"),
+      [],
+    )
+    assert.deepEqual(
+      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", asset, "official"),
+      [],
+    )
+    // Explicit per-box rewriter override ("qwen4") still matches even if global Settings is "off".
+    assert.deepEqual(
+      readDraftOmittedReferences(makeStore({ enhanced, rewriter: "qwen4" }), "Shot", asset, "off"),
+      ["ashlyn.face"],
+    )
+    // Explicit per-box rewriter = "off" suppresses badges even if global Settings is "qwen4".
+    assert.deepEqual(
+      readDraftOmittedReferences(makeStore({ enhanced, rewriter: "off" }), "Shot", asset, "qwen4"),
+      [],
+    )
+    // Missing asset.basis returns [] (matching selectActiveEnhancedEntry).
+    assert.deepEqual(
+      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", { tool: "ideogram-4-6/generate", basis: undefined }, "qwen4"),
+      [],
+    )
   })
 })

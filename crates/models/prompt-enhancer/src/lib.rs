@@ -434,7 +434,8 @@ fn build_qwen4_user_prompt(
         for (idx, asset) in bundle.available_assets.iter().enumerate() {
             let mut tags: Vec<String> = Vec::new();
             if let Some(group) = &asset.group {
-                tags.push(format!("group: {group}"));
+                let safe_group = group.replace("<__media__>", "");
+                tags.push(format!("group: {}", safe_group.trim()));
             }
             if !asset.kind.eq_ignore_ascii_case("image") {
                 tags.push(format!("kind: {}", asset.kind));
@@ -450,7 +451,8 @@ fn build_qwen4_user_prompt(
             } else if !asset.mentioned {
                 tags.push("mentioned: false".to_owned());
             }
-            out.push_str(&format!("- <{}> ({})", asset.id, tags.join(", ")));
+            let safe_id = asset.id.replace("<__media__>", "");
+            out.push_str(&format!("- <{}> ({})", safe_id.trim(), tags.join(", ")));
             if attached_image_indices.contains(&idx) {
                 out.push_str(": <__media__>");
             }
@@ -516,10 +518,10 @@ fn build_qwen4_user_prompt(
     if let Some(hear_source_audio) = bundle.hear_source_audio {
         req_obj.insert("hear_source_audio".into(), json!(hear_source_audio));
     }
-    out.push_str(
-        &serde_json::to_string_pretty(&Value::Object(req_obj))
-            .unwrap_or_else(|_| bundle.human_prompt.clone()),
-    );
+    let req_json = serde_json::to_string_pretty(&Value::Object(req_obj))
+        .unwrap_or_else(|_| bundle.human_prompt.clone())
+        .replace("<__media__>", "");
+    out.push_str(&req_json);
     out
 }
 

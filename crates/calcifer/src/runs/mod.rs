@@ -1038,6 +1038,10 @@ pub(crate) struct Unwritten {
     /// parameters can never override user-set values (`xs-291`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     explicit_fields: std::collections::BTreeSet<String>,
+    /// Normalized entrypoint manifest persisted for non-builtin (e.g. third-party `.wasm`)
+    /// packages so Stage 3 binding applies identically without `api::builtins::find` (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    callable_doc: Option<serde_json::Value>,
 }
 
 /// Output of applying an enhanced [`crate::enhance::EnhancedResult`] onto a queued run (`cl-1851`).
@@ -1059,18 +1063,37 @@ impl Unwritten {
         run: &crate::store::RunRow,
         made: &crate::enhance::EnhancedResult,
     ) -> Option<AppliedPlan> {
+        self.apply_plan_spec(&run.spec, made)
+    }
+
+    pub(crate) fn apply_plan_spec(
+        &self,
+        spec: &v1::RunSpec,
+        made: &crate::enhance::EnhancedResult,
+    ) -> Option<AppliedPlan> {
         let typed: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_str(run.spec.payload.as_ref()?.get()).ok()?;
+            serde_json::from_str(spec.payload.as_ref()?.get()).ok()?;
         let mut sent = typed.clone();
 
-        if let Some(bundle) = self.rewriting.bundle.as_ref()
-            && let Some(builtin) = ::api::builtins::find(&self.package)
-            && let Some(callable) = builtin
-                .interface()
-                .callables
-                .into_iter()
-                .find(|c| c.name == self.entrypoint)
-        {
+        if let Some(bundle) = self.rewriting.bundle.as_ref() {
+            let callable: ::api::interface::Callable = ::api::builtins::find(&self.package)
+                .and_then(|builtin| {
+                    builtin
+                        .interface()
+                        .callables
+                        .into_iter()
+                        .find(|c| c.name == self.entrypoint)
+                })
+                .or_else(|| {
+                    self.callable_doc
+                        .as_ref()
+                        .and_then(|raw| ::api::interface::normalized_function(raw).ok())
+                        .and_then(|norm| serde_json::from_value(norm.into_owned()).ok())
+                })
+                .unwrap_or_else(|| {
+                    serde_json::from_value(serde_json::json!({ "name": self.entrypoint }))
+                        .expect("minimal callable deserializes")
+                });
             let prompt_spec = callable
                 .request
                 .fields
@@ -1088,7 +1111,20 @@ impl Unwritten {
                     .map(|id| ::api::invocation_plan::SelectedRef::new(id.clone()))
                     .collect()
             });
-            let form = crate::project::binder::prompt_form_for_package(&self.package);
+            let form = match ::api::builtins::find(&self.package) {
+                Some(_) => crate::project::binder::prompt_form_for_package(&self.package),
+                None => match bundle.prompt_form {
+                    ::api::invocation_plan::PromptFormKind::Json => {
+                        ::api::invocation_plan::PromptForm::Json { keys: &[], with_media: &[] }
+                    }
+                    ::api::invocation_plan::PromptFormKind::H3Sections => {
+                        ::api::invocation_plan::PromptForm::H3Sections
+                    }
+                    ::api::invocation_plan::PromptFormKind::Words => {
+                        ::api::invocation_plan::PromptForm::Words
+                    }
+                },
+            };
             let plan = ::api::invocation_plan::InvocationPlan {
                 references: plan_refs,
                 params: made.params.clone(),
@@ -1126,15 +1162,29 @@ impl Unwritten {
                 }
             }
             let ref_prefix = format!("{}.references.", self.field);
-            let inputs = if !bound.omitted_ids.is_empty() {
-                let by_digest: std::collections::HashMap<&str, &v1::InputFile> = run
-                    .spec
+            let existing_ref_digests: Vec<&str> = {
+                let mut existing: Vec<&v1::InputFile> = spec
+                    .inputs
+                    .iter()
+                    .filter(|i| i.field.starts_with(&ref_prefix))
+                    .collect();
+                existing.sort_by_key(|i| i.order);
+                existing.into_iter().map(|i| i.digest.as_str()).collect()
+            };
+            let next_ref_digests: Vec<&str> = bound
+                .references
+                .iter()
+                .filter_map(|r| r.get("file").and_then(serde_json::Value::as_str))
+                .collect();
+            let inputs = if !existing_ref_digests.is_empty()
+                && (!bound.omitted_ids.is_empty() || existing_ref_digests != next_ref_digests)
+            {
+                let by_digest: std::collections::HashMap<&str, &v1::InputFile> = spec
                     .inputs
                     .iter()
                     .map(|i| (i.digest.as_str(), i))
                     .collect();
-                let mut next_inputs: Vec<v1::InputFile> = run
-                    .spec
+                let mut next_inputs: Vec<v1::InputFile> = spec
                     .inputs
                     .iter()
                     .filter(|i| !i.field.starts_with(&ref_prefix))
@@ -1549,6 +1599,14 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             match submit.goes.as_mut() {
                 Some(goes) => goes.divide = true,
                 None => {
+                    let callable_doc = ::api::builtins::find(package)
+                        .is_none()
+                        .then(|| {
+                            ::api::interface::entrypoint(card_doc, &callable.name)
+                                .and_then(|entry| ::api::interface::normalized_function(entry).ok())
+                                .map(|norm| norm.into_owned())
+                        })
+                        .flatten();
                     notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
                     unwritten = Some(Unwritten {
                         rewriting,
@@ -1556,6 +1614,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                         package: package.to_owned(),
                         entrypoint: callable.name.clone(),
                         explicit_fields: explicit_fields.clone(),
+                        callable_doc,
                     });
                 }
             }
@@ -3074,12 +3133,11 @@ pub(crate) mod tests {
         };
         deep(async move {
             let (by_box, by_run) = (json!(WORDS), with_pictures(WORDS, ["Mara", "Stage"], None));
-            let h3_direct = "subject_definitions:\n- <Picture 1>: edit\n- <Picture 2>: reference\n\ndetailed_description:\n[Shot 1] <Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat.";
             for (tool, words) in [
                 ("flux.3-klein/image", "image 2 takes the seat of the woman in image 1. Nobody but image 2 wears a hat."),
                 ("qwen-image-2/image", "<image2> takes the seat of the woman in <image1>. Nobody but <image2> wears a hat."),
-                ("minimax-h3-image/generate", h3_direct),
-                ("p-h3-image/generate", h3_direct),
+                ("minimax-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
+                ("p-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
             ] {
                 let rewriter = sent(tool, &by_box, false).await;
                 assert_eq!(sent(tool, &by_run, false).await, rewriter, "{tool}, its rewriter");
@@ -4861,6 +4919,234 @@ pub(crate) mod tests {
             "A vivid shot of image 1 riding a maple skateboard down a sunlit street."
         );
         assert_eq!(payload["prompt"]["references"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unwritten_apply_plan_binds_non_builtin_wasm_package_and_reorders_inputs() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use super::{Unwritten, bind, v1};
+        use ::api::{
+            canonical_prompt::EnhancerMode,
+            invocation_plan::{AssetRole, AvailableAsset, PromptBundle, PromptFormKind},
+            param_inference::InferableParamSpec,
+        };
+        use serde_json::{Map, Value, json};
+
+        let wasm_pkg = "alice/custom-image";
+        assert!(::api::builtins::find(wasm_pkg).is_none());
+
+        let callable_doc = json!({
+            "name": "generate",
+            "request": {
+                "fields": [
+                    {
+                        "name": "prompt",
+                        "type": {
+                            "prompt": {
+                                "kinds": ["image"],
+                                "max": 4,
+                                "promote_edit_to_front": true,
+                                "labels": [{ "as": "<ref:{n}>" }]
+                            }
+                        }
+                    },
+                    { "name": "aspect_ratio", "type": "shape", "extra": { "inferable": true } },
+                    { "name": "steps", "type": "int", "extra": { "inferable": true } }
+                ]
+            }
+        });
+
+        let digest_body = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let digest_face = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        let bundle = PromptBundle {
+            human_prompt: "<hero> walking away on a beach".into(),
+            available_assets: vec![
+                AvailableAsset {
+                    id: "hero.body".into(),
+                    group: Some("hero".into()),
+                    kind: "image".into(),
+                    role: AssetRole::CharacterBody,
+                    asset: digest_body.into(),
+                    description: Some("Full body sheet".into()),
+                    mentioned: true,
+                    locked_edit: false,
+                    locked_include: false,
+                    slot_only: false,
+                    asset_type: Some("character".into()),
+                    metadata: Map::new(),
+                },
+                AvailableAsset {
+                    id: "hero.face".into(),
+                    group: Some("hero".into()),
+                    kind: "image".into(),
+                    role: AssetRole::CharacterFace,
+                    asset: digest_face.into(),
+                    description: Some("Face closeup sheet".into()),
+                    mentioned: true,
+                    locked_edit: false,
+                    locked_include: false,
+                    slot_only: false,
+                    asset_type: Some("character".into()),
+                    metadata: Map::new(),
+                },
+            ],
+            target_model: format!("{wasm_pkg}/generate"),
+            prompt_form: PromptFormKind::Words,
+            locked_params: BTreeMap::from([("steps".into(), json!(20))]),
+            inferable_params: vec![
+                InferableParamSpec {
+                    name: "aspect_ratio".into(),
+                    ty: "aspect_ratio".into(),
+                    choices: vec![],
+                    min: None,
+                    min_exclusive: false,
+                    max: None,
+                    max_exclusive: false,
+                    min_ratio: Some(0.25),
+                    max_ratio: Some(4.0),
+                    allowed_ratios: vec![],
+                    default: None,
+                },
+                InferableParamSpec {
+                    name: "steps".into(),
+                    ty: "int".into(),
+                    choices: vec![],
+                    min: Some(1.0),
+                    min_exclusive: false,
+                    max: Some(50.0),
+                    max_exclusive: false,
+                    min_ratio: None,
+                    max_ratio: None,
+                    allowed_ratios: vec![],
+                    default: None,
+                },
+            ],
+            ref_limits: None,
+            edit_mode: None,
+            negative_prompt: None,
+            aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
+            preserve_blank_edit: false,
+        };
+
+        let rewriting: crate::enhance::Rewriting = serde_json::from_value(json!({
+            "target": "_/prompt-enhancer/enhance",
+            "input": {},
+            "cache_key": "test-wasm-key",
+            "mode": EnhancerMode::Qwen4,
+            "label": "Qwen-4",
+            "inferable_params": bundle.inferable_params,
+            "bundle": bundle,
+            "pinned_references": [],
+            "model": format!("{wasm_pkg}/generate"),
+            "in_form": false
+        }))
+        .expect("rewriting deserializes");
+
+        let unwritten = Unwritten {
+            rewriting,
+            field: "prompt".into(),
+            package: wasm_pkg.into(),
+            entrypoint: "generate".into(),
+            explicit_fields: BTreeSet::from(["steps".into()]),
+            callable_doc: Some(callable_doc),
+        };
+        // Verify round-trip persistence through SQLite job JSON preserves `callable_doc`.
+        let encoded = serde_json::to_vec(&unwritten).expect("unwritten serializes");
+        let unwritten: Unwritten = serde_json::from_slice(&encoded).expect("unwritten deserializes");
+
+        let initial_payload = json!({
+            "prompt": {
+                "text": "<hero> walking away on a beach",
+                "references": [
+                    { "key": "hero.body", "type": "image", "file": digest_body, "role": "reference" },
+                    { "key": "hero.face", "type": "image", "file": digest_face, "role": "reference" }
+                ]
+            },
+            "steps": 20
+        });
+        let spec = v1::RunSpec {
+            payload: Some(bind::json_object(initial_payload.as_object().unwrap())),
+            inputs: vec![
+                v1::InputFile {
+                    field: "prompt.references.0.file".into(),
+                    digest: digest_body.into(),
+                    length: 1024,
+                    media_type: "image/png".into(),
+                    order: 0,
+                },
+                v1::InputFile {
+                    field: "prompt.references.1.file".into(),
+                    digest: digest_face.into(),
+                    length: 1024,
+                    media_type: "image/png".into(),
+                    order: 1,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Omitting `hero.face` expands `<hero>` -> `<ref:1>`, prunes references & `spec.inputs`,
+        //    and applies only non-locked inferred params (`aspect_ratio`, never user-locked `steps`).
+        let made = crate::enhance::EnhancedResult {
+            prompt: "Rear view of <hero> walking toward sunset waves.".into(),
+            rewriter: "qwen4".into(),
+            rewriter_label: "Qwen-4".into(),
+            checkpoint: String::new(),
+            reused: false,
+            timing_ms: 100,
+            params: BTreeMap::from([
+                ("aspect_ratio".into(), json!("16:9")),
+                ("steps".into(), json!(8)),
+            ]),
+            selected_references: vec!["hero.body".into()],
+            omitted_references: vec!["hero.face".into()],
+            pinned_references: vec![],
+        };
+        let applied = unwritten
+            .apply_plan_spec(&spec, &made)
+            .expect("stage 3 binds non-builtin wasm");
+        let sent: Value = serde_json::from_str(applied.payload.get()).unwrap();
+        assert_eq!(
+            sent["prompt"]["text"],
+            json!("Rear view of <ref:1> walking toward sunset waves.")
+        );
+        assert_eq!(sent["prompt"]["references"].as_array().unwrap().len(), 1);
+        assert_eq!(sent["prompt"]["references"][0]["file"], json!(digest_body));
+        assert_eq!(sent["aspect_ratio"], json!("16:9"));
+        assert_eq!(sent["steps"], json!(20));
+        assert_eq!(applied.selected_references, vec!["hero.body"]);
+        assert_eq!(applied.omitted_references, vec!["hero.face"]);
+        let pruned_inputs = applied.inputs.expect("inputs pruned for omitted ref");
+        assert_eq!(pruned_inputs.len(), 1);
+        assert_eq!(pruned_inputs[0].digest, digest_body);
+        assert_eq!(pruned_inputs[0].field, "prompt.references.0.file");
+        assert_eq!(pruned_inputs[0].order, 0);
+
+        // 2. Reordering references without omitting any also reorders `spec.inputs` to match.
+        let reordered_made = crate::enhance::EnhancedResult {
+            prompt: "Close-up of <hero.face> alongside <hero.body>.".into(),
+            selected_references: vec!["hero.face".into(), "hero.body".into()],
+            omitted_references: vec![],
+            ..made
+        };
+        let reordered = unwritten
+            .apply_plan_spec(&spec, &reordered_made)
+            .expect("stage 3 binds reordered refs");
+        let sent_reordered: Value = serde_json::from_str(reordered.payload.get()).unwrap();
+        assert_eq!(
+            sent_reordered["prompt"]["text"],
+            json!("Close-up of <ref:1> alongside <ref:2>.")
+        );
+        let reordered_inputs = reordered.inputs.expect("inputs reordered to match references");
+        assert_eq!(reordered_inputs.len(), 2);
+        assert_eq!(reordered_inputs[0].digest, digest_face);
+        assert_eq!(reordered_inputs[0].field, "prompt.references.0.file");
+        assert_eq!(reordered_inputs[1].digest, digest_body);
+        assert_eq!(reordered_inputs[1].field, "prompt.references.1.file");
     }
 }
 

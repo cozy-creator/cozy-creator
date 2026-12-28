@@ -1,4 +1,5 @@
 import { type CSSProperties, type MouseEvent, type ReactNode, memo, useEffect, useState } from "react"
+import { useRewriterSetting } from "../panels/common"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import { AssetEdit, InFrame, TextAsset } from "./AssetEdit"
@@ -251,6 +252,7 @@ const CardBody = memo(function CardBody({
   const [cropping, setCropping] = useState(false)
   const [sourcePreviewFor, setSourcePreviewFor] = useState<string | null>(null)
   const { drafts: cardDrafts, activeDraftId } = useDraftTakes(name)
+  const rewriterSetting = useRewriterSetting()
 
   // Its first text has taken the keys.
   useEffect(() => {
@@ -306,7 +308,7 @@ const CardBody = memo(function CardBody({
       : undefined
   const focusRefs =
     view.ui.here && view.asset && !view.asset.timeline
-      ? collectFocusReferences(store, name, view, tools, takeRefsOverride)
+      ? collectFocusReferences(store, name, view, tools, takeRefsOverride, rewriterSetting)
       : []
 
   const vm = deriveCardViewModel({

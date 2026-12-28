@@ -91,30 +91,56 @@ fn inferable_param_schema(spec: &InferableParamSpec) -> Option<Value> {
         }
         "int" => {
             obj.insert("type".into(), json!("integer"));
-            if let Some(lo) = spec.min.filter(|v| v.is_finite() && v.abs() < 9e15) {
+            let lo = spec.min.filter(|v| v.is_finite() && v.abs() < 9e15).map(|v| {
                 if spec.min_exclusive {
-                    obj.insert("exclusiveMinimum".into(), json!(lo.floor() as i64));
+                    ("exclusiveMinimum", v.floor() as i64)
                 } else {
-                    obj.insert("minimum".into(), json!(lo.ceil() as i64));
+                    ("minimum", v.ceil() as i64)
                 }
-            }
-            if let Some(hi) = spec.max.filter(|v| v.is_finite() && v.abs() < 9e15) {
+            });
+            let hi = spec.max.filter(|v| v.is_finite() && v.abs() < 9e15).map(|v| {
                 if spec.max_exclusive {
-                    obj.insert("exclusiveMaximum".into(), json!(hi.ceil() as i64));
+                    ("exclusiveMaximum", v.ceil() as i64)
                 } else {
-                    obj.insert("maximum".into(), json!(hi.floor() as i64));
+                    ("maximum", v.floor() as i64)
+                }
+            });
+            let valid_bounds = match (lo, hi) {
+                (Some((lk, lv)), Some((hk, hv))) => {
+                    let min_val = if lk == "exclusiveMinimum" { lv.saturating_add(1) } else { lv };
+                    let max_val = if hk == "exclusiveMaximum" { hv.saturating_sub(1) } else { hv };
+                    min_val <= max_val
+                }
+                _ => true,
+            };
+            if valid_bounds {
+                if let Some((k, v)) = lo {
+                    obj.insert(k.into(), json!(v));
+                }
+                if let Some((k, v)) = hi {
+                    obj.insert(k.into(), json!(v));
                 }
             }
         }
         "float" => {
             obj.insert("type".into(), json!("number"));
-            if let Some(lo) = spec.min.filter(|v| v.is_finite() && v.abs() < 9e15) {
-                let key = if spec.min_exclusive { "exclusiveMinimum" } else { "minimum" };
-                obj.insert(key.into(), json!(lo));
-            }
-            if let Some(hi) = spec.max.filter(|v| v.is_finite() && v.abs() < 9e15) {
-                let key = if spec.max_exclusive { "exclusiveMaximum" } else { "maximum" };
-                obj.insert(key.into(), json!(hi));
+            let lo = spec.min.filter(|v| v.is_finite() && v.abs() < 9e15);
+            let hi = spec.max.filter(|v| v.is_finite() && v.abs() < 9e15);
+            let valid_bounds = match (lo, hi) {
+                (Some(l), Some(h)) => {
+                    if spec.min_exclusive || spec.max_exclusive { l < h } else { l <= h }
+                }
+                _ => true,
+            };
+            if valid_bounds {
+                if let Some(l) = lo {
+                    let key = if spec.min_exclusive { "exclusiveMinimum" } else { "minimum" };
+                    obj.insert(key.into(), json!(l));
+                }
+                if let Some(h) = hi {
+                    let key = if spec.max_exclusive { "exclusiveMaximum" } else { "maximum" };
+                    obj.insert(key.into(), json!(h));
+                }
             }
         }
         "seed" => {
@@ -289,6 +315,8 @@ fn build_prompt_schema(bundle: &PromptBundle, form: PromptForm) -> Value {
             "maxLength": MAX_PROMPT_TEXT_LEN
         }),
         PromptForm::Json { .. } => {
+            // Ideogram 4.6 is currently the sole `PromptForm::Json` model; extend with a per-shape
+            // match here if future JSON-form models declare distinct `keys` / `with_media` schemas.
             let has_selectable = !bundle.selectable_asset_ids().is_empty();
             if !has_selectable {
                 ideogram_t2i_schema()

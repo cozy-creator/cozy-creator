@@ -29,8 +29,12 @@ pub struct BoundInvocationPlan {
     pub references: Vec<Value>,
     /// Canonical semantic IDs kept in this model call (in final post-promotion slot order).
     pub selected_ids: Vec<String>,
-    /// Canonical semantic IDs offered in `bundle.available_assets` that were omitted.
+    /// Canonical semantic IDs offered in `bundle.available_assets` that were omitted (including
+    /// any overflow assets truncated by `prompt_spec.max`).
     pub omitted_ids: Vec<String>,
+    /// Subset of `omitted_ids` dropped solely due to `prompt_spec.max` overflow (enforced before
+    /// label rendering and semantic tag expansion so no dangling native label ever leaks).
+    pub truncated_ids: Vec<String>,
     /// Validated inferred parameters applied strictly under user-locked precedence (`xs-291`).
     pub applied_params: BTreeMap<String, Value>,
     /// Structured non-fatal warnings (e.g. unknown reference IDs ignored from a custom enhancer).
@@ -100,6 +104,23 @@ pub fn bind_invocation_plan(
         paired[..=edit_pos].rotate_right(1);
     }
 
+    // Enforce `spec.max` BEFORE label rendering and semantic tag expansion so no dangling native
+    // `<imageN>` / `image N` label ever remains in `prompt_text`, and overflow IDs are recorded
+    // cleanly in both `truncated_ids` and `omitted_ids`.
+    let mut omitted_ids = resolved.omitted_ids;
+    let mut truncated_ids = Vec::new();
+    if let Some(max_refs) = prompt_spec.and_then(|s| s.max)
+        && paired.len() > max_refs
+    {
+        let dropped = paired.split_off(max_refs);
+        for (asset, _) in dropped {
+            truncated_ids.push(asset.id.clone());
+            if !omitted_ids.iter().any(|id| id == &asset.id) {
+                omitted_ids.push(asset.id.clone());
+            }
+        }
+    }
+
     let ordered_assets: Vec<&AvailableAsset> = paired.iter().map(|(a, _)| *a).collect();
     let references: Vec<Value> = paired.into_iter().map(|(_, v)| v).collect();
     let selected_ids: Vec<String> = ordered_assets.iter().map(|a| a.id.clone()).collect();
@@ -156,7 +177,8 @@ pub fn bind_invocation_plan(
         prompt_text,
         references,
         selected_ids,
-        omitted_ids: resolved.omitted_ids,
+        omitted_ids,
+        truncated_ids,
         applied_params,
         warnings,
     }
@@ -320,6 +342,60 @@ mod tests {
         assert_eq!(
             parsed["instruction_caption"]["high_level_instruction"],
             json!("image 1 and image 2 walking on a beach at sunset")
+        );
+    }
+
+    #[test]
+    fn stage3_enforces_spec_max_before_labeling_and_tag_expansion() {
+        let (callable, mut spec) = ideogram_callable_and_spec();
+        spec.max = Some(2);
+        let mut bundle = ashlyn_bundle(PromptFormKind::Words);
+        bundle.available_assets.push(AvailableAsset {
+            id: "beach_plate".into(),
+            group: None,
+            kind: "image".into(),
+            role: AssetRole::Edit,
+            asset: "sha256:eeee".into(),
+            description: Some("Sunset beach plate".into()),
+            mentioned: true,
+            locked_edit: true,
+            locked_include: true,
+            slot_only: false,
+            asset_type: None,
+            metadata: Map::new(),
+        });
+        // All 3 assets selected (`beach_plate` promoted to slot 0, `ashlyn.body` slot 1,
+        // `ashlyn.face` overflows `spec.max == 2` and must be truncated BEFORE labeling).
+        let plan = InvocationPlan {
+            references: Some(vec![
+                SelectedRef::new("ashlyn.body"),
+                SelectedRef::new("ashlyn.face"),
+                SelectedRef::new("beach_plate"),
+            ]),
+            params: BTreeMap::new(),
+            prompt: PromptBody::Text(
+                "Edit <beach_plate> to place <ashlyn> (<ashlyn.face>) walking on the sand.".into(),
+            ),
+        };
+
+        let bound = bind_invocation_plan(&bundle, plan, &callable, Some(&spec), &Map::new(), true);
+        assert_eq!(bound.references.len(), 2);
+        assert_eq!(bound.selected_ids, vec!["beach_plate", "ashlyn.body"]);
+        assert_eq!(bound.truncated_ids, vec!["ashlyn.face"]);
+        assert_eq!(bound.omitted_ids, vec!["ashlyn.face"]);
+        assert!(
+            !bound.prompt_text.contains("image 3"),
+            "dangling native label leaked into prompt: {}",
+            bound.prompt_text
+        );
+        assert!(
+            !bound.prompt_text.contains("<ashlyn.face>"),
+            "raw semantic tag leaked for truncated ref: {}",
+            bound.prompt_text
+        );
+        assert_eq!(
+            bound.prompt_text,
+            "Edit image 1 to place image 2 (Ashlyn (Face sheet of Ashlyn)) walking on the sand."
         );
     }
 }
