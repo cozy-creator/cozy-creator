@@ -229,7 +229,7 @@ async fn what_the_function_says_of_a_characters_sheets_is_in_their_row() {
     let root = tempfile::tempdir().unwrap();
     let (api, project, ..) = stage_character_with_looks(root.path(), true).await;
     let run: api::calcifer::Run = serde_json::from_value(json!({
-        "id": "run-1", "number": 101, "kind": "call", "target": "_/character/prepare", "machine": "rental", "status": "completed", "cancel_requested": false,
+        "id": "run-1", "number": 101, "name": "", "kind": "call", "target": "_/character/prepare", "hub": "", "machine": "rental", "status": "completed", "cancel_requested": false,
         "output": [], "created_at_ms": 1, "adjustments": [
             {"field": "clothing", "kind": "warn", "reason": "It can look different.", "source": "handler"},
             {"field": "steps", "kind": "clamp", "requested": "90", "applied": "50", "reason": "At most 50.", "source": "policy"}
