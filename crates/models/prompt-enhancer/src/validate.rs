@@ -201,21 +201,21 @@ pub fn validate_enhanced_output(
     Ok(cleaned.to_owned())
 }
 
-/// The prompt before a closing "Negative prompt" section, which no guide asks for (cl-1836). If anything follows that section, all of `text`: the
-/// prompt before it may have been a draft.
+/// The prompt before a closing "Negative prompt" section, which no guide asks for (cl-1836). That is the label and one line, beside or
+/// below it. If more follows, all of `text`: the prompt before it may have been a draft.
 fn before_negative_prompt(text: &str) -> &str {
     const LABEL: &str = "negative prompt";
-    let has_gap = |part: &str| part.trim().lines().any(|line| line.trim().is_empty());
     let mut at = 0;
     for line in text.split_inclusive('\n') {
-        let (before, section) = text.split_at(at);
+        let before = &text[..at];
         at += line.len();
         let words = line.trim_start_matches(|c: char| c.is_whitespace() || "#*_".contains(c));
         let Some((label, after)) = words.split_at_checked(LABEL.len()) else { continue };
         let after = after.trim_matches(|c: char| c.is_whitespace() || "*_".contains(c));
         let is_label = label.eq_ignore_ascii_case(LABEL) && (after.is_empty() || after.starts_with([':', '：']));
-        let alone = after.trim_start_matches([':', '：', '*', '_']).trim().is_empty();
-        if is_label && !before.trim().is_empty() && !has_gap(if alone { &text[at..] } else { section }) {
+        let beside = !after.trim_start_matches([':', '：', '*', '_']).trim().is_empty();
+        let below = text[at..].lines().filter(|line| !line.trim().is_empty()).count();
+        if is_label && !before.trim().is_empty() && usize::from(beside) + below <= 1 {
             return before.trim_end();
         }
     }
@@ -502,13 +502,15 @@ mod tests {
         // The RC's answer of 2026-12-28, cut short.
         let prompt = "A cook leans forward in a cramped, narrow kitchen. Shot from a slight low angle.";
         assert_eq!(read(&format!("**FLUX.3 Klein Prompt**\n\n{prompt}\n\n**Negative prompt:** text, watermark, logo, cartoon style")), prompt);
-        for closing in ["**Negative Prompt**\n\ntext, logo", "Negative prompt: text, logo", "### Negative prompt\ntext, logo", "**Negative prompt**: text,\nlogo\n"] {
+        for closing in ["**Negative Prompt**\n\ntext, logo", "Negative prompt: text, logo", "### Negative prompt\ntext, logo", "**Negative prompt**: text, logo\n"] {
             assert_eq!(read(&format!("{prompt}\n\n{closing}")), prompt, "{closing}");
         }
         // Something follows it, so that one may have been a draft; or it's part of the scene.
         for whole in [
             "A cook.\n\n**Negative prompt:** blurry\n\n**Final prompt:** A cook in a narrow kitchen.",
             "A cook.\n\n**Negative prompt**\n\nblurry\n\nA cook in a narrow kitchen.",
+            "A cook.\n\n**Negative prompt:** blurry\n**Final prompt:** A cook in a narrow kitchen.",
+            "A cook.\n\nNegative prompt: blurry\nFinal prompt: A cook in a narrow kitchen.",
             "Negative prompt: blurry",
             "A cook reads a poster.\nNegative prompts are written on it.",
         ] {
