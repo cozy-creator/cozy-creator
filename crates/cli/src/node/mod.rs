@@ -1602,6 +1602,25 @@ mod tests {
         assert_eq!(read("film").await.unwrap().nodes.len(), 1);
     }
 
+    /// cl-1849: Windows PowerShell 5.1 changes accents on their way into a file, so an apply takes none that it wrote; a diff reads it.
+    #[tokio::test]
+    async fn an_apply_takes_no_file_that_windows_powershell_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(dir.join("film")).unwrap();
+        let (file, text) = (dir.join("film/nodes.yaml"), "hero:\n  prompt: a caf\u{e9}\n");
+        let (ctx, _) = crate::send::tests::two_encrypted_and_a_plain_project(&dir);
+        let project = Project { id: "film".into(), calcifer: ctx.calcifer().await.unwrap() };
+        let wide: Vec<u8> = [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        for marked in [wide, [&[0xef, 0xbb, 0xbf], text.as_bytes()].concat()] {
+            std::fs::write(&file, marked).unwrap();
+            assert_eq!(read_file(&ctx, &project, &file, false).await.err().unwrap().code, "file_through_powershell");
+            assert_eq!(read_file(&ctx, &project, &file, true).await.unwrap().nodes["hero"]["prompt"], "a caf\u{e9}");
+        }
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(read_file(&ctx, &project, &file, false).await.unwrap().nodes["hero"]["prompt"], "a caf\u{e9}");
+    }
+
     #[test]
     fn explain_json_returns_structured_documents_for_file_kind_tool_and_field() {
         let edit = api::calcifer::tool::edit();
