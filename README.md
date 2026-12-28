@@ -53,7 +53,7 @@ A new project is **encrypted**: you choose a passphrase, and Cozy gives you a re
 
 ### Rent a GPU
 
-On Linux with a card that fits, you need neither an account nor a rental. Everywhere else, models run on a rented GPU or on a Linux computer you've added. To rent, you need a TensorHub account with a plan and credit.
+On Linux with a card that fits, you need neither an account nor a rental. Everywhere else, models run on a rented GPU or on a Linux computer you've added. To rent, you need a TensorHub account with credit.
 
 ```sh
 cozy login you@example.com
