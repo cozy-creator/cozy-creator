@@ -583,19 +583,22 @@ fn compute_keep_plan(
             width,
             false,
         )?;
-        let mut diff_small = vec![0.0_f32; 3 * shw];
-        for i in 0..shw {
-            if !is_valid(i) {
-                continue;
-            }
-            let mut mrgb = [moved[i], moved[shw + i], moved[2 * shw + i]];
-            if let Some(shade) = &shade {
-                mrgb = shade.without(mrgb, [small_source[i], small_source[shw + i], small_source[2 * shw + i]], [0, 1, 2, 3].map(|c| shade.near[c * shw + i]));
-            }
-            diff_small[i] = mrgb[0] - small_source[i];
-            diff_small[shw + i] = mrgb[1] - small_source[shw + i];
-            diff_small[2 * shw + i] = mrgb[2] - small_source[2 * shw + i];
-        }
+        let small = |v: &[f32], i: usize| [v[i], v[shw + i], v[2 * shw + i]];
+        let diff: Vec<[f32; 3]> = (0..shw)
+            .into_par_iter()
+            .map(|i| {
+                if !is_valid(i) {
+                    return [0.0; 3];
+                }
+                let own = small(&small_source, i);
+                let painted = match &shade {
+                    Some(shade) => shade.without(small(&moved, i), own, [0, 1, 2, 3].map(|c| shade.near[c * shw + i])),
+                    None => small(&moved, i),
+                };
+                [0, 1, 2].map(|c| painted[c] - own[c])
+            })
+            .collect();
+        let diff_small: Vec<f32> = (0..3).flat_map(|c| diff.iter().map(move |d| d[c])).collect();
         let low_diff = gaussian_blur_chw_masked(
             &diff_small,
             3,
@@ -1546,14 +1549,8 @@ pub(crate) fn gaussian_blur_chw(
     w: usize,
     sigma: f32,
 ) -> Result<Vec<f32>> {
-    let hw = h * w;
-    let mut out = Vec::with_capacity(channels * hw);
-    for c in 0..channels {
-        let blurred =
-            crate::mask::gaussian_blur_plane_unclamped_f32(&x[c * hw..(c + 1) * hw], w, h, sigma)?;
-        out.extend_from_slice(&blurred);
-    }
-    Ok(out)
+    let planes = x[..channels * h * w].par_chunks_exact(h * w).map(|plane| crate::mask::gaussian_blur_plane_unclamped_f32(plane, w, h, sigma));
+    Ok(planes.collect::<std::result::Result<Vec<_>, _>>()?.concat())
 }
 
 /// Normalized-convolution Gaussian blur scoped strictly to `valid == true` pixels so synthetic
