@@ -2,7 +2,7 @@
 
 Cozy `v0.1.0` candidate (pure-Rust Strassen runtime, `cc8d84918f` / `strassen-v0.29.16` ABI v1 sidecars + PR `#4645` `314c76bcc1` canonical `256×256` Video3d VAE tiling) measured against ComfyUI HEAD (`08915eed`, PyTorch `2.14.1+cu130`, `comfy-kitchen`, `comfy-aimdo`) on identical rented GPUs with matched 8-bit precision, prompts, seeds, resolutions, and step counts. Re-measured 2026-12-16 through the real consumer `cozy run` CLI path after PRs `#4624`, `#4628`, `#4629`, `#4630`, `#4637`, and `#4645`, with every model output passing a mandatory visual quality gate.
 
-**What of this is in Cozy 0.1.0:** MiniMax H3, MiniMax-H3-Image, P-H3-Image, Qwen-Image 2.1 and Ideogram 4.6. **SDXL, Anima, Krea 2, MOSS-Image, FLUX.2 Dev, Fibo-2 and LTX-2.5 aren't.** Their rows are marked ¹⁰, stay as a record of December's build, and are no wins of 0.30.0.
+**What of this is in Cozy 0.1.0:** MiniMax H3, MiniMax-H3-Image, P-H3-Image, Qwen-Image 2.1 and Ideogram 4.6. **SDXL, Anima, Krea 2, MOSS-Image, FLUX.2 Dev, Fibo-2 and LTX-2.5 aren't.** Their rows are marked ¹⁰, stay as a record of December's build, and are no wins of 0.1.0.
 
 ¹⁰ Not in Cozy 0.1.0.
 
