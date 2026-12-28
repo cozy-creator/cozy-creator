@@ -5269,6 +5269,7 @@ pub(crate) mod tests {
                     min_exclusive: false,
                     max: None,
                     max_exclusive: false,
+                    clamp_from_max: None,
                     min_ratio: Some(0.25),
                     max_ratio: Some(4.0),
                     allowed_ratios: vec![],
@@ -5282,6 +5283,7 @@ pub(crate) mod tests {
                     min_exclusive: false,
                     max: Some(50.0),
                     max_exclusive: false,
+                    clamp_from_max: None,
                     min_ratio: None,
                     max_ratio: None,
                     allowed_ratios: vec![],
@@ -5737,6 +5739,7 @@ pub(crate) mod tests {
                 typed,
                 rewriter: rewriter.map(str::to_owned),
                 inferred_params: BTreeMap::new(),
+                ..Default::default()
             },
             goes: None,
             on: On::Machine("gpu-1".into()),
@@ -5759,6 +5762,7 @@ pub(crate) mod tests {
                 typed: BTreeMap::from([("prompt".into(), "original words".into())]),
                 rewriter: prior_rewriter.map(str::to_owned),
                 inferred_params: BTreeMap::from([("duration_s".into(), serde_json::json!(10.0))]),
+                ..Default::default()
             };
             let ask = RunRequest {
                 target: "_/minimax-h3/generate".into(),
@@ -5795,6 +5799,7 @@ pub(crate) mod tests {
             typed: BTreeMap::new(),
             rewriter: None,
             inferred_params: BTreeMap::new(),
+            ..Default::default()
         };
         let retry_unwritten = RunRequest {
             target: "_/minimax-h3/edit".into(),
@@ -5820,6 +5825,7 @@ pub(crate) mod tests {
             typed: BTreeMap::new(),
             rewriter: Some("qwen4".into()),
             inferred_params: BTreeMap::new(),
+            ..Default::default()
         };
         let no_enh_ask = RunRequest {
             target: "_/minimax-h3/generate".into(),

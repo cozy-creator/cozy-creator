@@ -270,6 +270,7 @@ mod tests {
                 min_exclusive: false,
                 max: None,
                 max_exclusive: false,
+                clamp_from_max: None,
                 min_ratio: Some(0.16),
                 max_ratio: Some(6.0),
                 allowed_ratios: vec![],
