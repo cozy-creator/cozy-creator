@@ -5,7 +5,7 @@
 use cozy_plugin_spec::{
     AspectRatio, AudioArtifact, CanvasInput, CanvasPolicy, ChoiceOptionSpec, DefaultValue,
     FieldConstraint, FieldType, ImageArtifact, ImageFormat, InputFieldSchema, MediaKind,
-    ModelChoice, ModelInputs, ModelOutput, ModelSpec, NativeRewriterSpec, OutputArtifact,
+    ModelChoice, ModelInputs, ModelOutput, ModelSpec, NativeRewriterSpec, OutputArtifact, PromptForm,
     OutputKind, PACKAGE_FORMAT, PromptInput, PromptingSpec, ResolvedStagedMedia, RetiredFieldSpec,
     RuntimeKind, SchemaError, SlotKind, SlotSpec, StagedInputs, StagedMedia, TextArtifact,
     VideoArtifact, entrypoint_spec,
@@ -162,7 +162,7 @@ const FLUX3_KLEIN_SPEC: ModelSpec = ModelSpec {
         default_mp: 4.0,
     }),
     prompting: PromptingSpec {
-        dialect: "natural",
+        form: Some(PromptForm::Words),
         edit_first: true,
         capabilities: &["t2i", "edit"],
         styles: &["realistic"],

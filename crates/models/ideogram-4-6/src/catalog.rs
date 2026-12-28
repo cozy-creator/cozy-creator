@@ -2,7 +2,7 @@
 
 use cozy_plugin_spec::{
     AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, OutputKind, PromptInput,
-    PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec,
+    PromptForm, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec,
     entrypoint_spec,
 };
 
@@ -127,7 +127,7 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
 ];
 
 const PROMPTING: PromptingSpec = PromptingSpec {
-    dialect: "json",
+    form: Some(PromptForm::Json { keys: &["high_level_description", "compositional_deconstruction"], with_media: &["instruction_caption"] }),
     edit_first: true,
     capabilities: &["t2i", "edit", "ref", "typography"],
     styles: &["typography", "illustration", "graphic-design", "realistic"],

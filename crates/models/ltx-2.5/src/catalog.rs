@@ -1,7 +1,7 @@
 // Metadata only. Compiled by cozy-model-catalog, independent of the execution crate.
 
 use cozy_plugin_spec::{
-    AspectRatio, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind,
+    AspectRatio, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, OutputKind, PromptForm, PromptInput, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind,
     SlotKind, SlotSpec, entrypoint_spec,
 };
 
@@ -66,7 +66,7 @@ pub(super) const MODEL: ModelSpec = ModelSpec {
     parallel_degrees: &[1],
     canvas: None,
     prompting: PromptingSpec {
-        dialect: "natural",
+        form: Some(PromptForm::Words),
         edit_first: false,
         capabilities: &["t2v"],
         styles: &["cinematic", "realistic", "anime"],

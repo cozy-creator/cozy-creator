@@ -2536,6 +2536,36 @@ pub(crate) mod tests {
         });
     }
 
+    /// Of a model that reads its prompt in a form of its own, a run whose rewriter gave no usable answer isn't sent, and says what can be done
+    /// (cl-1819). One of a rewriter that failed is, with the words as typed.
+    #[test]
+    fn a_run_says_that_its_prompt_isnt_in_its_models_form() {
+        deep(async {
+            for refused in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+                api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+                let body = serde_json::json!({"target": "ideogram-4-6/image", "on": ["rental"], "input": {"prompt": "a poster"}});
+                let answer = reqwest::Client::new().post(format!("{base}/v1/projects/{id}/runs/submit")).header("idempotency-key", "poster").json(&body).send().await.unwrap();
+                let said = answer.json::<serde_json::Value>().await.unwrap();
+                let run = said["run"]["id"].as_str().unwrap_or_else(|| panic!("{said}")).to_owned();
+                up(&api, dir.path(), "rental");
+                let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
+                let (code, why) = if refused { ("request_refused", "Qwen-4 gave no usable answer, twice: it only repeats the request.") } else { ("invalid_input", "the graphics card had no room for the whole answer") };
+                api.calcifer.ended_here(&rewrite.id, Err(::api::error::Error::new(::api::error::Kind::Unavailable, code, why)));
+                let ended = run_that(&api, &id, "goes or ends", |row| row.id.as_str() == run && matches!(row.state, crate::store::State::Accepted | crate::store::State::Settled)).await;
+                match refused {
+                    true => {
+                        let reason = api.calcifer.record(&ended).unwrap().reason.unwrap();
+                        assert_eq!((&*reason.code, &*reason.message), ("prompt_unwritten", "The prompt couldn't be rewritten for Ideogram 4.6. Qwen-4 gave no usable answer, twice: it only repeats the request. Run it again, or with --no-enhance to send your prompt as you wrote it."));
+                    }
+                    false => assert_eq!((ended.state, sent_prompt(&ended)), (crate::store::State::Accepted, "a poster".into())),
+                }
+                api.down().await.unwrap();
+            }
+        });
+    }
+
     /// `Target::rewrites` is what a run does that says nothing of a rewriter, for each function of Cozy's own that a prompt alone runs.
     #[test]
     fn a_target_says_whether_a_run_of_it_is_rewritten() {

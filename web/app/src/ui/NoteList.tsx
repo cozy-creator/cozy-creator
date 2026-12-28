@@ -299,6 +299,19 @@ function Opened({ note, live, back }: { note: Note; live: boolean; back: () => v
           >
             {note.action.label}
           </button>
+          {note.other && (
+            <button
+              type="button"
+              className="tb"
+              disabled={acted}
+              onClick={() => {
+                setActed(true)
+                runAction(note, { closeOpened: true, other: true })
+              }}
+            >
+              {note.other.label}
+            </button>
+          )}
         </div>
       )}
     </div>
