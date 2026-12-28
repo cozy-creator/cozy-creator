@@ -73,6 +73,11 @@ pub(super) fn announce(_: &Path, _: &str) -> Result<()> {
     Ok(())
 }
 
+/// What this OS's definition says hasn't changed since the first version.
+pub(super) fn renew(_: &Path, _: &ServiceSpec) -> Result<bool> {
+    Ok(false)
+}
+
 /// A session of its own is enough: launchd ends a stopped job's process group, not others.
 pub(super) fn scope(_: &ServiceSpec) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
     None

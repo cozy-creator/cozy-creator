@@ -553,6 +553,7 @@ pub(super) async fn clone_vault(
     State(api): State<Arc<Api>>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Refusal> {
+    vault::stay_in_ram();
     let mut ask = ScrubCloneRequest(parse(&body?)?);
     let machine = ask.machine.trim().to_owned();
     if machine.is_empty() {
@@ -2055,8 +2056,8 @@ fn wire_to_sealed(wire: &v1::VaultLogEnvelope) -> Result<SealedEnvelope, Error> 
 
 fn credential_from_clone(ask: &mut ScrubCloneRequest) -> Result<Credential, Error> {
     match (ask.passphrase.take(), ask.recovery_secret.take()) {
-        (Some(p), None) if !p.is_empty() => Ok(Credential::Passphrase(SecretString::from(p))),
-        (None, Some(r)) if !r.is_empty() => Ok(Credential::Recovery(SecretString::from(r))),
+        (Some(p), None) if !p.is_empty() => Ok(Credential::Passphrase(vault::secret(p))),
+        (None, Some(r)) if !r.is_empty() => Ok(Credential::Recovery(vault::secret(r))),
         (Some(p), Some(r)) => {
             drop(SecretString::from(p));
             drop(SecretString::from(r));

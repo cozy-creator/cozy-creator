@@ -2413,6 +2413,9 @@ pub(super) fn not_saved(why: &str) -> String {
 /// used now: `cozy new` and the page's New alike (cl-980). A retry under its `Idempotency-Key` is answered once (`keyed`).
 async fn open(State(api): State<Arc<Api>>, headers: HeaderMap, retry:Option<axum::Extension<keyed::CreationRetry>>, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
     let mut open: Open = parse(&body?)?;
+    if !open.unencrypted {
+        vault::stay_in_ram();
+    }
     let _ownership=crate::maintenance_source::begin_project_creation().await;
     let key = headers.get("idempotency-key").and_then(|key| key.to_str().ok());
     if open.unencrypted {
@@ -2579,7 +2582,7 @@ fn create_new(api: &Api, dir: &FsPath, name: &str, starter: bool, passphrase: Op
     let (id, name) = (fresh_id(), unique_name(api, "", &canonical, name.to_owned())?);
     let written = if starter { format::starter() } else { written::Written::default() };
     let engine = engine.ok_or_else(|| Error::internal("vault_provider", "encrypted creation requires the prepared provider"))?;
-    let recovery = vault::create_new(api, &canonical, &id, &name, written, project_vault::SecretString::from(passphrase), engine)?;
+    let recovery = vault::create_new(api, &canonical, &id, &name, written, vault::secret(passphrase), engine)?;
     crate::events::project_changed(&canonical);
     Ok((canonical, Some(recovery)))
 }
