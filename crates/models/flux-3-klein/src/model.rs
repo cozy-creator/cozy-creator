@@ -646,6 +646,35 @@ mod tests {
         }
     }
 
+    /// 4 MP from five references on a card with room for all by the count, that then has less (cr-780): the next plans merge the same
+    /// norms with the projections in 8 bits, or the picture would be another one. Only the last resort merges none.
+    #[test]
+    fn plans_for_less_room_merge_what_the_largest_does() {
+        let cfg = Flux3KleinConfig::distilled();
+        let mut r = MemoryWeightResolver::new();
+        for t in derive_manifest_from_author_forward(&cfg).unwrap().weights {
+            let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+            let enc = if t.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 };
+            r.insert_shaped("model", &t.key, shape, enc).unwrap();
+        }
+        let step = record_graph(&cfg, &r, [16_384, 512, 5 * 4_096]).unwrap();
+        let budget = HardwareBudget { usable_vram_bytes: 64 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 4, block_compute_ms_hint: 10.0 };
+        let ladder = compile_plan_ladder_prepared(&step, ExecTarget::Sm89, &budget, |_, _| Ok(1 << 20)).unwrap();
+        let plans = ladder.plans().unwrap();
+        let merged = plans.iter().map(|plan| plan.segment_opts.iter().map(|segment| segment.plan.fused_mod_quant.len()).sum::<usize>()).collect::<Vec<_>>();
+        let peaks = plans.iter().map(|plan| plan.peak_total_vram_bytes >> 20).collect::<Vec<_>>();
+        eprintln!("merged norms {merged:?}, MiB {peaks:?}");
+        let (last, others) = merged.split_last().unwrap();
+        assert!(others.len() > cfg.num_single_blocks && others.iter().all(|&count| count == others[0] && count > 0) && *last == 0);
+        assert!(peaks.windows(2).all(|pair| pair[1] < pair[0]));
+
+        // A single block stays on the card in every plan: it would need as much room to come and go.
+        let one = record_graph(&Flux3KleinConfig { num_mode_blocks: 0, num_single_blocks: 1, ..cfg }, &r, [1_024, 512, 0]).unwrap();
+        let ladder = compile_plan_ladder_prepared(&one, ExecTarget::Sm89, &budget, |_, _| Ok(1 << 20)).unwrap();
+        let plans = ladder.plans().unwrap();
+        assert!(one.blocks.len() == 1 && plans.len() >= 2 && plans.iter().all(|plan| plan.streamed_blocks.is_empty()));
+    }
+
     /// On a card that has 160 MiB less than it says, where the count leaves the whole step nothing to spare (cr-741): 4 MP from
     /// five references then goes in groups of heads.
     #[test]
