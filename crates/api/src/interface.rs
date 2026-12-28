@@ -93,9 +93,6 @@ fn renamed_native_application(document: &Value) -> Option<&'static str> {
         return None;
     }
     PackageManifest::validate_for_publish(document).ok()?;
-    if let Some(req) = cozy_req(document) {
-        crate::package_manifest::check_cozy_compat(req, env!("CARGO_PKG_VERSION")).ok()?;
-    }
     let parsed = Interface::parse(document).ok()?;
     if parsed.callables.is_empty() || !parsed.unavailable.is_empty() {
         return None;

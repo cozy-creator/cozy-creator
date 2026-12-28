@@ -504,21 +504,50 @@ async fn release_of(api: &Arc<Api>, hub: &str, package: &str, release: Option<&s
             Err(Unversioned { candidates, said }) => (candidates, ReleaseFrom::Latest, said),
         },
         (None, None) => {
-            let newest = api.releases.kept(api, hub, package).await?.newest(package)?;
-            return Ok(Found { card: card_of(api, hub, package, &newest).await?, from: ReleaseFrom::Latest, moved: None, cozy: None });
+            let read = api.releases.kept(api, hub, package).await?;
+            let newest = read.newest(package)?;
+            let candidates: Vec<String> = api::release::candidates(read.open()).into_iter().map(str::to_owned).collect();
+            // It's only read: with none that fits, the newest says what it needs.
+            let card = match fitting(api, hub, package, &candidates, &[]).await {
+                Ok((card, _)) => card,
+                Err(_) => card_of(api, hub, package, &newest).await?,
+            };
+            return Ok(Found { card, from: ReleaseFrom::Latest, moved: None, cozy: None });
         }
     };
     let held = held.expect("a machine's run");
-    let chosen = asked.into_iter().next().ok_or_else(|| {
-        Error::new(Kind::NotFound, "release_absent", format!("{} has no published release.", display_package(package)))
-    })?;
-    let card = card_of(api, hub, package, &chosen).await?;
-    let from = if from == ReleaseFrom::Latest && held.releases(package).contains(&chosen.as_str()) {
+    let (card, why) = fitting(api, hub, package, &asked, &held.releases(package)).await?;
+    let moved = match why {
+        Some(why) => Some(Note { level: NoteLevel::Info, message: format!("Using {} {}: {why}.", display_package(package), card.release) }),
+        None => moved,
+    };
+    let from = if from == ReleaseFrom::Latest && held.releases(package).contains(&card.release.as_str()) {
         ReleaseFrom::Installed
     } else {
         from
     };
     Ok(Found { card, from, moved, cozy: None })
+}
+
+/// The first of `candidates`, newest first, that this cozy meets or that is in `held` already, which runs whatever it asks for; and why not a
+/// newer one. Err: none, and what the newest needs.
+pub(crate) async fn fitting(api: &Arc<Api>, hub: &str, package: &str, candidates: &[String], held: &[&str]) -> Result<(Card, Option<String>), Error> {
+    let mut newest: Option<Card> = None;
+    for release in candidates {
+        let card = card_of(api, hub, package, release).await?;
+        if !held.contains(&release.as_str()) && api::interface::lacked_cozy(card.interface_document()).is_some() {
+            newest.get_or_insert(card);
+            continue;
+        }
+        let why = newest.and_then(|newest| {
+            let cozy = api::interface::lacked_cozy(newest.interface_document())?;
+            Some(format!("{} needs {cozy}, and this is Cozy {}", newest.release, api::RELEASE))
+        });
+        return Ok((card, why));
+    }
+    let newest = newest.ok_or_else(|| Error::new(Kind::NotFound, "release_absent", format!("{} has no published release.", display_package(package))))?;
+    crate::packages_store::fits_this_cozy(package, &newest.release, newest.interface_document())?;
+    Ok((newest, None))
 }
 
 /// What an install of `package` `on` its machine takes, as a run's release is chosen (`release_of`).
@@ -941,6 +970,49 @@ mod wasm_target_tests {
 #[cfg(test)]
 mod releases_tests {
     use super::*;
+
+    /// A release for a newer cozy never takes the place of one that runs (cl-978).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_newest_release_that_this_cozy_meets_is_taken() {
+        let package = || async { Json(serde_json::json!({"package": {"org": "acme", "name": "tool"}, "releases": [{"release": "1.2.0"}, {"release": "1.1.0"}, {"release": "1.0.0"}]})) };
+        let release = |Path((_, name, release)): Path<(String, String, String)>| async move {
+            let cozy = if release == "1.0.0" && name == "tool" { ">=0.1.0" } else { ">=99.0.0" };
+            Json(serde_json::json!({
+                "release": {"release": release, "digest": format!("sha256:{release}")}, "summary": "A tool", "files": [], "benchmark_rows": [],
+                "manifest": {"format": "cozy.package/1", "package": format!("acme/{name}"), "release": release, "cozy": cozy, "functions": [{
+                    "name": "run", "request": {"fields": []}, "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]}
+                }]},
+            }))
+        };
+        let routes = Router::new().route("/v1/packages/{org}/{name}", get(package)).route("/v1/packages/{org}/{name}/releases/{release}", get(release));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let machines = crate::machines::Machines::start_with_resume(calcifer.clone(), home, dir.path(), &api::config::Config::default(), false);
+        let api = crate::api::Api::new(calcifer, machines, "newer-release-test");
+        let holds = |release: &str| Held {
+            machine: "away".into(), hub: canonical(&hub),
+            environments: vec![api::machine::Environment { package: "acme/tool".into(), release: release.into(), hub: hub.clone(), ..Default::default() }],
+        };
+        let taken = async |name: &str, held: &str| release_of(&api, &hub, name, None, Some(&holds(held))).await.map(|found| (found.card.release, found.moved.map(|note| note.message)));
+
+        let said = format!("Using acme/tool 1.0.0: 1.2.0 needs Cozy 99.0.0 or newer, and this is Cozy {}.", api::RELEASE);
+        for held in ["", "1.0.0"] { assert_eq!(taken("acme/tool", held).await.unwrap(), ("1.0.0".into(), Some(said.clone())), "held: {held}"); }
+        // One that's here already runs, whatever it asks for.
+        assert_eq!(taken("acme/tool", "1.2.0").await.unwrap(), ("1.2.0".into(), None));
+        assert_eq!(taken("acme/tool", "1.1.0").await.unwrap().0, "1.1.0");
+        // None that fits.
+        let refused = taken("acme/other", "").await.unwrap_err();
+        assert!(refused.code == "cozy_version_incompatible" && refused.message.contains("acme/other 1.2.0 needs Cozy 99.0.0 or newer"), "{refused:?}");
+        assert_eq!(release_of(&api, &hub, "acme/tool", None, None).await.unwrap().card.release, "1.0.0");
+        assert_eq!(release_of(&api, &hub, "acme/other", None, None).await.unwrap().card.release, "1.2.0");
+        api.machines.close();
+        api.calcifer.close();
+    }
     use axum::{Json, Router, extract::Path, routing::get};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 

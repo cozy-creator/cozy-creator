@@ -1905,13 +1905,12 @@ impl Calcifer {
         let _ = link.cancel(&row.sent_id()).await;
     }
 
-    /// Access the locally installed `.wasm` package store when the HTTP API layer is attached.
-    /// What a failed run of a package that says it needs another cozy than this one says of that (cl-978): first, where its module can't be
-    /// used here at all; at the end, where the module itself gave up, which may have another reason; nothing, where the machine or the
-    /// request is why.
+    /// What a failed run of a package that says it needs another cozy than this one says of that (cl-978): where its module can't be used here
+    /// at all, or crashed. Nothing where the machine or the request is why, nor of an error that the package gives itself: it may only hand
+    /// on another's.
     fn says_what_cozy_it_lacks(&self, row: &store::RunRow, outcome: &mut v1::Outcome) {
         let Some(reason) = outcome.reason.as_mut().filter(|_| outcome.status == "failed") else { return };
-        if !matches!(reason.code.as_str(), "wasm_module_invalid" | "wasm_compile_failed" | "wasm_instantiate_failed" | "package_family_unknown" | "wasm_trap" | "wasm_guest_error") { return; }
+        if !matches!(reason.code.as_str(), "wasm_module_invalid" | "wasm_compile_failed" | "wasm_instantiate_failed" | "package_family_unknown" | "package_prepare_interface_invalid" | "custom_kernel_manifest_invalid" | "wasm_trap") { return; }
         let (target, release) = row.target.split_once('@').unwrap_or((&row.target, ""));
         let package = target.splitn(3, '/').take(2).collect::<Vec<_>>().join("/");
         let here = || self.packages()?.cached_package(&package)?.2.cozy.clone();
@@ -1920,11 +1919,7 @@ impl Calcifer {
         let Some(cozy) = here().or_else(kept).and_then(|req| ::api::package_manifest::lacked_cozy(&req, ::api::RELEASE)) else { return };
         let lacks = format!("{package} says it needs {cozy}, and this is Cozy {}", ::api::RELEASE);
         let why = std::mem::take(&mut reason.message);
-        // Its author's own words stay. The host's are for its author, and a page shows nothing of a message they are in: they go to the details.
-        if reason.code == "wasm_guest_error" {
-            reason.message = format!("{}. {lacks}, which may be why.", why.trim_end().trim_end_matches('.'));
-            return;
-        }
+        // The host's own words are for the package's author, and a page shows nothing of a message they are in: they go to the details.
         reason.message = match reason.code.as_str() {
             "wasm_trap" => format!("It crashed. {lacks}, which may be why."),
             _ => format!("{lacks}."),
@@ -1932,6 +1927,7 @@ impl Calcifer {
         reason.detail = [why.as_str(), &reason.detail].into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n");
     }
 
+    /// Access the locally installed `.wasm` package store when the HTTP API layer is attached.
     pub(crate) fn packages(&self) -> Option<Arc<packages_store::PackagesStore>> {
         self.api
             .get()

@@ -1119,6 +1119,7 @@ impl InstalledRecord {
             installed_at_ms: Some(self.installed_at_ms),
             tools: self.tools.clone(),
             removable: true,
+            note: None,
         }
     }
 }
@@ -1138,6 +1139,7 @@ fn builtin_to_installed(builtin: &builtins::BuiltinPackage) -> InstalledPackage 
         installed_at_ms: None,
         tools: builtin.tools().into_iter().map(|t| t.id).collect(),
         removable: false,
+        note: None,
     }
 }
 

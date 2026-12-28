@@ -46,8 +46,7 @@ async fn a_failure_names_the_needed_cozy_only_where_it_can_be_why() {
     let unchanged = ("It ended.".to_owned(), String::new());
     assert_eq!(said("lantern", "failed", "wasm_instantiate_failed"), (format!("{lacks}."), "It ended.".into()));
     assert_eq!(said("lantern", "failed", "wasm_trap"), (format!("It crashed. {lacks}, which may be why."), "It ended.".into()));
-    assert_eq!(said("lantern", "failed", "wasm_guest_error"), (format!("It ended. {lacks}, which may be why."), String::new()));
-    for (status, code) in [("failed", "machine_disk_full"), ("failed", "device_out_of_memory"), ("failed", "input_damaged"), ("canceled", "wasm_trap")] {
+    for (status, code) in [("failed", "wasm_guest_error"), ("failed", "machine_disk_full"), ("failed", "device_out_of_memory"), ("failed", "input_damaged"), ("canceled", "wasm_trap")] {
         assert_eq!(said("lantern", status, code), unchanged, "{status} {code}");
     }
     assert_eq!(said("kite", "failed", "wasm_instantiate_failed"), unchanged);

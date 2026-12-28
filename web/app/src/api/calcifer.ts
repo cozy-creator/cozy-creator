@@ -1344,7 +1344,11 @@ tools: Array<string>,
 /**
  * Whether `DELETE /v1/packages/installed/{org}/{name}` may remove it (`false` for built-ins).
  */
-removable: boolean, };
+removable: boolean,
+/**
+ * Why an install took this release and not the newest.
+ */
+note?: string | null, };
 
 /**
  * `GET /v1/packages/installed`: every built-in Strassen/LLM package and locally installed `.wasm` package.

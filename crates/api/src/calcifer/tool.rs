@@ -262,6 +262,9 @@ pub struct InstalledPackage {
     pub tools: Vec<String>,
     /// Whether `DELETE /v1/packages/installed/{org}/{name}` may remove it (`false` for built-ins).
     pub removable: bool,
+    /// Why an install took this release and not the newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// `GET /v1/packages/installed`: every built-in Strassen/LLM package and locally installed `.wasm` package.
