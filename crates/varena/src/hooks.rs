@@ -42,6 +42,12 @@ pub trait ReclaimHook: Send + Sync + 'static {
         None
     }
 
+    /// The owner whose runs use it too, for [`GpuMemoryManager::run_begins`](crate::GpuMemoryManager::run_begins): a text encoder has no
+    /// owner, so that it leaves for its own model's steps, but it's no other run's.
+    fn runs_with(&self) -> Option<u64> {
+        self.owner_id()
+    }
+
     /// Advisory estimate of currently reclaimable VRAM bytes (`0` if unknown or busy).
     fn reclaimable_bytes(&self) -> usize {
         0
@@ -68,6 +74,7 @@ where
     name: String,
     priority: HookPriority,
     owner_id: Option<u64>,
+    runs_with: Option<u64>,
     reclaimable_fn: Option<Box<dyn Fn() -> usize + Send + Sync>>,
     ram_fn: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     reclaim_fn: F,
@@ -83,6 +90,7 @@ where
             name: name.into(),
             priority,
             owner_id: None,
+            runs_with: None,
             reclaimable_fn: None,
             ram_fn: None,
             reclaim_fn,
@@ -92,6 +100,12 @@ where
     /// Says how much the hook could give back now, 0 while it is busy.
     pub fn with_reclaimable(mut self, reclaimable: impl Fn() -> usize + Send + Sync + 'static) -> Self {
         self.reclaimable_fn = Some(Box::new(reclaimable));
+        self
+    }
+
+    /// See [`ReclaimHook::runs_with`].
+    pub fn that_runs_with(mut self, owner_id: Option<u64>) -> Self {
+        self.runs_with = owner_id;
         self
     }
 
@@ -126,6 +140,10 @@ where
 
     fn reclaimable_bytes(&self) -> usize {
         self.reclaimable_fn.as_ref().map_or(0, |bytes| bytes())
+    }
+
+    fn runs_with(&self) -> Option<u64> {
+        self.runs_with.or(self.owner_id)
     }
 
     fn reclaim_ram(&self) -> bool {
@@ -235,7 +253,7 @@ impl HookRegistry {
         let now = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         self.began.store(now, Ordering::Release);
         for entry in entries.iter_mut() {
-            if entry.hook.upgrade().and_then(|hook| hook.owner_id()).is_some_and(|owner| owners.contains(&owner)) {
+            if entry.hook.upgrade().and_then(|hook| hook.runs_with()).is_some_and(|owner| owners.contains(&owner)) {
                 entry.used = now;
             }
         }

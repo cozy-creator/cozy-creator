@@ -276,6 +276,14 @@ fn the_model_used_longest_ago_gives_first() {
     // A text encoder and its transformer: neither counts as another's.
     mgr.run_begins(&[2, 4]);
     assert_eq!((order(), mgr.idle_bytes_beside_run()), (vec![3, 1, 2, 4], 0b1010));
+    // One without an owner, that a run has loaded and the next run of the same model uses again.
+    let encoder = FnReclaimHook::new("text encoder", HookPriority::WarmCache, |_| 0).that_runs_with(Some(2)).with_reclaimable(|| 1 << 8);
+    assert_eq!(encoder.owner_id(), None);
+    let _encoder = mgr.register_hook(Arc::new(encoder));
+    mgr.run_begins(&[2, 4]);
+    assert_eq!(mgr.idle_bytes_beside_run(), 0b1010);
+    mgr.run_begins(&[1]);
+    assert_eq!(mgr.idle_bytes_beside_run(), 0b1_0001_1100, "another model's run");
 }
 
 #[test]

@@ -5824,11 +5824,12 @@ impl Pool {
             .is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
         if let Some(ref g) = grant {
             // P1-11 / #5158: surgically reclaim idle resident VRAM on the granted GPU BEFORE
-            // launching the standalone worker, leaving warm models resident when both fit.
+            // launching the standalone worker, leaving warm models resident when both fit, unless that was too little for it once.
             let incoming_bytes =
                 plan_gpu_bytes_for_executor(&plan, held.record.native_executor.as_ref());
-            let released_perm =
-                self.evict_idle_for_grant(g, None, EvictTarget::FitIncoming(incoming_bytes));
+            let lacked = engine.get(id)?.needs_vram.is_some();
+            let target = if lacked { EvictTarget::All } else { EvictTarget::FitIncoming(incoming_bytes) };
+            let released_perm = self.evict_idle_for_grant(g, None, target);
             if released_perm > 0 {
                 let _ = engine.append_log(id, "info", &format!(
                     "evicted idle GPU resident state before standalone execution (released_permanent={released_perm})"
