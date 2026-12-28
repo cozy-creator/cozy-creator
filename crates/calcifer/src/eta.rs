@@ -20,6 +20,9 @@ use serde_json::{Map, Value};
 /// The size variable a function's step takes in proportion to, where it declares one (`EstimateSpec::size`): attention over a picture's
 /// tokens takes the square of them, so three times the pixels can take seven times as long.
 const WORK: &str = "work";
+/// The size variable that says how many of the run's steps its first stage has, where a later one counts on at another pace: an Orbit's two
+/// turns.
+const FIRST_STEPS: &str = "first_steps";
 /// How many of the newest runs like it a prior stands on.
 const RECENT: usize = 5;
 /// A run within this share of another's megapixels is its size.
@@ -696,6 +699,11 @@ impl Clock {
         // A count that goes on over later stages, as the prior's did, ends here with this stage's own steps.
         let later: u64 = index.map_or(0, |at| self.prior.iter().flat_map(|prior| &prior.stages[at + 1..]).filter_map(|stage| stage.steps).map(|steps| steps.count).sum());
         let total = before.map(|before| before.count).filter(|own| own + later == steps.total).unwrap_or(steps.total);
+        // Without a run like it nobody knows the later stage's pace while the first one steps.
+        let first = self.quoted.as_ref().and_then(|quoted| quoted.size.get(FIRST_STEPS));
+        if before.is_none() && first.is_some_and(|first| steps.completed as f64 <= first) {
+            return None;
+        }
         if steps.completed >= total {
             return Some((0.0, 1.0));
         }
@@ -839,6 +847,26 @@ mod tests {
         assert_eq!(left("short", 8, 5_000.0, 41_000.0), 200_000.0);
         assert_eq!(left("long", 9, 25_000.0, 66_000.0), 175_000.0);
         assert_eq!(left("long", 14, 25_000.0, 191_000.0), 50_000.0);
+    }
+
+    /// The first Orbit on a kind of card, with the steps one took on an RTX 5090: its short turn's pace says nothing of the long one's.
+    #[test]
+    fn a_first_run_says_no_time_until_its_last_stage_steps() {
+        let mut clock = Clock::new(None);
+        let size = JobSize { values: [(FIRST_STEPS.to_owned(), 8.0)].into(), ..Default::default() };
+        clock.quoted(Quoted { start_at: None, finish_at: None, basis: Basis::None, size });
+        clock.started(0.0);
+        let took = [8.83, 4.81, 4.82, 4.83, 3.56, 3.41, 3.41, 3.4, 26.25, 25.65, 25.66, 25.68, 15.3, 15.0, 15.0, 15.01].map(|s| s * 1_000.0);
+        let mut at = 0.0;
+        let said: Vec<_> = (1..).zip(took).map(|(completed, step_ms)| {
+            at += step_ms;
+            let stage = if completed <= 8 { "short" } else { "long" };
+            clock.observe(&Progress { stage: stage.into(), completed, total: 16, step_ms, step_steady_ms: step_ms, ..Default::default() }, at, at);
+            clock.estimate(at).map(|estimate| (estimate.left_ms / 1_000.0).round())
+        }).collect();
+        assert_eq!(said[..8], [None; 8]);
+        // 138 s were left after its ninth step, 60 after its twelfth.
+        assert_eq!([said[8], said[11], said[15]], [Some(184.0), Some(103.0), Some(0.0)]);
     }
 
     #[test]

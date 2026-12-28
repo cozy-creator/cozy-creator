@@ -2946,6 +2946,8 @@ mod tests {
         let (_, plan) = prepare_orbit_plan(&req, |_| Ok((64, 64, picture.clone()))).unwrap();
         let turn = build_orbit_h3_request(&req, &plan, &picture, 64, 64, OrbitTurn::Long, Vec::new()).unwrap();
         assert!(turn.generate_audio && !turn.export_av_context);
+        let estimate = cozy_model_catalog::models::orbit::SPEC.entrypoints[0].estimate.unwrap();
+        assert!(estimate.size.contains(&("first_steps", format!("{:.1}", OrbitTurn::Long.series(true).before as f64).as_str())));
         let [first, last] = turn.keyframes.as_slice() else { panic!("{:?}", turn.keyframes) };
         assert_eq!((first.at, last.at), (KeyframeAnchor::First, KeyframeAnchor::Last));
         assert_eq!(first.picture, last.picture);

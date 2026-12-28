@@ -904,7 +904,8 @@ pub struct CallSpec {
 }
 
 /// Cost estimation formulas (CEL over `request` and `measured(machine)`). `size`: what its time scales with, each in proportion. One
-/// named `work` is what a step takes, for a time that grows faster than its pixels. `ms` empty: timed by its runs and rows alone.
+/// named `work` is what a step takes, for a time that grows faster than its pixels; one named `first_steps`, how many of its steps its first
+/// stage has, where a later one goes on at another pace. `ms` empty: timed by its runs and rows alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EstimateSpec {
     pub size: &'static [(&'static str, &'static str)],
