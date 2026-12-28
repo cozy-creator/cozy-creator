@@ -56,7 +56,7 @@ use crate::plugin_image_shared::{
 };
 use crate::ref2va::{DeterministicNormalRng, cuts_white_margins};
 use crate::runner::{H3AdalnSource, H3PackedSegment, forward_h3_token_refiner};
-use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig};
+use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig, PICTURE_TOKENS_AT_ONCE};
 use crate::{MinimaxH3Modulation, patchify_video_latents};
 
 const H3_IMAGE_QWEN3_VL_LAYER_OUT: i32 = 49;
@@ -180,14 +180,9 @@ pub fn estimate_h3_image_vae_decode_bytes(
     target_width: u32,
     target_height: u32,
 ) -> u64 {
-    let ratio = (dec_cfg.patch_size_s as u64).max(1);
-    let tile_px = (dec_cfg.tile_size.max(dec_cfg.patch_size_s.max(1)) as u64)
-        .min(u64::from(target_width.max(target_height).max(1)));
-    let tile_lat = tile_px.div_ceil(ratio).max(1);
-    let tokens_per_tile = tile_lat * tile_lat + dec_cfg.num_register_tokens as u64;
     let hidden = (dec_cfg.num_attention_heads as u64) * (dec_cfg.attention_head_dim as u64);
     let ffn = hidden * (dec_cfg.ffn_mult.max(1) as u64);
-    let vit_act = (dec_cfg.tile_batch_size.max(1) as u64) * tokens_per_tile * (hidden * 6 + ffn * 2) * 2;
+    let vit_act = (PICTURE_TOKENS_AT_ONCE as u64) * (hidden * 6 + ffn * 2) * 2;
     let output_bytes = u64::from(target_width) * u64::from(target_height) * (dec_cfg.out_channels.max(3) as u64) * 8;
     vit_act.saturating_add(output_bytes).saturating_add(64 * 1024 * 1024).saturating_mul(2)
 }
