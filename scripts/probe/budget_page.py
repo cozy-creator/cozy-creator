@@ -24,7 +24,7 @@ p.get_by_role("button", name="OK, render").click(); until("it downloads once agr
 s.box("pier"); s.render(); words = notice("budget-5-small-asks", "Before it downloads"); check("below 100 GB it asks for each", "Download " in words and " and render" in words and "of the 60 GB" in words, words)
 say(said(h.cozy("config", "set", "machine.models_budget", "10GB"))); time.sleep(5); words = notice("budget-6-not-enough", "Waiting for disk space"); check("it says how much more it needs", "more than the 10 GB that Cozy's models may use here" in words and "OK, render" in words, words)
 s.p.cozy("open"); p.goto(f"{s.base}"); p.wait_for_timeout(2000)
-try: p.locator(".main-menu-trigger").first.click(timeout=5000); p.wait_for_timeout(500); s.shot("menu"); p.get_by_role("menuitem", name="Settings").first.click(timeout=5000); p.get_by_text("Models on this computer").first.scroll_into_view_if_needed(timeout=8000); s.shot("budget-7-settings")
+try: p.locator(".main-menu-trigger").first.click(timeout=5000); p.wait_for_timeout(500); s.shot("menu"); p.get_by_role("menuitem", name="Settings", exact=True).first.click(timeout=5000); p.get_by_text("Models on this computer").first.scroll_into_view_if_needed(timeout=8000); s.shot("budget-7-settings")
 except Exception as e: say("settings:", str(e)[:200]); s.shot("no-settings")
 say("machine show ::", said(h.cozy("machine", "show", "local"))[:900])
 s.box("pier"); notice("budget-8-again", "Waiting for disk space", 60); p.get_by_label("GB for Cozy's models").first.fill("200"); p.get_by_role("button", name="OK, render").first.click()
