@@ -16,6 +16,8 @@ use super::{
 
 /// Why a machine with no GPU isn't quoted for a function that builds a model (`quote`): a `Quote::refusal`'s code.
 pub const NO_GPU: &str = "no_gpu";
+/// The same where the machine has one that Cozy can't use: its driver is too old, say.
+pub const GPU_UNUSABLE: &str = "gpu_unusable";
 /// Why a machine with fewer GPUs in service than explicitly requested isn't quoted (`quote`): a `Quote::refusal`'s code.
 pub const INSUFFICIENT_GPUS: &str = "insufficient_gpus";
 /// Why a machine isn't quoted that has too little memory for the files of an encrypted project's run (`quote`): a `Quote::refusal`'s code.
@@ -756,7 +758,10 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
         // GPU"): its own runs of it, or its CPU row. Never a minute assumed. One that hasn't said what it has isn't judged so.
         let gpuless = frame.gpus.is_empty() && frame.booting.is_none() && frame.node.phase.is_known();
         if job.gpu && gpuless && !matches!(quote.basis, Basis::Measured | Basis::Reference) {
-            quote.refusal = refused(NO_GPU, "it has no GPU, and this needs one".into());
+            quote.refusal = match frame.node.gpu_problems.is_empty() {
+                true => refused(NO_GPU, "it has no GPU, and this needs one".into()),
+                false => refused(GPU_UNUSABLE, format!("it can't use its GPU: {}", frame.node.gpu_problems.join("; "))),
+            };
             asked.push((None, quote));
             continue;
         }

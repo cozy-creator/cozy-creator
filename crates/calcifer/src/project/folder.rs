@@ -28,6 +28,7 @@ use tensorfs::err::{Code, Refusal};
 use super::{
     db::{self, CardRow, Extra, Stored},
     graph::name_key,
+    owed::{List, OnItsWay},
     written::Written,
 };
 
@@ -686,7 +687,7 @@ pub(crate) struct Lock {
     pub assets: BTreeMap<String, Asset>,
     /// By idempotency key. Never in the lock's own rows, which a project copy carries: `Folder::lock` reads it from `WALK`.
     #[serde(skip)]
-    pub pending: BTreeMap<String, Pending>,
+    pub pending: OnItsWay,
     /// What `cozy run`s left here: they belong to no asset, and no memo holds them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<RunFile>,
@@ -731,7 +732,7 @@ impl RunFile {
 
 impl Default for Lock {
     fn default() -> Self {
-        Self { format: FORMAT, files: BTreeMap::new(), assets: BTreeMap::new(), pending: BTreeMap::new(), runs: vec![], reserved: BTreeMap::new(), makes: BTreeMap::new(), releases: BTreeMap::new(), walk: Owed::default() }
+        Self { format: FORMAT, files: BTreeMap::new(), assets: BTreeMap::new(), pending: OnItsWay::default(), runs: vec![], reserved: BTreeMap::new(), makes: BTreeMap::new(), releases: BTreeMap::new(), walk: Owed::default() }
     }
 }
 
@@ -739,8 +740,8 @@ impl Default for Lock {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Owed {
     /// Each render not done, in the order asked.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub asks: Vec<Ask>,
+    #[serde(default, skip_serializing_if = "List::is_none")]
+    pub asks: List<Ask>,
     /// The `Idempotency-Key`s this walk was asked under, and each ask's digest: a retry across a restart adds nothing.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub asked: BTreeMap<String, String>,
@@ -771,8 +772,8 @@ pub(crate) struct WalkFile {
     /// work. A moved folder is the same project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<Bound>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pending: BTreeMap<String, Pending>,
+    #[serde(default, skip_serializing_if = "OnItsWay::is_none")]
+    pub pending: OnItsWay,
     #[serde(default)]
     pub walk: Owed,
     /// What of it couldn't be read, as it was saved (`db::WALK_UNREAD`): its runs go on, and what they land is kept.
@@ -829,6 +830,11 @@ pub(crate) fn bind_calcifer(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Why a render isn't made where its project's walk doesn't go on (`Folder::unbind_elsewhere`).
+fn asked_elsewhere() -> Error {
+    Error::new(Kind::Unavailable, "render_elsewhere", "This render was asked for in another copy of this project or by another Cozy, so it isn't made here.").remedy("Press Render to make it here.")
+}
+
 /// A project's run is recorded in `tx`, for this Calcifer to go on with.
 pub(crate) fn sent_here(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     let Some(calcifer) = CALCIFER.get() else { return Ok(()) };
@@ -852,10 +858,10 @@ impl WalkFile {
             return Some((saved, whole));
         }
         let mut unread = vec![];
-        apart::<BTreeMap<String, Pending>, Pending>(&mut saved, "/pending", &mut unread);
+        apart::<OnItsWay, Pending>(&mut saved, "/pending", &mut unread);
         // One on its way is followed into its box by what of it can be read.
         let going: Vec<_> = unread.iter().filter_map(|piece| Some((piece["at"].as_str()?.strip_prefix("/pending/")?.to_owned(), mended(&piece["was"])?))).collect();
-        apart::<Vec<Ask>, Ask>(&mut saved, "/walk/asks", &mut unread);
+        apart::<List<Ask>, Ask>(&mut saved, "/walk/asks", &mut unread);
         apart::<BTreeMap<String, String>, String>(&mut saved, "/walk/asked", &mut unread);
         apart::<Vec<(String, String)>, (String, String)>(&mut saved, "/walk/renames", &mut unread);
         apart::<BTreeMap<u64, Option<Coming>>, Option<Coming>>(&mut saved, "/walk/runs", &mut unread);
@@ -890,15 +896,6 @@ impl WalkFile {
         let Some(pending) = self.pending.get_mut(key) else { return };
         pending.run = number;
         self.walk.runs.insert(number, None);
-    }
-
-    /// What was noted as sent under `key` never was: its render owes it again, under the same key and number, unless someone stopped it.
-    pub(crate) fn owe_again(&mut self, key: &str) {
-        let Some(pending) = self.pending.remove(key) else { return };
-        if let (Some(take), Some(ask)) = (pending.take.filter(|_| !pending.stopped), self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
-            ask.sent.remove(&name_key(&pending.asset));
-            ask.takes.push(Take { asset: pending.asset, ..*take });
-        }
     }
 }
 
@@ -982,8 +979,8 @@ pub(crate) struct Ask {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub sent: BTreeSet<String>,
     /// New versions of named assets, one each.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub takes: Vec<Take>,
+    #[serde(default, skip_serializing_if = "List::is_none")]
+    pub takes: List<Take>,
     /// On `new:<sku>`, the one rental it agreed to (cl-1066): its walk orders it as it sends, and its work goes there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<crate::rentals::RenderOrder>,
@@ -1007,14 +1004,6 @@ fn is_zero_f(n: &f64) -> bool {
 impl Owed {
     pub(crate) fn is_empty(&self) -> bool {
         self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty() && self.sums.is_empty() && self.messages.is_empty()
-    }
-
-    /// `asset` was tried by render `ask`, whichever way it went: it isn't owed again, a restart too.
-    pub(crate) fn settled(&mut self, ask: &str, asset: &str, key: &str) {
-        for mine in self.asks.iter_mut().filter(|mine| mine.id == ask) {
-            mine.sent.insert(name_key(asset));
-            mine.takes.retain(|take| take.key != key);
-        }
     }
 }
 
@@ -1273,14 +1262,16 @@ impl Lock {
     /// The row under `key` set aside, deleted now: what it holds stays, for Undo, until its window ends (`purge`), and that name starts with none.
     /// Whether it held a file, set aside so: its project's purge is due once the window ends.
     pub(crate) fn bury(&mut self, key: &str) -> bool {
-        let Some(mut held) = self.assets.remove(key).filter(Asset::holds) else { return false };
+        // One that holds nothing still knows the numbers it gave, for a box that comes back.
+        let Some(mut held) = self.assets.remove(key).filter(|held| held.holds() || held.numbered > 0) else { return false };
+        let holds = held.holds();
         if held.name.is_empty() {
             held.name = key.to_owned();
         }
         held.deleted_ms = Some(super::now_ms());
-        let free = (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key");
+        let free = self.free_row(key);
         self.assets.insert(free, held);
-        true
+        holds
     }
 
     /// `version`, which landed only after box `id`, `name` until then, was deleted, on that box's row set aside, so that it comes back and goes
@@ -1323,7 +1314,7 @@ impl Lock {
     }
 
     /// Box `id`'s row a delete set aside, whatever it was called (any of `name`'s with no id), back under `name` as it was before, if its window hasn't ended and
-    /// nothing holds that name. Whether one came back.
+    /// nothing holds that name. Whether one came back. Of one whose window has ended only the numbers it gave do, so that none is given again.
     pub(crate) fn restore(&mut self, name: &str, id: &str) -> bool {
         let key = name_key(name);
         if self.assets.contains_key(&key) {
@@ -1331,11 +1322,16 @@ impl Lock {
         }
         let now = super::now_ms();
         let at = self.buried(name, id, |held| !held.lapsed(now) && held.holds()).cloned();
-        let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else { return false };
+        let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else {
+            let was = self.buried(name, id, |held| !id.is_empty() && held.id == id).map(|at| &self.assets[at]);
+            let numbered = was.map(|was| Asset { id: id.to_owned(), name: name.to_owned(), kind: was.kind.clone(), numbered: was.last_number(), ..Asset::default() });
+            if let Some(held) = numbered.filter(|held| held.numbered > 0) { self.assets.insert(key, held); }
+            return false;
+        };
         (held.deleted_ms, held.held) = (None, None);
         held.held_media.clear();
         held.name = name.to_owned();
-        if held.has_versions() {
+        if held.has_versions() || held.numbered > 0 {
             self.assets.insert(key, held);
         }
         true
@@ -1352,7 +1348,33 @@ impl Lock {
             row.held_media = media;
             row.held = pin.filter(|pin| !row.on_record().any(|version| version.files.values().any(|file| file == pin)));
         }
-        self.bury(&key);
+        // Deleted before, and back without its files since: what a render of it still brings has its three hours from now, not from then.
+        if !self.bury(&key)
+            && let Some(row) = self.buried(name, id, |held| !id.is_empty() && held.id == id).cloned().and_then(|at| self.assets.get_mut(&at))
+        {
+            row.deleted_ms = Some(super::now_ms());
+        }
+    }
+
+    /// Deleted box `id`, `name` until then, is past bringing back, as if deleted at `ended`: the purge takes its files next.
+    pub(crate) fn end(&mut self, name: &str, id: &str, ended: i64) {
+        if let Some(row) = self.buried(name, id, |held| held.id == id).cloned().and_then(|at| self.assets.get_mut(&at)) {
+            row.deleted_ms = Some(ended);
+        }
+    }
+
+    /// Take `number` of `name`, set aside, is past bringing back: on a row of its own that no box finds, for the purge.
+    pub(crate) fn end_take(&mut self, name: &str, number: u32, ended: i64) {
+        let held = self.asset_mut(name, "");
+        let Some(at) = held.discarded.iter().position(|take| take.number == number) else { return };
+        let take = held.discarded.remove(at);
+        let row = self.free_row("");
+        self.assets.insert(row, Asset { versions: vec![take], deleted_ms: Some(ended), ..Asset::default() });
+    }
+
+    /// A free key for a row set aside of what went by `key`.
+    fn free_row(&self, key: &str) -> String {
+        (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key")
     }
 
     /// The tombstone row a delete of box `id` (else of `name`) set aside, the latest.
@@ -1368,7 +1390,8 @@ impl Lock {
             rows.filter(|((was, _), _, held)| its(was, held) && wanted(held)).max_by_key(|((_, count), ..)| count.parse::<u32>().unwrap_or(0)).map(|(_, at, _)| at)
         };
         let its = if id.is_empty() { None } else { latest(&|_, held| held.id == id) };
-        its.or_else(|| latest(&|was, _| was == key))
+        // A deleted name is free again, so another box's row can have it: it counts only where one of the two has no id.
+        its.or_else(|| latest(&|was, held| was == key && (id.is_empty() || held.id.is_empty())))
     }
 
     /// The row a delete of box `id` set aside under `name`, the latest; none for a box with no id (nothing says it's the same box).
@@ -3137,6 +3160,13 @@ impl Folder {
         }
         warn!("a project: its walk is of another project or Calcifer, so it doesn't go on here");
         self.act(|| {
+            // What it owed isn't made here: its boxes say so.
+            let boxes = self.reading_boxes(Written::names)?;
+            self.update_lock(|lock| {
+                let mut owed: Vec<String> = lock.walk.asks.iter().flat_map(|ask| ask.takes.iter()).map(|take| take.key.clone()).collect();
+                owed.extend(lock.pending.iter().map(|(key, sent)| sent.job_of(key).to_owned()));
+                for key in owed { lock.fails(&key, "", Failed::of(asked_elsewhere()), |name| boxes.contains(&name_key(name))); }
+            })?;
             self.writing_walk(|walk| {
                 let messages = super::chat_line::elsewhere(std::mem::take(&mut walk.walk.messages));
                 *walk = WalkFile { walk: Owed { messages, ..Owed::default() }, ..WalkFile::default() };

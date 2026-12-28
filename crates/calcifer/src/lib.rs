@@ -1811,7 +1811,7 @@ impl Calcifer {
             Ok::<_, Error>(me.submit_routed(&journal, &key, &digest, NewRun { inputs, ..new })?)
         })
         .await
-        .map_err(|e| Error::Invalid(e.to_string()))??;
+        .map_err(|e| Error::Refused(project::unfinished(&e, "run_record")))??;
         if fresh {
             // Never a bare `queued`: its driver says more as soon as it knows more.
             self.waiting(

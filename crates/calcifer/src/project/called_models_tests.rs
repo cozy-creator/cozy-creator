@@ -786,7 +786,7 @@ fn a_long_shot_waits_for_room_for_what_divides_it() {
 const REWRITER_WAITS: &str = "Qwen4, which rewrites the prompt, needs 37 GB, and rental has room for 10 GB.";
 
 /// A project and a rental with room for 10 GB. H3 needs 6 GB there, P-H3-Image as well, and Qwen4 37.
-async fn room_for_10(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
+pub(super) async fn room_for_10(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
     let (api, project, _) = plain_tests::stage(root).await;
     rental(&api, "rental", 1, Some(1 << 40));
     let hub = api.machines.hubs.default_origin();
@@ -821,12 +821,12 @@ async fn waits_for_its_rewriter(root: &std::path::Path) -> (Arc<Api>, Arc<Projec
 }
 
 /// Why each box that waits for room does.
-fn held(project: &Project) -> Vec<String> {
+pub(super) fn held(project: &Project) -> Vec<String> {
     project.walker.lock().unwrap().unable.values().map(|held| crate::placement::no_room_why(&held.offer).0).collect()
 }
 
 /// The rental has `free` GB of its disk free, and 50 of them stay free.
-fn free(api: &Api, free: u64) {
+pub(super) fn free(api: &Api, free: u64) {
     free_on(api, "rental", free);
 }
 
@@ -838,16 +838,16 @@ fn free_on(api: &Api, name: &str, free: u64) {
     api.calcifer.machine_changed();
 }
 
-async fn makes(api: &Arc<Api>, project: &Project, name: &str, tool: &str) {
+pub(super) async fn makes(api: &Arc<Api>, project: &Project, name: &str, tool: &str) {
     let made = json!({"name": name, "exact": true, "tool": tool, "fields": {"prompt": "A lit street at night."}});
     let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
 }
 
-async fn renders(api: &Arc<Api>, project: &Project, ask: Value) {
+pub(super) async fn renders(api: &Arc<Api>, project: &Project, ask: Value) {
     super::render(api, &project.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
 }
 
-async fn soon<T>(what: impl Future<Output = T>) -> T {
+pub(super) async fn soon<T>(what: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(300), what).await.expect("it still waits")
 }
 
