@@ -26,11 +26,13 @@ export function FailedTakePanel({
   asset,
   version,
   onEditDraft,
+  editLabel = "Edit prompt",
 }: {
   name: string
   asset: Asset
   version: FailedVersionPrefix
   onEditDraft?: () => void
+  editLabel?: string
 }) {
   const store = useCanvasStore()
   const [detailsOpen, setDetailsOpen] = useState(false)
@@ -91,7 +93,7 @@ export function FailedTakePanel({
           )}
           {onEditDraft && (
             <button type="button" className="tb" onClick={onEditDraft}>
-              Edit prompt
+              {editLabel}
             </button>
           )}
           <button

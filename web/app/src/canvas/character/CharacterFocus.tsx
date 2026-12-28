@@ -2,6 +2,7 @@ import { type CSSProperties, useCallback, useEffect, useId, useRef, useState, us
 import { Icon } from "../../ui/Icon"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
+import type { ErrorBody, VersionPrefix } from "../../api/calcifer"
 import type { NodeRecord } from "../CanvasStore"
 import { Status } from "../card/FocusFooter"
 import { useCanvasStore } from "../context"
@@ -27,6 +28,8 @@ export function CharacterFocus(props: Props) {
   if (!character) return <p role="alert">This Character could not be read. Its references have been left unchanged.</p>
   return <Focus {...props} character={character} />
 }
+
+const isFailed = (version: VersionPrefix): version is VersionPrefix & { failure: ErrorBody } => Boolean(version.failure)
 
 function useWatchNames(names: string[]) {
   const store = useCanvasStore()
@@ -165,7 +168,8 @@ function Focus({ name, view, character }: Props & { character: Character }) {
   const current = take && selected === take
   const caption = (current && look.description !== undefined ? look.description : take?.description) ?? ""
   const invalidCaption = /[<>\[\]]/.test(caption)
-  const failedTake = viewedFailedVersion(view)
+  // With no sheets to show, why there are none.
+  const failedTake = viewedFailedVersion(view) ?? (take ? undefined : versions.filter(isFailed).at(-1))
   const watch = watched(view)
   const watchingPending = Boolean(watch && watch.number === undefined)
   const waiting = Boolean(view.ui.waiting)
@@ -247,7 +251,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
 
         {failedTake && !draft && !watchingPending && view.asset ? (
           <>
-            <FailedTakePanel name={name} asset={view.asset} version={failedTake} onEditDraft={() => setDraft(true)} />
+            <FailedTakePanel name={name} asset={view.asset} version={failedTake} onEditDraft={() => setDraft(true)} editLabel={isBase ? "Change photos" : undefined} />
             <Status name={name} view={view} />
           </>
         ) : take && !draft && !watchingPending ? (
@@ -276,6 +280,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
                 activate={() => setSheet("face")}
               />
             </div>
+            {row?.said?.map((line) => <p className="muted" key={line}>{line}</p>)}
             <div className="character-caption">
               <label htmlFor={descriptionId}>Description</label>
               {!current && (

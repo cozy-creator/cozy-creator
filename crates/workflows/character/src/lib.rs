@@ -319,6 +319,11 @@ fn invalid(reason: impl ToString) -> AuthorError {
     }
 }
 
+/// A no that the person is told in these words alone.
+fn refused(reason: &str) -> AuthorError {
+    AuthorError::Refused(reason.to_owned())
+}
+
 fn split_side_by_side_bounds(width: u32, height: u32) -> Result<(CropRect, CropRect)> {
     if width < 2 || height == 0 {
         return Err(invalid(
@@ -646,7 +651,7 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
 async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
     let change = input.instruction.trim();
     if change.is_empty() {
-        return Err(invalid("Describe the new Look."));
+        return Err(refused("Describe the new Look."));
     }
     let body = req.staged_image("source-0")?;
     let face = req.staged_image("source-1")?;
@@ -1065,8 +1070,9 @@ mod tests {
         assert!(low.low_res);
         assert_eq!(low.rect.width, low.rect.height);
 
-        // Sub-24 px head still fails cleanly.
-        assert!(photos::crop_spec_for_head(480, 640, [480.0, 100.0, 520.0, 130.0]).is_err());
+        // A sub-24 px head is refused.
+        let small = photos::crop_spec_for_head(480, 640, [480.0, 100.0, 520.0, 130.0]).err();
+        assert!(matches!(&small, Some(AuthorError::Refused(said)) if said == "No usable face crop. Add a closer portrait."), "{small:?}");
     }
 
     fn run_ready_future<F: std::future::Future>(fut: F) -> F::Output {
@@ -1198,10 +1204,8 @@ mod tests {
             locate_calls: Vec::new(),
             warnings: Vec::new(),
         };
-        assert!(
-            run_ready_future(photos::select_with(&mut group_body, 2)).is_err(),
-            "group shot in chosen.body must fail validation"
-        );
+        let group = run_ready_future(photos::select_with(&mut group_body, 2)).err();
+        assert!(matches!(&group, Some(AuthorError::Refused(said)) if said.starts_with("Use photos of the same person")), "a group in chosen.body: {group:?}");
         assert_eq!(group_body.locate_calls, vec![1, 2]);
     }
 }

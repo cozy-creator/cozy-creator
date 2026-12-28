@@ -97,6 +97,9 @@ pub enum AuthorError {
     /// `on_card`: the model reads more than `limit`, but this GPU had no room for it.
     #[error("context_length_exceeded: the conversation is {prompt} tokens and this model reads at most {limit}{}", if *on_card { " on this GPU" } else { "" })]
     ContextLengthExceeded { prompt: usize, limit: usize, on_card: bool },
+    /// A function's own no to a request, told to the person in these words alone.
+    #[error("{0}")]
+    Refused(String),
     #[error("request cancelled")]
     Cancelled,
     #[error("request paused at step {next_step}/{total_steps}")]
@@ -122,6 +125,9 @@ pub enum AuthorError {
 }
 
 impl AuthorError {
+    /// The code a run ends with after [`AuthorError::Refused`].
+    pub const REFUSED: &str = "request_refused";
+
     /// Whether the card can't hold a computation, by its plan or because its memory ran out in the run.
     pub fn lacks_room_on_card(&self) -> bool {
         self.is_oom() || matches!(self, Self::Plan(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }))
