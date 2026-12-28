@@ -1089,11 +1089,6 @@ pub(crate) fn keep_given(project: &FsPath, given: &[(PathBuf, String)], uploads:
     Ok(unkept.collect())
 }
 
-/// The folder a project's runs land in, as a run's record has it.
-pub(crate) fn landed_in(dir: &FsPath) -> String {
-    landing(dir).to_string_lossy().into_owned()
-}
-
 /// A run's project, whose files its request may name by hash.
 #[derive(Clone)]
 pub(crate) struct Holding {
@@ -1351,17 +1346,6 @@ pub(crate) fn has_file(project: &FsPath, sha256: &str) -> bool {
     let Ok(physical) = vault::resolve_path(project) else { return false };
     let folder = Folder::at(&physical);
     folder.lock().is_ok_and(|lock| lock.files.get(sha256).is_some_and(|file| folder.file_exists(&file.path)))
-}
-
-/// The files the lock of the project at `root` says stay on `local` and its folder lacks (cl-1003): what the legacy cut holds in this
-/// computer's TensorFS store for it before any copy lets go of anything. None when its lock can't be read here.
-pub(crate) fn left_on_local(root: &FsPath) -> Option<Vec<tensorfs::format::ObjectRef>> {
-    let physical = vault::resolve_path(root).ok()?;
-    let folder = Folder::at(&physical);
-    let lock = folder.lock().ok()?;
-    Some(lock.files.values().filter(|file| file.machine == "local" && !folder.file_exists(&file.path))
-        .filter_map(|file| Some(tensorfs::format::ObjectRef { sha256: file.sha256.strip_prefix("sha256:")?.to_owned(), length: file.length }))
-        .collect())
 }
 
 /// Each open project's id and name by its folder, as its `project.db` keeps them, read as it opens.
@@ -1790,6 +1774,8 @@ fn carry_on(api: &Arc<Api>, store: &journal::ProjectStore, walking: &mut bool) -
     *project.walker.lock().expect("walker lock") = Walker::default();
     if project.folder.lock()?.owes() {
         walk_under(api, project, walking);
+        // What came back to the queue while no walk was going was left there, as nobody's.
+        api.calcifer.noted();
     }
     Ok(())
 }
@@ -4084,7 +4070,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
     let placement_warnings = placed.warnings;
     // What this render uses: the project as it is now, its snapshot kept by digest until the render ends.
     let mut written = project.folder.written().map_err(Refusal)?;
-    let (stood, snapshot) = written.snapshot();
+    let (stood, _) = written.snapshot();
     let question = asked.question.as_deref().or((!asked.returned.is_empty() || how.goes_on.is_some()).then_some(""));
     let (digest, snapshot, asks) = match (question, asked.character_look.as_deref()) {
         (None, None) if asked.video_span.is_some() => {

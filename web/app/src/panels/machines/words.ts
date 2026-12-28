@@ -16,6 +16,12 @@ export const stableName = (machine: Machine) => machine.rental_id ?? machine.nam
 /** `gpus` cards `sku` as people read them, counted from two on: `RTX A4000`, `2× RTX 4090`. */
 export const cards = (sku: string, gpus?: number | null) => `${(gpus ?? 1) > 1 ? `${gpus}× ` : ""}${sku.replaceAll(/[-_]/g, " ").toUpperCase()}`
 
+/** `Renting an RTX 4090…`, as Calcifer says a rental that its Hub hasn't named yet (`Machine.placeholder`). */
+export const rentingWords = (sku: string, gpus?: number | null) => {
+  const what = cards(sku, gpus)
+  return `Renting ${/^\d+×/.test(what) ? "" : /^[AEFHILMNORSX8]/.test(what) ? "an " : "a "}${what}…`
+}
+
 export const gpusWords = (machine: Machine) => {
   const gpus = machine.status?.gpus
   const many = (count: number) => (count > 1 ? `${count}× ` : "")

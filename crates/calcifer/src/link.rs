@@ -393,8 +393,3 @@ impl Link {
             .await
     }
 }
-
-/// The TLS leaf (DER) the machine at `address` presents, whatever it is.
-pub(crate) async fn presented_leaf(address: &str) -> Result<Vec<u8>, LinkError> {
-    Ok(crate::machine_client::presented_leaf(address).await?)
-}

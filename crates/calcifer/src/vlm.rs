@@ -28,15 +28,6 @@ use crate::{api::Api, store::RunJournal};
 /// Cozy's own VLM callable: chat, captions, routing and the Qwen-4 prompt enhancer.
 pub(crate) const QWEN4_ASK: &str = "qwen4/ask";
 
-/// How many pictures one ask of `target` (`qwen4/ask`, `qwen3.5/ask`) takes, as its built-in card declares (`images.max_length`).
-pub(crate) fn picture_limit(target: &str) -> Option<usize> {
-    let (package, function) = target.split_once('/')?;
-    let card = ::api::builtins::find(package)?.interface();
-    let ask = card.callables.into_iter().find(|callable| callable.name == function)?;
-    let images = ask.request.fields.into_iter().find(|field| field.name == "images")?;
-    images.constraints.max_length.and_then(|max| usize::try_from(max).ok())
-}
-
 /// Default TensorHub checkpoint used when routing through a ready GPU machine's `qwen4/ask` tool,
 /// derived from the built-in `qwen4` package manifest's `ask` model slot default.
 pub(crate) fn default_qwen4_checkpoint() -> &'static str {
@@ -205,35 +196,6 @@ impl VlmBackend {
             loras: Vec::new(),
         })
     }
-
-    /// Overrides the target callable, model checkpoint, and optional LoRA terms for a native
-    /// rewriter run while preserving unified Calcifer placement and vault isolation.
-    pub(crate) fn with_override(
-        self,
-        target: impl Into<String>,
-        checkpoint: impl Into<String>,
-        loras: Vec<String>,
-    ) -> Self {
-        match self {
-            Self::CalciferRun {
-                api,
-                project_id,
-                on,
-                hub,
-                agreed,
-                ..
-            } => Self::CalciferRun {
-                api,
-                project_id,
-                on,
-                hub,
-                agreed,
-                target: target.into(),
-                checkpoint: checkpoint.into(),
-                loras,
-            },
-        }
-    }
 }
 
 pub(crate) use ::api::think::strip_think_blocks;
@@ -251,15 +213,6 @@ pub(crate) struct ChatCompletion {
 /// Asks the VLM and returns its whole answer, its thinking stripped.
 pub(crate) async fn complete_chat(backend: &VlmBackend, req: ChatRequest) -> Result<String, Error> {
     ask(backend, req).await?.answer().await
-}
-
-/// Asks the VLM and returns both raw text and `finish_reason` so callers can reject truncated
-/// (`finish_reason == "length"`) or unclosed-`<think>` completions cleanly.
-pub(crate) async fn complete_chat_detailed(
-    backend: &VlmBackend,
-    req: ChatRequest,
-) -> Result<ChatCompletion, Error> {
-    ask(backend, req).await?.complete().await
 }
 
 async fn ask(backend: &VlmBackend, req: ChatRequest) -> Result<Asked, Error> {

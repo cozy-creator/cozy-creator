@@ -32,7 +32,6 @@ use api::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tracing::warn;
 
 use super::{
     Project, canvas, db,
