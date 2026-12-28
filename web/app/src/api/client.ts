@@ -39,6 +39,7 @@ import type {
   InstalledPackages,
   JsonValue,
   Keepalive,
+  Leftovers,
   Machine,
   MachineList,
   MachineUpdate,
@@ -745,6 +746,16 @@ export class Client {
   /** The project called `name`: its folder renamed where it is (cl-1097). */
   renameProject(id: string, name: string): Promise<ProjectMoved> {
     return this.write("PUT", `${project(id)}/name`, { name })
+  }
+
+  /** Files its renders made and nothing in it uses any more (cl-1841). */
+  leftovers(id: string, signal?: AbortSignal): Promise<Leftovers> {
+    return this.json(`${project(id)}/leftovers`, { signal })
+  }
+
+  /** Those of them named by their sha256, gone for good. Answers which went. */
+  deleteLeftovers(id: string, files: string[]): Promise<Leftovers> {
+    return this.write("POST", `${project(id)}/leftovers/delete`, { files })
   }
 
   /** Its folder moved to the trash (cl-1097). */

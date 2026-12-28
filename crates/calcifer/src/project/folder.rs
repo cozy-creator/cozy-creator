@@ -2620,6 +2620,11 @@ impl Folder {
         self.loaded()?.ops()
     }
 
+    /// Whether [`Self::ops`] leaves one out that only a newer Cozy can read.
+    pub(super) fn ops_unread(&self) -> Result<bool, Error> {
+        Ok(self.loaded()?.ops_unread())
+    }
+
     /// Its document as what's held stands, decoded now if nothing has since it was read: its rows serve every read, so only a write, a
     /// merge or history waits on this, and no reader waits on it.
     fn loaded(&self) -> Result<Arc<super::crdt::Document>, Error> {

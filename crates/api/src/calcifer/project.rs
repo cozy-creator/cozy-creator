@@ -1914,6 +1914,35 @@ pub struct DamagedFile {
     pub machine: Option<String>,
 }
 
+/// `GET /v1/projects/{id}/leftovers`: files that the project's renders made and nothing in it uses any more, the newest first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Leftovers {
+    #[serde(default)]
+    pub files: Vec<Leftover>,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+/// One of them: its path in the project, what it is, and the run that made it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Leftover {
+    pub path: String,
+    pub sha256: String,
+    pub media_type: String,
+    pub bytes: u64,
+    pub made_at_ms: i64,
+    pub run: String,
+}
+
+/// `POST /v1/projects/{id}/leftovers/delete`: these of them, by their sha256, for good. Answered with the `Leftovers` that went.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DeleteLeftovers {
+    pub files: Vec<String>,
+}
+
 /// `POST /v1/projects/{id}/reclaim`: lists what it would delete: orphans' versions, and any file nothing else names. With
 /// `yes` it deletes them. Never automatic.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

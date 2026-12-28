@@ -1516,7 +1516,7 @@ pub(super) fn try_transition(root: &FsPath) -> Option<ProjectTransition> {
 }
 
 /// Once the reads of `root` held now have ended. Only from a blocking thread that holds none.
-fn reads_ended(root: &FsPath) {
+pub(super) fn reads_ended(root: &FsPath) {
     let root = guarded(root);
     let lock = gates().entry(root).or_default().lock.clone();
     drop(off_the_workers(|| block_on(None, lock.write_owned())));

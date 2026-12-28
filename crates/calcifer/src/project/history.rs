@@ -504,6 +504,54 @@ pub(super) fn oldest_ms(folder: &Folder) -> Option<i64> {
     book(folder).entries().iter().map(|entry| entry.at_ms).min()
 }
 
+/// The files that an edit on record names, as it was or as it left it: Undo and Redo put them back.
+#[derive(Default)]
+pub(super) struct Named {
+    whole: BTreeSet<String>,
+    /// What an approval names is only the start of a hash.
+    starts: Vec<String>,
+}
+
+impl Named {
+    pub(super) fn has(&self, sha256: &str) -> bool {
+        self.whole.contains(sha256) || self.starts.iter().any(|start| super::folder::hex_of(sha256).starts_with(start))
+    }
+
+    pub(super) fn add(&mut self, field: &str, value: &Value) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| self.add("", item)),
+            Value::Object(fields) => fields.values().for_each(|value| self.add("", value)),
+            Value::Null | Value::Bool(_) => {}
+            said => {
+                let said = said.as_str().map_or_else(|| said.to_string(), str::to_owned).to_ascii_lowercase();
+                self.whole.extend(said.split(|c: char| !c.is_ascii_hexdigit()).filter(|part| part.len() == 64).map(|hex| format!("sha256:{hex}")));
+                if field == "approved" && !said.is_empty() { self.starts.push(said); }
+            }
+        }
+    }
+}
+
+/// None: an edit on record is one that only a newer Cozy can read, so what it names can't be told.
+pub(super) fn named(folder: &Folder) -> Result<Option<Named>, Error> {
+    if folder.ops_unread()? {
+        return Ok(None);
+    }
+    let mut named = Named::default();
+    for row in folder.ops()? {
+        // As it's stored: a field that a newer Cozy added to a change it knows may name a file too.
+        named.add("", &Value::String(row.changes.clone()));
+        let Some(entry) = Entry::of(row) else { return Ok(None) };
+        for change in &entry.changes {
+            match change {
+                Change::Asset { before, after, .. } => [before, after].into_iter().flatten().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value)),
+                Change::Fields { fields, .. } => fields.iter().for_each(|(field, (before, after))| [before, after].into_iter().for_each(|value| named.add(field, value))),
+                Change::Card { .. } | Change::Take { .. } | Change::Metadata { .. } | Change::Renamed { .. } => {}
+            }
+        }
+    }
+    Ok(Some(named))
+}
+
 /// `changes`, made by `by`, in `entries`: one more entry, or onto what `edits` began, if one did and it stands. The rows that change.
 fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change>, written: &Written, lock: Option<&Lock>) -> (Vec<db::OpRow>, Vec<(String, u64)>) {
     let joins = entries.iter_mut().rev().find(|entry| entry.undone.is_none() && entry.edits.iter().any(|edit| edits.contains(edit)));
