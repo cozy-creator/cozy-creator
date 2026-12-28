@@ -1555,6 +1555,7 @@ async fn an_encrypted_copy_with_the_log_of_an_open_project_has_its_last_edits() 
 }
 
 /// Stopped as an older log goes out, the copy still has a file of that name, and goes on as the version it is.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_older_log_going_out_can_stop_anywhere() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
@@ -2204,6 +2205,7 @@ async fn only_the_copy_cozy_moved_out_is_called_that() {
     assert!(told().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_readable_copy_goes_into_its_encrypted_project_whole() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
@@ -2271,6 +2273,7 @@ async fn a_readable_copy_goes_into_its_encrypted_project_whole() {
 
 /// Stopped anywhere, and then changed outside, a copy has lost nothing: neither what went in before nor what it is now. `emptied`: stopped
 /// with its last file gone, and a file manager has left one there.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_readable_copy_changed_after_a_stop_loses_nothing() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
@@ -2307,6 +2310,7 @@ async fn a_readable_copy_changed_after_a_stop_loses_nothing() {
 }
 
 /// Somebody opens it as a project of its own while it's copied in: it stays as it is, and what was copied so far goes.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_readable_copy_opened_while_it_goes_in_stays() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
@@ -2421,6 +2425,7 @@ async fn a_readable_copy_that_can_t_go_in_stays_and_says_why() {
 
 /// A folder can have the project twice, encrypted and not. The newer one opens, and the encrypted one if neither has all the other has.
 /// The other stays whole, wherever that stopped.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_in_both_forms_opens_as_its_newer_version() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
@@ -2784,6 +2789,7 @@ pub(super) fn ways() -> &'static [bool] {
 
 /// Once a decryption is through, or an encryption undone, a folder of it that can't be deleted keeps nobody out of the project. It moves
 /// out if it can, encrypted as it is, and the project's status names it for as long as it's there.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_s_folder_that_can_t_go_keeps_no_unencrypted_project_shut() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
