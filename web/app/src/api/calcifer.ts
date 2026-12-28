@@ -2992,7 +2992,11 @@ no_machine?: NoMachine | null,
 /**
  * It waits for rewrites: its own prompt's, or those of others it goes with.
  */
-rewriting: boolean, };
+rewriting: boolean,
+/**
+ * What it downloads before it begins, and from where: `Source from desk`.
+ */
+fetching?: string | null, };
 
 /**
  * One thing an ask queued, and the names ahead of it.

@@ -190,6 +190,8 @@ export interface NodeUiState {
   readonly noRoom?: NoRoom
   readonly noMachine?: NoMachine
   readonly rewriting?: boolean
+  /** What it downloads before it begins, and from where. */
+  readonly fetching?: string
   readonly warnings?: string[]
   readonly viewed?: number
   readonly characterLook?: string

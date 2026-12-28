@@ -225,6 +225,9 @@ pub struct Queued {
     /// It waits for rewrites: its own prompt's, or those of others it goes with.
     #[serde(default)]
     pub rewriting: bool,
+    /// What it downloads before it begins, and from where: `Source from desk`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetching: Option<String>,
 }
 
 /// A render waiting for a machine that can run it: its machines have no GPU, and nothing measured says its function runs without one
