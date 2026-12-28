@@ -315,7 +315,7 @@ export function VideoDirectorChat({
         {turns.map((turn) => {
           const editKey = directorEditKey(turn)
           const historyEntry = editKey ? history.entryOf(editKey) : undefined
-          const hasDiffsOrUndo = Boolean((turn.diffs && turn.diffs.length > 0) || (historyEntry && editKey))
+          const hasDiffsOrUndo = Boolean((turn.diffs && turn.diffs.length > 0) || (historyEntry && editKey) || turn.timeline_committed)
           return (
             <article key={turn.turn_id} className="director-turn" data-status={turn.status}>
               {turn.user_text && (

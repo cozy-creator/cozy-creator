@@ -643,7 +643,13 @@ export function timelineExtentFrames(
   for (const es of plan.edit_sources ?? []) {
     videoEnd = Math.max(videoEnd, es.at + (es.out - es.in))
   }
-  if (videoEnd > 0) return videoEnd
+  let maxAudioAt = -1
+  for (const a of plan.audio_tracks ?? []) {
+    maxAudioAt = Math.max(maxAudioAt, a.at)
+  }
+  if (videoEnd > 0) {
+    return maxAudioAt >= 0 ? Math.max(videoEnd, maxAudioAt + 1) : videoEnd
+  }
   const fps = rateOf(plan)
   let audioEnd = 0
   for (const a of plan.audio_tracks ?? []) {
@@ -936,15 +942,21 @@ export function findFreeSlotOnTrack(
   preferredAt: number,
   len: number,
   ignoreClipId?: string,
+  avoidEditSources = false,
 ): number {
-  const sorted = plan.clips
+  const occupied: Array<{ at: number; end: number }> = plan.clips
     .filter((c) => (c.track ?? "V1") === track && c.id !== ignoreClipId)
-    .sort((a, b) => a.at - b.at)
+    .map((c) => ({ at: c.at, end: c.at + (c.out - c.in) }))
+  if (avoidEditSources && track === "V1") {
+    for (const es of plan.edit_sources ?? []) {
+      occupied.push({ at: es.at, end: es.at + (es.out - es.in) })
+    }
+  }
+  occupied.sort((a, b) => a.at - b.at)
   let candidate = Math.max(0, Math.round(preferredAt))
-  for (const c of sorted) {
-    const cEnd = c.at + (c.out - c.in)
-    if (candidate + len <= c.at) break
-    if (candidate < cEnd) candidate = cEnd
+  for (const span of occupied) {
+    if (candidate + len <= span.at) break
+    if (candidate < span.end) candidate = span.end
   }
   return candidate
 }
@@ -971,10 +983,16 @@ export function addShotAndClip(
   const shotId = nextShotId(plan)
   const clipId = nextClipId(plan)
   const color = nextShotColor(plan)
-  const defaultAt = plan.clips
+  const avoidEditSources = track === "V1" && !opts.editMode
+  let defaultAt = plan.clips
     .filter((c) => (c.track ?? "V1") === track)
     .reduce((end, c) => Math.max(end, c.at + (c.out - c.in)), 0)
-  const at = findFreeSlotOnTrack(plan, track, opts.at ?? defaultAt, frames)
+  if (avoidEditSources) {
+    for (const es of plan.edit_sources ?? []) {
+      defaultAt = Math.max(defaultAt, es.at + (es.out - es.in))
+    }
+  }
+  const at = findFreeSlotOnTrack(plan, track, opts.at ?? defaultAt, frames, undefined, avoidEditSources)
 
   const shot: Shot = {
     id: shotId,

@@ -802,4 +802,37 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
     })
     assert.equal(await unavailable.readThread("p", "v"), null)
   })
+
+  it("addShotAndClip skips uncovered EditSourceClip tails on V1 and timelineExtentFrames guards audio_clip_out_of_timeline", () => {
+    let plan = initialPlanV2(undefined, 0)
+    plan = {
+      ...plan,
+      frames: 480,
+      edit_sources: [
+        { id: "es1", at: 0, in: 0, out: 480, sha256: `sha256:${"a".repeat(64)}`, source_mention: "<Src>" },
+      ],
+      shots: [{ id: "seg1", label: "Edit 1", frames: 120, prompt: "edit", edit_mode: "inpaint" }],
+      clips: [{ id: "c1", shot_id: "seg1", track: "V1", at: 0, in: 0, out: 120 }],
+    }
+    const added = addShotAndClip(plan, { prompt: "After source", frames: 120 })
+    const newClip = added.plan.clips.find((c) => c.id === added.clipId)
+    assert.equal(newClip?.at, 480)
+    assert.equal(validPlanV2(added.plan), true)
+
+    // Explicit edit-mode shot still fits inside the EditSourceClip interval
+    const editAdded = addShotAndClip(plan, { at: 120, frames: 120, prompt: "Edit tail", editMode: "inpaint" })
+    const editClip = editAdded.plan.clips.find((c) => c.id === editAdded.clipId)
+    assert.equal(editClip?.at, 120)
+
+    // Audio clip starting past shortened videoEnd keeps plan.frames > max audio at
+    const audioExtent = timelineExtentFrames({
+      fps: { num: 24, den: 1 },
+      clips: [{ id: "c1", shot_id: "seg1", track: "V1", at: 0, in: 0, out: 72 }],
+      edit_sources: [],
+      audio_tracks: [
+        { id: "a1", lane: 0, at: 120, in_s: 0, out_s: 3, sha256: `sha256:${"b".repeat(64)}`, feed_to_model: false },
+      ],
+    })
+    assert.equal(audioExtent, 121)
+  })
 })
