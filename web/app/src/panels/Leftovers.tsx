@@ -33,8 +33,10 @@ function Tile({ id, file, large, onLarge }: { id: string; file: Leftover; large:
         ? <button type="button" className="leftover-look" aria-expanded={large} aria-label={`${said}, ${made}`} onClick={onLarge}>{picture || said}</button>
         : <span className="leftover-look muted">No preview</span>)}
       <span className="leftover-said"><span>{said}</span><small>{diskBytes(file.bytes)}</small></span>
-      <small className="muted">{made}</small>
-      {large && kind !== "image" && <button type="button" className="more" onClick={onLarge}>Close</button>}
+      <span className="leftover-said">
+        <small className="muted">{made}</small>
+        {large && kind !== "image" && <button type="button" className="more" onClick={onLarge}>Close</button>}
+      </span>
     </li>
   )
 }
