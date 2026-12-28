@@ -223,12 +223,12 @@ export function computeCausalLayout(
       rawColumns.push({
         shotIds: [...waveIds],
         isCycle: false,
-        title: `Wave ${idx}`,
-        subtitle: waveIds.length > 1 ? `${waveIds.length} parallel` : "1 shot",
+        title: `Step ${idx + 1}`,
+        subtitle: waveIds.length > 1 ? `${waveIds.length} at once` : "1 shot",
       })
     })
   } else {
-    // 1. Place all unblocked acyclic SCCs into their exact topological Wave columns (`Wave 0`, `Wave 1`, ...)
+    // 1. Place all unblocked acyclic SCCs into their exact topological Step columns (`Step 1`, `Step 2`, ...)
     const waveDepthByScc = new Map<number, number>()
     const wavesByDepth = new Map<number, string[]>()
 
@@ -251,8 +251,8 @@ export function computeCausalLayout(
       rawColumns.push({
         shotIds: waveIds,
         isCycle: false,
-        title: `Wave ${depth}`,
-        subtitle: waveIds.length > 1 ? `${waveIds.length} parallel` : "1 shot",
+        title: `Step ${depth + 1}`,
+        subtitle: waveIds.length > 1 ? `${waveIds.length} at once` : "1 shot",
       })
     }
 

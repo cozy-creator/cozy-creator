@@ -53,6 +53,7 @@ import {
   findCycles,
   removeDependencyEdge,
   reorderClipWithSeamRepair,
+  startKeyframeOf,
   toggleSeamContinuity,
   upstreamShots,
   waitingOnShots,
@@ -65,6 +66,7 @@ import {
   addShotAndClip,
   addShotRef,
   adjoiningSeams,
+  applyTrimOnLatest,
   ARC_LANE_HEIGHT,
   audioSlicesUnder,
   canonicalPlanJson,
@@ -89,7 +91,9 @@ import {
   rateOf,
   razorSplitAtFrame,
   razorSplitClip,
+  removeAudioTrack,
   removeClip,
+  removeEditSource,
   removeKeyframe,
   removeShot,
   removeShotRef,
@@ -397,6 +401,8 @@ function TimelineWorkspace({
   const [selectedShotId, setSelectedShotId] = useState<string | null>(
     () => plan.clips[0]?.shot_id ?? plan.shots[0]?.id ?? null,
   )
+  const [selectedEditSourceId, setSelectedEditSourceId] = useState<string | null>(null)
+  const [selectedAudioId, setSelectedAudioId] = useState<string | null>(null)
   const [focusPromptOnSelect, setFocusPromptOnSelect] = useState(false)
   const [selectedKfIndex, setSelectedKfIndex] = useState<number | null>(null)
   const [tool, setTool] = useState<"select" | "razor">("select")
@@ -433,7 +439,7 @@ function TimelineWorkspace({
     store.patchUi(name, { focusedShotId: undefined })
   }, [requestedShotId, plan, playback, store, name])
 
-  // Clear stale clip / shot selection if deleted externally
+  // Clear stale clip / shot / media track selection if deleted externally
   useEffect(() => {
     if (selectedClipId && !clipById(plan, selectedClipId)) {
       setSelectedClipId(null)
@@ -441,7 +447,13 @@ function TimelineWorkspace({
     if (selectedShotId && !shotById(plan, selectedShotId)) {
       setSelectedShotId(null)
     }
-  }, [plan, selectedClipId, selectedShotId])
+    if (selectedEditSourceId && !(plan.edit_sources ?? []).some((e) => e.id === selectedEditSourceId)) {
+      setSelectedEditSourceId(null)
+    }
+    if (selectedAudioId && !(plan.audio_tracks ?? []).some((a) => a.id === selectedAudioId)) {
+      setSelectedAudioId(null)
+    }
+  }, [plan, selectedClipId, selectedShotId, selectedEditSourceId, selectedAudioId])
 
   // Drag states (rubber-band draw on empty V1, clip reorder / V2 lift, clip edge trim)
   const [drawRange, setDrawRange] = useState<{ start: number; end: number } | null>(null)
@@ -473,6 +485,7 @@ function TimelineWorkspace({
     startX: number
     base: VideoPlanV2
     candidate: VideoPlanV2
+    deltaFrames: number
     edgeFrame: number
   } | null>(null)
 
@@ -561,6 +574,10 @@ function TimelineWorkspace({
       setSelectedClipId(clipId)
       const clip = clipId ? clipById(nextPlan, clipId) : undefined
       setSelectedShotId(clip ? clip.shot_id : null)
+      if (clipId !== null) {
+        setSelectedEditSourceId(null)
+        setSelectedAudioId(null)
+      }
     },
     [plan],
   )
@@ -570,6 +587,10 @@ function TimelineWorkspace({
       setSelectedShotId(shotId)
       const first = shotId ? clipsForShot(nextPlan, shotId)[0] : undefined
       setSelectedClipId(first?.id ?? null)
+      if (shotId !== null) {
+        setSelectedEditSourceId(null)
+        setSelectedAudioId(null)
+      }
     },
     [plan],
   )
@@ -869,7 +890,25 @@ function TimelineWorkspace({
       if (res.message) say(res.message)
       return
     }
-    commitPlan(res.plan)
+    if (commitPlan(res.plan) && res.message) {
+      say(res.message)
+    }
+  }
+
+  const handleRemoveEditSource = (editSourceId: string) => {
+    const next = removeEditSource(plan, editSourceId)
+    if (commitPlan(next)) {
+      if (selectedEditSourceId === editSourceId) setSelectedEditSourceId(null)
+      say("Removed source video (Ctrl+Z to undo)")
+    }
+  }
+
+  const handleRemoveAudioTrack = (audioId: string) => {
+    const next = removeAudioTrack(plan, audioId)
+    if (commitPlan(next)) {
+      if (selectedAudioId === audioId) setSelectedAudioId(null)
+      say("Removed sound track (Ctrl+Z to undo)")
+    }
   }
 
   const handlePinAsRef = (targetShotId: string, frame: ActivePinFrame) => {
@@ -1222,6 +1261,7 @@ function TimelineWorkspace({
       startX: e.clientX,
       base: plan,
       candidate: plan,
+      deltaFrames: 0,
       edgeFrame: side === "start" ? clip.at : clip.at + (clip.out - clip.in),
     }
   }
@@ -1232,6 +1272,7 @@ function TimelineWorkspace({
     const delta = Math.round((e.clientX - t.startX) / scale)
     const { plan: candidate, edgeFrame } = trimClip(t.base, t.clipId, t.side, delta)
     t.candidate = candidate
+    t.deltaFrames = delta
     t.edgeFrame = edgeFrame
     playback.seek(Math.max(0, t.side === "start" ? edgeFrame : edgeFrame - 1))
     setTrimPreview({ clipId: t.clipId, plan: candidate, edgeFrame })
@@ -1242,9 +1283,23 @@ function TimelineWorkspace({
     if (!t || t.pointerId !== e.pointerId) return
     trimRef.current = null
     setTrimPreview(null)
-    if (commit && !deepEqualDraftValue(t.candidate, t.base)) {
-      commitPlan(t.candidate)
-    }
+    if (!commit || t.deltaFrames === 0) return
+
+    // Recompute trim strictly against the latest live plan in store so concurrent script edits
+    // saved meanwhile (another tab, Director chat, or CLI) are never clobbered.
+    const current = store.getById(view.id)
+    if (!current || !store.active) return
+    const currentPersisted = valueIn(current, FIELD)
+    const liveSeconds =
+      [valueIn(current, "duration_s"), valueIn(current, "duration")]
+        .map(Number)
+        .find((n) => n > 0 && Number.isFinite(n)) ?? 15
+    const parsedLive = parseVideoPlan(currentPersisted, take, liveSeconds)
+    if (parsedLive.invalid) return
+    const applied = applyTrimOnLatest(parsedLive.plan, t.clipId, t.side, t.deltaFrames)
+    if (!applied.changed) return
+    if (canonicalPlanJson(applied.plan) === canonicalPlanJson(currentPersisted ?? null)) return
+    void store.setField(current.localName, FIELD, applied.plan)
   }
 
   // Drop draggable frame chip directly onto a clip -> pin keyframe at hovered `at_s`
@@ -1294,7 +1349,11 @@ function TimelineWorkspace({
       e.preventDefault()
       e.stopPropagation()
       if (!e.repeat) {
-        if (selectedClip) {
+        if (selectedAudioId) {
+          handleRemoveAudioTrack(selectedAudioId)
+        } else if (selectedEditSourceId) {
+          handleRemoveEditSource(selectedEditSourceId)
+        } else if (selectedClip) {
           if (commitPlan(removeClip(plan, selectedClip.id))) {
             selectClipAndShot(null)
           }
@@ -1307,10 +1366,12 @@ function TimelineWorkspace({
       return
     }
     if (e.key === "Escape") {
-      if (selectedClipId || selectedShotId || pinMenuOpen) {
+      if (selectedClipId || selectedShotId || selectedEditSourceId || selectedAudioId || pinMenuOpen) {
         e.preventDefault()
         e.stopPropagation()
         setPinMenuOpen(false)
+        setSelectedEditSourceId(null)
+        setSelectedAudioId(null)
         selectClipAndShot(null)
       }
       return
@@ -1654,6 +1715,8 @@ function TimelineWorkspace({
         aria-label="Video timeline"
         data-expanded="true"
         data-tool={tool}
+        data-view={viewMode}
+        data-shot-selected={selectedShot ? "true" : undefined}
         tabIndex={0}
         onKeyDown={handleKeyDown}
       >
@@ -1692,10 +1755,10 @@ function TimelineWorkspace({
               className={`tl-view-tab${viewMode === "timeline" ? " active" : ""}`}
               aria-selected={viewMode === "timeline"}
               tabIndex={viewMode === "timeline" ? 0 : -1}
-              title="Editorial multi-track timeline view (G to toggle)"
+              title="Multi-track timeline view (G to toggle)"
               onClick={() => setViewMode("timeline")}
             >
-              Timeline
+              Tracks
             </button>
             <button
               type="button"
@@ -1704,7 +1767,7 @@ function TimelineWorkspace({
               className={`tl-view-tab${viewMode === "causal" ? " active" : ""}`}
               aria-selected={viewMode === "causal"}
               tabIndex={viewMode === "causal" ? 0 : -1}
-              title="Causal generation-order wave view (G to toggle)"
+              title="Render-order shot view (G to toggle)"
               onClick={() => setViewMode("causal")}
             >
               Causal
@@ -1769,7 +1832,7 @@ function TimelineWorkspace({
                 aria-pressed={!showingTake}
                 onClick={() => onInspectSource(defaultShowTake)}
               >
-                Timeline
+                Shots
               </button>
             </div>
           )}
@@ -1878,7 +1941,7 @@ function TimelineWorkspace({
           </div>
         )}
 
-        <div className="tl-tracks-pane">
+        <div className={`tl-tracks-pane${viewMode === "causal" ? " is-causal" : ""}`}>
         {viewMode === "causal" ? (
           <CausalGraphView
             plan={displayPlan}
@@ -2036,6 +2099,7 @@ function TimelineWorkspace({
                 {seams.map((seam) => {
                   const prevShot = shotById(displayPlan, seam.prev.shot_id)
                   const prevLabel = prevShot ? shotDisplayLabel(prevShot) : seam.prev.shot_id
+                  const nextStartKf = !seam.continuous ? startKeyframeOf(displayPlan, seam.next.shot_id) : null
                   return (
                     <button
                       key={`seam:${seam.prev.id}:${seam.next.id}`}
@@ -2046,7 +2110,9 @@ function TimelineWorkspace({
                       title={
                         seam.continuous
                           ? `Continues motion from ${prevLabel} · Click for Hard Cut`
-                          : `Hard cut — independent generation. Click to continue motion from ${prevLabel}`
+                          : nextStartKf
+                            ? `Hard cut — Click to continue motion from ${prevLabel} (drops picture pinned at 0:00)`
+                            : `Hard cut — independent generation. Click to continue motion from ${prevLabel}`
                       }
                       onPointerDown={(e) => e.stopPropagation()}
                       onClick={(e) => {
@@ -2071,11 +2137,13 @@ function TimelineWorkspace({
                   {(displayPlan.edit_sources ?? []).map((es) => {
                     const src = available.find((t) => digestOf(t.file) === es.sha256)
                     const len = es.out - es.in
+                    const esLabel = es.source_mention || src?.name || es.id
+                    const isEsSelected = selectedEditSourceId === es.id
                     const stripPlace = src
                       ? lay(
                           [
                             {
-                              name: es.source_mention || src.name,
+                              name: esLabel,
                               clip: es.id,
                               path: src.file.path,
                               sha256: es.sha256,
@@ -2094,13 +2162,34 @@ function TimelineWorkspace({
                     return (
                       <div
                         key={es.id}
-                        className="tl-edit-src-clip"
+                        className={`tl-edit-src-clip${isEsSelected ? " selected" : ""}`}
                         style={{ left: es.at * scale, width: Math.max(24, len * scale) }}
+                        data-edit-source-id={es.id}
+                        onPointerDown={(e) => {
+                          if ((e.target as Element).closest("button")) return
+                          e.stopPropagation()
+                          selectClipAndShot(null)
+                          setSelectedAudioId(null)
+                          setSelectedEditSourceId(es.id)
+                        }}
                         onPointerEnter={() => setEditSourceHover(es)}
                         onPointerLeave={() => setEditSourceHover((cur) => (cur?.id === es.id ? null : cur))}
                       >
                         {stripPlace && <Strip place={stripPlace} scale={scale} />}
-                        <span className="tl-edit-src-label">{es.source_mention || src?.name || es.id}</span>
+                        <span className="tl-edit-src-label">{esLabel}</span>
+                        <button
+                          type="button"
+                          className="tl-media-remove"
+                          aria-label={`Remove source video ${esLabel}`}
+                          title="Remove source video (Delete)"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            handleRemoveEditSource(es.id)
+                          }}
+                        >
+                          ×
+                        </button>
                       </div>
                     )
                   })}
@@ -2119,12 +2208,39 @@ function TimelineWorkspace({
                     const durFrames = Math.max(1, Math.round((a.out_s - a.in_s) * fps))
                     const left = a.at * scale
                     const w = Math.max(24, durFrames * scale)
+                    const audioLabel = a.source_mention || a.id
+                    const isAudioSelected = selectedAudioId === a.id
                     return (
-                      <div key={a.id} className="tl-audio-clip" style={{ left, width: w }}>
+                      <div
+                        key={a.id}
+                        className={`tl-audio-clip${isAudioSelected ? " selected" : ""}`}
+                        style={{ left, width: w }}
+                        data-audio-id={a.id}
+                        onPointerDown={(e) => {
+                          if ((e.target as Element).closest("button")) return
+                          e.stopPropagation()
+                          selectClipAndShot(null)
+                          setSelectedEditSourceId(null)
+                          setSelectedAudioId(a.id)
+                        }}
+                      >
                         <div className="tl-audio-wave">
                           <Thumb sha256={a.sha256} cardWidth={1024} wave exact />
                         </div>
-                        <span className="tl-audio-label">{a.source_mention || a.id}</span>
+                        <span className="tl-audio-label">{audioLabel}</span>
+                        <button
+                          type="button"
+                          className="tl-media-remove"
+                          aria-label={`Remove sound ${audioLabel}`}
+                          title="Remove sound (Delete)"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            handleRemoveAudioTrack(a.id)
+                          }}
+                        >
+                          ×
+                        </button>
                       </div>
                     )
                   })}
@@ -2299,7 +2415,7 @@ function TimelineWorkspace({
         ) : (
           <div className="timeline-idle-footer">
             <span>
-              {displayPlan.shots.length} {displayPlan.shots.length === 1 ? "shot" : "shots"} · Click any {viewMode === "causal" ? "shot card" : "clip"} to edit its script, references, and keyframes · Press <code>G</code> for {viewMode === "causal" ? "Timeline" : "Causal"} view{viewMode === "timeline" ? <> · Press <code>R</code> for Razor or <code>S</code> to split at playhead</> : null}.
+              {displayPlan.shots.length} {displayPlan.shots.length === 1 ? "shot" : "shots"} · Click any {viewMode === "causal" ? "shot card" : "clip"} to edit its script, references, and keyframes · Press <code>G</code> for {viewMode === "causal" ? "Tracks" : "Causal"} view{viewMode === "timeline" ? <> · Press <code>R</code> for Razor or <code>S</code> to split at playhead</> : null}.
             </span>
           </div>
         )}

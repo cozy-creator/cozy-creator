@@ -1243,6 +1243,27 @@ export function trimClip(
   }
 }
 
+/**
+ * Re-apply a finished trim drag (`clipId`, `side`, `deltaFrames`) against the latest live `latestPlan`
+ * so any concurrent script/shot edits saved meanwhile by another tab, Director chat, or CLI survive intact.
+ */
+export function applyTrimOnLatest(
+  latestPlan: VideoPlanV2,
+  clipId: string,
+  side: "start" | "end",
+  deltaFrames: number,
+): { readonly changed: boolean; readonly plan: VideoPlanV2; readonly edgeFrame: number } {
+  if (deltaFrames === 0 || !clipById(latestPlan, clipId)) {
+    return { changed: false, plan: latestPlan, edgeFrame: 0 }
+  }
+  const { plan: nextPlan, edgeFrame } = trimClip(latestPlan, clipId, side, deltaFrames)
+  return {
+    changed: canonicalPlanJson(nextPlan) !== canonicalPlanJson(latestPlan),
+    plan: nextPlan,
+    edgeFrame,
+  }
+}
+
 /** Place a dropped video asset as a non-overlapping `EditSourceClip` + matching 1:1 V1 Edit Shot. */
 export function addEditSourceDrop(
   plan: VideoPlanV2,
@@ -1423,15 +1444,17 @@ export function removeShot(plan: VideoPlanV2, shotId: string): VideoPlanV2 {
           next = { ...next, keyframes: keptKfs.length ? keptKfs : undefined }
         }
       }
-      const cleanedPrompt = next.prompt
-        .replace(/<([^<>\s]+)>/g, (full, inner: string) => {
-          const fp = framePointOf(inner)
-          if (fp && shotNameKey(stripRolePrefix(fp.base)) === goneKey) return ""
-          return full
-        })
-        .replace(/[ \t]{2,}/g, " ")
-        .trim()
-      if (cleanedPrompt !== next.prompt) {
+      let removedMention = false
+      const stripped = next.prompt.replace(/<([^<>\s]+)>/g, (full, inner: string) => {
+        const fp = framePointOf(inner)
+        if ((fp && shotNameKey(stripRolePrefix(fp.base)) === goneKey) || shotNameKey(stripRolePrefix(inner)) === goneKey) {
+          removedMention = true
+          return ""
+        }
+        return full
+      })
+      if (removedMention) {
+        const cleanedPrompt = stripped.replace(/[ \t]{2,}/g, " ").trim()
         next = { ...next, prompt: cleanedPrompt }
       }
       return next
@@ -1447,6 +1470,61 @@ export function removeShot(plan: VideoPlanV2, shotId: string): VideoPlanV2 {
     frames: nextFrames,
     shots: remainingShots,
     clips: remainingClips,
+  }
+}
+
+/** Remove a dropped `AudioTrackClip` by id and tighten `plan.frames`. */
+export function removeAudioTrack(plan: VideoPlanV2, audioId: string): VideoPlanV2 {
+  const existing = plan.audio_tracks ?? []
+  const nextTracks = existing.filter((a) => a.id !== audioId)
+  if (nextTracks.length === existing.length) return plan
+  const nextFrames = timelineExtentFrames({
+    fps: plan.fps,
+    clips: plan.clips,
+    edit_sources: plan.edit_sources,
+    audio_tracks: nextTracks,
+  })
+  return {
+    ...plan,
+    frames: nextFrames,
+    audio_tracks: nextTracks,
+  }
+}
+
+/**
+ * Remove a dropped `EditSourceClip` by id, clear `edit_mode` on any shot that no longer lies on
+ * an Edit Source (preserving Rust `edit_mode_without_edit_source`), and tighten `plan.frames`.
+ */
+export function removeEditSource(plan: VideoPlanV2, editSourceId: string): VideoPlanV2 {
+  const existing = plan.edit_sources ?? []
+  const nextSources = existing.filter((e) => e.id !== editSourceId)
+  if (nextSources.length === existing.length) return plan
+  const partial: VideoPlanV2 = { ...plan, edit_sources: nextSources }
+  const nextShots = plan.shots.map((shot) => {
+    if (shot.edit_mode == null) return shot
+    const slices = clipsForShot(partial, shot.id)
+    const stillOnEditSource =
+      slices.length === 1 &&
+      (slices[0]!.track ?? "V1") === "V1" &&
+      editSourcesUnder(partial, slices[0]!).some((es) => {
+        const c = slices[0]!
+        return c.at >= es.at && c.at + (c.out - c.in) <= es.at + (es.out - es.in)
+      })
+    if (stillOnEditSource) return shot
+    const { edit_mode: _dropped, ...rest } = shot
+    return rest
+  })
+  const nextFrames = timelineExtentFrames({
+    fps: plan.fps,
+    clips: plan.clips,
+    edit_sources: nextSources,
+    audio_tracks: plan.audio_tracks,
+  })
+  return {
+    ...plan,
+    frames: nextFrames,
+    shots: nextShots,
+    edit_sources: nextSources,
   }
 }
 

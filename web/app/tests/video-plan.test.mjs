@@ -51,6 +51,7 @@ const {
   addAudioTrackDrop,
   addEditSourceDrop,
   addShotAndClip,
+  applyTrimOnLatest,
   canonicalPlanJson,
   clipsForShot,
   computeLaneLayout,
@@ -72,7 +73,9 @@ const {
   razorSplitAtFrame,
   razorSplitClip,
   readyShotCount,
+  removeAudioTrack,
   removeClip,
+  removeEditSource,
   removeKeyframe,
   removeShot,
   shotDisplayLabel,
@@ -82,6 +85,10 @@ const {
   trimClip,
   validPlanV2,
 } = await import("../src/canvas/timeline/videoPlan.ts")
+const {
+  startKeyframeOf,
+  toggleSeamContinuity,
+} = await import("../src/canvas/timeline/timelineGraph.ts")
 const {
   createDirectorClient,
   directorEditKey,
@@ -983,11 +990,11 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
     assert.equal(layout.nodes.length, 5)
     assert.equal(layout.columns.length, 3)
     assert.deepEqual(
-      layout.columns.map((c) => [c.title, c.shotIds]),
+      layout.columns.map((c) => [c.title, c.subtitle, c.shotIds]),
       [
-        ["Wave 0", ["seg1", "seg3", "seg5"]],
-        ["Wave 1", ["seg2"]],
-        ["Wave 2", ["seg4"]],
+        ["Step 1", "3 at once", ["seg1", "seg3", "seg5"]],
+        ["Step 2", "1 shot", ["seg2"]],
+        ["Step 3", "1 shot", ["seg4"]],
       ],
     )
 
@@ -1101,5 +1108,134 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
       ],
     })
     assert.equal(audioExtent, 121)
+  })
+
+  it("Item 16: applyTrimOnLatest applies only the clip trim onto the latest live plan without clobbering concurrent script edits", () => {
+    const s1 = addShotAndClip(initialPlanV2(undefined, 0), { at: 0, frames: 120, prompt: "Original shot 1" })
+    const s2 = addShotAndClip(s1.plan, { at: 120, frames: 120, prompt: "Original shot 2" })
+    const dragStartPlan = s2.plan
+
+    // While the user is mid-trim on c1 (dragging end +24f from 120 -> 144),
+    // another tab / Director chat / CLI edits BOTH shot 2's script AND shot 1's script and adds shot 3!
+    const concurrentEdit = addShotAndClip(
+      {
+        ...dragStartPlan,
+        shots: dragStartPlan.shots.map((shot) =>
+          shot.id === s1.shotId
+            ? { ...shot, prompt: "Updated shot 1 from Director" }
+            : shot.id === s2.shotId
+              ? { ...shot, prompt: "Updated shot 2 from another tab" }
+              : shot,
+        ),
+        // Move s2 right so c1 has room to grow +24f (or test shrinking -24f as well)
+        clips: dragStartPlan.clips.map((c) => (c.id === s2.clipId ? { ...c, at: 168 } : c)),
+        frames: 288,
+      },
+      { at: 288, frames: 96, prompt: "Concurrent shot 3" },
+    )
+
+    const trimmed = applyTrimOnLatest(concurrentEdit.plan, s1.clipId, "end", 24)
+    assert.equal(trimmed.changed, true)
+    assert.equal(trimmed.plan.clips.find((c) => c.id === s1.clipId)?.out, 144)
+    assert.equal(trimmed.plan.shots.find((s) => s.id === s1.shotId)?.frames, 144)
+    // Both concurrent prompt edits AND the concurrent shot 3 survive 100% intact
+    assert.equal(trimmed.plan.shots.find((s) => s.id === s1.shotId)?.prompt, "Updated shot 1 from Director")
+    assert.equal(trimmed.plan.shots.find((s) => s.id === s2.shotId)?.prompt, "Updated shot 2 from another tab")
+    assert.equal(trimmed.plan.shots.find((s) => s.id === concurrentEdit.shotId)?.prompt, "Concurrent shot 3")
+
+    // Zero delta or concurrently deleted clip is a clean no-op
+    assert.equal(applyTrimOnLatest(concurrentEdit.plan, s1.clipId, "end", 0).changed, false)
+    assert.equal(applyTrimOnLatest(concurrentEdit.plan, "deleted-clip", "end", 24).changed, false)
+  })
+
+  it("Item 17: removeShot and removeClip leave untouched shots' prompts strictly byte-identical", () => {
+    const untouchedPromptA = "  Line one with leading space.\n\tIndented line two.  \nDouble  space   kept!  "
+    const untouchedPromptB = "\n  Wide  establishing shot\n  "
+    const s1 = addShotAndClip(initialPlanV2(undefined, 0), { at: 0, frames: 120, prompt: "Shot to delete" })
+    const s2 = addShotAndClip(s1.plan, { at: 120, frames: 120, prompt: untouchedPromptA })
+    const s3 = addShotAndClip(s2.plan, {
+      at: 240,
+      frames: 120,
+      prompt: `References <${s1.shotId}:2.0s> cleanly`,
+    })
+    const s4 = addShotAndClip(s3.plan, { at: 360, frames: 120, prompt: untouchedPromptB })
+
+    const afterRemoveShot = removeShot(s4.plan, s1.shotId)
+    assert.strictEqual(afterRemoveShot.shots.find((s) => s.id === s2.shotId)?.prompt, untouchedPromptA)
+    assert.strictEqual(afterRemoveShot.shots.find((s) => s.id === s4.shotId)?.prompt, untouchedPromptB)
+    assert.equal(afterRemoveShot.shots.find((s) => s.id === s3.shotId)?.prompt, "References cleanly")
+
+    // Same invariant through removeClip (deleting s3's last clip must leave s2 and s4 byte-identical)
+    const afterRemoveClip = removeClip(afterRemoveShot, s3.clipId)
+    assert.strictEqual(afterRemoveClip.shots.find((s) => s.id === s2.shotId)?.prompt, untouchedPromptA)
+    assert.strictEqual(afterRemoveClip.shots.find((s) => s.id === s4.shotId)?.prompt, untouchedPromptB)
+  })
+
+  it("Item 19: removes dropped audio/edit-source tracks cleanly and warns when Continue drops a 0:00 pinned picture", () => {
+    // 19(a): Remove dropped audio track and edit source video
+    const base = addShotAndClip(initialPlanV2(undefined, 0), { at: 0, frames: 120, prompt: "Opening shot" })
+    const withAudio = addAudioTrackDrop(base.plan, {
+      sha256: `sha256:${"b".repeat(64)}`,
+      durationS: 8,
+      sourceMention: "<Rain>",
+    })
+    assert.equal(withAudio.ok, true)
+    assert.equal(withAudio.plan.audio_tracks?.length, 1)
+    const afterRemoveAudio = removeAudioTrack(withAudio.plan, withAudio.audioId)
+    assert.equal(afterRemoveAudio.audio_tracks?.length, 0)
+    assert.equal(afterRemoveAudio.frames, 120)
+    assert.equal(validPlanV2(afterRemoveAudio), true)
+
+    const withSource = addEditSourceDrop(afterRemoveAudio, {
+      sha256: `sha256:${"c".repeat(64)}`,
+      frames: 144,
+      sourceMention: "<Edit:Plate>",
+      prompt: "  Keep exact edit prompt  ",
+    })
+    assert.equal(withSource.plan.edit_sources?.length, 1)
+    assert.equal(withSource.plan.shots.find((s) => s.id === withSource.shotId)?.edit_mode, "vfx_edit")
+    const afterRemoveSource = removeEditSource(withSource.plan, withSource.editSourceId)
+    assert.equal(afterRemoveSource.edit_sources?.length, 0)
+    // Clearing edit_mode preserves Rust edit_mode_without_edit_source invariant while keeping script intact
+    assert.equal(afterRemoveSource.shots.find((s) => s.id === withSource.shotId)?.edit_mode, undefined)
+    assert.strictEqual(
+      afterRemoveSource.shots.find((s) => s.id === withSource.shotId)?.prompt,
+      "  Keep exact edit prompt  ",
+    )
+    assert.equal(validPlanV2(afterRemoveSource), true)
+
+    // 19(b): Switching Hard Cut -> Continue warns when shot has a picture pinned at 0:00
+    const a = addShotAndClip(initialPlanV2(undefined, 0), { at: 0, frames: 120, prompt: "Shot A" })
+    const b = addShotAndClip(a.plan, {
+      at: 120,
+      frames: 120,
+      prompt: "Shot B",
+      keyframes: [
+        { image: "<HeroPoster>", at_s: 0 },
+        { image: "<MidPose>", at_s: 2.5 },
+      ],
+    })
+    assert.equal(startKeyframeOf(b.plan, b.shotId)?.image, "<HeroPoster>")
+
+    const switched = toggleSeamContinuity(b.plan, a.clipId, b.clipId)
+    assert.equal(switched.ok, true)
+    assert.equal(switched.enabled, true)
+    assert.equal(switched.droppedStartKeyframe?.image, "<HeroPoster>")
+    assert.match(switched.message ?? "", /0:00/)
+    assert.match(switched.message ?? "", /HeroPoster/)
+    const bAfter = switched.plan.shots.find((s) => s.id === b.shotId)
+    assert.equal(bAfter?.continue_from?.shot_id, a.shotId)
+    // 0:00 picture dropped, 2.5s picture kept
+    assert.deepEqual(bAfter?.keyframes, [{ image: "<MidPose>", at_s: 2.5 }])
+
+    // Switching back to Hard Cut and then Continue WITHOUT a 0:00 keyframe produces no drop warning
+    const hardCut = toggleSeamContinuity(switched.plan, a.clipId, b.clipId)
+    assert.equal(hardCut.ok, true)
+    assert.equal(hardCut.enabled, false)
+    const reContinued = toggleSeamContinuity(hardCut.plan, a.clipId, b.clipId)
+    assert.equal(reContinued.ok, true)
+    assert.equal(reContinued.enabled, true)
+    assert.equal(reContinued.droppedStartKeyframe, undefined)
+    assert.equal(reContinued.message, undefined)
   })
 })

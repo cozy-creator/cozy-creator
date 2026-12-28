@@ -18,6 +18,7 @@ import {
   type FrameSelector,
   type Shot,
   type ShotBuildStatus,
+  type ShotKeyframe,
   type TimelineClip,
   type VideoPlanV2,
   type VideoTrack,
@@ -632,12 +633,26 @@ function areAdjoiningOnSameTrack(plan: VideoPlanV2, u: string, v: string): boole
   return false
 }
 
+/** Return the shot's keyframe pinned at frame 0 (`0:00`), if any. */
+export function startKeyframeOf(plan: VideoPlanV2, shotId: string): ShotKeyframe | null {
+  const shot = shotById(plan, shotId)
+  if (!shot?.keyframes?.length) return null
+  const fps = rateOf(plan)
+  return shot.keyframes.find((kf) => Math.round(kf.at_s * fps) === 0) ?? null
+}
+
 /** Toggle `Hard Cut` <-> `Continue from <Prev>` at an adjoining V1 seam, running instant cycle & edit-source checks. */
 export function toggleSeamContinuity(
   plan: VideoPlanV2,
   prevClipId: string,
   nextClipId: string,
-): { readonly ok: boolean; readonly plan: VideoPlanV2; readonly enabled: boolean; readonly message?: string } {
+): {
+  readonly ok: boolean
+  readonly plan: VideoPlanV2
+  readonly enabled: boolean
+  readonly message?: string
+  readonly droppedStartKeyframe?: ShotKeyframe
+} {
   const prevClip = plan.clips.find((c) => c.id === prevClipId)
   const nextClip = plan.clips.find((c) => c.id === nextClipId)
   if (!prevClip || !nextClip) return { ok: false, plan, enabled: false, message: "Seam clips not found." }
@@ -684,6 +699,7 @@ export function toggleSeamContinuity(
   const maxFrames = MAX_SHOT_FRAMES - carried
   const clampedFrames = Math.min(nextShot.frames, maxFrames)
   const fps = rateOf(plan)
+  const droppedStartKeyframe = startKeyframeOf(plan, nextShot.id) ?? undefined
   const continueFrom: ContinueFrom = { shot_id: prevShot.id, carried_frames: carried }
   const nextClips = plan.clips.map((c) =>
     shotNameKey(c.shot_id) === shotNameKey(nextShot.id) && c.out > clampedFrames
@@ -713,7 +729,17 @@ export function toggleSeamContinuity(
     }),
     clips: nextClips,
   }
-  return { ok: true, enabled: true, plan: nextPlan }
+  return {
+    ok: true,
+    enabled: true,
+    plan: nextPlan,
+    ...(droppedStartKeyframe
+      ? {
+          droppedStartKeyframe,
+          message: `Switched to Continue — dropped picture pinned at 0:00 (${droppedStartKeyframe.image}) because ${shotDisplayLabel(prevShot)} supplies the opening frames (Ctrl+Z to undo).`,
+        }
+      : {}),
+  }
 }
 
 /**

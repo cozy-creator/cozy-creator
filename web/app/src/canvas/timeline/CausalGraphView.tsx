@@ -213,9 +213,9 @@ export function CausalGraphView({
     return (
       <div className="causal-view causal-empty" role="region" aria-label="Causal generation order view">
         <div className="causal-empty-card">
-          <p className="causal-empty-title">No shots in Causal graph yet</p>
+          <p className="causal-empty-title">No shots yet</p>
           <p className="causal-empty-sub">
-            Shots organize here into parallel generation waves (Wave 0, Wave 1, …), collapsed across split timeline slices.
+            Shots are grouped here in render order (Step 1, Step 2, …), with split clips combined into one card per shot.
           </p>
           <button type="button" className="tb primary" onClick={onAddFirstShot}>
             <Icon name="plus" />

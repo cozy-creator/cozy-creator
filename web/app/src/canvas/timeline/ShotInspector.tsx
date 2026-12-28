@@ -8,7 +8,7 @@ import { baseOf, formatFramePoint, framePointOf, framePointToken, stripRolePrefi
 import { shownOf } from "../shown"
 import { Thumb } from "../Media"
 import { ReferenceTray } from "./ReferenceTray"
-import { downstreamShots, wouldCreateCycle, type DependencyGraph } from "./timelineGraph"
+import { downstreamShots, startKeyframeOf, wouldCreateCycle, type DependencyGraph } from "./timelineGraph"
 import {
   adjoiningSeams,
   clipsForShot,
@@ -628,37 +628,47 @@ export function ShotInspector({
 
       {(leadingSeam || continueSourceShot || editSources.length > 0) && (
         <div className="shot-seam-strip">
-          {leadingSeam && prevShot && (
-            <div className="shot-seam-toggle" role="group" aria-label="Leading seam continuity">
-              <span className="shot-strip-label">Seam:</span>
-              <button
-                type="button"
-                className={`seam-seg${!leadingSeam.continuous ? " active" : ""}`}
-                aria-pressed={!leadingSeam.continuous}
-                onClick={() => {
-                  if (leadingSeam.continuous) onToggleSeam(leadingSeam.prev.id, leadingSeam.next.id)
-                }}
-              >
-                | Hard Cut
-              </button>
-              <button
-                type="button"
-                className={`seam-seg${leadingSeam.continuous ? " active continuous" : ""}`}
-                aria-pressed={leadingSeam.continuous}
-                disabled={editSources.length > 0}
-                title={
-                  editSources.length > 0
-                    ? "Continue motion cannot be used on an Edit Source shot"
-                    : `Continue motion from ${shotDisplayLabel(prevShot)}`
-                }
-                onClick={() => {
-                  if (!leadingSeam.continuous) onToggleSeam(leadingSeam.prev.id, leadingSeam.next.id)
-                }}
-              >
-                Continue from {shotDisplayLabel(prevShot)} →
-              </button>
-            </div>
-          )}
+          {leadingSeam && prevShot && (() => {
+            const startKf = startKeyframeOf(plan, shot.id)
+            return (
+              <div className="shot-seam-toggle" role="group" aria-label="Leading seam continuity">
+                <span className="shot-strip-label">Seam:</span>
+                <button
+                  type="button"
+                  className={`seam-seg${!leadingSeam.continuous ? " active" : ""}`}
+                  aria-pressed={!leadingSeam.continuous}
+                  onClick={() => {
+                    if (leadingSeam.continuous) onToggleSeam(leadingSeam.prev.id, leadingSeam.next.id)
+                  }}
+                >
+                  | Hard Cut
+                </button>
+                <button
+                  type="button"
+                  className={`seam-seg${leadingSeam.continuous ? " active continuous" : ""}`}
+                  aria-pressed={leadingSeam.continuous}
+                  disabled={editSources.length > 0}
+                  title={
+                    editSources.length > 0
+                      ? "Continue motion cannot be used on an Edit Source shot"
+                      : startKf && !leadingSeam.continuous
+                        ? `Continue motion from ${shotDisplayLabel(prevShot)} — drops picture pinned at 0:00 (${startKf.image})`
+                        : `Continue motion from ${shotDisplayLabel(prevShot)}`
+                  }
+                  onClick={() => {
+                    if (!leadingSeam.continuous) onToggleSeam(leadingSeam.prev.id, leadingSeam.next.id)
+                  }}
+                >
+                  Continue from {shotDisplayLabel(prevShot)} →
+                </button>
+                {startKf && !leadingSeam.continuous && editSources.length === 0 && (
+                  <span className="shot-seam-warn" role="note">
+                    Switching to Continue drops the picture pinned at 0:00.
+                  </span>
+                )}
+              </div>
+            )
+          })()}
           {!leadingSeam && continueSourceShot && onClearContinueFrom && (
             <div className="shot-seam-toggle" role="group" aria-label="Motion continuity">
               <span className="shot-strip-label">Motion:</span>
