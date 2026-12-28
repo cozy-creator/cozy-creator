@@ -8,7 +8,7 @@
 //! - Anti-rubber-stamp verification (`accept_shot` requires `watch_shot` on exact `take_id`)
 //! - J8 encrypted-project memory/vault-only frame handling (`private_io::cache(..., "watch")`)
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use api::{
@@ -29,7 +29,7 @@ use strassen_media::timeline::{
 use super::{
     Project, anchors,
     chat::{self, Did, Looked, MAX_LIVE_WATCH_IMAGES, WatchMeta},
-    folder::{self, Folder, Lock},
+    folder::{Folder, Lock},
     format::VIDEO_TIMELINE,
     nodes, video_timeline,
 };

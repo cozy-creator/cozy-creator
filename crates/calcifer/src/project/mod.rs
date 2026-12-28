@@ -3964,7 +3964,7 @@ struct Terms<'a> {
     /// Keeps what a keyed request that asked it answers, in that transaction: None, this render's own answer.
     says: Option<&'a (dyn Fn(&Asked) + Send + Sync)>,
     /// Active autonomous director budget propagated across continuation turns (`cl-1848`).
-    director: Option<director::DirectorBudget>,
+    director: Option<&'a director::DirectorBudget>,
 }
 
 async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, how: Terms<'_>) -> Result<Asked, Refusal> {
@@ -4295,7 +4295,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
                 let after = pickup.as_ref().map(|pickup| chat::answer(&lock, &name, &pickup.take)).transpose().map_err(Refusal)?;
                 chat::returns(&name, after, &asked.returned).map_err(Refusal)?;
                 let said = asked.question.as_deref().is_some_and(|question| !question.trim().is_empty());
-                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), pasted: asked.pasted.clone(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None, director: how.director.clone() })
+                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), pasted: asked.pasted.clone(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None, director: how.director.cloned() })
             }
             None => None,
         };

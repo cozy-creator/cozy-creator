@@ -613,7 +613,7 @@ async fn on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now, aga
         let stopped = again.is_some_and(|since| project.canceled_ids.lock().expect("canceled lock").has(answer, since));
         if going || stopped || walk.walk.works.contains_key(answer) == again.is_some() { Err(gone()) } else { Ok(()) }
     };
-    let how = Terms { goes_on: Some(again.is_some()), with: Some(&with), director: now.work.director.clone(), ..Terms::default() };
+    let how = Terms { goes_on: Some(again.is_some()), with: Some(&with), director: now.work.director.as_ref(), ..Terms::default() };
     let plan = planned(api, &project.id, asked, &how).await.map_err(|Refusal(why)| why)?;
     begin(api, plan, &how).map(drop).map_err(|Refusal(why)| why)
 }

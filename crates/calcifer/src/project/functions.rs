@@ -691,10 +691,10 @@ impl Doing {
                     }),
                 }))
             };
-            let mut runs = super::chat_work::runs(vec![box_name], 1, goes.on);
+            let mut runs = super::chat_work::runs(vec![box_name.clone()], 1, goes.on);
             runs.gpus = goes.gpus;
             runs.agreed = goes.agreed;
-            runs.video_shot = Some(shot_id);
+            runs.video_shot = Some(shot_id.clone());
             let how = Terms { receipt: goes.receipt, whole: true, with: Some(&with), says: kept.asked, ..Terms::default() };
             return render_scoped(api, &project.id, runs, how).await.map(drop).map_err(|Refusal(why)| why);
         }
