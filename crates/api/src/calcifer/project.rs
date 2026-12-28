@@ -319,6 +319,9 @@ pub struct TakeNow {
     /// The number it lands with. None: this computer makes it, and numbers it as it lands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number: Option<u32>,
+    /// When this take was asked, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -972,6 +975,9 @@ pub struct VersionPrefix {
     /// Its id: the take's that made it, from the render that asked for it on.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
+    /// When this take was asked or created, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
     pub prefix: String,
     /// The take it picked up from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1564,6 +1570,9 @@ pub struct AutoRouteProvenance {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Version {
     pub number: u32,
+    /// When this version was asked or created, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
     /// By output name.
     pub files: BTreeMap<String, File>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

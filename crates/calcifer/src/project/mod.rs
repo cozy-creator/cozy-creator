@@ -3167,10 +3167,14 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
         Some(lines.join(" ")).filter(|why| !why.is_empty())
     };
     let numbers: HashMap<&str, u32> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| (take.key.as_str(), take.number)).collect();
+    let times: HashMap<&str, i64> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.created_at_ms?))).collect();
     let mut list = |asset: &str, id: &str| {
         if listed.insert(id.to_owned()) {
             let pending = sent.get(id);
             let number = pending.map(|pending| pending.version.number).or_else(|| numbers.get(id).copied());
+            let created_at_ms = pending
+                .and_then(|pending| pending.version.created_at_ms.or_else(|| pending.take.as_ref()?.created_at_ms))
+                .or_else(|| times.get(id).copied());
             let turn = match pending {
                 Some(pending) => chat::asked(&pending.version).map(|asked| (asked, pending.version.turn.as_ref().and_then(|turn| turn.after.clone()))),
                 None => queued.get(id).cloned(),
@@ -3182,6 +3186,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
             takes.entry(name_key(asset)).or_default().push(TakeNow {
                 id: id.to_owned(),
                 number: number.filter(|number| *number > 0),
+                created_at_ms,
                 queued: pending.is_none(),
                 run: pending.map(|pending| pending.run).filter(|run| *run > 0),
                 asked: asked.map(chat::shown),
@@ -3271,6 +3276,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                 Some(VersionPrefix {
                     number: version.number,
                     id: version.id.clone(),
+                    created_at_ms: version.created_at_ms,
                     prefix,
                     pickup: version.pickup.clone(),
                     asked: chat::asked(version).map(chat::shown),
@@ -4406,6 +4412,9 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
                 // In the order asked, whichever is sent or lands first: `--seed 101,102` makes 101 the first of the two (cl-1573).
                 if let Some(i) = doc.find(&take.asset).filter(|&i| begun.is_some() && doc.tool(i).is_none()) {
                     take.number = lock.number(&take.asset, &doc.assets[i].kind);
+                }
+                if take.created_at_ms.is_none() {
+                    take.created_at_ms = Some(now_ms());
                 }
             }
             // Canceled as it was planned, it's never there for a walk to take up.
@@ -7610,6 +7619,7 @@ impl Walk {
         let version = Version {
             id: key.to_owned(),
             number: take.number,
+            created_at_ms: take.created_at_ms.or_else(|| Some(now_ms())),
             inputs: inputs.unwrap_or_default().to_owned(),
             tool: Some(doc.target(i)),
             turn: Some(turn),
@@ -8276,7 +8286,8 @@ impl Walk {
                 // Asked of an older build, which numbered a take as it was sent (cl-1573).
                 self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
             }
-            let mut version = Version { id: key.clone(), number, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, ..Default::default() };
+            let created_at_ms = next.take.as_ref().and_then(|take| take.created_at_ms).or_else(|| Some(now_ms()));
+            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {
@@ -9254,8 +9265,10 @@ impl Walk {
         let name = asset.name.clone();
         let standing = &stand[i];
         let Some(inputs) = standing.inputs.clone() else { return Ok(()) };
-        let id = ask.takes.iter().find(|take| name_key(&take.asset) == name_key(&doc.assets[i].name)).map(|take| take.key.clone()).unwrap_or_default();
-        let mut version = Version { id, inputs, fields: Some(doc.authoring_fields(i)), ..Default::default() };
+        let take = ask.takes.iter().find(|take| name_key(&take.asset) == name_key(&doc.assets[i].name));
+        let id = take.map(|take| take.key.clone()).unwrap_or_default();
+        let created_at_ms = take.and_then(|take| take.created_at_ms).or_else(|| Some(now_ms()));
+        let mut version = Version { id, created_at_ms, inputs, fields: Some(doc.authoring_fields(i)), ..Default::default() };
         match doc.tool(i).expect("a tool") {
             Tool::Cut => {
                 // Once a walk: what it cuts stands, or says why not.
