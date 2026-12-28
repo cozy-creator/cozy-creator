@@ -1,10 +1,11 @@
 //! What a video's plan keeps of its finished shots (cl-1845): through a save typed before they were done, an Undo and a restart.
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use axum::{body::Bytes, extract::{Path, State}, http::HeaderMap};
+use axum::{body::Bytes, extract::{Path, State}};
+use reqwest::Method;
 use serde_json::{Value, json};
 
-use super::{Project, assets, history, migrate_tests::build_test_api, plain_tests::{self, deep}, vault::locking_tests::silent_machine, video_timeline_tests::filmed};
+use super::{Project, assets, migrate_tests::build_test_api, plain_tests::{self, deep}, vault::locking_tests::silent_machine, video_timeline_tests::filmed};
 use crate::{api::Api, store::{RunFilter, RunJournal as _}};
 
 struct Film {
@@ -12,6 +13,16 @@ struct Film {
     project: Arc<Project>,
     told: Arc<crate::compute_machine::tests::Told>,
     clip: PathBuf,
+    /// The project's address, as a page asks it.
+    at: String,
+}
+
+async fn served(api: &Arc<Api>, project: &Project) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
+    let routes = super::routes(api).with_state(api.clone());
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    at
 }
 
 fn two_shots() -> Value {
@@ -30,20 +41,45 @@ impl Film {
         filmed(&clip, "testsrc2=", 5);
         let made = json!({"name": "Movie", "exact": true, "kind": "video", "fields": {}});
         let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
-        let film = Self { api, project, told, clip };
+        let at = served(&api, &project).await;
+        let film = Self { api, project, told, clip, at };
         film.saves(two_shots()).await;
         film
     }
 
     /// As the page saves a plan: whole.
     async fn saves(&self, plan: Value) {
-        let body = json!({"fields": {"video_timeline": plan}});
-        let _ = assets::patch(State(self.api.clone()), Path((self.project.id.clone(), "Movie".into())), Ok(Bytes::from(body.to_string()))).await.map_err(|refused| refused.0).unwrap();
+        let saved = reqwest::Client::new().patch(format!("{}/assets/Movie", self.at)).json(&json!({"fields": {"video_timeline": plan}})).send().await.unwrap();
+        assert!(saved.status().is_success(), "{}", saved.text().await.unwrap());
     }
 
     fn plan(&self) -> Value { self.project.folder.written().unwrap().get("Movie").unwrap().get("video_timeline").cloned().unwrap() }
 
-    fn takes(&self) -> Vec<bool> { self.plan()["shots"].as_array().unwrap().iter().map(|shot| shot["take"].is_object()).collect() }
+    fn films(&self, shot: &str) -> Vec<String> { self.project.folder.lock().unwrap().asset("Movie").unwrap().films_of(shot).iter().map(|film| film.id.clone()).collect() }
+
+    /// How many films each of its two shots has.
+    fn takes(&self) -> [usize; 2] { ["s1", "s2"].map(|shot| self.films(shot).len()) }
+
+    /// What the page is told: of each film its shot, whether it plays, and whether it was made for what the shot says now.
+    async fn shown(&self) -> Vec<(String, bool, bool)> {
+        let model = super::model::of(&self.api, &self.project).await.unwrap();
+        let i = model.doc.find("Movie").unwrap();
+        model.row(&self.project, i).films.into_iter().map(|film| (film.shot, film.plays, film.suits)).collect()
+    }
+
+    /// Changes the plan as the page does, and saves it.
+    async fn changes(&self, change: impl FnOnce(&mut Value)) {
+        let mut plan = self.plan();
+        change(&mut plan);
+        self.saves(plan).await;
+    }
+
+    /// Renders, and nothing is made for it.
+    async fn plays_what_is_there(&self, runs: usize, versions: usize) {
+        self.renders().await;
+        self.lands(versions).await;
+        assert_eq!(self.runs().await, runs, "a finished shot was made and paid again");
+    }
 
     async fn renders(&self) {
         let ask = json!({"names": ["Movie"], "on": ["rental"]});
@@ -78,8 +114,16 @@ impl Film {
         tokio::time::timeout(Duration::from_secs(60), landed).await.unwrap_or_else(|_| panic!("it doesn't land: {:?}, {:?}", self.versions(), self.project.jobs.board().ended));
     }
 
-    async fn undoes(&self) -> Result<Value, api::error::Error> {
-        history::undo(State(self.api.clone()), Path(self.project.id.clone()), HeaderMap::new(), Ok(Bytes::from("{}"))).await.map(|stepped| serde_json::to_value(stepped.0).unwrap()).map_err(|refused| refused.0)
+    async fn asks(&self, how: reqwest::Method, what: &str, body: Value) -> Value {
+        let said = reqwest::Client::new().request(how, format!("{}/{what}", self.at)).json(&body).send().await.unwrap();
+        let (status, words) = (said.status(), said.text().await.unwrap());
+        assert!(status.is_success(), "{what}: {status} {words}");
+        serde_json::from_str(&words).unwrap_or_default()
+    }
+
+    async fn undoes(&self) -> String {
+        let undone = reqwest::Client::new().post(format!("{}/history/undo", self.at)).json(&json!({})).send().await.unwrap();
+        format!("{}: {}", undone.status(), undone.text().await.unwrap())
     }
 }
 
@@ -97,10 +141,12 @@ fn a_plan_typed_before_its_shots_were_done_keeps_them() {
         film.makes(1).await;
         film.makes(2).await;
         film.lands(1).await;
-        assert_eq!(film.takes(), [true, true]);
+        assert_eq!(film.takes(), [1, 1]);
         typed["shots"][1]["prompt"] = json!("Gulls over the bay, in the rain.");
         film.saves(typed).await;
-        assert_eq!(film.takes(), [true, true], "the save took a finished shot away");
+        assert_eq!(film.takes(), [1, 1], "the save took a finished shot away");
+        let shown = |shot: &str, suits| (shot.to_owned(), true, suits);
+        assert_eq!(film.shown().await, [shown("s1", true), shown("s2", false)], "the changed shot plays its last film, made for other words");
         film.renders().await;
         film.makes(3).await;
         film.lands(2).await;
@@ -124,8 +170,11 @@ fn undo_after_a_render_takes_back_the_edit_and_leaves_the_shots() {
         film.makes(2).await;
         film.lands(1).await;
         let undone = film.undoes().await;
-        assert_eq!(film.plan()["shots"][1]["prompt"], "Gulls over the bay.", "Undo did: {undone:?}");
-        assert_eq!(film.takes(), [true, true], "Undo took a finished shot away: {undone:?}");
+        assert_eq!(film.plan()["shots"][1]["prompt"], "Gulls over the bay.", "Undo did: {undone}");
+        assert_eq!(film.takes(), [1, 1], "Undo took a finished shot away: {undone}");
+        // The film for the words of before is found again.
+        film.changes(|plan| plan["shots"][1]["prompt"] = json!("Gulls over the bay, in the rain.")).await;
+        film.plays_what_is_there(2, 2).await;
         film.api.down().await.unwrap();
     });
 }
@@ -151,7 +200,7 @@ fn a_restart_goes_on_with_the_shot_on_its_way() {
         let store = super::journal::RunOwner::of(&project, &api.calcifer).store().unwrap();
         api.calcifer.attach_project(&store).unwrap();
         super::take_up(&api, &store).unwrap();
-        let film = Film { api, project, told, clip: at.join("clip.mp4") };
+        let film = Film { at: served(&api, &project).await, api, project, told, clip: at.join("clip.mp4") };
         film.makes(1).await;
         film.makes(2).await;
         film.lands(1).await;
@@ -161,7 +210,105 @@ fn a_restart_goes_on_with_the_shot_on_its_way() {
             let video = lock.asset("Movie").unwrap().versions[0].files["video"].clone();
             strassen_media::Mp4Reader::read_video_frames_rgb8(&film.project.folder.path(&lock.files[&video].path).unwrap(), 0, None).unwrap().frame_count
         };
-        assert_eq!((film.versions().len(), frames, film.runs().await, film.takes()), (1, 240, 2, vec![true, true]), "takes, frames of the first, runs, finished shots");
+        assert_eq!((film.versions().len(), frames, film.runs().await, film.takes()), (1, 240, 2, [1, 1]), "takes, frames of the first, runs, finished shots");
         film.api.down().await.unwrap();
+    });
+}
+
+/// A shot made shorter plays the beginning of its film, also where a song ends with it; as long as it was, it plays all of it. Neither is made again.
+#[test]
+fn a_shot_made_shorter_and_longer_again_plays_its_film() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let song = root.path().join("song.wav");
+        let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "sine=f=300:d=20"]).arg(&song).status().unwrap();
+        assert!(made.success());
+        let song = film.project.folder.keep(&song).unwrap();
+        film.changes(|plan| plan["audio_tracks"] = json!([{"id": "song", "at": 12, "in_s": 0.0, "out_s": 9.5, "sha256": song, "feed_to_model": true}])).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        let long = film.plan();
+        film.changes(|plan| {
+            plan["frames"] = json!(220);
+            plan["shots"][1]["frames"] = json!(100);
+            plan["clips"][1]["out"] = json!(100);
+        }).await;
+        film.plays_what_is_there(2, 2).await;
+        film.saves(long).await;
+        film.plays_what_is_there(2, 3).await;
+        // Longer than what was made: that shot alone is made anew.
+        film.changes(|plan| {
+            plan["frames"] = json!(250);
+            plan["shots"][1]["frames"] = json!(130);
+            plan["clips"][1]["out"] = json!(130);
+        }).await;
+        assert_eq!(film.shown().await.iter().map(|(_, _, suits)| *suits).collect::<Vec<_>>(), [true, false]);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A person plays an older film of a shot, and the next render keeps to it; deletes one, which leaves by "Recently deleted" and comes back from there;
+/// and deletes the box, which takes all of them along and brings them back.
+#[test]
+fn an_older_film_is_chosen_and_a_deleted_one_comes_back() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        let first = film.films("s1");
+        film.changes(|plan| plan["shots"][0]["prompt"] = json!("A ferry leaves the quay at night.")).await;
+        film.renders().await;
+        film.makes(3).await;
+        film.lands(2).await;
+        let at = |id: &str| format!("assets/Movie/films/{id}");
+        film.asks(Method::POST, &at(&first[0]), json!({})).await;
+        assert_eq!(film.films("s1")[0], first[0]);
+        film.plays_what_is_there(3, 3).await;
+        film.asks(Method::DELETE, &at(&first[0]), json!({})).await;
+        assert_eq!(film.films("s1").len(), 1);
+        let gone = film.asks(Method::GET, "deleted", json!({})).await["items"].clone();
+        assert_eq!([&gone[0]["name"], &gone[0]["take"], &gone[0]["noun"]], [&json!("Movie"), &json!(1), &json!("film")], "{gone}");
+        film.asks(Method::POST, &format!("deleted/{}", gone[0]["id"].as_str().unwrap()), json!({})).await;
+        assert_eq!(film.films("s1").len(), 2);
+
+        // Deleted and brought back, its box has them all, and one whose shot was taken out of the plan too.
+        film.changes(|plan| {
+            plan["frames"] = json!(120);
+            plan["shots"].as_array_mut().unwrap().pop();
+            plan["clips"].as_array_mut().unwrap().pop();
+        }).await;
+        assert_eq!(film.shown().await.iter().map(|(shot, plays, _)| (shot.as_str(), *plays)).collect::<Vec<_>>(), [("s1", true), ("s1", false), ("s2", false)]);
+        film.asks(Method::DELETE, "assets/Movie", json!({})).await;
+        film.asks(Method::POST, "history/undo", json!({})).await;
+        assert_eq!(film.takes(), [2, 1]);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A film is no take of its box: `<Movie.1>` of a box that only has an imported video goes on naming that one.
+#[test]
+fn a_film_is_no_take_of_a_box_that_has_none() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, sha) = plain_tests::stage(root.path()).await;
+        project.folder.edit(|written| Ok(written.get_mut("Performer")?.set("approved", json!(super::folder::prefix_of(&sha))))).unwrap();
+        project.folder.update_lock(|lock| {
+            let held = lock.asset_mut("Performer", "image");
+            held.versions.clear();
+            let of_shot = Some(super::folder::OfShot { shot: "s1".into(), frames: 120, holds: 124, ..Default::default() });
+            held.list(super::folder::Version { id: super::new_key(), number: super::folder::FILMS + 1, of_shot, ..Default::default() });
+        }).unwrap();
+        let (doc, lock) = (super::Doc::load(&project.folder).unwrap(), project.folder.lock().unwrap());
+        let files = doc.version_files(doc.find("Performer").unwrap(), 1, &lock);
+        assert_eq!(files.as_ref().and_then(super::folder::main_of), Some(&sha));
+        api.down().await.unwrap();
     });
 }

@@ -19,20 +19,8 @@ fn timeline_digests(timeline: Option<&Value>) -> Vec<&str> {
             }
         }
     }
-    // Canonical v2 shot takes, take_history, digest refs, and sha256 keyframes
+    // Files its shots read, and keyframes
     for shot in draft.get("shots").and_then(Value::as_array).into_iter().flatten() {
-        for take in shot
-            .get("take")
-            .into_iter()
-            .chain(shot.get("take_history").and_then(Value::as_array).into_iter().flatten())
-        {
-            if let Some(v) = take.get("video_sha256").and_then(Value::as_str) {
-                out.push(v);
-            }
-            if let Some(l) = take.get("latents_sha256").and_then(Value::as_str) {
-                out.push(l);
-            }
-        }
         for r in shot.get("refs").and_then(Value::as_array).into_iter().flatten() {
             if r.get("kind").and_then(Value::as_str) == Some("digest")
                 && let Some(s) = r.get("sha256").and_then(Value::as_str)

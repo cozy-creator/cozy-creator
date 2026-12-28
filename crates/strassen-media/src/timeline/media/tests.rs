@@ -112,7 +112,6 @@ fn bare_shot(id: &str, frames: u32) -> Shot {
         quality: None,
         turbo: None,
         take: None,
-        take_history: vec![],
     }
 }
 

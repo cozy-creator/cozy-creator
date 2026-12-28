@@ -50,10 +50,8 @@ impl WalkFile {
         self.pending.0.insert(key.to_owned(), pending);
     }
 
-    /// Sub-run `key` of a multi-shot parent take (`pending.job`) is tracked as on its way without taking the parent
-    /// take off its ask yet; the parent leaves only when the timeline lands (`Lock::leaves`), fails (`Lock::fails`),
-    /// or is canceled (`WalkFile::leaves`).
-    pub(crate) fn tracks_sub(&mut self, key: &str, pending: Pending) {
+    /// One shot of video `pending.job` is noted as sent under `key`. The video itself stays asked for until it's put together.
+    pub(crate) fn sends_shot(&mut self, key: &str, pending: Pending) {
         self.pending.0.insert(key.to_owned(), pending);
     }
 
@@ -62,7 +60,8 @@ impl WalkFile {
     #[must_use]
     pub(crate) fn owe_again(&mut self, key: &str) -> bool {
         let Some(sent) = self.pending.0.get(key) else { return true };
-        if sent.stopped {
+        // A shot's run: its video is still asked for, and asks for it again.
+        if sent.stopped || sent.version.of_shot.is_some() {
             self.pending.0.remove(key);
             return true;
         }

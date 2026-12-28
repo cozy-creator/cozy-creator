@@ -24,6 +24,7 @@ mod crop;
 mod divide;
 mod benchmarks;
 pub(crate) mod fit;
+mod films;
 mod folder;
 mod functions;
 pub(crate) mod format;
@@ -437,6 +438,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/messages/{take}", get(chat_line::read).patch(chat_line::change))
         .route("/v1/projects/{id}/read", post(assets::read_many))
         .route("/v1/projects/{id}/assets/{name}/versions", post(assets::join))
+        .route("/v1/projects/{id}/assets/{name}/films/{film}", post(films::choose).delete(films::discard))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}", delete(assets::discard).patch(assets::patch_version))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}/seen", post(unseen::seen))
         .route("/v1/projects/{id}/assets/{name}/drafts/{draft}", put(draft_takes::put).delete(draft_takes::delete))
@@ -3231,7 +3233,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
     let mut list = |asset: &str, id: &str| {
         if listed.insert(id.to_owned()) {
             let pending = sent.get(id);
-            let number = pending.map(|pending| pending.version.number).or_else(|| numbers.get(id).copied());
+            let number = pending.map(|pending| pending.version.number).filter(|number| *number > 0).or_else(|| numbers.get(id).copied());
             let created_at_ms = pending
                 .and_then(|pending| pending.version.created_at_ms.or_else(|| pending.take.as_ref()?.created_at_ms))
                 .or_else(|| times.get(id).copied());
@@ -3370,6 +3372,24 @@ fn row(reading: &Reading, i: usize) -> Row {
                 })
             })
             .collect(),
+        films: video_timeline::films_shown(doc, lock, stand, i).into_iter().filter_map(|(film, plays, suits)| {
+            let of = film.of_shot.as_ref()?;
+            Some(api::calcifer::project::ShotFilm {
+                id: film.id.clone(),
+                shot: of.shot.clone(),
+                number: folder::shown(film.number),
+                plays,
+                suits,
+                offset: of.offset,
+                holds: of.holds,
+                frames: of.frames,
+                seed: film.seed,
+                created_at_ms: film.created_at_ms,
+                execution_ms: (film.execution_ms > 0).then_some(film.execution_ms),
+                run: film.run,
+                main: main_file(folder, lock, &film),
+            })
+        }).collect(),
         version: standing.version(),
         approved: asset.pin.as_ref().and(standing.version()),
         pinned: asset.pin.is_some(),
@@ -3433,7 +3453,7 @@ fn orphans(doc: &Doc, folder: &Folder, lock: &Lock) -> Vec<Orphan> {
             Orphan {
                 name: if held.name.is_empty() { key.clone() } else { held.name.clone() },
                 kind: held.kind.clone(),
-                versions: (held.on_record().count() + held.unread.len()) as u32,
+                versions: (held.own_takes().count() + held.unread.len()) as u32,
                 bytes: freed.iter().map(|sha256| folder.size(lock, sha256)).sum(),
                 renamed_to: match empty(&held.kind).as_slice() {
                     [only] => Some((*only).to_owned()),
@@ -3926,7 +3946,7 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
         }
         version.pickup.iter_mut().for_each(move_pickup);
     };
-    for version in lock.assets.values_mut().flat_map(|held| held.versions.iter_mut().chain(&mut held.discarded)) {
+    for version in lock.assets.values_mut().flat_map(|held| held.versions.iter_mut().chain(&mut held.discarded).chain(&mut held.films)) {
         move_snapshot(version);
         for clip in &mut version.clips {
             if let Some(moved) = graph::mentions(&clip.clip).first().and_then(|name| graph::mention_moved(name, from, to)) {
@@ -8629,9 +8649,9 @@ impl Walk {
     }
 
     /// Multi-shot DAG wave executor for canonical `video_timeline` v2 (and upgraded v1 timelines).
-    /// Runs independent shots concurrently within each topological wave, reuses content-addressed
-    /// fresh `ShotTake`s with zero GPU work, cascades downstream on single-shot regeneration,
-    /// and assembles the final multi-track composite MP4 on CPU (`cl-1845`).
+    /// Runs independent shots concurrently within each topological wave, plays the films that were made for
+    /// what a shot says, cascades downstream on single-shot regeneration, and assembles the final multi-track
+    /// composite MP4 on CPU (`cl-1845`). Each film is listed as it lands, so a restart goes on with what's missing.
     #[allow(clippy::too_many_arguments)]
     async fn run_video_timeline(
         &self,
@@ -8659,6 +8679,10 @@ impl Walk {
         let mut timeline = video_timeline::parse(raw_timeline)?
             .ok_or_else(|| cannot(&name, "Missing saved video timeline.".into()))?;
         let goes = video_timeline::h3_goes();
+        // Shots of it that were on their way as Cozy stopped: it has its turn once they've landed.
+        if self.folder().walk_now()?.pending.values().any(|sent| sent.version.of_shot.as_ref().is_some_and(|of| of.asked == key)) {
+            return Ok(());
+        }
         let schedule = timeline.schedule().map_err(|cycle| {
             cannot(
                 &name,
@@ -8682,16 +8706,13 @@ impl Walk {
         };
 
         let base_fields = doc.inputs_of(i);
-        let initial_digests = video_timeline::compute_effective_digests(
-            &timeline,
-            &schedule,
-            &assembly,
-            doc,
-            lock,
-            stand,
-            &base_fields,
-            &forced,
-        );
+        // Made anew for this very take already, before a restart: it stands.
+        if let Some(held) = lock.asset(&name) {
+            for of in held.films.iter().filter_map(|film| film.of_shot.as_ref()).filter(|of| of.asked == key) {
+                forced.retain(|shot| name_key(shot) != name_key(&of.shot));
+            }
+        }
+        video_timeline::shots_now(&timeline, &schedule.order, doc, lock, stand, i, &forced).put_in(&mut timeline);
 
         // Ensure all locally required edit sources and audio tracks are present locally.
         let mut local_needed: BTreeSet<String> = BTreeSet::new();
@@ -8729,36 +8750,21 @@ impl Walk {
 
         let required_set: BTreeSet<String> = assembly.required_shots.iter().cloned().collect();
 
-        // Prefetch cached shot videos ONLY for required fresh shots; if a fresh cached shot's video
-        // is unreachable (`Reach::Gone`), force-regenerate it and its downstream closure cleanly
-        // instead of failing the render unnecessarily.
-        let mut gone_fresh_shots: Vec<String> = Vec::new();
-        for s in &timeline.shots {
-            if !required_set.contains(&s.id) || !initial_digests.fresh.contains(&s.id) {
-                continue;
-            }
-            let Some(take) = &s.take else { continue };
-            let Some(file) = lock.files.get(&take.video_sha256) else { continue };
+        // A film that isn't on this computer is fetched. One that can't be isn't made and paid again unasked: a sync may still bring it.
+        for shot in timeline.shots.iter().filter(|shot| required_set.contains(&shot.id)) {
+            let Some(take) = &shot.take else { continue };
+            let gone = || {
+                let label = shot.label.as_deref().unwrap_or(&shot.id);
+                cannot(&name, format!("the film of {label} isn't on this computer. Sync the project, or render that shot again"))
+            };
+            let file = lock.files.get(&take.video_sha256).ok_or_else(gone)?;
             match self.reach(file, &target.on).await {
                 Reach::Here => {}
                 Reach::Fetch | Reach::There(_) => {
-                    self.fetching(
-                        &key,
-                        &name,
-                        folder::prefix_of(&take.video_sha256),
-                        &take.video_sha256,
-                        &file.machine,
-                        None,
-                    )
-                    .await?;
+                    self.fetching(&key, &name, folder::prefix_of(&take.video_sha256), &take.video_sha256, &file.machine, None).await?;
                 }
-                Reach::Gone => {
-                    gone_fresh_shots.push(s.id.clone());
-                }
+                Reach::Gone => return Err(gone()),
             }
-        }
-        for shot_id in gone_fresh_shots {
-            forced.extend(timeline.downstream_closure(&shot_id));
         }
 
         let prepared_assembly = {
@@ -8791,22 +8797,10 @@ impl Walk {
                 ));
             }
             let cur_lock = self.folder().lock()?;
-            let digest_state = video_timeline::compute_effective_digests(
-                &timeline,
-                &schedule,
-                &assembly,
-                doc,
-                &cur_lock,
-                stand,
-                &base_fields,
-                &forced,
-            );
-
-            let stale_in_wave: Vec<String> = wave
-                .iter()
-                .filter(|id| required_set.contains(*id) && !digest_state.fresh.contains(*id))
-                .cloned()
-                .collect();
+            let now = video_timeline::shots_now(&timeline, &schedule.order, doc, &cur_lock, stand, i, &forced);
+            now.put_in(&mut timeline);
+            let stale_in_wave: Vec<String> =
+                wave.iter().filter(|id| required_set.contains(*id) && !now.plays.contains_key(*id)).cloned().collect();
             if stale_in_wave.is_empty() {
                 continue;
             }
@@ -8821,16 +8815,15 @@ impl Walk {
                     .shot_plans
                     .get(&shot.id)
                     .ok_or_else(|| cannot(&name, format!("Missing frame plan for `{}`.", shot.id)))?;
-                let expected_digest = digest_state
-                    .digests
-                    .get(&shot.id)
-                    .cloned()
-                    .unwrap_or_default();
-                let shot_key = format!("{key}-shot-{}", shot.id);
+                let says = now.says.get(&shot.id).cloned().unwrap_or_default();
+                let (last_seq, prior_seed) = {
+                    let films = cur_lock.asset(&name).map(|held| held.films_of(&shot.id)).unwrap_or_default();
+                    (films.first().and_then(|film| film.of_shot.as_ref()).map_or(0, |of| of.seq), films.first().and_then(|film| film.seed))
+                };
+                let shot_key = new_key();
                 let shot_seed = if let Some(s) = explicit_seed.or(shot.seed) {
                     Some(s)
                 } else if forced.contains(&shot.id) {
-                    let prior_seed = shot.take.as_ref().and_then(|t| t.seed);
                     let mut drawn = self.project.take_draft_seed(&format!("{name}:{}", shot.id));
                     if prior_seed == Some(drawn) {
                         drawn = drawn.wrapping_add(1);
@@ -9042,7 +9035,16 @@ impl Walk {
                     let _on_the_way = OnTheWay::new(&self.on_the_way, &shot_key);
                     let mut shot_fields = doc.authoring_fields(i);
                     shot_fields.insert("video_shot".into(), json!(shot.id));
-                    shot_fields.insert("video_span".into(), json!(shot.id));
+                    let of_shot = folder::OfShot {
+                        shot: shot.id.clone(),
+                        made_for: BTreeMap::from([(says.key(), says)]),
+                        seq: last_seq + 1,
+                        frames: shot.frames,
+                        holds: frame_plan.new_model_frames,
+                        offset: expected_offset,
+                        carry: carried_for_latents,
+                        asked: key_clone.clone(),
+                    };
                     let pending = Pending {
                         job: key_clone.clone(),
                         kind: asset.kind.clone(),
@@ -9051,7 +9053,8 @@ impl Walk {
                         version: Version {
                             id: shot_key.clone(),
                             number: 0,
-                            inputs: expected_digest.clone(),
+                            created_at_ms: Some(now_ms()),
+                            of_shot: Some(of_shot),
                             seed: used_seed,
                             tool: Some(maker.target()),
                             fields: Some(shot_fields),
@@ -9065,7 +9068,7 @@ impl Walk {
                         box_id: asset.id.clone(),
                     };
                     self.folder().note_walk(|walk| {
-                        walk.tracks_sub(&shot_key, pending);
+                        walk.sends_shot(&shot_key, pending);
                     })?;
 
                     let run = match self.send_run(&shot_key, submit).await {
@@ -9111,113 +9114,32 @@ impl Walk {
                             ));
                         }
                     };
-                    let _ = self.folder().update_walk(|walk| {
-                        walk.over(&shot_key);
-                    });
-
-                    if ended.status != RunStatus::Completed {
-                        let lost = ended.status == RunStatus::Failed
-                            && ended
-                                .reason
-                                .as_ref()
-                                .is_some_and(|r| r.code == api::calcifer::MACHINE_LOST);
-                        return Err(failed_run_error(&name_clone, &ended, lost));
+                    // As every take lands: its film is listed in the write that takes it off the walk.
+                    match self.land_owed(&shot_key, &ended).await {
+                        Ok(Some(coming)) => self.arrived_owed(&run.id, Some(coming)).await?,
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.folder().update_walk(|walk| walk.over(&shot_key))?;
+                            return Err(error);
+                        }
                     }
-
-                    let (video_sha256, latents_sha256) = {
-                        let access = vault::admit_work(&self.project).await?;
-                        tokio::task::block_in_place(|| -> Result<(String, Option<String>), Error> {
-                            let _read = access.here();
-                            let video = ended
-                                .output
-                                .iter()
-                                .find(|f| f.name == "video" && f.index <= 1)
-                                .and_then(|f| f.path.as_ref())
-                                .map(|p| vault::resolve_path(p))
-                                .transpose()?
-                                .filter(|p| p.is_file())
-                                .ok_or_else(|| {
-                                    Error::new(
-                                        Kind::Unavailable,
-                                        "video_shot",
-                                        format!("Shot `{}` video was not delivered locally.", shot.id),
-                                    )
-                                })?;
-                            let video_sha = self.folder().keep(&video)?;
-                            let mut latents_sha = None;
-                            if let Some(f) = ended
-                                .output
-                                .iter()
-                                .find(|f| f.name == "latents" && f.index <= 1)
-                            {
-                                let local = f
-                                    .path
-                                    .as_ref()
-                                    .and_then(|p| vault::resolve_path(p).ok())
-                                    .filter(|p| p.is_file());
-                                if let Some(p) = local {
-                                    latents_sha = Some(self.folder().keep(&p)?);
-                                } else if f.stays
-                                    && let (Some(sha256), Some(machine)) =
-                                        (&f.sha256, &ended.machine)
-                                {
-                                    let sha256 = sha256.to_string();
-                                    let away_name = crate::outputs::file_name(
-                                        ended.number,
-                                        &f.name,
-                                        f.index,
-                                        &f.media_type,
-                                    );
-                                    self.folder().update_lock(|lock| {
-                                        lock.away(&sha256, machine, f.length, &away_name, false);
-                                    })?;
-                                    latents_sha = Some(sha256);
-                                }
-                            }
-                            Ok((video_sha, latents_sha))
-                        })?
-                    };
-
-                    let take = strassen_media::timeline::ShotTake {
-                        take_id: shot_key.clone(),
-                        run_id: Some(ended.id.to_string()),
-                        video_sha256,
-                        latents_sha256: latents_sha256.clone(),
-                        model_frames: frame_plan.new_model_frames,
-                        content_offset_frames: expected_offset,
-                        latents_carry_frames: if latents_sha256.is_some() {
-                            carried_for_latents
-                        } else {
-                            0
-                        },
-                        input_digest: expected_digest,
-                        seed: used_seed,
-                    };
                     // Keep `_plate` alive through upload & run completion.
                     drop(prep._plate);
-                    Ok::<_, Error>((shot.id, take, shot_warnings))
+                    Ok::<_, Error>((shot.id, shot_warnings))
                 });
             }
 
-            let mut wave_takes: BTreeMap<String, strassen_media::timeline::ShotTake> = BTreeMap::new();
             let mut wave_error: Option<Error> = None;
             while let Some(res) = wave_futs.next().await {
                 match res {
-                    Ok((shot_id, take, warnings)) => {
+                    Ok((shot_id, warnings)) => {
                         all_warnings.extend(warnings);
-                        if let Some(s) = timeline.shot_mut(&shot_id) {
-                            s.record_take(take.clone());
-                        }
                         forced.remove(&shot_id);
-                        wave_takes.insert(shot_id, take);
                     }
                     Err(err) => {
                         wave_error.get_or_insert(err);
                     }
                 }
-            }
-            if !wave_takes.is_empty() {
-                let _ = video_timeline::persist_shot_takes(self.folder(), &name, &wave_takes);
             }
             if let Some(err) = wave_error {
                 return Err(err);
@@ -9226,6 +9148,7 @@ impl Walk {
 
         // Assemble the final multi-track composite movie on CPU.
         let latest_lock = self.folder().lock()?;
+        video_timeline::shots_now(&timeline, &schedule.order, doc, &latest_lock, stand, i, &forced).put_in(&mut timeline);
         let mut shot_media = BTreeMap::new();
         for shot_id in &assembly.required_shots {
             let Some(shot) = timeline.shot(shot_id) else {
@@ -9742,6 +9665,7 @@ impl Walk {
                     existing.failure = Some(err.clone());
                 } else {
                     held.discarded.retain(|version| version.id != coming.id);
+                    held.films.retain(|film| film.id != coming.id);
                 }
             }
         }))?;
@@ -9754,6 +9678,8 @@ impl Walk {
             }
             return Ok(());
         };
+        // A shot's film was never counted as a take.
+        if number > folder::FILMS { return Err(err) }
         let mut tally = self.tally.lock().expect("tally lock");
         match take {
             true => tally.takes = tally.takes.saturating_sub(1),
@@ -10047,14 +9973,19 @@ impl Walk {
         // An answer stopped partway is no one's choice: it's neither approved nor what the rest of its render reads. Nor is a shot that
         // ended before all of it was made.
         let stopped = stopped || version.stopped();
-        let selected = (!stopped && format::KINDS.contains(&kind.as_str())).then(|| version.main().cloned()).flatten();
-        let Some(number) = self.record(Some(key), &name, &kind, version, noun, pending.approve() && !stopped && !run.cancel_requested, list_away)? else {
+        let film = version.of_shot.is_some();
+        let selected = (!stopped && !film && format::KINDS.contains(&kind.as_str())).then(|| version.main().cloned()).flatten();
+        let recorded = match film {
+            true => self.keep_film(key, &name, &kind, version, list_away)?,
+            false => self.record(Some(key), &name, &kind, version, noun, pending.approve() && !stopped && !run.cancel_requested, list_away)?,
+        };
+        let Some(number) = recorded else {
             let kept = self.keep_deleted(key, &name, &pending.kind, &late, |lock| away.iter().for_each(|(sha256, machine, length, name, coming)| lock.away(sha256, machine, *length, name, *coming)))?;
             let why = if kept { format!("{name} was deleted. What was finished by then comes back with it if you undo that") } else { deleted_why(&name) };
             self.deleted_as(pending.job_of(key), &name, why);
             return Ok(None);
         };
-        if coming {
+        if coming && !film {
             keep_job(self.folder(), self.project.jobs.why(&name, number, "its file is on its way here".into()));
         }
         if let Some(sha256) = selected {
@@ -10458,6 +10389,27 @@ impl Walk {
         unseen::landed(&self.project, &name, number);
         self.say_landed(&name, &version, noun, number)?;
         Ok((name, number))
+    }
+
+    /// Lists `version`, the film of one of `name`'s shots, in the write that takes it off the walk. It's no take of the box: nothing is approved, read
+    /// or counted for it. Its number; None: its box was deleted.
+    fn keep_film(&self, key: &str, name: &str, kind: &str, version: Version, settle: impl Fn(&mut Lock, &mut Version, Option<&Pending>)) -> Result<Option<u32>, Error> {
+        let number = std::cell::Cell::new(0);
+        let listed = self.folder().act(|| {
+            if self.gone_since(key, name)? {
+                return Ok(false);
+            }
+            self.folder().update_lock(|lock| {
+                let sent = lock.lands(key);
+                let mut film = version.clone();
+                film.number = lock.number_for(name, kind, &version);
+                settle(lock, &mut film, sent.as_ref());
+                number.set(film.number);
+                lock.asset_mut(name, kind).list(film);
+            })?;
+            Ok(true)
+        })?;
+        Ok(listed.then(|| number.get()))
     }
 
     /// Lists `version` as its asset's newest (dropping the pending run under `key` in the same write), and says it landed. Only

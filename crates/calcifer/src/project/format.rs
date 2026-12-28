@@ -1593,7 +1593,7 @@ impl Doc {
         if let Some(version) = held.and_then(|held| held.on_record().find(|version| version.number == number && !version.is_failed())) {
             return Some(version.files.clone());
         }
-        let none_yet = number == 1 && held.is_none_or(|held| held.on_record().all(folder::Version::is_failed));
+        let none_yet = number == 1 && held.is_none_or(|held| held.own_takes().all(folder::Version::is_failed));
         asset.pin.as_ref().filter(|_| none_yet).map(|sha256| Files::from([(asset.kind.clone(), sha256.clone())]))
     }
 

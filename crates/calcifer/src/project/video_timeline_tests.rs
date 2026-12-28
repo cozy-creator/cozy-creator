@@ -529,10 +529,9 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
         assert_eq!(decoded.frame_count, 360, "assembled composite movie must be 360 frames");
         drop(lock);
 
-        // Verify `media_refs` retains rendered shot takes from v2 `video_timeline`.
-        let held_movie = project.folder.written().unwrap().get("Movie").unwrap().clone();
-        let retained = super::media_refs::of_box(&held_movie);
-        assert!(retained.len() >= 3, "expected all 3 shot takes retained, got {retained:?}");
+        // Each shot's film is kept with its box, and is no take of it.
+        let films = |shot: &str| project.folder.lock().unwrap().asset("Movie").unwrap().films_of(shot).len();
+        assert_eq!((films("master"), films("cu_open"), films("broll_rain")), (1, 1, 1));
 
         // Now regenerate ONLY `cu_open` via `video_shot: "cu_open"`:
         // `master` and `broll_rain` MUST be skipped (0 GPU runs); ONLY 1 new run (#4) executes!
@@ -837,24 +836,9 @@ fn remote_stays_latents_register_in_lock_and_enable_wave1_latent_pickup() {
         .await
         .unwrap();
 
-        // Persisted v2 timeline with remote `latents_sha256` MUST pass `check_media` (not bricked on future edits!).
-        let saved_raw = project
-            .folder
-            .written()
-            .unwrap()
-            .get("Film")
-            .unwrap()
-            .get(super::format::VIDEO_TIMELINE)
-            .unwrap()
-            .clone();
-        let saved_tl = super::video_timeline::parse(&saved_raw).unwrap().unwrap();
-        assert_eq!(
-            saved_tl.shot("s1").unwrap().take.as_ref().and_then(|t| t.latents_sha256.as_deref()),
-            Some(latents_sha.as_str())
-        );
+        // Its latents stay on their machine, and its film is here.
         let lock = project.folder.lock().unwrap();
-        super::video_timeline::check_media(&lock, &saved_tl)
-            .expect("check_media must succeed for persisted remote stays latents");
+        assert_eq!(lock.asset("Film").unwrap().films_of("s1")[0].files.get("latents"), Some(&latents_sha));
         drop(lock);
 
         // Follow-up full render MUST hit 100% cache (0 new GPU runs).
@@ -903,19 +887,16 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
         quality: None,
         turbo: None,
         take: None,
-        take_history: vec![],
     };
     let prev_shot = make_shot("s1", 124);
     let next_shot = make_shot("s2", 120);
     let prev_take = ShotTake {
         take_id: "t1".into(),
-        run_id: None,
         video_sha256: format!("sha256:{}", "a".repeat(64)),
         latents_sha256: Some(format!("sha256:{}", "b".repeat(64))),
         model_frames: 124,
         content_offset_frames: 0,
         latents_carry_frames: 56,
-        input_digest: format!("sha256:{}", "0".repeat(64)),
         seed: None,
     };
 
@@ -1075,13 +1056,11 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
             .unwrap();
             tl_audio.shot_mut("s1").unwrap().take = Some(ShotTake {
                 take_id: "t1".into(),
-                run_id: None,
                 video_sha256: s1_sha,
                 latents_sha256: None,
                 model_frames: 120,
                 content_offset_frames: 0,
                 latents_carry_frames: 0,
-                input_digest: format!("sha256:{}", "0".repeat(64)),
                 seed: None,
             });
             let asm2 = tl_audio.compile_assembly(&goes).unwrap();
@@ -1432,21 +1411,8 @@ fn continue_from_falls_back_to_video_pickup_when_latents_rental_ends() {
             store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len(),
             3
         );
-        let saved_raw = project
-            .folder
-            .written()
-            .unwrap()
-            .get("Film")
-            .unwrap()
-            .get(super::format::VIDEO_TIMELINE)
-            .unwrap()
-            .clone();
-        let saved_tl = super::video_timeline::parse(&saved_raw).unwrap().unwrap();
-        assert_eq!(
-            saved_tl.shot("s2").unwrap().take.as_ref().map(|t| t.content_offset_frames),
-            Some(124),
-            "video-pickup fallback must record content_offset_frames == 124"
-        );
+        let offset = project.folder.lock().unwrap().asset("Film").unwrap().films_of("s2")[0].of_shot.as_ref().unwrap().offset;
+        assert_eq!(offset, 124, "what's picked up from a film comes joined to it");
         let lock = project.folder.lock().unwrap();
         let take2 = &lock.asset("Film").unwrap().versions[1];
         let v2_path = project.folder.path(&lock.files[&take2.files["video"]].path).unwrap();

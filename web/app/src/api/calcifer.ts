@@ -223,6 +223,10 @@ last_number: number,
  */
 prefixes?: Array<VersionPrefix>,
 /**
+ * The films of its timeline's shots: each shot's together, the one that plays first. Those of shots the plan no longer has come last.
+ */
+films?: Array<ShotFilm>,
+/**
  * The version that is its state.
  */
 version?: number | null,
@@ -3888,6 +3892,35 @@ entries?: Array<ConfigEntry>, };
  * `POST /v1/machines/share`: creates a single-use pairing token for this computer's machine.
  */
 export type ShareMachine = { tier?: PeerTier | null, ttl_secs?: number | null, };
+
+/**
+ * The film of one shot of a video's timeline. It's no take of the box, and the plan doesn't name it: it's found by what the shot says.
+ */
+export type ShotFilm = { id: string,
+/**
+ * The shot's id in the plan.
+ */
+shot: string,
+/**
+ * 1, 2, 3 of its box's films.
+ */
+number: number,
+/**
+ * Its shot plays it.
+ */
+plays?: boolean,
+/**
+ * It was made for what its shot says now. The shot is made again by a render if the film it plays wasn't.
+ */
+suits?: boolean,
+/**
+ * Where in the file its shot begins, and how many of its frames are the shot's.
+ */
+offset: number, holds: number,
+/**
+ * The length its shot had as it was made: a longer one needs another film.
+ */
+frames: number, seed?: number | null, created_at_ms?: number | null, execution_ms?: number | null, run?: number | null, main?: MainFile | null, };
 
 /**
  * `DELETE /v1/account`, or a finished `SignOutEverywhere`: this computer's key is erased,

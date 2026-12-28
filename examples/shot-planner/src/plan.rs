@@ -870,7 +870,6 @@ fn build_edit_shot_chunks(
             quality: None,
             turbo: None,
             take: None,
-            take_history: Vec::new(),
         });
         clips.push(Clip {
             id: format!("clip-{id}"),

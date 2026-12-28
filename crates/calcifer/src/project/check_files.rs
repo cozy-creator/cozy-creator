@@ -74,7 +74,10 @@ pub(super) async fn check(State(api): State<Arc<Api>>, Path(id): Path<String>, Q
 
 /// The takes the file `sha256` is of, `shot.3`, and the runs that left it here, `run 12`.
 fn used_by(lock: &Lock, sha256: &str) -> Vec<String> {
-    let of = |asset: &folder::Asset| asset.on_record().filter(|version| version.kept().any(|file| file == sha256)).map(|version| format!("{}.{}", asset.name, version.number)).collect::<Vec<_>>();
+    let of = |asset: &folder::Asset| asset.on_record().filter(|version| version.kept().any(|file| file == sha256)).map(|version| match version.of_shot {
+        Some(_) => format!("{}'s film {}", asset.name, folder::shown(version.number)),
+        None => format!("{}.{}", asset.name, version.number),
+    }).collect::<Vec<_>>();
     lock.assets.values().flat_map(of).chain(lock.runs.iter().filter(|file| file.sha256 == sha256).map(|file| format!("run {}", file.run))).collect()
 }
 

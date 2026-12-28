@@ -280,7 +280,8 @@ pub(super) async fn copy(
                 // Versions of its own, a chat's still going on from each other.
                 let mut versions = held.versions;
                 let mut ids = BTreeMap::new();
-                for version in &mut versions {
+                let mut films = held.films;
+                for version in versions.iter_mut().chain(&mut films) {
                     let id = super::new_key();
                     let old = std::mem::replace(&mut version.id, id.clone());
                     if !old.is_empty() {
@@ -295,7 +296,7 @@ pub(super) async fn copy(
                     }
                 }
                 take_ids.insert(key.clone(), ids);
-                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, discarded: vec![], unread: vec![], tried: None, failed: None, ..held });
+                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, films, discarded: vec![], unread: vec![], tried: None, failed: None, ..held });
             }
         })?;
         // Remap timeline source pins to a copied source only when that old take ID maps uniquely in this batch.
@@ -378,16 +379,8 @@ fn remap_copied_pins(
                     }
                 }
             }
-            // Canonical v2 shots (take, take_history, digest refs)
+            // Files its shots read
             for shot in value.get_mut("shots").and_then(Value::as_array_mut).into_iter().flatten() {
-                if let Some(pin) = shot.get_mut("take").and_then(|t| t.get_mut("take_id")) {
-                    remap_take_id(pin);
-                }
-                for hist in shot.get_mut("take_history").and_then(Value::as_array_mut).into_iter().flatten() {
-                    if let Some(pin) = hist.get_mut("take_id") {
-                        remap_take_id(pin);
-                    }
-                }
                 for r in shot.get_mut("refs").and_then(Value::as_array_mut).into_iter().flatten() {
                     if r.get("kind").and_then(Value::as_str) == Some("digest")
                         && let Some(pin) = r.get_mut("take_id")

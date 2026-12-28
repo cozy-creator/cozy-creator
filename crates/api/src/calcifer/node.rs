@@ -372,9 +372,7 @@ pub fn schema(tools: &[Tool]) -> Value {
             "generate_audio": {"type": ["boolean", "null"]},
             "seed": {"type": ["integer", "null"], "minimum": 0},
             "quality": {"type": ["string", "null"]},
-            "turbo": {"type": ["boolean", "null"]},
-            "take": {"$ref": "#/$defs/video_timeline_shot_take"},
-            "take_history": {"type": "array", "items": {"$ref": "#/$defs/video_timeline_shot_take"}}
+            "turbo": {"type": ["boolean", "null"]}
         }
     });
     let clip_schema = json!({
@@ -446,22 +444,6 @@ pub fn schema(tools: &[Tool]) -> Value {
             "clips": {"type": "array", "items": clip_schema},
             "edit_sources": {"type": "array", "items": edit_source_schema},
             "audio_tracks": {"type": "array", "items": audio_track_schema}
-        }
-    }));
-    defs.insert("video_timeline_shot_take".to_owned(), json!({
-        "type": ["object", "null"],
-        "required": ["take_id", "video_sha256", "model_frames", "input_digest"],
-        "additionalProperties": false,
-        "properties": {
-            "take_id": {"type": "string", "minLength": 1},
-            "run_id": {"type": ["string", "null"]},
-            "video_sha256": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
-            "latents_sha256": {"type": ["string", "null"], "pattern": "^sha256:[a-f0-9]{64}$"},
-            "model_frames": {"type": "integer", "minimum": 1},
-            "content_offset_frames": {"type": "integer", "minimum": 0, "default": 0},
-            "latents_carry_frames": {"enum": [0, 22, 39, 56], "default": 0},
-            "input_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
-            "seed": {"type": ["integer", "null"], "minimum": 0}
         }
     }));
     defs.insert("video_timeline_v1".to_owned(), json!({

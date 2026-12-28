@@ -73,7 +73,7 @@ fn live_version_image(source: &super::written::Boxed, number: u32, lock: &Lock) 
     if let Some(version) = held.and_then(|h| h.version(number)).filter(|v| !v.is_failed()) {
         return version.main().cloned();
     }
-    if number == 1 && held.is_none_or(|h| h.on_record().all(folder::Version::is_failed)) {
+    if number == 1 && held.is_none_or(|h| h.own_takes().all(folder::Version::is_failed)) {
         return format::approved_file(source.get("approved"), lock);
     }
     None

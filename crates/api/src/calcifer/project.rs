@@ -1143,6 +1143,39 @@ pub enum Standing {
     Missing,
 }
 
+/// The film of one shot of a video's timeline. It's no take of the box, and the plan doesn't name it: it's found by what the shot says.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ShotFilm {
+    pub id: String,
+    /// The shot's id in the plan.
+    pub shot: String,
+    /// 1, 2, 3 of its box's films.
+    pub number: u32,
+    /// Its shot plays it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plays: bool,
+    /// It was made for what its shot says now. The shot is made again by a render if the film it plays wasn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suits: bool,
+    /// Where in the file its shot begins, and how many of its frames are the shot's.
+    #[serde(default)]
+    pub offset: u32,
+    pub holds: u32,
+    /// The length its shot had as it was made: a longer one needs another film.
+    pub frames: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<MainFile>,
+}
+
 /// An asset: a stable name holding a set of files.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1174,6 +1207,9 @@ pub struct Asset {
     /// Each one's hash prefix, what a box's `approved` names it by.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefixes: Vec<VersionPrefix>,
+    /// The films of its timeline's shots: each shot's together, the one that plays first. Those of shots the plan no longer has come last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub films: Vec<ShotFilm>,
     /// The version that is its state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,

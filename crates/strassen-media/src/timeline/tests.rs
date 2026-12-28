@@ -30,7 +30,6 @@ fn shot(id: &str, frames: u32, prompt: &str) -> Shot {
         quality: None,
         turbo: None,
         take: None,
-        take_history: vec![],
     }
 }
 

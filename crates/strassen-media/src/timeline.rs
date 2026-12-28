@@ -17,7 +17,6 @@ pub const MAX_SHOT_FRAMES_H3: u32 = 362;
 pub const MAX_SHOT_KEYFRAMES: usize = 16;
 pub const MAX_ASSEMBLY_PIECES: usize = 64;
 pub const MAX_AUDIO_LANES: u8 = 4;
-pub const MAX_TAKE_HISTORY: usize = 16;
 pub const VALID_CARRIED_FRAMES: [u32; 3] = [22, 39, 56];
 
 /// Default MiniMax-H3 go cadence: 24 fps, `17n + 5` grid in `124..=362`, carrying 22 frames.
@@ -224,31 +223,19 @@ pub struct ContinueFrom {
     pub out_frame: Option<u32>,
 }
 
-/// Server-maintained binding to a concrete rendered take for one Shot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The film a shot plays: what a run made of it. The plan never says it; whoever keeps the films puts it in.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShotTake {
     pub take_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
-    /// Content-addressed rendered MP4 (`sha256:<64 hex>`).
     pub video_sha256: String,
-    /// Exported H3 AVContext `.safetensors` tail latents (`sha256:<64 hex>`), if available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// H3's exported tail latents, which a shot that continues from it can start on.
     pub latents_sha256: Option<String>,
-    /// Number of frames belonging to THIS shot in `video_sha256` starting at `content_offset_frames`
-    /// (`>= shot.frames`; equals H3's aligned `model_frames` or `new_model_frames`).
+    /// How many frames of `video_sha256`, from `content_offset_frames` on, are this shot's.
     pub model_frames: u32,
-    /// Frame index in `video_sha256` where this shot's frame 0 begins:
-    /// `0` for standalone / unjoined latent pickup; `out_frame` if H3 returned a joined pickup.
-    #[serde(default)]
+    /// Where in `video_sha256` its frame 0 is: 0, or the pickup's length if H3 returned both joined.
     pub content_offset_frames: u32,
-    /// Number of tail frames stored in `latents_sha256` (`0`, `22`, `39`, or `56`).
-    #[serde(default)]
+    /// How many tail frames `latents_sha256` holds: 0, 22, 39 or 56.
     pub latents_carry_frames: u32,
-    /// Content-addressed `effective_digest` (`sha256:<64 hex>`) of all resolved inputs for staleness check.
-    pub input_digest: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
 }
 
@@ -293,25 +280,8 @@ pub struct Shot {
     pub quality: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turbo: Option<bool>,
-    /// Active rendered take binding for caching and assembly.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub take: Option<ShotTake>,
-    /// Preserved earlier takes (capped at 16) for user take-picking & Phase 5 director review.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub take_history: Vec<ShotTake>,
-}
-
-impl Shot {
-    /// Push prior active take to `take_history` (capped at `MAX_TAKE_HISTORY`) and bind `next`.
-    pub fn record_take(&mut self, next: ShotTake) {
-        if let Some(prev) = self.take.replace(next) {
-            self.take_history.push(prev);
-            if self.take_history.len() > MAX_TAKE_HISTORY {
-                let drop_count = self.take_history.len() - MAX_TAKE_HISTORY;
-                self.take_history.drain(0..drop_count);
-            }
-        }
-    }
 }
 
 /// One editorial placement of a slice `[in, out)` of a `Shot` on `V1` or `V2`.
@@ -883,7 +853,6 @@ impl TimelineV1 {
                         quality: None,
                         turbo: None,
                         take: None,
-                        take_history: Vec::new(),
                     });
                     clips.push(Clip {
                         id: format!("clip-{shot_id}"),
@@ -936,7 +905,6 @@ impl TimelineV1 {
                     quality: None,
                     turbo: None,
                     take: None,
-                    take_history: Vec::new(),
                 });
                 clips.push(Clip {
                     id: format!("clip-{shot_id}"),
@@ -977,7 +945,6 @@ impl TimelineV1 {
                         quality: None,
                         turbo: None,
                         take: None,
-                        take_history: Vec::new(),
                     });
                     clips.push(Clip {
                         id: format!("clip-{shot_id}"),
@@ -1026,7 +993,6 @@ impl TimelineV1 {
                         quality: None,
                         turbo: None,
                         take: None,
-                        take_history: Vec::new(),
                     });
                     clips.push(Clip {
                         id: format!("clip-{shot_id}"),
@@ -1252,7 +1218,13 @@ impl Timeline {
             .ok_or_else(|| MediaError::Config("Timeline needs an integer `version` (1 or 2).".into()))?;
         match version {
             2 => {
-                let timeline: Timeline = serde_json::from_value(value.clone())
+                // A plan saved while the films still stood in it.
+                let mut plan = value.clone();
+                for shot in plan.get_mut("shots").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+                    shot.remove("take");
+                    shot.remove("take_history");
+                }
+                let timeline: Timeline = serde_json::from_value(plan)
                     .map_err(|e| MediaError::Config(format!("Invalid video_timeline v2: {e}")))?;
                 Ok(timeline)
             }
@@ -1360,17 +1332,6 @@ impl Timeline {
                     format!("Shot `{}` color index {color} must be in 0..8.", shot.id),
                     Some("Use a palette index between 0 and 7.".into()),
                 ));
-            }
-            if let Some(take) = &shot.take {
-                validate_shot_take(&format!("shots[{si}].take"), take, shot.frames, &mut issues);
-            }
-            for (hi, hist) in shot.take_history.iter().enumerate() {
-                validate_shot_take(
-                    &format!("shots[{si}].take_history[{hi}]"),
-                    hist,
-                    shot.frames,
-                    &mut issues,
-                );
             }
         }
 
@@ -2118,70 +2079,6 @@ impl Timeline {
             shot.prompt = rewrite_shot_mentions(&shot.prompt, &old_key, new_id);
         }
         Ok(())
-    }
-}
-
-fn validate_shot_take(
-    prefix: &str,
-    take: &ShotTake,
-    shot_frames: u32,
-    issues: &mut Vec<TimelineIssue>,
-) {
-    if take.take_id.trim().is_empty() {
-        issues.push(TimelineIssue::new(
-            format!("{prefix}.take_id"),
-            "invalid_take_id",
-            "ShotTake needs a non-empty `take_id`.",
-            None,
-        ));
-    }
-    if !is_valid_sha256(&take.video_sha256) {
-        issues.push(TimelineIssue::new(
-            format!("{prefix}.video_sha256"),
-            "invalid_sha256",
-            "ShotTake `video_sha256` must be an exact `sha256:<64 hex>` digest.",
-            None,
-        ));
-    }
-    if let Some(latents) = &take.latents_sha256
-        && !is_valid_sha256(latents)
-    {
-        issues.push(TimelineIssue::new(
-            format!("{prefix}.latents_sha256"),
-            "invalid_sha256",
-            "ShotTake `latents_sha256` must be an exact `sha256:<64 hex>` digest.",
-            None,
-        ));
-    }
-    if !is_valid_sha256(&take.input_digest) {
-        issues.push(TimelineIssue::new(
-            format!("{prefix}.input_digest"),
-            "invalid_sha256",
-            "ShotTake `input_digest` must be an exact `sha256:<64 hex>` digest.",
-            None,
-        ));
-    }
-    if take.model_frames < shot_frames {
-        issues.push(TimelineIssue::new(
-            format!("{prefix}.model_frames"),
-            "short_shot_take",
-            format!(
-                "ShotTake `model_frames` ({}) is shorter than shot editorial frames ({shot_frames}).",
-                take.model_frames
-            ),
-            None,
-        ));
-    }
-    if take.latents_carry_frames != 0 && !VALID_CARRIED_FRAMES.contains(&take.latents_carry_frames) {
-        issues.push(TimelineIssue::new(
-            format!("{prefix}.latents_carry_frames"),
-            "invalid_carried_frames",
-            format!(
-                "ShotTake `latents_carry_frames` ({}) must be 0, 22, 39, or 56.",
-                take.latents_carry_frames
-            ),
-            None,
-        ));
     }
 }
 
