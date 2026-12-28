@@ -1255,7 +1255,7 @@ pub(super) fn identify(before: &Stored, after: &mut Stored) {
         .values()
         .any(|held| held.id.is_empty() || held.on_record().any(|version| version.id.is_empty()))
     {
-        return;
+        return one_row_for_each_box(after);
     }
     let named: BTreeMap<_, _> = after
         .written
@@ -1290,6 +1290,39 @@ pub(super) fn identify(before: &Stored, after: &mut Stored) {
                     .cloned()
                     .unwrap_or_else(super::new_key);
             }
+        }
+    }
+    one_row_for_each_box(after);
+}
+
+/// The document has one record for each box, so its takes have to be in one row: that of the box that's there, else of the last time it was deleted. Undo
+/// can bring a box back whose time was over, and beside the row it then makes stands the one set aside. Emptied, that goes; one the purge hasn't got to yet
+/// is a row of its own from here on.
+fn one_row_for_each_box(after: &mut Stored) {
+    let (aside, lock) = (|key: &str| key.contains(TOMBSTONE), &after.lock);
+    let ids: BTreeSet<&str> = lock.assets.iter().filter(|(key, held)| aside(key) && !held.id.is_empty()).map(|(_, held)| held.id.as_str()).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let mut its: BTreeMap<&str, Vec<(&String, &Asset)>> = BTreeMap::new();
+    let there: BTreeSet<&str> = after.written.boxes.iter().map(|held| held.id.as_str()).collect();
+    for (key, held) in lock.assets.iter().filter(|(key, held)| ids.contains(held.id.as_str()) && (aside(key) || there.contains(held.id.as_str()))) {
+        its.entry(&held.id).or_default().push((key, held));
+    }
+    let others: Vec<String> = its.into_values().flat_map(|mut rows| {
+        rows.sort_by_key(|(key, held)| (!aside(key), held.deleted_ms));
+        rows.pop();
+        rows.into_iter().map(|(key, _)| key.clone())
+    }).collect();
+    if others.is_empty() {
+        return;
+    }
+    let lock = Arc::make_mut(&mut after.lock);
+    for key in others {
+        if let Some(held) = lock.assets.get_mut(&key).filter(|held| held.holds()) {
+            held.id = super::new_key();
+        } else {
+            lock.assets.remove(&key);
         }
     }
 }

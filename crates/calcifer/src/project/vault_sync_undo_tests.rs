@@ -201,6 +201,52 @@ async fn a_deleted_box_comes_back_with_its_new_name_and_takes() {
     }
 }
 
+/// A's box is deleted, its time ends, and Undo brings it back without its take. It gets a new one, B changes something, and they sync: the new take is on
+/// both. Deleted and brought back once more, renamed in between, it's there all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_that_came_back_after_its_time_keeps_what_it_makes() {
+    use crate::project::{now_ms, purge};
+    let f = Fixture::new().await;
+    edit(&f.a, |_, written| written.stamp_vocab());
+    import(&f.a, MEDIA);
+    add_box(&f.a, "shelf", "files to join");
+    let file = import_on(&f.a, "shelf", b"joined").1;
+    f.replicas().await;
+    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+    let ok = async |method: &str, of: &Computer, path: &str, body: Value| {
+        let (status, said) = ask(method, of, path, body).await;
+        assert!(status < 300, "{method} {path}: {status} {said}");
+        said
+    };
+    let takes = |of: &Computer, name: &str| names::opened(&of.1).lock.asset(name).map_or(0, |held| held.versions.len());
+    let ends = |of: &Computer| drop(purge::purge(&of.0.folder, now_ms() + purge::window_ms() + 1, &[]).unwrap());
+    let synced = async |order: [&Computer; 3]| {
+        for of in order {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+    };
+    // An older edit keeps the row of what's over.
+    ok("PATCH", &a, "canvas", json!({"cards": {"shelf": {"x": 40.0, "y": 60.0}}})).await;
+    ok("DELETE", &a, "assets/one", Value::Null).await;
+    ends(&a);
+    ok("POST", &a, "history/undo", json!({})).await;
+    assert_eq!(takes(&a, "one"), 0);
+    ok("POST", &a, "assets/one/versions", json!({"source": file})).await;
+    assert_eq!(takes(&a, "one"), 1);
+    let whole = ok("GET", &a, "integrity", Value::Null).await;
+    ok("PATCH", &b, "assets/shelf", json!({"fields": {"description": "on B"}})).await;
+    synced([&a, &b, &a]).await;
+    assert_eq!((takes(&a, "one"), takes(&b, "one"), whole.as_str()), (1, 1, r#"{"differences":[]}"#));
+
+    ok("POST", &a, "rename", json!({"from": "one", "to": "again"})).await;
+    ok("DELETE", &a, "assets/again", Value::Null).await;
+    ok("PATCH", &b, "assets/shelf", json!({"fields": {"description": "on B, later"}})).await;
+    synced([&b, &a, &b]).await;
+    ok("POST", &a, "history/undo", json!({})).await;
+    synced([&a, &b, &a]).await;
+    assert_eq!((takes(&a, "again"), takes(&b, "again")), (1, 1));
+}
+
 /// An older entry asked for by its id takes no later edit with it: it goes back whole, or is refused until its turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_named_step_takes_no_later_edit_with_it() {
