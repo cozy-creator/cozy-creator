@@ -3006,6 +3006,17 @@ fn close(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Resul
     close_marked(api, root, transition)
 }
 
+/// Its view unmounted. One that's in use while no program has a file open in it any more was let go of since (cl-1888): tried again as long as that's so,
+/// at most `until`.
+fn unmounted(session: &mut Session, until: Instant) -> project_mount::Result<()> {
+    loop {
+        match session.mount.try_unmount() {
+            Err(project_mount::Error::Busy(view)) if cfg!(target_os = "linux") && Instant::now() < until && open_in(&view).is_empty() => std::thread::sleep(Duration::from_millis(20)),
+            ended => return ended,
+        }
+    }
+}
+
 /// Another program with a file open in the project's view keeps it from locking, however the view would end: what that hasn't saved is never
 /// lost for a lock. Whether this computer's machine is `silent` too is said with it.
 fn free_of_others(api: &Api, root: &FsPath, silent: bool) -> Result<(), Error> {
@@ -3067,7 +3078,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
         // Pages ask again what it waits for.
         crate::events::project_vault(session.keybag.project_id(), "locking");
         match &sealed {
-            crate::private_io::Sealed::Closed => session.mount.try_unmount().map_err(|why| match why {
+            crate::private_io::Sealed::Closed => unmounted(&mut session, transition.until).map_err(|why| match why {
                 // Another program's open file can't be waited for: said once, with who holds it.
                 project_mount::Error::Busy(view) => {
                     let by = using(&view);
@@ -3142,7 +3153,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
 }
 
 /// The programs with a file open in `view` (or working in it), by name and pid: what a mount still in use is said held by. When none
-/// is found, "another program".
+/// is found, that it can't be seen (elsewhere than on Linux: "another program").
 fn using(view: &FsPath) -> String {
     let held: BTreeSet<String> = open_in(view).into_iter().map(|(pid, name, open)| {
         // Cozy's own: what of the project it has open, by kind only (Calcifer's own files, else "a project file"). Another program's
@@ -3156,7 +3167,7 @@ fn using(view: &FsPath) -> String {
         } else { String::new() };
         format!("{name} ({pid}){what}")
     }).collect();
-    if held.is_empty() { "another program".into() } else { held.into_iter().collect::<Vec<_>>().join(", ") }
+    if held.is_empty() { if cfg!(target_os = "linux") { "a program that Cozy can't see" } else { "another program" }.into() } else { held.into_iter().collect::<Vec<_>>().join(", ") }
 }
 
 /// That only Cozy itself has files open in `view`, and which: it's never the program to close. None: another program has one open, or none is
