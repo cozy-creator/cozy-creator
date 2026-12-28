@@ -4242,7 +4242,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             (digest, snapshot, None)
         }
         (None, None) => {
-            if asked.pickup.is_none() {
+            if asked.pickup.is_none() || asked.names.len() != 1 {
                 video_timeline::prepare_snapshot(&mut written, &project.folder.lock().map_err(Refusal)?, &asked, None).map_err(Refusal)?;
                 for name in &asked.names {
                     if let Ok(held) = written.get_mut(name) { video_timeline::shoot(&api, held).map_err(Refusal)?; }
@@ -4379,7 +4379,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             rewriter: asked.rewriter.clone(),
             no_enhance: asked.no_enhance
                 || asked.character_look.is_some()
-                || video_timeline::uses_timeline_executor(asset.video_timeline.as_ref(), asked.target_video_shot()),
+                || (pickup.is_none()
+                    && video_timeline::uses_timeline_executor(asset.video_timeline.as_ref(), asked.target_video_shot())),
             ..Take::default()
         };
         takes.extend((0..n).map(take));
@@ -7879,7 +7880,8 @@ impl Walk {
             return self.unsent(ask, &key, &name);
         }
         let target_shot = next.take.as_ref().and_then(|take| take.target_video_shot());
-        if video_timeline::uses_timeline_executor(asset.video_timeline.as_ref(), target_shot) {
+        let has_pickup = next.take.as_ref().is_some_and(|take| take.pickup.is_some());
+        if !has_pickup && video_timeline::uses_timeline_executor(asset.video_timeline.as_ref(), target_shot) {
             member.leave();
             let ran = self
                 .run_video_timeline(ask, doc, stand, lock, next, target, approve)

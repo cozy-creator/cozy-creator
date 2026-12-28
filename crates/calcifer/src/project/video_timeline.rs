@@ -1,8 +1,10 @@
 //! Canonical `video_timeline` v2 planning, validation, which film each shot plays, J8-safe frame extraction, edit-plate / audio-slice materialization, and multi-track
 //! assembly (`cl-1845`).
 //!
-//! Legacy single-shot gates (`one()`, `shot()`) have been deleted: every v2 timeline and every
-//! multi-shot or edit-source timeline executes wave-by-wave via the topological DAG scheduler.
+//! Plain single-shot timelines without edit sources, audio tracks, cutaways, refs, keyframes, or
+//! per-shot overrides route through the ordinary direct render path (preserving RC parity); all
+//! multi-shot, edit-source, cutaway, audio, and single-shot-targeted renders execute wave-by-wave
+//! via the topological DAG scheduler.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -12,8 +14,8 @@ use api::{
 };
 use serde_json::{Map, Value, json};
 use strassen_media::timeline::{
-    AssemblyPlan, ContinueFrom, FrameSelector, Goes, H3_DEFAULT_GOES, Prepared, RefMediaKind,
-    Shot, ShotEditMode, ShotFramePlan, ShotMedia, ShotRef, ShotTake, TIMELINE_V1,
+    AssemblyPlan, ContinueFrom, FrameSelector, Goes, H3_DEFAULT_GOES, Prepared, Rate,
+    RefMediaKind, Shot, ShotEditMode, ShotFramePlan, ShotMedia, ShotRef, ShotTake, TIMELINE_V1,
     Timeline, TimelineIssue, VideoTrack, extract_bracketed_mentions,
     extract_single_frame_png, is_valid_sha256, materialize_audio_slice, name_key,
     parse_inline_frame_mention, unwrap_single_mention,
@@ -86,25 +88,75 @@ pub(super) fn validate_issues(value: &Value) -> Vec<TimelineIssue> {
     }
 }
 
-/// Check whether a raw JSON `video_timeline` is a legacy v1 single-span long shot that routes
-/// through `runs::goes` until `divide.rs` is retired in Phase 2 (`cl-1846`).
-pub(super) fn is_legacy_v1_divided_single_shot(value: &Value) -> bool {
-    if value.get("version").and_then(Value::as_u64) != Some(u64::from(TIMELINE_V1)) {
+/// True when a v2 `Timeline` is a single plain shot with no edit sources, audio tracks, cutaways,
+/// trims, reference tray items, keyframes, continuation, or per-shot overrides — so it can go
+/// through the ordinary direct render path (matching RC parity for `seed`, `steps`, `first_frame`,
+/// `last_frame`, Qwen-4 prompt enhancement, and `runs::goes`).
+fn is_plain_single_shot_timeline(tl: &Timeline) -> bool {
+    if !tl.edit_sources.is_empty() || !tl.audio_tracks.is_empty() {
         return false;
     }
-    if value.get("source").is_some_and(|s| !s.is_null()) {
-        return false;
-    }
-    let Some([span]) = value.get("generate").and_then(Value::as_array).map(Vec::as_slice) else {
+    let [shot] = tl.shots.as_slice() else {
         return false;
     };
-    let has_segments = span.get("segments").is_some_and(Value::is_array);
-    let len = span
-        .get("end")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .saturating_sub(span.get("start").and_then(Value::as_u64).unwrap_or(0));
-    has_segments || len > u64::from(strassen_media::timeline::MAX_SHOT_FRAMES_H3)
+    if shot.continue_from.is_some()
+        || !shot.refs.is_empty()
+        || !shot.keyframes.is_empty()
+        || shot.edit_mode.is_some()
+        || shot.hear_source_audio.is_some()
+        || shot.generate_audio.is_some()
+        || shot.seed.is_some()
+        || shot.quality.is_some()
+        || shot.turbo.is_some()
+    {
+        return false;
+    }
+    match tl.clips.as_slice() {
+        [clip] => {
+            clip.track == VideoTrack::V1
+                && name_key(&clip.shot_id) == name_key(&shot.id)
+                && clip.start == 0
+                && clip.end == shot.frames
+                && clip.audio_mode.is_none()
+                && clip.audio_gain_db.is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Extract `(fps, prompt, frames)` for a single plain shot without an edit source (both legacy v1
+/// single-span timelines and plain single-shot v2 timelines), returning `Ok(None)` when the plan
+/// needs the multi-shot / edit-source / cutaway / audio timeline executor.
+fn plain_single_shot(value: &Value) -> Result<Option<(Rate, String, u32)>, Error> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    if value.get("version").and_then(Value::as_u64) == Some(u64::from(TIMELINE_V1)) {
+        let _ = parse(value)?;
+        if value.get("source").is_some_and(|s| !s.is_null()) {
+            return Ok(None);
+        }
+        let Some([span]) = value.get("generate").and_then(Value::as_array).map(Vec::as_slice) else {
+            return Ok(None);
+        };
+        let num = u32::try_from(value["fps"]["num"].as_u64().unwrap_or(0)).unwrap_or(0);
+        let den = u32::try_from(value["fps"]["den"].as_u64().unwrap_or(0)).unwrap_or(0);
+        let start = u32::try_from(span["start"].as_u64().unwrap_or(0)).unwrap_or(0);
+        let end = u32::try_from(span["end"].as_u64().unwrap_or(0)).unwrap_or(0);
+        let prompt = span["prompt"].as_str().unwrap_or_default().to_owned();
+        if num == 0 || den == 0 || end <= start {
+            return Ok(None);
+        }
+        return Ok(Some((Rate { num, den }, prompt, end - start)));
+    }
+    let Some(tl) = parse(value)? else {
+        return Ok(None);
+    };
+    if !is_plain_single_shot_timeline(&tl) {
+        return Ok(None);
+    }
+    let shot = &tl.shots[0];
+    Ok(Some((tl.fps, shot.prompt.clone(), shot.frames)))
 }
 
 /// True when a render of this video node should execute through the canonical v2 multi-shot DAG executor.
@@ -115,7 +167,7 @@ pub(super) fn uses_timeline_executor(value: Option<&Value>, target_shot: Option<
     if target_shot.is_some() {
         return true;
     }
-    if is_legacy_v1_divided_single_shot(value) {
+    if matches!(plain_single_shot(value), Ok(Some(_))) {
         return false;
     }
     match Timeline::from_value(value) {
@@ -285,20 +337,16 @@ pub(super) fn check(
     Ok(())
 }
 
-/// Legacy v1 divided long-shot bridge for `Asking::of` and `runs::goes` (deleted when `divide.rs`
-/// retires in Phase 2 `cl-1846`). Non-divided & v2 timelines are handled by the DAG executor.
+/// A box with one plain shot on its timeline (no edit source, audio tracks, cutaways, refs, or
+/// keyframes) is rendered through the ordinary direct render path with that shot's words and length,
+/// preserving the box's `seed`, `steps`, `first_frame`, `last_frame`, and prompt enhancement.
 pub(super) fn shoot(api: &crate::api::Api, held: &mut super::written::Boxed) -> Result<(), Error> {
-    let Some(raw) = held.get(VIDEO_TIMELINE).filter(|v| is_legacy_v1_divided_single_shot(v)) else {
-        return Ok(());
-    };
-    let Some(fps_num) = raw["fps"]["num"].as_u64().filter(|&n| n > 0) else { return Ok(()) };
-    let Some(fps_den) = raw["fps"]["den"].as_u64().filter(|&d| d > 0) else { return Ok(()) };
-    let Some(span) = raw["generate"].as_array().and_then(|g| g.first()) else { return Ok(()) };
-    let (Some(start), Some(end), Some(prompt)) = (
-        span["start"].as_u64(),
-        span["end"].as_u64(),
-        span["prompt"].as_str(),
-    ) else {
+    let Some((fps, prompt, frames)) = held
+        .get(VIDEO_TIMELINE)
+        .map(plain_single_shot)
+        .transpose()?
+        .flatten()
+    else {
         return Ok(());
     };
     let length = |tool: &str| {
@@ -313,7 +361,7 @@ pub(super) fn shoot(api: &crate::api::Api, held: &mut super::written::Boxed) -> 
     let Some(length) = held.get("tool").and_then(Value::as_str).and_then(length) else {
         return Ok(());
     };
-    let seconds = (end.saturating_sub(start) as f64) * (fps_den as f64) / (fps_num as f64);
+    let seconds = f64::from(frames) * f64::from(fps.den) / f64::from(fps.num);
     held.set("prompt", json!(prompt));
     held.set(&length, json!(seconds));
     Ok(())
@@ -322,10 +370,14 @@ pub(super) fn shoot(api: &crate::api::Api, held: &mut super::written::Boxed) -> 
 /// What happens in each segment of a legacy v1 divided long shot. Retired in Phase 2 (`cl-1846`).
 pub(super) fn divided(timeline: &Value, ends: &[u32]) -> Option<api::calcifer::goes::Divided> {
     use api::calcifer::goes::{Divided, Same, Segment};
-    if !is_legacy_v1_divided_single_shot(timeline) {
+    if timeline.get("version").and_then(Value::as_u64) != Some(u64::from(TIMELINE_V1))
+        || timeline.get("source").is_some_and(|s| !s.is_null())
+    {
         return None;
     }
-    let span = timeline.get("generate")?.as_array()?.first()?;
+    let [span] = timeline.get("generate")?.as_array()?.as_slice() else {
+        return None;
+    };
     let span_start = u32::try_from(span.get("start")?.as_u64()?).ok()?;
     let segments_val = span.get("segments")?;
     let segments_raw: Vec<strassen_media::timeline::Segment> =
@@ -415,7 +467,7 @@ pub(super) fn prepare_snapshot(
         let Some(value) = held.get(VIDEO_TIMELINE).filter(|v| !v.is_null()).cloned() else {
             continue;
         };
-        if is_legacy_v1_divided_single_shot(&value) {
+        if matches!(plain_single_shot(&value), Ok(Some(_))) {
             continue;
         }
         let draft = parse(&value)?.ok_or_else(|| bad("Invalid video timeline."))?;
@@ -486,9 +538,32 @@ fn take_of(film: &Version) -> Option<ShotTake> {
     })
 }
 
+/// Effective H3 edit mode for an edit shot: per-shot `edit_mode` overrides the box's `edit` field,
+/// defaulting to `"vfx_edit"` when neither names a valid H3 edit mode.
+fn effective_edit_mode(shot: &Shot, node_fields: &Map<String, Value>) -> &'static str {
+    match shot.edit_mode {
+        Some(ShotEditMode::CharacterSwap) => "character_swap",
+        Some(ShotEditMode::HeadSwap) => "head_swap",
+        Some(ShotEditMode::MotionTransfer) => "motion_transfer",
+        Some(ShotEditMode::StyleTransfer) => "style_transfer",
+        Some(ShotEditMode::VfxEdit) => "vfx_edit",
+        None => match node_fields.get("edit").and_then(Value::as_str) {
+            Some("character_swap") => "character_swap",
+            Some("head_swap") => "head_swap",
+            Some("motion_transfer") => "motion_transfer",
+            Some("style_transfer") => "style_transfer",
+            _ => "vfx_edit",
+        },
+    }
+}
+
 /// Where in its edit source `shot` starts, if it's an edit of one.
 fn edit_plate(timeline: &Timeline, shot: &Shot) -> Option<Value> {
-    let clip = timeline.clips.iter().find(|clip| clip.track == VideoTrack::V1 && clip.shot_id == shot.id)?;
+    let key = name_key(&shot.id);
+    let clip = timeline
+        .clips
+        .iter()
+        .find(|clip| clip.track == VideoTrack::V1 && name_key(&clip.shot_id) == key)?;
     let source = timeline.edit_sources.iter().find(|source| source.at <= clip.at && clip.at < source.end_at())?;
     Some(json!([source.sha256, source.start + clip.at - source.at]))
 }
@@ -543,10 +618,12 @@ pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: 
             let up = timeline.shot(&from.shot_id);
             json!([from.carried_frames, up.map(|up| film_of(up, from.out_frame.unwrap_or(up.frames), &now))])
         });
+        let plate = edit_plate(timeline, shot);
+        let edit = plate.as_ref().map(|_| effective_edit_mode(shot, &node_fields));
         let turbo = shot.turbo.map_or_else(|| node("turbo"), Value::Bool);
         let steps = if turbo == true { Value::Null } else { node("steps") };
         let inputs = format::digest(&json!({
-            "words": blind, "reads": reads, "refs": refs, "goes_on": goes_on, "plate": edit_plate(timeline, shot), "edit": shot.edit_mode,
+            "words": blind, "reads": reads, "refs": refs, "goes_on": goes_on, "plate": plate, "edit": edit,
             "quality": shot.quality.clone().map_or_else(|| node("quality"), Value::String), "turbo": turbo, "steps": steps, "aspect_ratio": node("aspect_ratio"), "seed": shot.seed,
             "hears": shot.hear_source_audio.map_or_else(|| node("hear_source_audio"), Value::Bool), "sounds": shot.generate_audio.map_or_else(|| node("generate_audio"), Value::Bool),
         }));
@@ -1006,9 +1083,10 @@ pub(super) fn prepare_shot_inputs(
         Ok(png_sha)
     };
 
-    // 1. Rewrite inline `<segJ:t>` mentions inside `shot.prompt` to unique `binder::Inline` image keys.
-    let mut rewritten_prompt = String::with_capacity(shot.prompt.len());
-    let mut rest = shot.prompt.as_str();
+    // 1. Expand text-box mentions and rewrite inline `<segJ:t>` mentions inside `shot.prompt` to unique `binder::Inline` image keys.
+    let expanded_prompt = doc.expand_text_mentions(&shot.prompt, &[]);
+    let mut rewritten_prompt = String::with_capacity(expanded_prompt.len());
+    let mut rest = expanded_prompt.as_str();
     let mut inline_seen: BTreeMap<(String, String), String> = BTreeMap::new();
     while let Some(open) = rest.find('<') {
         let after = &rest[open + 1..];
@@ -1214,13 +1292,7 @@ pub(super) fn prepare_shot_inputs(
     let tool = if is_edit {
         let p = materialize_edit_plate(folder, prepared_assembly, &shot.id)?;
         fields.insert("plate".into(), json!(p.digest));
-        let mode = match shot.edit_mode.unwrap_or(ShotEditMode::VfxEdit) {
-            ShotEditMode::CharacterSwap => "character_swap",
-            ShotEditMode::HeadSwap => "head_swap",
-            ShotEditMode::MotionTransfer => "motion_transfer",
-            ShotEditMode::StyleTransfer => "style_transfer",
-            ShotEditMode::VfxEdit => "vfx_edit",
-        };
+        let mode = effective_edit_mode(shot, node_fields);
         fields.insert("edit".into(), json!(mode));
         warnings.extend(p.warnings.iter().cloned());
         extra_clips.push((p.digest.clone(), p.file.clone()));
