@@ -1912,6 +1912,10 @@ pub enum OperationKind {
     Import,
     /// An Edit's film is put together on this computer.
     Edit,
+    /// A dataset comes to this computer's store from the Hub.
+    DatasetPull,
+    /// A dataset's files go to the Hub.
+    DatasetPush,
     /// What a newer machine or Cozy does and this one has no word for.
     #[default]
     #[serde(other)]
@@ -1945,6 +1949,8 @@ impl std::fmt::Display for OperationKind {
             Self::Update => "update",
             Self::Import => "import",
             Self::Edit => "edit",
+            Self::DatasetPull => "dataset_pull",
+            Self::DatasetPush => "dataset_push",
             Self::Other => "operation",
         })
     }

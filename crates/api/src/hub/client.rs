@@ -17,11 +17,24 @@ use crate::{config::Origin, error::Error as Refusal};
 use crate::hub::{Error, ParsedServerTime, ServerTimeSource};
 use crate::hub::datasets::{
     DatasetAnswer, DatasetCard, DatasetDeleted, DatasetGrantsRequest, DatasetGrantsResponse,
-    DatasetRelease, DatasetSearch, DatasetSnapshot, DatasetUnpublished, DatasetUpdate,
+    DatasetRelease, DatasetSearch, DatasetSnapshot, DatasetUnpublished, DatasetUpdate, Stretch, Told,
     normalize_sha256,
 };
 use crate::hub::device::UserSession;
 use crate::hub::types::*;
+
+/// `file` as a request's body, each stretch of it told as it goes.
+fn told_body(file: std::fs::File, told: Told) -> reqwest::Body {
+    use tokio::io::AsyncReadExt as _;
+    let file = tokio::fs::File::from_std(file);
+    reqwest::Body::wrap_stream(futures_util::stream::try_unfold((file, told), |(mut file, told)| async move {
+        let mut part = vec![0; 256 << 10];
+        let read = file.read(&mut part).await?;
+        part.truncate(read);
+        told(Stretch::Moved(read as u64));
+        Ok::<_, std::io::Error>((read > 0).then_some((part, (file, told))))
+    }))
+}
 
 /// Who a request speaks as.
 #[derive(Clone)]
@@ -662,13 +675,14 @@ impl Client {
         sha256: &str,
         length: u64,
         path: &std::path::Path,
+        told: &Told,
     ) -> Result<bool, Error> {
         let sha = normalize_sha256(sha256).map_err(Error::Answer)?;
         let path = path.to_path_buf();
         self.upload_dataset_blob_with(&sha, length, move || {
             let file = std::fs::File::open(&path)
                 .map_err(|e| Error::Call(format!("open {}: {e}", path.display())))?;
-            Ok(reqwest::Body::from(tokio::fs::File::from_std(file)))
+            Ok(told_body(file, told.clone()))
         })
         .await
     }

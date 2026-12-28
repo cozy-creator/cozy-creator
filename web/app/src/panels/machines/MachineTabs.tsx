@@ -120,7 +120,7 @@ function Row({
     return (
       <li className="doing">
         <MarkOf mark="up" />
-        <b>Starting up</b>
+        <b>{doing.name}</b>
         {doing.words && <span className="said">{doing.words}</span>}
       </li>
     )

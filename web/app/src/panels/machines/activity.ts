@@ -4,7 +4,7 @@ import { useConnection } from "../../app/Connection"
 import type { ClientRun, Machine, Operation, OperationKind, Readied, Run } from "../../api/calcifer"
 import { incompleteFraction, leftWords, percentOf, shown, span } from "../format"
 import { byteProgress, rateWords, runName as runLabel, settled, size, stageLine, target } from "../runs/words"
-import { fetchesToStart, holdWords } from "./words"
+import { endingWords, fetchesToStart, holdWords } from "./words"
 
 /** One thing a machine is doing, or Calcifer with it: an operation (`KINDS`), a run, a run of another project or of the open one while it's
  *  locked (`own`; its state alone), a locked project's run (`locked`: Calcifer says nothing more of it, cl-1130), a run another computer
@@ -16,7 +16,7 @@ export type Doing =
   | { kind: "other"; key: string; state: string; own?: boolean; locked?: boolean; gpus?: number[] }
   | { kind: "client"; key: string; other: ClientRun }
   | { kind: "hold"; key: string; words: string }
-  | { kind: "boot"; key: string; words: string }
+  | { kind: "boot"; key: string; name: string; words: string }
 
 /** Whether `machine` has more than one GPU. */
 export const isMultiGpu = (machine: Machine | undefined): boolean => (machine?.status?.gpus?.length ?? 0) > 1
@@ -225,6 +225,8 @@ export const KINDS: Record<OperationKind, { mark: "download" | "upload" | "insta
   update: { mark: "install", word: "Update", nameless: "Cozy" },
   remove: { mark: "install", word: "Removed", nameless: "A model" },
   import: { mark: "download", word: "File", nameless: "Another project's file" },
+  dataset_pull: { mark: "download", word: "Dataset", nameless: "A dataset" },
+  dataset_push: { mark: "upload", word: "Dataset", nameless: "A dataset" },
   edit: { mark: "work", word: "Video", nameless: "Another project's video" },
   other: { mark: "install", word: "Working", nameless: "This machine" },
 }
@@ -495,7 +497,12 @@ export const working = (run: Run, on?: Operation) => run.started_at_ms != null &
  *  `project`'s too while it's `locked` (cl-1099), whose installs and downloads aren't shown. */
 export function doingOf(machine: Machine, project: string | null, locked = false): Doing[] {
   const activity = activeActivity(machine, locked ? null : project)
-  const booting: Doing[] = machine.state === "booting" ? [{ kind: "boot", key: "boot", words: fetchesToStart(machine) ? "" : (machine.boot ?? "booting") }] : []
+  const booting: Doing[] =
+    machine.state === "booting"
+      ? [{ kind: "boot", key: "boot", name: "Starting up", words: fetchesToStart(machine) ? "" : (machine.boot ?? "booting") }]
+      : machine.state === "ending" && machine.kind === "rental"
+        ? [{ kind: "boot", key: "end", name: "Ending", words: endingWords(machine) }]
+        : []
   const operations: Doing[] = [...activity]
     .sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
     .map((operation) => ({ kind: "operation", key: operation.id, operation }))
