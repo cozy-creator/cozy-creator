@@ -2612,14 +2612,15 @@ impl Calcifer {
         if run.kind != ::api::calcifer::Kind::Call || lock(&self.live).get(&run.id).is_some_and(|live| live.clock.is_some()) {
             return;
         }
-        let prior = self.prior(&run.target, machine, &run.spec);
+        let size = lock(&self.live).get(&run.id).and_then(|live| Some(live.quoted.as_ref()?.size.clone())).unwrap_or_default();
+        let prior = self.prior(&run.target, machine, &run.spec, &size);
         let mut clock = eta::Clock::new(prior);
         if started > 0 {
             clock.started(started as f64);
         }
         let mut live = lock(&self.live);
         let live = live.entry(run.id.clone()).or_default();
-        if let Some(quoted) = live.quoted {
+        if let Some(quoted) = live.quoted.clone() {
             clock.quoted(quoted);
         }
         live.clock = Some(clock);
@@ -2683,19 +2684,26 @@ impl Calcifer {
         }
         let mut live = lock(&self.live);
         let live = live.entry(id.clone()).or_default();
-        live.quoted = Some(quoted);
+        live.quoted = Some(quoted.clone());
         if let Some(clock) = &mut live.clock {
             clock.quoted(quoted);
         }
     }
 
-    /// The prior of a run of `target` on `machine` asked `spec`: its size as its input says,
-    /// scoped to `machine`'s active GPU VRAM limit regime (`cl-1452`).
-    fn prior(&self, target: &str, machine: &str, spec: &v1::RunSpec) -> Option<eta::Prior> {
+    /// The prior of a run of `target` on `machine` asked `spec`, of `size` as its quote had it, by the runs that time that size
+    /// (`JobSize::timed_by`) and scoped to `machine`'s active GPU VRAM limit regime (`cl-1452`). By `work` where its function says what a step of it takes: that
+    /// counts its pixels and its pictures, so any run of the function times it.
+    fn prior(&self, target: &str, machine: &str, spec: &v1::RunSpec, size: &v1::JobSize) -> Option<eta::Prior> {
         let asked = eta::Asked::of(spec);
         let steps = asked.input.get("steps").and_then(serde_json::Value::as_u64);
         let limit = self.memory_limit_of(machine);
-        eta::Prior::of(&self.history_like(target, limit, &asked), machine, &self.gpu_of(machine), megapixels(&asked.input)).map(|prior| prior.with_steps(steps))
+        let work = eta::work(size);
+        let mut like: Vec<eta::Took> = match work {
+            Some(_) => self.history_for(target, limit).into_iter().filter_map(eta::Took::by_work).collect(),
+            None => self.history_like(target, limit, &asked),
+        };
+        like.retain(|took| size.timed_by(&took.size));
+        eta::Prior::of(&like, machine, &self.gpu_of(machine), work.or_else(|| megapixels(&asked.input))).map(|prior| prior.with_steps(steps))
     }
 
     /// This computer's runs of `target` at one GPU on `machine`, else on others of its GPU, newest first: what a machine's estimate
@@ -4953,7 +4961,7 @@ impl Calcifer {
         }
     }
 
-    fn run_input_root(&self, run: &RunRow) -> store::Result<PathBuf> {
+    pub(crate) fn run_input_root(&self, run: &RunRow) -> store::Result<PathBuf> {
         match self.run_store(run.id.as_str())? {
             store::RunStore::Project(store)=>store.input_root(),
             store::RunStore::Maintenance(_)=>Ok(self.inputs.clone()),

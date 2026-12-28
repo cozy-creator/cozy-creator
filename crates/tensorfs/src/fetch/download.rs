@@ -1149,7 +1149,8 @@ impl<'s> Part<'s> {
         if stealable {
             lock(&shared.flights).push(Arc::clone(&flight));
         }
-        Ok(Part { shared, flight, hedged, reached: from, written: from, writer: Some(admission.writer()), buffer: Vec::new() })
+        let writer = if stealable || hedged { admission.writer_of_many() } else { admission.writer() };
+        Ok(Part { shared, flight, hedged, reached: from, written: from, writer: Some(writer), buffer: Vec::new() })
     }
 
     fn end(&self) -> u64 {
@@ -1186,8 +1187,9 @@ impl<'s> Part<'s> {
         let (Some(mut writer), bytes, at) = (self.writer.take(), std::mem::take(&mut self.buffer), self.written) else {
             return refuse(Code::IO_FAILED, "the range's writer is gone");
         };
+        let last = self.reached >= self.end();
         let written = tokio::task::spawn_blocking(move || {
-            let written = writer.write_at(at, &bytes);
+            let written = writer.write_at(at, &bytes).and_then(|()| if last { writer.finish() } else { Ok(()) });
             (writer, bytes, written)
         })
         .await;
@@ -3110,6 +3112,37 @@ mod tests {
             assert!(shared.help(slot2).is_ok(), "second tail hedge must also fire");
             assert!(matches!(rx.try_recv(), Ok(Take::Hedge(_, 0, len, _)) if len == one_mib));
             assert_eq!(task.hedged.load(Ordering::Relaxed), 2);
+        });
+    }
+
+    /// Only requests take turns at the disk, a hedge too, and what they wrote is there as they end. A model read from a file goes on as before.
+    #[test]
+    fn a_downloads_requests_take_turns_and_a_file_does_not() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let (_w, raw_store) = crate::store::test_store(tmp.path().join("store"));
+            let store = Arc::new(raw_store);
+            let shared = Shared::new(store.clone(), Client::new(super::super::SourcePolicy::default()), None, 8);
+            let obj = ObjectRef { sha256: "d".repeat(64), length: 3 << 18 };
+            let origin: Arc<dyn Origin> = Arc::new(BarrierOrigin {
+                files: HashMap::new(),
+                gate_sha: String::new(),
+                entered: watch::channel(false).0,
+                release: watch::channel(false).1,
+                located: Arc::new(Mutex::new(Vec::new())),
+            });
+            let waiter = shared.want(&obj, &origin, SOFTWARE, false);
+            let task = waiter.task();
+            let admission = store.partial(&obj).unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let request = Part::new(&shared, &admission, 0, obj.length, Some((Arc::clone(&task), tx)), None).unwrap();
+            let hedge = Part::new(&shared, &admission, 0, obj.length, None, Some(Arc::clone(&request.flight.race))).unwrap();
+            let file = Part::new(&shared, &admission, 0, obj.length, None, None).unwrap();
+            for (mut part, paced) in [(request, platform::durable::Paced::one_of_many()), (hedge, platform::durable::Paced::one_of_many()), (file, platform::durable::Paced::default())] {
+                part.push(&task, &vec![7; obj.length as usize]).await.unwrap();
+                assert_eq!(part.writer.as_ref().unwrap().paced, paced, "its own pace, and nothing left unwritten");
+            }
         });
     }
 

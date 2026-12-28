@@ -170,7 +170,7 @@ pub(crate) async fn estimate(
     vault::project_reply(&api, ask.project.as_deref(), estimate_asked(&api, &key, &ask, copies)).await
 }
 
-async fn estimate_asked(api: &Arc<Api>, key: &str, ask: &RunRequest, copies: Copies) -> Result<Json<RunEstimate>, Refusal> {
+pub(crate) async fn estimate_asked(api: &Arc<Api>, key: &str, ask: &RunRequest, copies: Copies) -> Result<Json<RunEstimate>, Refusal> {
     let count = copies.count.unwrap_or(1).clamp(1, COPIES);
     let mut ask = ask.clone();
     let mut auto_estimate_note: Option<Note> = None;
@@ -218,7 +218,7 @@ async fn estimate_asked(api: &Arc<Api>, key: &str, ask: &RunRequest, copies: Cop
 /// The most copies one estimate quotes: a walk's window.
 const COPIES: u32 = 32;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(crate) struct Copies {
     /// How many of the run are quoted at once, as if sent together: 1 to 32.
     #[serde(default)]
@@ -1315,14 +1315,16 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         Some(inp) => {
             let req_schema = callable.request.clone();
             let estimate = callable.estimate.clone();
-            let inp = inp.clone();
-            tokio::task::spawn_blocking(move || std::sync::Arc::new(::needs::Cost::declared(&req_schema, &estimate, &inp)))
+            let (inp, files) = (inp.clone(), submit.inputs.clone());
+            tokio::task::spawn_blocking(move || {
+                let shape = |digest: &str| crate::project::shape_of(&files.iter().find(|file| file.digest.to_string() == digest)?.path);
+                std::sync::Arc::new(::needs::Cost::declared(&req_schema, &estimate, &inp, &::needs::pictures(&inp, &shape)))
+            })
                 .await
                 .ok()
         }
         None => None,
     };
-    let size = cost.as_ref().map(|cost| cost.size.clone()).unwrap_or_default();
     // Existing machines always schedule multi-GPU width automatically (`0`); `ask.gpus` only
     // selects the rental's size (`--on new:<card> --gpus N`).
     let gpus = 0;
@@ -1340,7 +1342,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said, weighed) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
+            let (chosen, offered, said, weighed) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, cost, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
             named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {

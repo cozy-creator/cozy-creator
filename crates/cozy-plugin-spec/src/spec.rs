@@ -903,7 +903,8 @@ pub struct CallSpec {
     pub models: &'static [SlotSpec],
 }
 
-/// Cost estimation formulas (CEL over `request` and `measured(machine)`).
+/// Cost estimation formulas (CEL over `request` and `measured(machine)`). `size`: what its time scales with, each in proportion. One
+/// named `work` is what a step takes, for a time that grows faster than its pixels. `ms` empty: timed by its runs and rows alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EstimateSpec {
     pub size: &'static [(&'static str, &'static str)],
@@ -1710,13 +1711,11 @@ impl ModelSpec {
             for &(k, v) in est.size {
                 size.insert(k.to_owned(), Value::String(v.to_owned()));
             }
-            func.insert(
-                "estimate".into(),
-                json!({
-                    "size": Value::Object(size),
-                    "ms": est.ms,
-                }),
-            );
+            let mut estimate = Map::from_iter([("size".to_owned(), Value::Object(size))]);
+            if !est.ms.is_empty() {
+                estimate.insert("ms".into(), est.ms.into());
+            }
+            func.insert("estimate".into(), Value::Object(estimate));
         }
 
         if let Some(raw_assets) = ep.assets_json {
