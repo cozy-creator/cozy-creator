@@ -45,6 +45,8 @@ pub(crate) mod files_room_tests;
 #[cfg(test)]
 mod called_models_tests;
 #[cfg(test)]
+mod owed_tests;
+#[cfg(test)]
 mod picture_size_tests;
 #[cfg(test)]
 mod video_timeline_tests;
@@ -101,6 +103,7 @@ mod update_tests;
 #[cfg(all(test, unix))]
 mod power_loss_tests;
 mod nodes;
+mod owed;
 mod remote;
 mod render_plan;
 mod thumbs;
@@ -169,6 +172,7 @@ use folder::{Ask, Coming, Failed, Files, Lock, Pending, Take, Target, Tried, Ver
 use format::{ALL, Doc, Standing, State as Stand, Tool};
 use graph::name_key;
 pub(crate) use host::Package;
+use owed::Left;
 use host::{Host, Renderer};
 use jobs::{Going, Jobs, Told};
 use walker::{End, Frozen, Graph, Kind as JobKind, Named, Node, Turn};
@@ -1268,7 +1272,7 @@ impl Holding {
                 // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
                 let _access = access.here();
                 folder::hash(&clip)
-            }).await.map_err(|e| Error::new(Kind::Internal, "clip_hash", e.to_string()))??;
+            }).await.map_err(|e| unfinished(&e, "clip_hash"))??;
             cut.insert(sha256.clone(), made.clip);
             digests.push(sha256);
         }
@@ -1834,15 +1838,41 @@ fn owe_unsent(store: &journal::ProjectStore) -> Result<(), Error> {
     }
     match unnumbered.is_empty() {
         true => Ok(()),
-        false => folder.update_walk(|walk| {
-            for (key, run) in &unnumbered {
-                match run {
-                    Some(number) => walk.sent_as(key, *number),
-                    None => walk.owe_again(key),
+        false => folder.act(|| {
+            let boxes = folder.reading_boxes(written::Written::names)?;
+            folder.update_lock(|lock| {
+                let listed: HashSet<String> = unnumbered.iter().map(|(key, _)| key).filter(|key| lock.lists(key)).cloned().collect();
+                let mut walk = folder::WalkFile { pending: std::mem::take(&mut lock.pending), walk: std::mem::take(&mut lock.walk), ..Default::default() };
+                let mut lost = vec![];
+                for (key, run) in &unnumbered {
+                    match run {
+                        Some(number) => walk.sent_as(key, *number),
+                        None if listed.contains(key) => walk.over(key),
+                        None if walk.owe_again(key) => {}
+                        None => lost.extend(walk.pending.get(key).map(|sent| sent.job_of(key).to_owned())),
+                    }
                 }
-            }
+                (lock.pending, lock.walk) = (walk.pending, walk.walk);
+                for job in lost { lock.fails(&job, "", Failed::of(lost_sight()), |name| boxes.contains(&name_key(name))); }
+            })
         }),
     }
+}
+
+/// A task was canceled as Cozy exits: nothing it was asked for has failed.
+pub(crate) const STOPPING: &str = "cozy_stopping";
+
+/// What `error`, of a task of Cozy's own, says of who waited for it: nothing, if it was canceled (`STOPPING`).
+pub(crate) fn unfinished(error: &tokio::task::JoinError, code: &str) -> Error {
+    match error.is_cancelled() {
+        true => Error::internal(STOPPING, "Cozy is stopping. This goes on once it's started again."),
+        false => Error::internal(code, error.to_string()),
+    }
+}
+
+/// Why a render ends of which its walk no longer knows how it was asked (cl-1833).
+fn lost_sight() -> Error {
+    Error::new(Kind::Unavailable, "render_lost", "Cozy lost track of how this render was asked for, so it wasn't made.").remedy("Press Render again.")
 }
 
 impl Project {
@@ -2074,7 +2104,7 @@ struct Walker {
     /// Asks whose text doesn't read, and why.
     unread: Vec<(String, Error)>,
     /// What a render taken in owes of a box that its words don't have: it can't be made, which is said (`no_place`).
-    placeless: Vec<String>,
+    placeless: Vec<(String, String)>,
     /// Jobs whose sending found out what their package makes: they have their turn again, read knowing that.
     again: HashSet<String>,
     /// Jobs behind the nearest, which the last plan didn't look at, by id: they have no turn yet, and nothing is fetched ahead for them (cl-1791).
@@ -2401,7 +2431,7 @@ impl Project {
                 }
             }
             graph.add(&ask.id, &mut Now { reading, lock }, &asked_of(ask));
-            placeless.extend(ask.takes.iter().filter(|take| graph.id(&take.key).is_none()).map(|take| take.asset.clone()));
+            placeless.extend(ask.takes.iter().filter(|take| graph.id(&take.key).is_none()).map(|take| (take.key.clone(), take.asset.clone())));
         }
     }
 }
@@ -4343,7 +4373,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         takes.retain(|take| !held.contains(take.key.as_str()));
         takes.is_empty()
     };
-    let mut ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes, order: None };
+    let mut ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes: takes.into(), order: None };
     actions::answers(&mut ask, &doc, &lock, vec![]);
     Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, resent, join: asked.join && asked.video_span.is_none(), lines: lines.into_inner() })
 }
@@ -4392,13 +4422,14 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
     if receipt || join {
         let (mut walk, mut board) = (project.folder.walk_now().map_err(Refusal)?, project.jobs.board());
         // A take told to stop answers nobody, whoever told it.
-        for (key, pending) in std::mem::take(&mut walk.pending) {
+        let mut told = vec![];
+        for (key, pending) in &walk.pending {
             if pending.stopped || (pending.run > 0 && store.run_by_number(pending.run)?.is_none_or(|run| run.cancel_requested)) {
-                board.jobs.retain(|job| job.id != pending.job_of(&key));
-            } else {
-                walk.pending.insert(key, pending);
+                board.jobs.retain(|job| job.id != pending.job_of(key));
+                told.push(key.clone());
             }
         }
+        walk = walk.looked_at_without(&told);
         takes = match receipt {
             true => actions::bind(&mut ask, &doc, &lock, &board, &walk, &stuck, &mut lines).map_err(Refusal)?,
             false => actions::join(&mut ask, &doc, &lock, &board, &walk, &stuck, &mut lines),
@@ -4451,7 +4482,7 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
                 }
             }
             // Canceled as it was planned, it's never there for a walk to take up.
-            ask.takes.retain(|take| !canceled.iter().any(|gone| gone.key == take.key));
+            ask.planned_without(|take| canceled.iter().any(|gone| gone.key == take.key));
             moved.replace(actions::moves(&mut lock.walk, &joins, &ask.target));
             if !moved.borrow().is_empty() { project.jobs.say_anew(); }
             if begun.is_some() {
@@ -4713,15 +4744,17 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
             let on_its_way = walk.pending.iter().find(|(key, pending)| pending.job_of(key) == job.key).map(|(key, pending)| (key.clone(), pending.run));
             match on_its_way {
                 Some((_, run)) if run > 0 => continue,
-                Some((key, _)) => drop(walk.pending.remove(&key)),
+                Some(_) => walk.leaves(&job.key, Left::Canceled),
                 None => {}
             }
             dropped.push(job);
         }
         let owed: Vec<String> = dropped.iter().map(|job| name_key(&job.asset)).collect();
+        let had: BTreeSet<String> = walk.walk.asks.iter().filter(|ask| !ask.takes.is_empty()).map(|ask| ask.id.clone()).collect();
+        let gone: Vec<String> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| wanted(&take.asset, &take.key)).map(|take| take.key.clone()).collect();
+        gone.iter().for_each(|key| walk.leaves(key, Left::Canceled));
         for ask in &mut walk.walk.asks {
-            let had = !ask.takes.is_empty();
-            ask.takes.retain(|take| !wanted(&take.asset, &take.key));
+            let had = had.contains(&ask.id);
             ask.sent.extend(owed.iter().cloned());
             // A render on `new` with nothing left to make stops its order (cl-1066).
             if had && ask.takes.is_empty() && ask.order.is_some() && matches!(ask.target.on.as_slice(), [On::New(_)]) {
@@ -5672,7 +5705,7 @@ impl Drop for OnTheWay<'_> {
 
 /// What a job's turn came to, done once the graph is let go.
 enum Act {
-    Stands { id: usize, ask: String, key: String, asset: String, noun: &'static str, number: Option<u32> },
+    Stands { id: usize, key: String, asset: String, noun: &'static str, number: Option<u32> },
     Unread { id: usize, ask: Arc<Ask>, key: String, asset: String, kind: String, inputs: Option<String>, message: String },
     Send { id: usize, key: String, ask: Arc<Ask>, doc: Arc<Doc>, stand: Arc<Vec<Standing>>, lock: Arc<Lock>, next: Next },
     /// Its machines are all busy: it waits here for one.
@@ -5769,12 +5802,24 @@ impl Walk {
         }
     }
 
-    /// One thing it did not send, because every machine it could go to stopped.
-    fn not_sent(&self, name: &str) {
-        let mut missed = self.missed.lock().expect("missed lock");
-        missed.unsent += 1;
-        missed.names.insert(name.to_owned());
-        keep_job(self.folder(), self.project.jobs.ended(Job { asset: name.to_owned(), state: JobState::NotSent, ..Job::default() }));
+    /// Take `key` of `name`, of render `ask`, isn't sent, as no machine it could go to takes it: its box says so.
+    fn not_sent(&self, ask: &str, key: &str, name: &str) {
+        let error = self.why_not_sent(ask);
+        {
+            let mut missed = self.missed.lock().expect("missed lock");
+            missed.unsent += 1;
+            missed.names.insert(name.to_owned());
+        }
+        self.keep_failed(Some(key), name, "", None, None, &error);
+        keep_job(self.folder(), self.project.jobs.ended(Job { id: key.to_owned(), asset: name.to_owned(), state: JobState::NotSent, ..Job::default() }));
+    }
+
+    fn why_not_sent(&self, ask: &str) -> Error {
+        let error = |said: &str| Error::new(Kind::Unavailable, "not_sent", said);
+        match self.stopped.lock().expect("stopped lock").values().all(|asks| !asks.contains(ask)) {
+            true => error("None of this project's machines takes work now.").remedy("Press Render again once one is back, or on a new rental."),
+            false => error("Cozy stopped sending to its machine, because its last runs there failed the same way.").remedy("Press Render to try again."),
+        }
     }
 
     /// A run failed `code`, saying `why`, on `machine`. The second alike stops what this walk's renders send there and cancels
@@ -5808,20 +5853,33 @@ impl Walk {
 
     /// `target`'s machines (cl-1175): those it named; for one that named none, where a render naming none goes now beside where it went when
     /// asked, so a machine added or rented since takes it too: a render waiting for disk room goes to the computer added for it.
-    fn wider(&self, target: &Target) -> Vec<On> {
+    /// Err: which machines there are isn't known now, or none may take it, and why.
+    fn wider(&self, target: &Target) -> Result<Vec<On>, Error> {
         if !target.any {
-            return target.on.clone();
+            return Ok(target.on.clone());
         }
         let api = self.host.api();
         let now = crate::placement::candidates(
             &api,
             &crate::placement::Work::for_project(Some(&self.project.id)),
-        )
-        .map(|c| c.machines)
-        .unwrap_or_default();
+        )?
+        .machines;
         let mut on = target.on.clone();
         on.extend(now.into_iter().filter(|machine| !target.on.contains(machine)));
-        on
+        Ok(on)
+    }
+
+    /// The machines a take for `target` of render `ask` may be sent to now.
+    fn may_go(&self, ask: &str, target: &Target) -> Result<Vec<On>, Error> {
+        self.sending(ask, &self.wider(target)?)
+    }
+
+    /// The same as it's sent. What can't be said as the project stops is no answer: the walk ends here, and the next start goes on with it.
+    async fn goes_to(&self, ask: &str, target: &Target) -> Result<Vec<On>, Error> {
+        match self.may_go(ask, target) {
+            Err(_) if self.project.is_stopped() => std::future::pending().await,
+            known => known,
+        }
     }
 
     /// The machine render `ask` on `new:<sku>` goes to (cl-1066): its one rental, ordered under the ask's key as its first job is sent and
@@ -5858,27 +5916,25 @@ impl Walk {
     }
 
     /// Which of `on` render `ask` may still send to.
-    fn sending(&self, ask: &str, on: &[On]) -> Vec<On> {
-        let on = self.live(ask, on);
+    fn sending(&self, ask: &str, on: &[On]) -> Result<Vec<On>, Error> {
+        let on = self.live(ask, on)?;
         let on = on.as_slice();
         let stopped = self.stopped.lock().expect("stopped lock");
         if stopped.is_empty() {
-            return on.to_vec();
+            return Ok(on.to_vec());
         }
         let stops = |machine: &str| stopped.get(machine).is_some_and(|asks| asks.contains(ask));
-        (on.iter())
-            .filter(|on| match on {
-                On::Machine(machine) => !stops(machine),
-                // Whichever machine it would be may be the one.
-                _ => !stopped.keys().any(|machine| stops(machine)),
-            })
-            .cloned()
-            .collect()
+        let left = on.iter().filter(|on| match on {
+            On::Machine(machine) => !stops(machine),
+            // Whichever machine it would be may be the one.
+            _ => !stopped.keys().any(|machine| stops(machine)),
+        });
+        Ok(left.cloned().collect())
     }
 
     /// Of `on`, the machines that take work now (cl-920, Paul 11-12: "if those machines are ended then either try a different machine or
     /// tell me to rent a new one"): with every one gone (ended or ending), where a render naming none goes, said once a render.
-    fn live(&self, ask: &str, on: &[On]) -> Vec<On> {
+    fn live(&self, ask: &str, on: &[On]) -> Result<Vec<On>, Error> {
         let api = self.host.api();
         // Each by its name now: a rental asked by a name it had before goes where its order went (cl-1089, cl-1125).
         let on: Vec<On> = (on.iter())
@@ -5895,21 +5951,20 @@ impl Walk {
             })
             .collect();
         if gone.is_empty() || gone.len() < on.len() {
-            return on.iter().filter(|on| !matches!(on, On::Machine(name) if api.machines.gone(name).is_some())).cloned().collect();
+            return Ok(on.iter().filter(|on| !matches!(on, On::Machine(name) if api.machines.gone(name).is_some())).cloned().collect());
         }
         // The set a render naming none takes, under this project's storage policy. `any` alone is a rental, which never comes uninvited.
         let automatic = crate::placement::candidates(
             &api,
             &crate::placement::Work::fallback(Some(&self.project.id)),
-        )
-        .map(|c| c.machines)
-        .unwrap_or_default();
+        )?
+        .machines;
         if self.fell_back.lock().expect("fell back lock").insert(ask.to_owned()) {
             let set = automatic.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
             let gone: Vec<&str> = gone.iter().map(|said| inner(said)).collect();
             self.say(Told::Warning { message: format!("{}. Cozy will send this render to whichever of {set} finishes soonest.", gone.join("; ")), name: None });
         }
-        automatic
+        Ok(automatic)
     }
 
     /// Sizes a function reads are ffprobe's: with files to measure and none here, the walk goes on while Calcifer's start installs it,
@@ -6042,11 +6097,12 @@ impl Walk {
                 self.project.walker.lock().expect("walker lock").readings.remove(digest);
                 self.folder().drop_snapshot(digest);
             }
-            self.folder().update_walk(|walk| {
-                walk.walk.asks.retain(|ask| ask.id != id);
-                if walk.walk.asks.is_empty() {
-                    walk.walk.asked.clear();
-                }
+            // What of it nobody ended can't be made any more, and says so.
+            let left: Vec<String> = asks.iter().filter(|ask| ask.id == id).flat_map(|ask| &ask.takes).map(|take| take.key.clone()).collect();
+            let boxes = self.folder().reading_boxes(written::Written::names)?;
+            self.folder().update_lock(|lock| {
+                for key in &left { lock.fails(key, "", Failed::of(lost_sight()), |name| boxes.contains(&name_key(name))); }
+                lock.finishes(id);
             })
         })?;
         // A chat may wait for what it made, and a message for the chat.
@@ -6437,7 +6493,8 @@ impl Walk {
             let (true, Some(machine), Some(job)) = (waits, run.machine, quotables.get(pending.job_of(key))) else { continue };
             // Between rentals and added machines: a run for this computer is made for it (its project's private storage), and one
             // made for another isn't.
-            let on: Vec<On> = self.sending(&pending.ask, &self.wider(&pending.target)).into_iter().filter(|on| !on.is_local()).collect();
+            let Ok(on) = self.may_go(&pending.ask, &pending.target) else { continue };
+            let on: Vec<On> = on.into_iter().filter(|on| !on.is_local()).collect();
             if machine == "local" || on.len() < 2 {
                 continue;
             }
@@ -6613,7 +6670,8 @@ impl Walk {
         let jobs: Vec<(usize, placement::Job)> = (unsent.iter().enumerate())
             .filter_map(|(at, unsent)| {
                 let job = quotables.get(&unsent.key)?;
-                Some((at, placement::Job { on: self.sending(&unsent.ask, &self.wider(&unsent.target)), ..job.clone() }))
+                // One whose machines aren't known now isn't planned, nor held by an earlier plan: its turn says what that is (`send`).
+                Some((at, placement::Job { on: self.may_go(&unsent.ask, &unsent.target).ok()?, ..job.clone() }))
             })
             .collect();
         // Runs sent that their machines haven't accepted yet wait there ahead of these.
@@ -6707,6 +6765,10 @@ impl Walk {
         // What a job none of whose machines can run it says, once each time it changes (cl-1175, cl-1279).
         let (mut roomless, mut rooms) = (vec![], false);
         let mut walker = self.project.walker.lock().expect("walker lock");
+        for (_, unsent) in unsent.iter().enumerate().filter(|(at, _)| !jobs.iter().any(|(planned, _)| planned == at)) {
+            walker.waiting.remove(&unsent.key);
+            rooms |= walker.unable.remove(&unsent.key).is_some();
+        }
         for (((at, job), placement), rewrite) in jobs.iter().zip(placed).zip(rewrites) {
             let unsent = &unsent[*at];
             let rewriters = crate::enhance::rewriters(&unsent.rewriter, &unsent.with);
@@ -6865,10 +6927,13 @@ impl Walk {
             work.push(async move {
                 let (key, hub, with) = (&unsent.key, &unsent.target.hub, &unsent.with);
                 let asked = asking.as_deref().map(|asking| (asking, unsent.asset.as_str()));
-                let on = self.sending(&unsent.ask, &self.wider(&unsent.target));
-                let quotable = self.quotable(key.clone(), on, hub, with, unsent.made.clone(), asked).await;
-                // What it needs is all there only once it's ready.
-                let quotable = quotable.map(|job| placement::Job { priority: unsent.priority, refused: job.refused.clone().filter(|_| unsent.ready), ..job });
+                let quotable = match self.may_go(&unsent.ask, &unsent.target) {
+                    Ok(on) => self.quotable(key.clone(), on, hub, with, unsent.made.clone(), asked).await.map(|job| {
+                        // What it needs is all there only once it's ready.
+                        placement::Job { priority: unsent.priority, refused: job.refused.clone().filter(|_| unsent.ready), ..job }
+                    }),
+                    Err(why) => Err(Unquoted { why: why.into_message(), gave_up: false, silent: vec![] }),
+                };
                 match unsent.ready {
                     true => Done::Quoted { key: unsent.key, quotable },
                     false => Done::Foreseen { key: unsent.key, quotable },
@@ -6945,7 +7010,10 @@ impl Walk {
         let rewrite = placement::Job { key: format!("{key}-rewrite"), target: named.clone(), function: named, models, ..Default::default() };
         let rewrite = placement::Rewrite { mode: mode.clone(), rewriter, job: Arc::new(rewrite) };
         let mut job = match self.project.walker.lock().expect("walker lock").quotables.get(key) {
-            Some(job) => placement::Job { on: self.wider(target), rewrite: Some(rewrite), ..job.clone() },
+            Some(job) => match self.wider(target) {
+                Ok(on) => placement::Job { on, rewrite: Some(rewrite), ..job.clone() },
+                Err(_) => return false,
+            },
             None => return false,
         };
         // Its rental may have ended since it was sent there.
@@ -6988,7 +7056,7 @@ impl Walk {
                 self.say(Told::Warning { message: warning.message.clone(), name: warning.name.clone() });
             }
         }
-        placeless.iter().for_each(|name| self.no_place(name, first));
+        placeless.iter().for_each(|(key, name)| self.no_place(key, name, first));
         for (ask, error) in unread {
             self.failed(error, first);
             self.finish(&ask).await?;
@@ -7224,7 +7292,7 @@ impl Walk {
                             JobKind::Free if doc.makes(node) => acts.push(Act::Tool { id, ask, doc, stand, lock: lock.clone(), i: node }),
                             JobKind::Free => {
                                 let number = standing.version();
-                                acts.push(Act::Stands { id, ask: ask_id, key, asset, noun, number });
+                                acts.push(Act::Stands { id, key, asset, noun, number });
                             }
                             JobKind::Take => {
                                 let take = ask.takes.iter().find(|take| take.key == key).cloned();
@@ -7287,17 +7355,13 @@ impl Walk {
         Ok(moved || further)
     }
 
-    fn settled(&self, ask: &str, asset: &str, key: &str) -> Result<(), Error> {
-        self.folder().update_walk(|walk| walk.walk.settled(ask, asset, key))
-    }
-
     fn act<'a>(&'a self, act: Act, together: &mut HashMap<String, Arc<host::Together>>, work: &mut FuturesUnordered<BoxFuture<'a, Done>>, first: &mut Option<Error>) -> Result<(), Error> {
         let end = |id: usize, how: End| self.project.walker.lock().expect("walker lock").graph.end(id, how);
         match act {
-            Act::Stands { id, ask, key, asset, noun, number } => {
+            Act::Stands { id, key, asset, noun, number } => {
                 self.folder().update_lock(|lock| {
                     lock.unneeded(&key);
-                    lock.walk.settled(&ask, &asset, &key);
+                    lock.leaves(&key, Left::Stands);
                 })?;
                 match number {
                     Some(number) => self.stands(&key, &asset, noun, number, jobs::STANDS.into()),
@@ -7318,10 +7382,9 @@ impl Walk {
             Act::Unread { id, ask, key, asset, kind, inputs, message } => {
                 let error = Error::new(Kind::NotFound, "file_missing", message);
                 self.keep_question(&ask, &key, &asset, inputs.as_deref(), &error)?;
-                self.settled(&ask.id, &asset, &key)?;
-                match self.sending(&ask.id, &ask.goes(&key).on).is_empty() {
-                    true => self.not_sent(&asset),
-                    false => self.failed_of(&asset, &kind, inputs, None, error, first),
+                match self.sending(&ask.id, &ask.goes(&key).on).is_ok_and(|on| on.is_empty()) {
+                    true => self.not_sent(&ask.id, &key, &asset),
+                    false => self.failed_of(Some(&key), &asset, &kind, inputs, None, error, first),
                 }
                 end(id, End::Failed);
             }
@@ -7331,10 +7394,9 @@ impl Walk {
                     error = error.remedy(format!("Check what {first} is doing, end it and rent another machine, or render on other machines.")).next(format!("cozy machine show {first}"));
                 }
                 self.keep_question(&ask, &key, &asset, inputs.as_deref(), &error)?;
-                self.settled(&ask.id, &asset, &key)?;
-                match self.sending(&ask.id, &ask.goes(&key).on).is_empty() {
-                    true => self.not_sent(&asset),
-                    false => self.failed_of(&asset, &kind, inputs, None, error, first),
+                match self.sending(&ask.id, &ask.goes(&key).on).is_ok_and(|on| on.is_empty()) {
+                    true => self.not_sent(&ask.id, &key, &asset),
+                    false => self.failed_of(Some(&key), &asset, &kind, inputs, None, error, first),
                 }
                 end(id, End::Failed);
             }
@@ -7431,13 +7493,15 @@ impl Walk {
                         })?;
                         // Listed first, so a cancel from here on takes it off again, and one before is found here.
                         if !self.project.walker.lock().expect("walker lock").graph.put_back(id) {
-                            self.folder().update_walk(|walk| walk.walk.asks.iter_mut().for_each(|mine| mine.takes.retain(|held| held.key != key)))?;
+                            self.folder().update_walk(|walk| walk.leaves(&key, Left::Canceled))?;
                         }
                     }
+                    // Cozy exits, which says nothing of the render: it's still owed.
+                    Err(error) if error.code == STOPPING => return Err(error),
                     Err(error) => {
                         self.keep_question(&ask, &key, &name, inputs.as_deref(), &error)?;
                         self.send_failed(ask.goes(&key), &name, &error)?;
-                        self.failed_of(&name, &kind, inputs, None, error, first);
+                        self.failed_of(Some(&key), &name, &kind, inputs, None, error, first);
                         ended(id, End::Failed, &name);
                     }
                 }
@@ -7447,19 +7511,18 @@ impl Walk {
                     let walker = self.project.walker.lock().expect("walker lock");
                     (walker.graph.jobs[id].key.clone(), walker.graph.jobs.get(id).map_or(name, |held| held.asset.clone()))
                 };
-                let key = name_key(&name);
-                self.folder().update_walk(|walk| {
-                    for mine in walk.walk.asks.iter_mut().filter(|mine| mine.id == ask) {
-                        mine.takes.retain(|take| name_key(&take.asset) != key);
-                    }
-                })?;
+                // Each other take of it that its render asked is made with this one.
+                let same: Vec<String> = self.folder().walk_now()?.walk.asks.iter().filter(|mine| mine.id == ask).flat_map(|mine| &mine.takes)
+                    .filter(|take| name_key(&take.asset) == name_key(&name) && (take.key != job || result.is_ok())).map(|take| take.key.clone()).collect();
+                self.folder().update_walk(|walk| same.iter().for_each(|key| walk.leaves(key, if *key == job { Left::Made } else { Left::Stands })))?;
                 match result {
+                    Err(error) if error.code == STOPPING => return Err(error),
                     Ok(()) => {
                         ended(id, End::Done, &name);
                         keep_job(self.folder(), self.project.jobs.ended_if_open(&job, &name));
                     }
                     Err(error) => {
-                        self.failed_of(&name, &kind, inputs, None, error, first);
+                        self.failed_of(Some(&job), &name, &kind, inputs, None, error, first);
                         self.tried(&ask, &name)?;
                         ended(id, End::Failed, &name);
                     }
@@ -7470,7 +7533,7 @@ impl Walk {
                     match &name {
                         Some(name) => {
                             self.project.walker.lock().expect("walker lock").moved(name);
-                            self.failed_of(name, "", None, None, error, first);
+                            self.failed_of(None, name, "", None, None, error, first);
                         }
                         None => self.failed(error, first),
                     }
@@ -7488,7 +7551,7 @@ impl Walk {
                     landed.name.clone_from(&live);
                 }
                 let mut asset = landed.name.clone();
-                if let Some((id, mut version)) = self.landed(landed, followed, first)? {
+                if let Some((id, mut version)) = self.landed(&job, landed, followed, first)? {
                     if let (Some(current), Some(coming)) = (&live, &mut version) {
                         coming.name.clone_from(current);
                     }
@@ -7505,11 +7568,10 @@ impl Walk {
                         let id = walker.graph.id(&job);
                         (id.is_some_and(|id| walker.graph.put_back(id)), id.map(|id| &walker.graph.jobs[id]).filter(|job| job.node == usize::MAX && !job.canceled).map(|job| job.asset.clone()))
                     };
-                    if let Some(name) = placeless {
-                        self.no_place(&name, first);
-                    }
-                    if !back {
-                        self.folder().update_walk(|walk| walk.walk.asks.iter_mut().for_each(|mine| mine.takes.retain(|take| take.key != job)))?;
+                    match placeless {
+                        Some(name) => self.no_place(&job, &name, first),
+                        None if !back => self.folder().update_walk(|walk| walk.leaves(&job, Left::Canceled))?,
+                        None => {}
                     }
                     return Ok(());
                 }
@@ -7527,18 +7589,18 @@ impl Walk {
     }
 
     /// A followed run came to its end: it is followed no more, and what failed is said as its asset's and kept on it.
-    fn landed(&self, landed: Followed, followed: &mut HashSet<String>, first: &mut Option<Error>) -> Result<Option<(RunId, Option<Coming>)>, Error> {
+    fn landed(&self, job: &str, landed: Followed, followed: &mut HashSet<String>, first: &mut Option<Error>) -> Result<Option<(RunId, Option<Coming>)>, Error> {
         followed.remove(&landed.key);
         match landed.landed? {
             Ok(behind) => {
                 if let (Some(name), Some(short)) = (&landed.name, landed.short) {
-                    self.failed_of(name, "", landed.inputs, landed.run, short, first);
+                    self.failed_of(None, name, "", landed.inputs, landed.run, short, first);
                 }
                 Ok(behind)
             }
             Err(error) => {
                 match &landed.name {
-                    Some(name) => self.failed_of(name, "", landed.inputs, landed.run, error, first),
+                    Some(name) => self.failed_of(Some(job), name, "", landed.inputs, landed.run, error, first),
                     None => self.failed(error, first),
                 }
                 Ok(None)
@@ -7624,42 +7686,57 @@ impl Walk {
     fn failed(&self, error: Error, first: &mut Option<Error>) {
         self.missed.lock().expect("missed lock").failed += 1;
         self.project.unsent.lock().expect("unsent lock").push(error.clone());
-        self.say(Told::Failed { error: error.clone(), name: None, run: None });
+        self.say(Told::Failed { error: error.clone(), name: None, run: None, take: None });
         first.get_or_insert(error);
     }
 
     /// What failed of `name`, by `run` if it is of one: said now, kept for whoever reads it later, never sent again this walk; what does not read
     /// it goes on. Canceling is said, and isn't a failure of the asset. Its take is gone with it: nothing of a failed take is kept (cl-1070).
     /// One that was just being sent as its project locks ends as the others do that the lock ends (`cancelled`).
-    fn failed_of(&self, name: &str, kind: &str, inputs: Option<String>, run: Option<u64>, error: Error, first: &mut Option<Error>) {
+    /// `key`: the take that ends with it; none for what had left the walk before.
+    #[allow(clippy::too_many_arguments)]
+    fn failed_of(&self, key: Option<&str>, name: &str, kind: &str, inputs: Option<String>, run: Option<u64>, error: Error, first: &mut Option<Error>) {
         if error.code == "project_locked" && vault::hidden(&self.project.root) {
             let why = Some(format!("{name}: {BY_LOCK}"));
-            return keep_job(self.folder(), self.project.jobs.ended(Job { asset: name.to_owned(), state: JobState::Canceled, why, ..Job::default() }));
+            // A folder that's locked by now has let go of it already (`cancelled`).
+            if let Some(key) = key { let _ = self.folder().update_walk(|walk| walk.leaves(key, Left::Canceled)); }
+            return keep_job(self.folder(), self.project.jobs.ended(Job { id: key.unwrap_or_default().to_owned(), asset: name.to_owned(), state: JobState::Canceled, why, ..Job::default() }));
         }
         {
             let mut missed = self.missed.lock().expect("missed lock");
             missed.failed += 1;
             missed.names.insert(name.to_owned());
         }
-        if error.code != CANCELED {
-            let failed = Failed { inputs, error: error.clone(), run };
-            // A box deleted meanwhile gets no new row, which would stand in the way of its undo.
-            let kept = self.folder().act(|| match self.gone(name) {
-                true => Ok(()),
-                false => self.folder().update_lock(|lock| lock.asset_mut(name, kind).failed = Some(failed.clone())),
-            });
-            if let Err(error) = kept {
-                crate::private_io::warn_of(&self.folder().dir, "that a box failed isn't kept", || format!("{name}: {error}"));
-            }
-        }
-        self.say(Told::Failed { error: error.clone(), name: Some(name.to_owned()), run });
+        self.keep_failed(key, name, kind, inputs, run, &error);
+        self.say(Told::Failed { error: error.clone(), name: Some(name.to_owned()), run, take: key.map(str::to_owned) });
         first.get_or_insert(error);
     }
 
+    /// Take `key` leaves the walk, and box `name` says why, in one write. A cancel isn't a failure of the box.
+    fn keep_failed(&self, key: Option<&str>, name: &str, kind: &str, inputs: Option<String>, run: Option<u64>, error: &Error) {
+        let kept = self.folder().act(|| {
+            // A box deleted meanwhile gets no new row, which would stand in the way of its undo.
+            let gone = self.gone(name);
+            self.folder().update_lock(|lock| {
+                let failed = Failed { inputs: inputs.clone(), error: error.clone(), run };
+                match key {
+                    Some(key) if error.code == CANCELED => lock.leaves(key, Left::Canceled),
+                    Some(key) if lock.fails(key, kind, failed.clone(), |_| !gone) => {}
+                    _ if gone || error.code == CANCELED => {}
+                    // It had left before: its version is listed, say.
+                    _ => lock.asset_mut(name, kind).failed = Some(failed),
+                }
+            })
+        });
+        if let Err(error) = kept {
+            crate::private_io::warn_of(&self.folder().dir, "that a box failed isn't kept", || format!("{name}: {error}"));
+        }
+    }
+
     /// A render of `name` whose words have no such box (cl-1833): it can't be made, and its box says so.
-    fn no_place(&self, name: &str, first: &mut Option<Error>) {
-        let error = Error::new(Kind::Conflict, "render_placeless", "Cozy no longer finds this box in what this render was asked with, so it wasn't made.").remedy("Press Render again.");
-        self.failed_of(name, "", None, None, error, first);
+    fn no_place(&self, key: &str, name: &str, first: &mut Option<Error>) {
+        let error = Error::new(Kind::Unavailable, "render_placeless", "Cozy no longer finds this box in what this render was asked with, so it wasn't made.").remedy("Press Render again.");
+        self.failed_of(Some(key), name, "", None, None, error, first);
     }
 
     /// Take `key` of render `ask` ended with `error` before it had a run: a chat's is listed as a failed run's is, so its question stays
@@ -7696,11 +7773,10 @@ impl Walk {
         })
     }
 
-    /// Take `key` of render `ask` isn't sent, as every machine it could go to stopped.
+    /// Take `key` of render `ask` isn't sent, as no machine it could go to takes it.
     fn unsent(&self, ask: &Ask, key: &str, name: &str) -> Result<(), Error> {
-        let said = format!("{name}: Cozy stopped sending to its machine, because its last runs there failed the same way.");
-        self.keep_question(ask, key, name, None, &Error::new(Kind::Unavailable, "not_sent", said))?;
-        self.not_sent(name);
+        self.keep_question(ask, key, name, None, &self.why_not_sent(&ask.id))?;
+        self.not_sent(&ask.id, key, name);
         Ok(())
     }
 
@@ -7742,7 +7818,7 @@ impl Walk {
                 // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
                 let _access = access.here();
                 tools::timeline(&ffprobe, &project.folder, &pieces, fps, &cut)
-            }).await.map_err(|e| Error::new(Kind::Internal, "edit_cut", e.to_string()))?
+            }).await.map_err(|e| unfinished(&e, "edit_cut"))?
         }.await;
         if let Err(error) = written {
             self.say(Told::Warning { message: format!("{name}'s timeline file is gone, and Cozy couldn't write it again: {}.", inner(&error.message)), name: None });
@@ -7757,14 +7833,6 @@ impl Walk {
         let asset = &doc.assets[i];
         let name = asset.name.clone();
         let key = next.key.clone();
-        let settle = |owed: &mut folder::Owed| {
-            let Some(mine) = owed.asks.iter_mut().find(|mine| mine.id == ask.id) else { return };
-            // Tried once either way: a take that fails isn't owed again for what reads it. Only a new render asks again.
-            mine.sent.insert(name_key(&self.called(&key, &name)));
-            if next.take.is_some() {
-                mine.takes.retain(|take| take.key != key);
-            }
-        };
         let (mut target, approve) = match &next.take {
             None => (ask.target.clone(), false),
             Some(take) => (take.target.clone(), take.approve),
@@ -7775,10 +7843,9 @@ impl Walk {
                 None => return Ok(()),
             }
         }
-        target.on = self.sending(&ask.id, &self.wider(&target));
+        target.on = self.goes_to(&ask.id, &target).await?;
         if target.on.is_empty() {
-            self.unsent(ask, &key, &name)?;
-            return self.folder().update_walk(|walk| settle(&mut walk.walk));
+            return self.unsent(ask, &key, &name);
         }
         let standing = &stand[i];
         let noun = noun(doc, lock, i);
@@ -7919,8 +7986,10 @@ impl Walk {
                 return Err(Error::new(Kind::Validation, "input_missing", why).remedy(format!("Write <self.1> to name a fixed version, or edit {name}'s text.")));
             }
             let Some(maker) = package.maker()? else {
-                self.say(Told::Warning { message: no_function(&name, &package.name), name: None });
-                return self.folder().update_walk(|walk| settle(&mut walk.walk));
+                let said = no_function(&name, &package.name);
+                self.keep_failed(Some(&key), &name, &asset.kind, None, None, &Error::new(Kind::Validation, "no_function", said.clone()).remedy("Choose another tool for it."));
+                self.say(Told::Warning { message: said, name: None });
+                return Ok(());
             };
             let maker_named = format!("{}/{}", package.name, maker.function);
             crate::runs::check_native_servable(
@@ -8289,7 +8358,7 @@ impl Walk {
                 }
                 return self.folder().update_lock(|lock| {
                     lock.unneeded(&key);
-                    settle(&mut lock.walk);
+                    lock.leaves(&key, Left::Stands);
                 });
             }
             let now = self.folder().lock()?;
@@ -8309,10 +8378,9 @@ impl Walk {
             }
             // Its machines stopped while it was on its way.
             let mut send_target = target.clone();
-            send_target.on = self.sending(&ask.id, &self.wider(&send_target));
+            send_target.on = self.goes_to(&ask.id, &send_target).await?;
             if send_target.on.is_empty() {
-                self.unsent(ask, &key, &name)?;
-                return self.folder().update_walk(|walk| settle(&mut walk.walk));
+                return self.unsent(ask, &key, &name);
             }
             warnings.iter().for_each(|message| self.say(Told::Warning { message: message.clone(), name: None }));
             if let Some(note) = enhance_note {
@@ -8388,7 +8456,6 @@ impl Walk {
             version.turn = turn;
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
             let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, take: next.take.clone().map(|take| Box::new(folder::Take { number, ..take })), words, target: send_target, stopped: false, box_id: asset.id.clone() };
-            let settling = |walk: &mut folder::WalkFile| settle(&mut walk.walk);
             if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
                     if let Some(held) = lock.assets.get_mut(&name_key(&name)) {
@@ -8397,7 +8464,7 @@ impl Walk {
                 })?;
             }
             let made_for_submit = effective_made.as_ref().unwrap_or(&asset.made);
-            self.submit(&under, input, prompt, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref(), divide).await
+            self.submit(&under, input, prompt, &package, asset, made_for_submit, pending, &stands, member, &unused, plate.as_ref(), divide).await
         };
         let sent = tokio::select! {
             sent = sent => sent,
@@ -8417,8 +8484,8 @@ impl Walk {
                 walker.again.insert(key.clone());
                 return Ok(());
             }
-            Err(_) => self.folder().update_walk(|walk| settle(&mut walk.walk))?,
-            Ok(()) => {}
+            // It's owed until its box says why it isn't made (`Done::Sent`).
+            _ => {}
         }
         sent
     }
@@ -8687,9 +8754,9 @@ impl Walk {
     }
 
     /// Sends `input` to the function `package` names on one of the pending's machines (`ready`), as an ordinary run under `key`, recorded as
-    /// pending (with `settle`: what it settles of the walk) in one write before it is sent. Its seed goes on top.
+    /// pending in the write that takes it off what's asked (`WalkFile::sends`), before it is sent. Its seed goes on top.
     #[allow(clippy::too_many_arguments)]
-    async fn submit(&self, key: &str, mut payload: Map<String, Value>, prompt: AskedPrompt, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>, divide: bool) -> Result<(), Error> {
+    async fn submit(&self, key: &str, mut payload: Map<String, Value>, prompt: AskedPrompt, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>, divide: bool) -> Result<(), Error> {
         let renderer = package.maker()?.ok_or_else(|| cannot(&asset.name, "its tool has no function to run".into()))?;
         let name = asset.name.clone();
         if let Some(seed) = pending.version.seed.filter(|_| renderer.accepts.contains("seed")) {
@@ -8728,8 +8795,7 @@ impl Walk {
             true => {
                 pending.asset = self.called(&job, &name);
                 pending.take.iter_mut().for_each(|take| take.asset.clone_from(&pending.asset));
-                walk.pending.insert(key.into(), pending.clone());
-                settle(walk);
+                walk.sends(key, pending.clone());
             }
             false => stopped = true,
         })?;
@@ -8758,9 +8824,8 @@ impl Walk {
                 if self.project.is_stopped() {
                     return std::future::pending().await;
                 }
-                self.folder().update_walk(|walk| {
-                    walk.pending.remove(key);
-                })?;
+                // Not sent: owed as it was, until its box says why. What can't be owed again is ended there too.
+                self.folder().update_walk(|walk| _ = walk.owe_again(key))?;
                 return Err(error);
             }
         };
@@ -8861,7 +8926,7 @@ impl Walk {
                 Err(error) => {
                     self.taken();
                     self.project.walker.lock().expect("walker lock").moved(&coming.name);
-                    self.failed_of(&coming.name, "", None, None, error, first);
+                    self.failed_of(None, &coming.name, "", None, None, error, first);
                 }
                 Ok(()) => self.taken(),
             }
@@ -8888,9 +8953,10 @@ impl Walk {
             Some((name, inputs, run)) => (Some(name), Some(inputs), Some(run)),
             None => (None, None, None),
         };
-        let mut short = None;
+        let (mut short, mut unsent) = (None, false);
         let landed = async {
-            let Some(run) = self.host.sent(&key)? else { return Ok(None) };
+            // Noted as sent, and no run of it was recorded: it never was.
+            let Some(run) = self.host.sent(&key)? else { return { unsent = true; Ok(None) } };
             let interval = self.folder().walk_now()?.pending.get(&key)
                 .is_some_and(|pending| pending.interval().is_some());
             // A generated interval is intermediate footage. Only the locally assembled
@@ -8905,16 +8971,23 @@ impl Walk {
             Ok(Some((run.id, self.land_owed(&key, &ended).await?)))
         }
         .await;
-        let mut removed = None;
-        let landed = match self.folder().update_walk(|walk| removed = walk.pending.remove(&key)) {
-            Ok(()) => Ok(landed),
-            Err(error) => Err(error),
-        };
         // Refresh after awaiting: a rename during execution updates `walk.pending`,
         // while a new box claiming the old name drops `lock.walk.renames`.
-        if let Some(pending) = removed.or_else(|| self.folder().walk_now().ok().and_then(|mut walk| walk.pending.remove(&key))) {
+        if let Some(pending) = self.folder().walk_now().ok().and_then(|walk| walk.pending.get(&key).cloned()) {
             (name, inputs, run_number) = (Some(pending.asset), Some(pending.version.inputs), Some(pending.run));
         }
+        let landed = match landed {
+            // Its version is listed, so it was made, or that says why it wasn't.
+            Ok(_) if unsent && self.folder().lock().is_ok_and(|lock| lock.lists(&key)) => self.folder().update_walk(|walk| walk.over(&key)).map(|()| Ok(None)),
+            Ok(_) if unsent => {
+                let mut again = false;
+                self.folder().update_walk(|walk| again = walk.owe_again(&key)).map(|()| if again { Ok(None) } else { Err(lost_sight()) })
+            }
+            // Its version is listed, it's owed again, or its box is gone.
+            Ok(landed) => self.folder().update_walk(|walk| walk.over(&key)).map(|()| Ok(landed)),
+            // It stays until its box says why (`landed`).
+            Err(error) => Ok(Err(error)),
+        };
         crate::events::project_settled(&self.folder().dir);
         chat_line::go_on(&self.host.api(), &self.project);
         let short = short.map(|(why, run)| Error::new(Kind::Unavailable, api::calcifer::goes::SHORT, format!("{}: {why} Retry makes the whole shot again.", name.as_deref().unwrap_or_default())).next(format!("cozy run retry {run}")));
@@ -9002,8 +9075,7 @@ impl Walk {
             let Some(pending) = walk.pending.get_mut(key).filter(|pending| !pending.stopped && pending.version.goes_on() && owed.contains(&pending.ask)) else { return };
             let Some(next) = pending.take.as_mut().and_then(|take| take.chat.as_mut()).filter(|next| next.refused.is_none()) else { return };
             next.refused = Some((room, pending.version.turn.as_ref().and_then(|turn| turn.summed.clone())));
-            again = true;
-            walk.owe_again(key);
+            again = walk.owe_again(key);
         })?;
         Ok(again)
     }
@@ -9032,8 +9104,7 @@ impl Walk {
             let owed: BTreeSet<&String> = walk.walk.asks.iter().map(|ask| &ask.id).collect();
             let Some(take) = walk.pending.get_mut(key).filter(|pending| !pending.stopped && owed.contains(&pending.ask)).and_then(|pending| pending.take.as_mut()) else { return };
             take.roomless += 1;
-            again = true;
-            walk.owe_again(key);
+            again = walk.owe_again(key);
         })?;
         Ok(again)
     }
@@ -9043,7 +9114,7 @@ impl Walk {
     /// no version, with its reason, and is never run again this walk. What it listed, if its files are on their way.
     fn land(&self, key: &str, run: &Run) -> Result<Option<Coming>, Error> {
         let folder = self.folder();
-        let Some(mut pending) = folder.walk_now()?.pending.remove(key) else { return Ok(None) };
+        let Some(mut pending) = folder.walk_now()?.pending.get(key).cloned() else { return Ok(None) };
         let name = pending.asset.clone();
         // Nothing lands under a name that's gone: a later asset of that name would inherit it. What it made is kept with the deleted box.
         let gone = self.gone_since(key, &name)?;
@@ -9059,7 +9130,7 @@ impl Walk {
         if run.status != RunStatus::Completed && !stopped {
             // Canceled because its machine stopped: not sent, as far as anyone paid for it.
             if run.status == RunStatus::Canceled && run.started_at_ms.is_none() && run.machine.as_deref().is_some_and(|machine| self.stopped.lock().expect("stopped lock").contains_key(machine)) {
-                self.not_sent(&name);
+                self.not_sent(&pending.ask, pending.job_of(key), &name);
                 return Ok(None);
             }
             if self.refused(key, run)? || self.roomless(key, run)? {
@@ -9330,7 +9401,7 @@ impl Walk {
             // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
             let access = access.here();
             (tools::frame(&ffmpeg, &path, early, &dir), access)
-        }).await.map_err(|e| Error::new(Kind::Internal, "frame", e.to_string()))?;
+        }).await.map_err(|e| unfinished(&e, "frame"))?;
         let (frame, past) = grabbed?;
         if let (true, Some(at)) = (past, at) {
             self.say(Told::Warning { message: format!("{name}: the video ends before {at:.2}s, so Cozy used its last frame instead."), name: None });
@@ -9510,7 +9581,7 @@ impl Walk {
         vault::work_ended(&self.project.root);
         self.project.rendering.lock().expect("rendering lock").remove(&asset.name);
         crate::events::project_settled(&folder.dir);
-        let (made, left) = cutting_result.map_err(|e| Error::new(Kind::Internal, "edit_cut", e.to_string()))?.map_err(|e| e.next("cozy open"))?;
+        let (made, left) = cutting_result.map_err(|e| unfinished(&e, "edit_cut"))?.map_err(|e| e.next("cozy open"))?;
         self.leave_out(&name, &on, left, &mut without);
         let Some((made, part)) = made else {
             let stands = if folder.dir.join(&name).is_file() { " The current film stays." } else { "" };
@@ -9699,7 +9770,7 @@ impl Walk {
             }
             let mut character_look = None;
             self.folder().update_lock(|lock| {
-                let sent = key.and_then(|key| lock.pending.remove(key));
+                let sent = key.and_then(|key| lock.lands(key));
                 character_look = sent.as_ref().and_then(|p| p.take.as_ref()?.character_look.clone());
                 let given = lock.number_for(name, kind, &version);
                 let mut listed = version.clone();
@@ -9741,7 +9812,7 @@ impl Walk {
         let lock = self.folder().lock()?;
         let path = main_path(&lock, &version.files).unwrap_or_default();
         let execution_ms = (version.execution_ms > 0).then_some(version.execution_ms);
-        self.say(Told::Landed { name: name.into(), noun: noun.into(), number, path, execution_ms });
+        self.say(Told::Landed { take: version.id.clone(), name: name.into(), noun: noun.into(), number, path, execution_ms });
         if let Some(pickup) = &version.pickup {
             self.say(Told::Said { message: pickup.said(name, number), name: Some(name.to_owned()) });
             keep_job(self.folder(), self.project.jobs.why(name, number, format!("picks up {} at frame {}", pickup.take, pickup.out_frame)));

@@ -2139,7 +2139,7 @@ fn what_can_be_read_of_a_saved_walk_goes_on() {
             let sent = |chat: &Chat, name: &str| chat.project.folder.walk_now().unwrap().pending.values().find(|pending| pending.asset == name).map(|pending| pending.run);
             // The chat that waited for it asks on, too. Which of the two is sent first is open, and each is sent once.
             let next: BTreeSet<&str> = [("shot_3", queued), ("chat", broken == "the render of the take on its way")].into_iter().filter_map(|(name, goes)| goes.then_some(name)).collect();
-            let goes = |chat: &Chat| chat.project.folder.walk_now().unwrap().pending.into_values().filter(|pending| pending.run > run + 1).map(|pending| pending.asset).collect::<Vec<_>>();
+            let goes = |chat: &Chat| chat.project.folder.walk_now().unwrap().pending.into_iter().map(|(_, pending)| pending).filter(|pending| pending.run > run + 1).map(|pending| pending.asset).collect::<Vec<_>>();
             chat.till(|chat| boxed(chat) == 1 && sent(chat, "shot_1").is_none() && goes(chat).len() >= next.len()).await;
             let went = goes(&chat);
             assert!(went.len() == next.len() && went.iter().all(|name| next.contains(&**name)), "{broken}: {went:?}");

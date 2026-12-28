@@ -582,7 +582,7 @@ async fn a_render_being_sent_as_its_project_locks_says_so() {
     super::super::chat_tests::make(&api, &project, serde_json::json!({"name": "shot", "exact": true, "kind": "image", "tool": "qwen-image-2/image", "fields": {"prompt": "A fox"}})).await;
     mark_closing(&mut entered(&held(&vault.root).unwrap()));
     let mut first = None;
-    super::super::Walk::new(&api, &project).failed_of("shot", "image", None, None, locked(&vault.root), &mut first);
+    super::super::Walk::new(&api, &project).failed_of(None, "shot", "image", None, None, locked(&vault.root), &mut first);
     let ended: Vec<_> = project.jobs.board().jobs.into_iter().map(|job| (job.asset, job.state, job.why)).collect();
     assert_eq!(ended, [("shot".into(), ::api::calcifer::project::JobState::Canceled, Some("shot: the project was locked".into()))]);
     assert!(first.is_none() && project.folder.lock().unwrap().asset("shot").is_none_or(|held| held.failed.is_none()));
@@ -668,7 +668,7 @@ async fn a_lock_waits_for_no_disk() {
         let state_db = |sql: &str| rusqlite::Connection::open(temp.path().join("cozy-home/.cozy/calcifer/state.db")).unwrap().execute_batch(sql).unwrap();
         rusqlite::Connection::open(vault.mount.view.join(db::DB)).unwrap().execute("INSERT INTO asked (digest, text) VALUES (?1, ?2)", (&digest, asked)).unwrap();
         let take = super::super::folder::Take { key: "waits".into(), asset: "Shot".into(), number: 1, ..Default::default() };
-        let waits = super::super::folder::Ask { id: "waits".into(), digest, takes: vec![take], ..Default::default() };
+        let waits = super::super::folder::Ask { id: "waits".into(), digest, takes: vec![take].into(), ..Default::default() };
         project.folder.act(|| project.folder.update_walk(|walk| walk.walk.asks.push(waits))).unwrap();
         let rents = super::super::copied_tests::asked_of(&api, &vault.root, None);
         project_db(&format!("UPDATE runs SET wants = 'new:rtx-5090' WHERE id = '{rents}'"));

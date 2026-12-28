@@ -228,7 +228,7 @@ impl Walk {
         let takes: Vec<String> = takes.iter().map(|takes| format!("{} {} ({})", takes.does, called.of(&takes.name), takes.kind)).collect();
         // The machine that answered kept what it read before the conversation, if it's still there.
         let made = last.run.and_then(|run| self.host.numbered(run)?.machine).map(|machine| On::Machine(machine.to_string()));
-        let on = if target.on.is_empty() { self.wider(&Target { any: true, ..target.clone() }) } else { target.on.clone() };
+        let on = if target.on.is_empty() { self.wider(&Target { any: true, ..target.clone() })? } else { target.on.clone() };
         let on = made.filter(|made| on.contains(made)).map_or(on, |made| vec![made]);
         let target = Target { on, any: false, hub: target.hub.clone() };
         let (stand, stands) = (doc.stand(&lock), |owed: &Owed| owed.works.contains_key(answer));
