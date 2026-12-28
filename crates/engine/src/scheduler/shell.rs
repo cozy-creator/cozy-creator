@@ -5750,11 +5750,18 @@ fn run_single_rank(
     invoke.attempt_id = Some(r.attempt_id);
     invoke.scope_id = Some(r.scope_id);
     invoke.worker_incarnation = r.client.incarnation;
+    let live_cap = r.client.live_external_vram_cap.load(Ordering::Acquire);
+    let effective_ext_cap = if live_cap > 0 {
+        Some(live_cap)
+    } else {
+        r.external_vram_cap_bytes.filter(|&c| c > 0)
+    };
     let existing_invoke_budget = invoke.vram_budget.filter(|&b| b > 0);
     let rank_budget = match (
         (r.vram_budget_bytes > 0).then_some(r.vram_budget_bytes),
-        r.external_vram_cap_bytes.filter(|&c| c > 0),
+        effective_ext_cap,
     ) {
+        (Some(_), Some(c)) if r.external_vram_cap_bytes.is_some_and(|orig| orig != c) => Some(c),
         (Some(b), Some(c)) => Some(b.min(c)),
         (Some(b), None) => Some(b),
         (None, Some(c)) => Some(c),
@@ -12517,6 +12524,236 @@ mod tests {
         );
 
         part2_done_tx.send(()).unwrap();
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// `cr-721` Gate R3: Heterogeneous 4-GPU gang (`[63 GiB, 63 GiB, 63 GiB, 24 GiB]` after
+    /// `ExpandAvailable`) MUST pass each rank its OWN GPU's `external_vram_cap_bytes` in both
+    /// `Command::Start.gpu_memory_limit` and `Command::Invoke.vram_budget` — NEVER smearing the
+    /// tightest GPU's `24 GiB` cap onto wider sibling Ranks 0, 1, and 2!
+    #[cfg(unix)]
+    #[test]
+    fn cr721_r3_heterogeneous_4gpu_expand_preserves_per_rank_vram_caps() {
+        use std::os::unix::net::UnixListener;
+        use crate::arbiter_client::{ClientMsg, ServerMsg, read_frame, write_frame};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-r3-hetero-caps.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let spawner = MockSpawner::new();
+        let (expand_tx, expand_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _hello: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::Welcome {
+                    protocol_version: 1,
+                    server_version: "mock-arbiter/r3".into(),
+                    heartbeat_interval_ms: 60_000,
+                    vram_share_bytes: Some(24 * GIB),
+                },
+            )
+            .unwrap();
+
+            // Initial grant gives [0, 1] at 63 GiB each.
+            let req = loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::AcquireLease { request_id, .. } => break request_id,
+                    other => panic!("expected AcquireLease, got {other:?}"),
+                }
+            };
+            write_frame(
+                &mut stream,
+                &ServerMsg::Grant {
+                    request_id: req,
+                    lease_id: "lease-r3".into(),
+                    gpu_indices: vec![0, 1],
+                    vram_cap_bytes: 63 * GIB,
+                    time_slice_ms: 15_000,
+                },
+            )
+            .unwrap();
+
+            expand_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // ExpandAvailable adds GPU 2 at 63 GiB and GPU 3 at 24 GiB -> heterogeneous 4-GPU lease!
+            write_frame(
+                &mut stream,
+                &ServerMsg::ExpandAvailable {
+                    lease_id: "lease-r3".into(),
+                    gpu_uuids: vec![gpu_id(2).as_str().to_owned()],
+                    gpu_indices: vec![2],
+                    vram_cap_bytes: 63 * GIB,
+                },
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::ExpandAvailable {
+                    lease_id: "lease-r3".into(),
+                    gpu_uuids: vec![gpu_id(3).as_str().to_owned()],
+                    gpu_indices: vec![3],
+                    vram_cap_bytes: 24 * GIB,
+                },
+            )
+            .unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let sched = NodeScheduler::boot(
+            (0..4)
+                .map(|i| GpuDeviceInfo {
+                    gpu: gpu_id(i),
+                    ordinal: i,
+                    total_vram_bytes: 96 * GIB,
+                })
+                .collect(),
+            PairwiseTopology::NvSwitchFull,
+            Arc::new(HostRamBudget::new(512 * GIB)),
+            Arc::clone(&spawner) as Arc<dyn WorkerSpawner>,
+        )
+        .expect("boot 4-GPU scheduler");
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched.gpu_occupancy().iter().filter(|o| !o.out_of_service).count() == 4
+        }));
+        let _arbiter = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach arbiter");
+
+        // Warmup 2-GPU run acquires lease-r3 on [0, 1] at 63 GiB each.
+        let (r0_tx, r0_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(900),
+                priority: Priority::Normal,
+                model_key: "minimax-h3".into(),
+                allowed_widths: vec![1, 2, 4],
+                is_gang_capable: true,
+                per_rank_vram_bytes: 6 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta::default(),
+            JobAction::GangInvoke {
+                payload: make_gang_payload("run-r3-warm", "minimax-h3"),
+                reply: r0_tx,
+            },
+        );
+        assert!(r0_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+
+        // Expand lease-r3 to [0, 1, 2, 3] with heterogeneous caps [63, 63, 63, 24] GiB.
+        expand_tx.send(()).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched
+                .active_external_lease()
+                .is_some_and(|l| l.gpu_indices == vec![0, 1, 2, 3] && l.vram_cap_for_gpu(3) == 24 * GIB)
+        }));
+        // Wait for ExpandAvailable's SetVramCap on GPUs 2 & 3 to land, then clear trackers.
+        spawner.start_vram_limits_seen.lock().unwrap().clear();
+        spawner.invoke_vram_budgets_seen.lock().unwrap().clear();
+
+        // Dispatch a 4-GPU gang through `JobAction::OnDispatch` -> `GangGrant::execute_gang`,
+        // mirroring `gpu_service::run_permanent_gang` (`start_template.gpu_memory_limit = None`,
+        // `invoke_template.vram_budget = None` when node `--gpu-memory-limit` is unset).
+        let (grant_tx, grant_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(901),
+                priority: Priority::Normal,
+                model_key: "minimax-h3-4x".into(),
+                allowed_widths: vec![4],
+                is_gang_capable: true,
+                explicit_width: true,
+                per_rank_vram_bytes: 6 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta::default(),
+            JobAction::OnDispatch(Box::new(move |res| {
+                let _ = grant_tx.send(res);
+            })),
+        );
+        let grant = grant_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(grant.gang_gpus.len(), 4);
+        let mut payload = make_gang_payload("run-r3-4x-hetero", "minimax-h3-4x");
+        payload.start_template.application = "minimax_h3:hetero_app".into();
+        payload.start_template.gpu_memory_limit = None;
+        payload.invoke_template.vram_budget = None;
+        let reply = grant.execute_gang(*payload).unwrap();
+        assert!(reply.ok);
+
+        let start_by_gpu: BTreeMap<PhysicalGpuId, Option<u64>> = spawner
+            .start_vram_limits_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(start_by_gpu.get(&gpu_id(0)), Some(&Some(63 * GIB)));
+        assert_eq!(start_by_gpu.get(&gpu_id(1)), Some(&Some(63 * GIB)));
+        assert_eq!(start_by_gpu.get(&gpu_id(2)), Some(&Some(63 * GIB)));
+        assert_eq!(start_by_gpu.get(&gpu_id(3)), Some(&Some(24 * GIB)));
+
+        let invoke_by_gpu: BTreeMap<PhysicalGpuId, Option<u64>> = spawner
+            .invoke_vram_budgets_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(invoke_by_gpu.get(&gpu_id(0)), Some(&Some(63 * GIB)));
+        assert_eq!(invoke_by_gpu.get(&gpu_id(1)), Some(&Some(63 * GIB)));
+        assert_eq!(invoke_by_gpu.get(&gpu_id(2)), Some(&Some(63 * GIB)));
+        assert_eq!(invoke_by_gpu.get(&gpu_id(3)), Some(&Some(24 * GIB)));
+
+        // Also verify node-wide `--gpu-memory-limit = 48 GiB` caps Ranks 0-2 at 48 GiB while
+        // preserving Rank 3's tighter 24 GiB external cap!
+        spawner.start_vram_limits_seen.lock().unwrap().clear();
+        spawner.invoke_vram_budgets_seen.lock().unwrap().clear();
+        let (grant2_tx, grant2_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(902),
+                priority: Priority::Normal,
+                model_key: "minimax-h3-4x".into(),
+                allowed_widths: vec![4],
+                is_gang_capable: true,
+                explicit_width: true,
+                per_rank_vram_bytes: 6 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta::default(),
+            JobAction::OnDispatch(Box::new(move |res| {
+                let _ = grant2_tx.send(res);
+            })),
+        );
+        let grant2 = grant2_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let mut payload2 = make_gang_payload("run-r3-4x-capped", "minimax-h3-4x");
+        payload2.start_template.application = "minimax_h3:hetero_capped".into();
+        payload2.start_template.gpu_memory_limit = Some(48 * GIB);
+        payload2.invoke_template.vram_budget = Some(48 * GIB);
+        let reply2 = grant2.execute_gang(*payload2).unwrap();
+        assert!(reply2.ok);
+
+        let start2_by_gpu: BTreeMap<PhysicalGpuId, Option<u64>> = spawner
+            .start_vram_limits_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(start2_by_gpu.get(&gpu_id(0)), Some(&Some(48 * GIB)));
+        assert_eq!(start2_by_gpu.get(&gpu_id(1)), Some(&Some(48 * GIB)));
+        assert_eq!(start2_by_gpu.get(&gpu_id(2)), Some(&Some(48 * GIB)));
+        assert_eq!(start2_by_gpu.get(&gpu_id(3)), Some(&Some(24 * GIB)));
+
+        done_tx.send(()).unwrap();
         sched.stop();
         srv.join().unwrap();
     }

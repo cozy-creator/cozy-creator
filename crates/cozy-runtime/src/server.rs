@@ -1869,6 +1869,74 @@ impl ExecutorSession {
         Frame { reply: "detach_shared_weight_slab".into(), ok: true, quiescent: true, slab_id: cmd.slab_id, ..Frame::default() }
     }
 
+    /// Apply `cap_bytes` to all loaded idle warm runners (retiring captured CUDA graphs and
+    /// demoting over-cap weights) and to every device's `GpuResidencyContext` / `varena`
+    /// allocator, returning the post-reclaim actual VRAM bytes (`cr-721` Phase 3 / Gate R3).
+    fn apply_vram_cap_and_reclaim_idle(&mut self, cap_bytes: Option<u64>) -> u64 {
+        #[cfg(test)]
+        self.test_hooks.applied_idle_vram_caps.push(cap_bytes);
+
+        let mut max_runner_actual = 0u64;
+        for loaded in self.constructions.values() {
+            let (runner_actual, _) = loaded.warm_runner.apply_live_vram_cap(cap_bytes);
+            max_runner_actual = max_runner_actual.max(runner_actual);
+        }
+
+        let effective_devs = parse_all_cuda_devices(&self.devices);
+        let target_devs: Vec<i32> = if effective_devs.is_empty() {
+            vec![first_device_ordinal(&self.devices).unwrap_or(0)]
+        } else {
+            effective_devs
+        };
+        let single_dev = target_devs.len() == 1;
+        let mut dev_actual_max = 0u64;
+        for &dev in &target_devs {
+            let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
+            let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
+            record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, single_dev);
+            let (dev_actual, _) = ctx.apply_software_vram_cap_and_reclaim(cap_bytes);
+            dev_actual_max = dev_actual_max.max(dev_actual);
+        }
+        #[cfg(feature = "cuda")]
+        let has_live_device_accounting = target_devs
+            .iter()
+            .any(|&dev| varena::GpuMemoryManager::get(dev).is_some());
+        #[cfg(not(feature = "cuda"))]
+        let has_live_device_accounting = false;
+        // Report strictly post-reclaim device usage when `varena`/NVML is active rather than
+        // taking `max(pre_reclaim_runner_actual, post_reclaim_dev_actual)` (P0-1).
+        if has_live_device_accounting {
+            dev_actual_max
+        } else {
+            dev_actual_max.max(max_runner_actual)
+        }
+    }
+
+    /// True if any device managed by this session currently holds resident/accounted VRAM
+    /// strictly exceeding `cap_bytes`.
+    fn resident_vram_exceeds_cap(&self, cap_bytes: u64) -> bool {
+        let effective_devs = parse_all_cuda_devices(&self.devices);
+        let target_devs: Vec<i32> = if effective_devs.is_empty() {
+            vec![first_device_ordinal(&self.devices).unwrap_or(0)]
+        } else {
+            effective_devs
+        };
+        for &dev in &target_devs {
+            #[cfg(feature = "cuda")]
+            if let Some(mgr) = varena::GpuMemoryManager::get(dev)
+                && (mgr.total_accounted_bytes() as u64) > cap_bytes
+            {
+                return true;
+            }
+            if let Some(ctx) = self.vram_authority.device(dev)
+                && ctx.snapshot().model_weight_vram_bytes > cap_bytes
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Update the session's cached VRAM cap policy from `cmd`, and if the pending cap was NOT
     /// already claimed & applied at an active `Invoke` step boundary (and no multiplexed LLM task
     /// is actively running on its worker thread), apply it now while idle (invalidating idle warm
@@ -1900,40 +1968,7 @@ impl ExecutorSession {
             return Ok(());
         };
 
-        let mut max_runner_actual = 0u64;
-        for loaded in self.constructions.values() {
-            let (runner_actual, _) = loaded.warm_runner.apply_live_vram_cap(pending.cap_bytes);
-            max_runner_actual = max_runner_actual.max(runner_actual);
-        }
-
-        let effective_devs = parse_all_cuda_devices(&self.devices);
-        let target_devs: Vec<i32> = if effective_devs.is_empty() {
-            vec![first_device_ordinal(&self.devices).unwrap_or(0)]
-        } else {
-            effective_devs
-        };
-        let single_dev = target_devs.len() == 1;
-        let mut dev_actual_max = 0u64;
-        for &dev in &target_devs {
-            let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
-            let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
-            record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, single_dev);
-            let (dev_actual, _) = ctx.apply_software_vram_cap_and_reclaim(pending.cap_bytes);
-            dev_actual_max = dev_actual_max.max(dev_actual);
-        }
-        #[cfg(feature = "cuda")]
-        let has_live_device_accounting = target_devs
-            .iter()
-            .any(|&dev| varena::GpuMemoryManager::get(dev).is_some());
-        #[cfg(not(feature = "cuda"))]
-        let has_live_device_accounting = false;
-        // Report strictly post-reclaim device usage when `varena`/NVML is active rather than
-        // taking `max(pre_reclaim_runner_actual, post_reclaim_dev_actual)` (P0-1).
-        let actual_vram_bytes = if has_live_device_accounting {
-            dev_actual_max
-        } else {
-            dev_actual_max.max(max_runner_actual)
-        };
+        let actual_vram_bytes = self.apply_vram_cap_and_reclaim_idle(pending.cap_bytes);
 
         let notified_via_sink = self.vram_cap_controller.mark_applied(
             pending.cap_bytes,
@@ -2523,6 +2558,7 @@ impl ExecutorSession {
                 "package declares uses_custom_gpu_kernels=true and must execute inside an isolated cozy __cozy_wasm_gpu_worker child process",
             );
         }
+        let prev_vram_cap = self.vram_cap_bytes;
         let requested_limit = start.gpu_memory_limit.filter(|&n| n > 0);
         // Never let an in-flight `Command::Start` built prior to an out-of-band `SetVramCap`
         // clobber a tighter live arbiter cap back upward (P0-3).
@@ -2546,6 +2582,27 @@ impl ExecutorSession {
         }
         self.refresh_live_vram_policy();
         self.ensure_external_vram_donor_registered();
+        // Whenever `Command::Start` lowers or changes `vram_cap_bytes` on a warm worker (or
+        // currently resident/accounted VRAM exceeds the new cap), immediately push the updated cap
+        // into warm runners + `varena` and reclaim stale resident weights/CUDA graphs BEFORE
+        // replying so a resumed rank never hits `varena VMM budget exhausted` (`cr-721` Gate R3).
+        if !self.has_active_concurrent_llm() {
+            let cap_changed = self.vram_cap_bytes != prev_vram_cap;
+            let tightened = match (prev_vram_cap, self.vram_cap_bytes) {
+                (Some(old), Some(new)) => new < old,
+                (None, Some(_)) => !self.constructions.is_empty(),
+                _ => false,
+            };
+            let exceeds_resident = self
+                .vram_cap_bytes
+                .is_some_and(|cap| self.resident_vram_exceeds_cap(cap));
+            if tightened
+                || exceeds_resident
+                || (cap_changed && (!self.constructions.is_empty() || prev_vram_cap.is_some()))
+            {
+                let _ = self.apply_vram_cap_and_reclaim_idle(self.vram_cap_bytes);
+            }
+        }
         let kernels_absent =
             if cfg!(any(feature = "cuda", feature = "metal")) || self.active_wasm_sha256.is_some() {
                 String::new()
@@ -6742,17 +6799,26 @@ impl ExecutorSession {
             target_devs.to_vec()
         };
         let single_dev = effective_devs.len() == 1;
+        let tightened = match (prev_cap, self.vram_cap_bytes) {
+            (Some(old), Some(new)) => new < old,
+            (None, Some(_)) => true,
+            _ => false,
+        };
         for &dev in &effective_devs {
             // Preserve each GPU's immutable physical capacity; push only the software cap (`Codex §1`).
             let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
             let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
             record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, single_dev);
-            ctx.set_software_vram_cap(self.vram_cap_bytes);
-            #[cfg(feature = "cuda")]
-            if changed
-                && let Some(mgr) = varena::GpuMemoryManager::get(dev)
-            {
-                mgr.set_vram_cap(self.vram_cap_bytes.map(|b| b as usize));
+            if tightened {
+                let _ = ctx.apply_software_vram_cap_and_reclaim(self.vram_cap_bytes);
+            } else {
+                ctx.set_software_vram_cap(self.vram_cap_bytes);
+                #[cfg(feature = "cuda")]
+                if changed
+                    && let Some(mgr) = varena::GpuMemoryManager::get(dev)
+                {
+                    mgr.set_vram_cap(self.vram_cap_bytes.map(|b| b as usize));
+                }
             }
         }
     }
@@ -17754,6 +17820,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     pub(super) struct ExecutorTestHooks {
         pub(super) device_total_mem: Option<Option<u64>>,
         pub(super) parallel_capabilities: Option<Vec<executor_api::ParallelCapability>>,
+        pub(super) applied_idle_vram_caps: Vec<Option<u64>>,
     }
 
     impl Default for ExecutorTestHooks {
@@ -17761,6 +17828,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             Self {
                 device_total_mem: Some(None),
                 parallel_capabilities: None,
+                applied_idle_vram_caps: Vec::new(),
             }
         }
     }
@@ -20136,5 +20204,103 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             let dev0 = session.vram_authority().device(0).expect("device 0 context");
             assert_eq!(dev0.snapshot().software_cap_bytes, Some(94 * GIB));
         }
+    }
+
+    /// `cr-721` Gate R3: When a warm worker receives `Command::Start` with a tighter VRAM cap
+    /// (`64 GiB -> 16 GiB`, or while resident weights exceed the cap), `ExecutorSession::on_start`
+    /// MUST synchronously update `GpuResidencyContext` / `varena` and trigger idle reclaim BEFORE
+    /// returning so the resumed rank never trips `varena VMM budget exhausted`.
+    #[test]
+    fn cr721_r3_on_start_tighter_vram_cap_reclaims_warm_worker_residency() {
+        const GIB: u64 = 1 << 30;
+        let mut session = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 96 * GIB,
+            ..ServerConfig::default()
+        })
+        .with_simulated_device_total_mem(Some(96 * GIB));
+
+        // 1. Cold initial Start(64 GiB): no prior cap or resident weights -> zero redundant reclaim.
+        let r1 = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "minimax_h3:app".into(),
+                gpu_memory_limit: Some(64 * GIB),
+                ..Default::default()
+            }))
+            .expect("initial Start(64 GiB)");
+        assert!(r1.ok);
+        assert_eq!(session.vram_cap_bytes(), Some(64 * GIB));
+        assert!(
+            session.test_hooks.applied_idle_vram_caps.is_empty(),
+            "cold initial Start must not run redundant reclaim"
+        );
+
+        // Seed 24 GiB of warm resident model weights on device 0 (simulating a warm rank).
+        let dev0 = session.vram_authority().get_or_create_device(0, 96 * GIB);
+        dev0.set_software_vram_cap(Some(64 * GIB));
+        dev0.upsert_model(crate::gpu_residency::ModelVramRecord {
+            name: "minimax-h3".into(),
+            residency: crate::gpu_residency::ModelResidencyTier::Gpu,
+            weight_vram_bytes: 24 * GIB,
+            verified_peak_vram_bytes: 24 * GIB,
+            host_ram_bytes: 0,
+            last_used_seq: 1,
+            active_leases: 0,
+        });
+
+        // 2. Resumed Start(16 GiB) tightens cap below 64 GiB (and below 24 GiB resident):
+        //    MUST immediately invoke `apply_vram_cap_and_reclaim_idle(Some(16 GiB))` and lower
+        //    device 0's software cap to 16 GiB BEFORE replying!
+        let r2 = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "minimax_h3:app".into(),
+                gpu_memory_limit: Some(16 * GIB),
+                ..Default::default()
+            }))
+            .expect("resumed Start(16 GiB)");
+        assert!(r2.ok);
+        assert_eq!(session.vram_cap_bytes(), Some(16 * GIB));
+        assert_eq!(dev0.snapshot().software_cap_bytes, Some(16 * GIB));
+        assert_eq!(session.test_hooks.applied_idle_vram_caps, vec![Some(16 * GIB)]);
+
+        // 3. Repeated Start(16 GiB) while resident is still > 16 GiB still attempts reclaim;
+        //    once resident drops <= 16 GiB, steady-state repeated Start(16 GiB) does zero extra work.
+        dev0.upsert_model(crate::gpu_residency::ModelVramRecord {
+            name: "minimax-h3".into(),
+            residency: crate::gpu_residency::ModelResidencyTier::Gpu,
+            weight_vram_bytes: 12 * GIB,
+            verified_peak_vram_bytes: 24 * GIB,
+            host_ram_bytes: 0,
+            last_used_seq: 2,
+            active_leases: 0,
+        });
+        let r3 = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "minimax_h3:app".into(),
+                gpu_memory_limit: Some(16 * GIB),
+                ..Default::default()
+            }))
+            .expect("steady-state Start(16 GiB)");
+        assert!(r3.ok);
+        assert_eq!(session.test_hooks.applied_idle_vram_caps, vec![Some(16 * GIB)]);
+
+        // 4. Subsequent Start(64 GiB) widens the warm worker cleanly back to 64 GiB!
+        let r4 = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "minimax_h3:app".into(),
+                gpu_memory_limit: Some(64 * GIB),
+                ..Default::default()
+            }))
+            .expect("widened Start(64 GiB)");
+        assert!(r4.ok);
+        assert_eq!(session.vram_cap_bytes(), Some(64 * GIB));
+        assert_eq!(dev0.snapshot().software_cap_bytes, Some(64 * GIB));
+        assert_eq!(
+            session.test_hooks.applied_idle_vram_caps,
+            vec![Some(16 * GIB), Some(64 * GIB)]
+        );
     }
 }

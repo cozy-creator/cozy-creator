@@ -5567,10 +5567,12 @@ impl Pool {
             .native_executor
             .as_ref()
             .and_then(|n| n.wasm_module());
-        let effective_gpu_limit = effective_gpu_limit(
-            self.config.gpu_memory_limit,
-            grant.external_vram_cap_bytes,
-        );
+        // Pass ONLY the node-wide configured `--gpu-memory-limit` on `start_template` /
+        // `invoke_template`: `execute_gang_rank` merges each rank's own per-GPU external lease
+        // cap (`DispatchedRank::external_vram_cap_bytes` / `live_external_vram_cap`), so a
+        // heterogeneous multi-GPU lease (e.g. `[63 GiB, 63 GiB, 63 GiB, 24 GiB]` after
+        // `ExpandAvailable`) never smears the tightest GPU's cap onto wider sibling GPUs (`cr-721` R3).
+        let node_gpu_limit = self.config.gpu_memory_limit.filter(|&l| l > 0);
         let start_template = Start {
             devices: "0".into(),
             application: held.record.application.clone(),
@@ -5581,7 +5583,7 @@ impl Pool {
                 process_bytes: -1,
                 entry_bytes: crate::memo::ENTRY_BYTES,
             }),
-            gpu_memory_limit: effective_gpu_limit,
+            gpu_memory_limit: node_gpu_limit,
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             display_pace: self.display_pace_refs(&gpus),
@@ -5701,7 +5703,7 @@ impl Pool {
             worker_incarnation: hello.worker_incarnation,
             gpus: ordinals.clone(),
             group_generation: 0,
-            vram_budget: effective_gpu_limit,
+            vram_budget: node_gpu_limit,
             host_ram_credit_bytes: Some(grant.host_ram_credit_bytes),
             nccl_bootstrap: None,
             store_leases: Vec::new(),
@@ -7002,10 +7004,9 @@ impl Pool {
                     b
                 })
                 .collect();
-            let effective_gpu_limit = effective_gpu_limit(
-                self.config.gpu_memory_limit,
-                grant.external_vram_cap_bytes,
-            );
+            // Pass ONLY the node-wide configured limit on templates; `execute_gang_rank` applies
+            // each rank's own per-GPU external lease cap (`cr-721` R3).
+            let node_gpu_limit = self.config.gpu_memory_limit.filter(|&l| l > 0);
             let payload = GangInvokePayload {
                 construction: plan.construction.clone(),
                 start_template: Start {
@@ -7018,7 +7019,7 @@ impl Pool {
                         process_bytes: -1,
                         entry_bytes: crate::memo::ENTRY_BYTES,
                     }),
-                    gpu_memory_limit: effective_gpu_limit,
+                    gpu_memory_limit: node_gpu_limit,
                     shared: self.config.host.mode == HostMode::Shared,
                     ..Start::default()
                 },
@@ -7073,7 +7074,7 @@ impl Pool {
                     worker_incarnation: 0,
                     gpus: Vec::new(),
                     group_generation: 0,
-                    vram_budget: effective_gpu_limit,
+                    vram_budget: node_gpu_limit,
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
