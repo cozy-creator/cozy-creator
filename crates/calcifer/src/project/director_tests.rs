@@ -3088,6 +3088,32 @@ impl DirectorModel for Silent {
     }
 }
 
+/// Where nobody has cut anything, a new plan is laid as it's written: a longer shot is seen whole, what comes behind it moves along, a new one stands
+/// where it's named, and one that's left out leaves no hole.
+#[test]
+fn a_new_plan_moves_shots_that_nobody_cut() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = video(root.path()).await;
+        let plan = |shots: &[(&str, f64)]| {
+            let shots: Vec<Value> = shots.iter().map(|(id, long)| json!({ "id": id, "duration_s": long, "prompt": valid_base_prompt("A quay.") })).collect();
+            timeline_edit::parse_args(&json!({ "summary": "Laid", "ops": [{ "op": "replace_plan", "shots": shots }] }).to_string()).unwrap()
+        };
+        let boxes = timeline_edit::ProjectContext::from_snapshot(&project.folder, &project.folder.written().unwrap(), &project.folder.lock().unwrap());
+        let laid = |shots: &[(&str, f64)], base: Option<&Timeline>| timeline_edit::apply_and_validate(&plan(shots), base, &boxes).unwrap_or_else(|errors| panic!("{errors:?}")).timeline;
+        let mut plan = laid(&[("a", 5.0), ("b", 6.0), ("c", 5.0)], None);
+        plan = laid(&[("a", 8.0), ("new", 5.0), ("c", 5.0)], Some(&plan));
+        let clips = |plan: &Timeline| plan.clips.iter().map(|clip| (clip.shot_id.clone(), clip.at, clip.start, clip.end)).collect::<Vec<_>>();
+        assert_eq!(clips(&plan), [("a".to_owned(), 0, 0, 192), ("new".to_owned(), 192, 0, 120), ("c".to_owned(), 312, 0, 120)]);
+        assert_eq!(plan.frames, 432);
+        // Cut once, it stays as it was cut.
+        plan.clips[2].start = 24;
+        let cut = laid(&[("a", 8.0), ("new", 5.0), ("c", 5.0)], Some(&plan));
+        assert_eq!(clips(&cut), clips(&plan));
+        api.down().await.unwrap();
+    });
+}
+
 fn edits(id: &str, summary: &str, ops: Value) -> DirectorModelReply {
     DirectorModelReply { calls: vec![call(id, "edit_video_timeline", json!({ "summary": summary, "ops": ops }))], ..Default::default() }
 }

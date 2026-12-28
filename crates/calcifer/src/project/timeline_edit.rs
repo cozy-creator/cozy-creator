@@ -1473,6 +1473,39 @@ fn apply_continuity_patch(
     ledger
 }
 
+/// Whether `clips` are nothing but `shots` as a plan lays them by itself: each whole, once, on V1, right behind the one before.
+fn one_after_another(clips: &[Clip], shots: &[Shot]) -> bool {
+    let mut at = 0;
+    clips.len() == shots.len()
+        && shots.iter().all(|shot| {
+            let from = at;
+            at += shot.frames;
+            clips.iter().any(|clip| {
+                (name_key(&clip.shot_id), clip.track, clip.at, clip.start, clip.end) == (name_key(&shot.id), VideoTrack::V1, from, 0, shot.frames)
+                    && clip.audio_mode.is_none()
+                    && clip.audio_gain_db.is_none()
+            })
+        })
+}
+
+/// `shots` laid so, each in the clip it had among `prior`.
+fn laid_in_order(shots: &[WorkingShot], prior: &[Clip]) -> Vec<Clip> {
+    let mut at = 0;
+    let mut clips: Vec<Clip> = Vec::with_capacity(shots.len());
+    for shot in shots.iter().map(|ws| &ws.shot) {
+        let had = prior.iter().find(|clip| name_key(&clip.shot_id) == name_key(&shot.id)).map(|clip| clip.id.clone());
+        let id = had.unwrap_or_else(|| {
+            let taken = |id: &String| prior.iter().chain(&clips).any(|clip| clip.id == *id);
+            let named = (1..).map(|n| if n == 1 { format!("clip-{}", shot.id) } else { format!("clip-{}-{n}", shot.id) });
+            named.into_iter().find(|id| !taken(id)).unwrap_or_default()
+        });
+        let from = at;
+        at += shot.frames;
+        clips.push(Clip { id, shot_id: shot.id.clone(), track: VideoTrack::V1, at: from, start: 0, end: shot.frames, audio_mode: None, audio_gain_db: None });
+    }
+    clips
+}
+
 /// Core atomic applier + comprehensive multi-error validator.
 pub(super) fn apply_and_validate(
     args: &EditVideoTimelineArgs,
@@ -2172,6 +2205,12 @@ pub(super) fn apply_and_validate(
                             .enumerate()
                             .map(|(i, ws)| (name_key(&ws.shot.id), i))
                             .collect();
+                        // Where nothing was cut by hand, the plan's own order and lengths say where each shot is.
+                        let prior_clips = if one_after_another(&prior_clips, &prior_shots_ordered) {
+                            laid_in_order(&shots, &prior_clips)
+                        } else {
+                            prior_clips
+                        };
                         let mut shots_with_clips: BTreeSet<String> = BTreeSet::new();
                         let mut used_clip_ids: BTreeSet<String> = BTreeSet::new();
                         let mut preserved_count = 0usize;
