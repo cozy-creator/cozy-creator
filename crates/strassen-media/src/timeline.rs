@@ -826,7 +826,7 @@ impl TimelineV1 {
                         take: None,
                         take_history: Vec::new(),
                         prompt_edited_by: None,
-                        synced_ledger_rev: None,
+                        synced_ledger_rev: 0,
                         approved_take_id: None,
                     });
                     clips.push(Clip {

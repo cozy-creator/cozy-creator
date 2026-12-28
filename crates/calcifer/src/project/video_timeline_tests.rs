@@ -915,7 +915,7 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
         take: None,
         take_history: vec![],
         prompt_edited_by: None,
-        synced_ledger_rev: None,
+        synced_ledger_rev: 0,
         approved_take_id: None,
     };
     let prev_shot = make_shot("s1", 124);
