@@ -2821,10 +2821,14 @@ impl Calcifer {
             .collect()
     }
 
-    /// Those of them that time a run asked `asked` (`eta::Asked::scales`).
+    /// Those of them that time a run asked `asked` (`eta::Asked::scales`). One without phases has nothing that scales with its steps or
+    /// pixels, so it must have been asked as much.
     fn history_like(&self, target: &str, memory_limit_bytes: u64, asked: &eta::Asked) -> Vec<eta::Took> {
         let mut history = self.history_for(target, memory_limit_bytes);
-        history.retain(|took| asked.scales(&took.asked, took.megapixels.is_some()));
+        history.retain(|took| match took.stages.is_empty() {
+            true => asked.as_much(&took.asked),
+            false => asked.scales(&took.asked, took.megapixels.is_some()),
+        });
         history
     }
 

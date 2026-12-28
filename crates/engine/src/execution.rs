@@ -2883,6 +2883,10 @@ impl Engine {
         }
         self.read_journal(|j| j.gpu_births_after(after, limit))
     }
+    /// See `Journal::waited`.
+    pub(crate) fn waited(&self, record: &crate::journal::Execution) -> io::Result<u64> {
+        self.read_journal(|j| j.waited(record))
+    }
     /// See `Journal::run_times`.
     pub(crate) fn run_times(&self, function: &str, limit: usize, memory_limit_bytes: u64) -> io::Result<Vec<crate::journal::RunTime>> {
         self.read_journal(|j| j.run_times(function, limit, memory_limit_bytes))

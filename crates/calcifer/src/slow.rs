@@ -258,7 +258,7 @@ impl Calcifer {
         let took = counts(outcome).then(|| eta::Took::of(&machine, started, outcome, None)).flatten();
         let (staged, took_ms) = match (&took, bar.lead_ms) {
             (Some(took), Some(_)) if !took.stages.is_empty() => (true, took.total_ms() - took.lead_ms),
-            _ => (false, outcome.execution_ms as f64),
+            _ => (false, outcome.execution_ms.saturating_sub(outcome.waited_ms) as f64),
         };
         // Less what it spent downloading weights in that time: timed from its first stage, what came before is out already.
         let entered = lock(&self.live).get(id).map(|live| live.entered.clone()).unwrap_or_default();

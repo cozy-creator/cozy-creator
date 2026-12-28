@@ -75,6 +75,61 @@ fn a_rewrite_is_quoted_the_model_it_calls() {
     });
 }
 
+/// Once a machine has run a function that calls others, the next is quoted that run's time without its calls' waits (cl-1822). One of a
+/// `.wasm` package has no `measurements`.
+#[test]
+fn a_run_of_calls_times_the_next_without_its_waits() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let dir = root.path().join("film");
+        std::fs::create_dir_all(&dir).unwrap();
+        super::made_new(&api, &dir, "Film", false).unwrap();
+        let film = api.projects.open(&api, &dir).unwrap().id.clone();
+        let hub = "https://hub.test";
+        fit::weighs(hub, crate::vlm::default_qwen4_checkpoint(), 37 * GB);
+        rental(&api, "card", 1, Some(1 << 40));
+        let store = api.projects.store(&api, &film).await.unwrap();
+        let ran = |byte: u8, target: &str, input: Value, measurements: Option<Value>| {
+            let (id, key) = (crate::RunId::mint([byte; 12]), format!("k-{byte}"));
+            let payload = v1::Json::parse(&input.to_string()).unwrap();
+            store.submit(&key, &key, crate::store::NewRun {
+                project: Some(film.clone()), id: id.clone(), kind: api::calcifer::Kind::Call, target: target.into(), hub: None, machine: None, pinned: false,
+                spec: v1::RunSpec { payload: Some(payload), ..Default::default() }, out_dir: super::landing(&dir), warnings: vec![], inputs: vec![], wants: None,
+                agreed: None, stays: vec![], batch: String::new(), job: None, task: crate::store::Task::None,
+            }).unwrap();
+            store.place(id.as_str(), "card").unwrap();
+            assert!(store.mark_sent(id.as_str(), "card").unwrap());
+            store.accept(id.as_str(), "card", &v1::RunState { id: id.to_string(), number: u64::from(byte), state: "running".into(), started_at_ms: 1, ..Default::default() }).unwrap();
+            let measurements = measurements.map(|own| v1::Json::parse(&own.to_string()).unwrap());
+            let outcome = v1::Outcome { status: "succeeded".into(), execution_ms: 53_888, waited_ms: 39_888, gpu: "NVIDIA H100".into(), measurements, ..Default::default() };
+            store.settle(id.as_str(), &outcome, 1).unwrap();
+        };
+        ran(1, "_/prompt-enhancer/enhance@0.30.0", json!({"prompt": "a boat"}), Some(json!({"execution": null, "attribution": {"stages": {"Writing": {"started_unix_ms": 1, "ended_unix_ms": 53_000, "total_ms": 53_000}}}})));
+        ran(2, "journeys/ends/tell@0.1.0", json!({"prompt": "a boat"}), None);
+        ran(3, "journeys/ends/draw@0.1.0", json!({"prompt": "a boat", "steps": 4}), None);
+        let ask = api::calcifer::RunRequest {
+            target: "prompt-enhancer/enhance".into(), on: vec![On::Machine("card".into())], project: Some(film.clone()), hub: hub.into(),
+            input: json!({"prompt": "a train"}).as_object().cloned(), ..Default::default()
+        };
+        let said = crate::runs::estimate_asked(&api, "next", &ask, Default::default()).await.map_err(|refused| refused.0.into_message()).unwrap().0;
+        let quoted = &said.machines[0];
+        let takes = quoted.finish_ms.unwrap() - quoted.start_ms.unwrap();
+        assert!((13_990..=14_010).contains(&takes) && quoted.basis == v1::Basis::Measured, "{quoted:?}");
+        let scope = crate::private_io::of_path(&dir).unwrap();
+        let takes = async |steps: u32| {
+            let input = json!({"prompt": "a train", "steps": steps}).as_object().unwrap().clone();
+            crate::private_io::context(scope.clone(), async { api.calcifer.away_ms("journeys/ends/draw", &input) }).await
+        };
+        // Nothing of it scales with its steps, so its 4 say nothing of 40.
+        assert_eq!((takes(4).await, takes(40).await), (vec![("NVIDIA H100".to_owned(), 14_000.0)], vec![]));
+        let (runs, own) = crate::private_io::context(scope.clone(), async { api.calcifer.prior_runs("journeys/ends/tell@0.1.0", "card") }).await;
+        assert_eq!((runs.iter().map(|run| run.ms).collect::<Vec<_>>(), own), (vec![14_000.0], 1));
+        drop(store);
+        api.down().await.unwrap();
+    });
+}
+
 /// An official rewriter's checkpoint is sent as its machine would find it (`resolve_official_plan`, whose test names the same), and one
 /// chosen on the box by the part that's read of it, so that its quote never counts the rest.
 #[test]
