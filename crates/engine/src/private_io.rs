@@ -29,7 +29,6 @@ struct Verified {
     records: OnceLock<Arc<Records>>,
     /// Held while they're opened, which may never end.
     opening: Mutex<()>,
-    roots: Mutex<crate::storage::Roots>,
     unfinished: Mutex<Unfinished>,
 }
 
@@ -379,7 +378,6 @@ pub(crate) fn register(
             store: Mutex::new(None),
             records: OnceLock::new(),
             opening: Mutex::default(),
-            roots: Mutex::default(),
             unfinished: Mutex::default(),
         });
         let _opening = now.opening.lock().unwrap();
@@ -579,16 +577,6 @@ pub(crate) fn rest(rests: &BTreeMap<String, u64>, kept: &[LocalPrivateStorage]) 
     kept.iter().filter_map(|storage| opened_records(&storage.project_id)).for_each(|records| records.kept());
 }
 
-pub(crate) fn retain(
-    descriptor: &LocalPrivateStorage,
-    objects: &[tensorfs::format::ObjectRef],
-) -> io::Result<()> {
-    let scope = verified_scope(descriptor)?;
-    let storage = store(&scope.descriptor)?;
-    let retained = scope.roots.lock().unwrap().add(&storage, objects);
-    retained
-}
-
 /// The scope a project is open in, not kept open by this.
 #[derive(Clone)]
 pub(crate) struct Open(String, Option<Weak<Verified>>);
@@ -661,7 +649,6 @@ pub(crate) fn close(descriptor: &LocalPrivateStorage, actor: &str) -> io::Result
             "private input/output handles are still in use",
         ));
     }
-    *scope.roots.lock().unwrap() = crate::storage::Roots::default();
     *store = None;
     drop(store);
     all.remove(&descriptor.project_id);

@@ -2482,6 +2482,29 @@ impl Desk {
     }
 }
 
+/// Before an ordinary project is deleted, its settings can name the joined computers that have runs of it, left ones too: those stay there.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_names_the_joined_computers_with_its_runs() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
+    let named = async || {
+        let answer = super::read(axum::extract::State(api.clone()), axum::extract::Path(project.id.clone())).await.unwrap();
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice::<VaultStatus>(&body).unwrap().joined
+    };
+    let (desk, other) = (Desk::start("desk").await, Desk::start("other").await);
+    for one in [&desk, &other] { one.join(&api, one.server.address(), temp.path()).await; }
+    assert_eq!(named().await, Vec::<String>::new());
+    desk.made(&api, &project.root, None, "");
+    assert_eq!(named().await, ["desk"]);
+    let ended = crate::store::MachineRow { state: api::calcifer::MachineState::Ended, ..api.calcifer.store().machine("desk").unwrap().unwrap() };
+    api.calcifer.store().put_machine(&ended).unwrap();
+    assert_eq!(named().await, ["desk"], "left since");
+    api.machines.close();
+}
+
 /// The way to `machine`, silent for good once `most` bytes came from there: every connection stays open.
 async fn silent_after(machine: &str, most: i64) -> String {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
