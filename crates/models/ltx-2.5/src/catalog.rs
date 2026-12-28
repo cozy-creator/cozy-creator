@@ -12,7 +12,7 @@ use crate::shared::RATIO_4_EXTRA_JSON;
 pub struct GenerateInput {
     #[cozy(default)]
     pub prompt: PromptInput,
-    #[cozy(default = 5.0, range(1.0..=20.0), alias = "duration", extra_json = "{\"step\":1,\"unit\":\"s\"}")]
+    #[cozy(default = 5.0, range(1.0..=20.0), alias = "duration", hidden, inferable, extra_json = "{\"step\":1,\"unit\":\"s\",\"max_when\":[{\"field\":\"resolution\",\"values\":[\"1080p\"],\"max\":12.0}]}")]
     pub duration_s: f64,
     #[cozy(extra_json = RATIO_4_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,

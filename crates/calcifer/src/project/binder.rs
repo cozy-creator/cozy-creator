@@ -629,9 +629,11 @@ impl<'a> Binder<'a> {
             return None;
         }
         let raw_val = enhanced.inferred_params.get(&field.name)?;
-        let spec = api::param_inference::InferableParamSpec::from_interface_field(
+        let spec = api::param_inference::InferableParamSpec::from_interface_field_for_inputs(
+            self.call.callable,
             &field.name,
             field,
+            self.call.fields,
         )?;
         api::param_inference::sanitize_param_value(raw_val, &spec)
     }
@@ -6083,5 +6085,38 @@ mod tests {
             let sent = bound(callable, json!({"prompt": "Extend <edit:src>", "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}}), every.clone());
             assert_ne!(sent.payload["edit_frame"].get("preserve_interior"), Some(&json!(true)), "{package}");
         }
+
+        // LTX 2.5 at 1080p clamps inferred `duration_s > 12` down to `12.0` so hidden duration
+        // inference never triggers `InvalidInput`, while 720p keeps `16.0` and explicit user
+        // `duration_s=16` at 1080p remains untouched (for explicit package validation).
+        let ltx = api::builtins::find("ltx-2.5").unwrap().interface();
+        let ltx_gen = ltx.callables.iter().find(|c| c.name == "generate").unwrap();
+        let ltx_1080p = bound(
+            ltx_gen,
+            json!({"prompt": "a 16-second tracking shot", "resolution": "1080p"}),
+            json!({"duration_s": 16.0}),
+        );
+        assert_eq!(ltx_1080p.payload["duration_s"], json!(12.0));
+        assert_eq!(
+            ltx_1080p.inferred_params,
+            BTreeMap::from([("duration_s".into(), json!(12.0))])
+        );
+        let ltx_720p = bound(
+            ltx_gen,
+            json!({"prompt": "a 16-second tracking shot", "resolution": "720p"}),
+            json!({"duration_s": 16.0}),
+        );
+        assert_eq!(ltx_720p.payload["duration_s"], json!(16.0));
+        assert_eq!(
+            ltx_720p.inferred_params,
+            BTreeMap::from([("duration_s".into(), json!(16.0))])
+        );
+        let ltx_1080p_explicit = bound(
+            ltx_gen,
+            json!({"prompt": "a 16-second tracking shot", "resolution": "1080p", "duration_s": 16.0}),
+            json!({"duration_s": 10.0}),
+        );
+        assert_eq!(ltx_1080p_explicit.payload["duration_s"], json!(16.0));
+        assert!(ltx_1080p_explicit.inferred_params.is_empty());
     }
 }
