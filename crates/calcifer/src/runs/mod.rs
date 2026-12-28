@@ -2462,6 +2462,35 @@ pub(crate) mod tests {
 
     const REWRITTEN: &str = "A tabby cat on a sunlit sill.";
 
+    /// What another machine finished is a file in its project's folder on this computer, whole, on every system (cl-1849).
+    #[test]
+    fn a_finished_picture_is_on_this_computers_disk() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, base, film) = film_of(offline(dir.path()), dir.path()).await;
+            up(&api, dir.path(), "rental");
+            let body = serde_json::json!({"target": "flux.3-klein/image", "on": ["rental"], "input": {"prompt": "a cat"}, "no_enhance": true});
+            let asked = reqwest::Client::new().post(format!("{base}/v1/projects/{film}/runs/submit")).header("idempotency-key", "cat").json(&body).send().await.unwrap();
+            assert!(asked.status().is_success(), "{}", asked.text().await.unwrap());
+            let run = run_that(&api, &film, "is sent", |row| row.state == crate::store::State::Accepted).await;
+            let picture = b"output-bytes";
+            let made = ::api::machine::Product { output: "image".into(), rev: 1, length: picture.len() as u64, digest: ::api::ids::Digest::of(picture).to_string(),
+                media_type: "image/webp".into(), ..Default::default() };
+            let store = || api.calcifer.run_store(run.id.as_str()).unwrap();
+            store().settle(run.id.as_str(), &::api::machine::Outcome { status: "succeeded".into(), outputs: vec![made], ..Default::default() }, 1).unwrap();
+            api.calcifer.export(&run.id);
+            for _ in 0..500 {
+                if store().outputs_to_export(run.id.as_str()).unwrap().is_empty() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let row = store().run(run.id.as_str()).unwrap().unwrap();
+            let path = api.calcifer.record(&row).unwrap().output[0].path.clone().expect("nothing landed");
+            assert!(path.starts_with(platform::durable::canonical(&dir.path().join("film")).unwrap().join("files")), "{}", path.display());
+            assert_eq!(std::fs::read(path).unwrap(), picture);
+            api.down().await.unwrap();
+        });
+    }
+
     /// A run whose prompt is to be rewritten is answered and listed at once, and its machine gets the rewriter's words, or its own if the
     /// rewriter failed. Asked again meanwhile, it's the same run.
     #[test]
