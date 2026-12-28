@@ -388,6 +388,14 @@ const alone = ({ after, made_on, ...body }: AssetPatch): AssetPatch => {
   return { ...body, ...(Object.keys(heads).length ? { made_on: heads } : {}) }
 }
 const LANDED_MS = 1200
+/** A take that has just come, to be said. */
+interface Landed {
+  id: NodeId
+  name: string
+  takeId?: string
+  number: number
+  sha256?: string
+}
 const CLEAR_OF_FRAME = 24
 
 /** A picture its words mention, faded behind them. */
@@ -596,7 +604,7 @@ export class CanvasStore {
   private seen = false
   private gone = false
   private overPart: Element | null = null
-  private landedNow: { id: NodeId; name: string; takeId?: string; number: number; sha256?: string }[] = []
+  private landedNow: Landed[] = []
   private landedTimer = 0
   private readonly lifecycle = new AbortController()
   /** What each answer of its chats was thought from, by turn, as this page heard it: it's only ever live, so nothing else keeps it. */
@@ -4413,7 +4421,7 @@ export class CanvasStore {
     this.landedNow.push({ id, name, takeId, number, sha256 })
     clearTimeout(this.landedTimer)
     this.landedTimer = (typeof window !== "undefined" ? window.setTimeout : setTimeout)(
-      () => this.sayLanded(),
+      () => void this.sayLanded(),
       LANDED_MS,
     ) as unknown as number
   }
@@ -4426,40 +4434,52 @@ export class CanvasStore {
     return branch(turns, endOf(turns, rec.ui.chat)).turns.some((turn) => turn.number === number)
   }
 
-  private sayLanded() {
-    const landed = this.landedNow
-      .splice(0)
-      .filter(({ id, number }) => {
-        const rec = this.getById(id)
-        return Boolean(rec && !this.lookedAt(rec.localName, number))
-      })
-    if (!landed.length) return
-    const [{ id, name, takeId, number, sha256 }] = landed
-    const currentName = () => this.getById(id)?.localName ?? name
-    const viewAction = {
+  private async sayLanded() {
+    const landed = this.landedNow.splice(0)
+    const read = await Promise.all(landed.map(async (one) => ({ one, remarks: await this.remarksOn(one) })))
+    // As it is once they're read: a box can be gone by then, or its take looked at.
+    const told = read.filter(({ one: { id, number } }) => {
+      const rec = this.getById(id)
+      return Boolean(rec && !this.lookedAt(rec.localName, number))
+    })
+    for (const { one, remarks } of told) if (remarks.length) this.sayReady(one, remarks)
+    const plain = told.filter(({ remarks }) => !remarks.length).map(({ one }) => one)
+    if (plain.length === 1) return this.sayReady(plain[0])
+    if (!plain.length) return
+    this.note(`${plain.length} renders are ready: ${[...new Set(plain.map((one) => this.landedIn(one)))].join(", ")}`, undefined, { action: this.viewOf(plain[0]) })
+  }
+
+  private landedIn({ id, name }: Landed): string {
+    return this.getById(id)?.localName ?? name
+  }
+
+  /** What the take's tool told the person (`req.warn`). What its run says for developers stays with the run. */
+  private async remarksOn({ id, takeId, number }: Landed): Promise<string[]> {
+    const take = this.getById(id)?.asset?.prefixes?.find((held) => (takeId ? held.id === takeId : held.number === number))
+    if (!this.projectId || !take?.said?.length || !take.run) return []
+    const run = await this.client.run({ project: this.projectId, run: take.run }).catch(() => undefined)
+    return (run?.adjustments ?? []).filter((said) => said.kind === "warn" && said.source === "handler").map((said) => said.reason)
+  }
+
+  private viewOf(one: Landed) {
+    return {
       label: "View",
       run: () => {
-        const target = currentName()
+        const target = this.landedIn(one)
         this.ports.openHere(target)
-        this.pickTake(
-          target,
-          this.get(target)?.asset?.prefixes?.find((held) => takeId && held.id === takeId)?.number ?? number,
-        )
+        this.pickTake(target, this.get(target)?.asset?.prefixes?.find((held) => one.takeId && held.id === one.takeId)?.number ?? one.number)
       },
     }
-    if (landed.length > 1) {
-      return void this.note(
-        `${landed.length} renders are ready: ${[...new Set(landed.map((one) => this.getById(one.id)?.localName ?? one.name))].join(", ")}`,
-        undefined,
-        { action: viewAction },
-      )
-    }
-    const target = currentName()
+  }
+
+  private sayReady(one: Landed, remarks: string[] = []) {
+    const target = this.landedIn(one)
     const noun = this.get(target)?.asset?.noun ?? "take"
-    this.note(`${noun.charAt(0).toUpperCase()}${noun.slice(1)} ${number} of ${target} is ready`, undefined, {
-      action: viewAction,
-      picture: sha256 && this.projectId ? { project: this.projectId, sha256 } : undefined,
-    })
+    const offer = { action: this.viewOf(one), picture: one.sha256 && this.projectId ? { project: this.projectId, sha256: one.sha256 } : undefined }
+    if (!remarks.length) return void this.note(`${noun.charAt(0).toUpperCase()}${noun.slice(1)} ${one.number} of ${target} is ready`, undefined, offer)
+    // A note is one line, cut short at its end: what was said comes first. Opened, it says all.
+    const [first, ...rest] = remarks
+    this.note(`${first} (${target}, ${noun} ${one.number}${rest.length ? `, and ${rest.length} more` : ""})`, undefined, { ...offer, remedy: rest.join(" ") || undefined })
   }
 
   /** Cancels are never held up by an upload, and a render that waits for one is never sent. */
