@@ -4,7 +4,7 @@ use std::time::Duration;
 use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Value, json};
 
-use super::{Landed, apply, assets, divide, files_room_tests::stage, folder::Version, plain_tests::{self, deep}, vault::{self, locking_tests::VAULT_TEST_SERIAL}};
+use super::{Landed, apply, assets, copies, divide, files_room_tests::stage, folder::Version, now_ms, plain_tests::{self, deep}, purge, vault::{self, locking_tests::VAULT_TEST_SERIAL}};
 use crate::store::{MachineRow, RunFilter, RunJournal as _};
 
 /// A clip of `seconds` that shows `pattern`.
@@ -14,21 +14,31 @@ pub(super) fn filmed(at: &std::path::Path, pattern: &str, seconds: u32) {
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
 }
 
-/// In an encrypted project too, the interval its machine made goes into its film, and that film is the take.
+/// The interval its machine made goes into its film, and that film is the take, in an encrypted project too. Once both films are deleted for good, the part
+/// of the source that was sent for it is nowhere in the project.
 #[test]
-fn an_encrypted_projects_interval_becomes_a_take_of_its_film() {
+fn an_interval_becomes_a_take_of_its_film_and_leaves_nothing_of_a_deleted_one() {
     if !strassen_media::ffmpeg_available() || !strassen_media::ffprobe_available() {
         eprintln!("Skipping an interval's assembly, requires ffmpeg and ffprobe.");
         return;
     }
-    deep(async {
+    for encrypted in [true, false] { deep(async move {
         let _serial = VAULT_TEST_SERIAL.lock().await;
         let root = tempfile::tempdir().unwrap();
-        let (api, project, _vault) = stage(root.path(), 64 << 30);
+        let (api, project, _vault) = if encrypted {
+            let (api, project, vault) = stage(root.path(), 64 << 30);
+            (api, project, Some(vault))
+        } else {
+            let (api, project, _) = plain_tests::stage(root.path()).await;
+            super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+            (api, project, None)
+        };
         let (film, interval) = (root.path().join("film.mp4"), root.path().join("interval.mp4"));
         filmed(&film, "testsrc2=", 15);
         filmed(&interval, "color=c=blue:", 5);
         let source = project.folder.keep(&film).unwrap();
+        let made = Bytes::from(json!({"name": "Film", "exact": true, "kind": "video"}).to_string());
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(made)).await.unwrap();
         project.folder.update_lock(|lock| {
             lock.asset_mut("Film", "video").versions.push(Version { number: 1, files: [("video".to_owned(), source.clone())].into(), ..Default::default() });
         }).unwrap();
@@ -82,8 +92,37 @@ fn an_encrypted_projects_interval_becomes_a_take_of_its_film() {
         let take = take().unwrap();
         let made = take.files.get("video").unwrap_or_else(|| panic!("{:?}", take.failure));
         assert!(*made != digest && *made != source, "the take is the film with the interval in it");
+
+        let folder = &project.folder;
+        let staged = folder.dir.join(crate::runs::files::STAGED);
+        let [(plate, _)] = &store.run(id).unwrap().unwrap().inputs[..] else { panic!("one part was sent") };
+        let plate = std::fs::read(staged.join(hex::encode(plate.bytes()))).unwrap();
+        // Every file that has it, under whatever name.
+        let holds = || {
+            let (mut found, mut dirs) = (vec![], vec![folder.dir.clone()]);
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                    match entry.file_type().unwrap() {
+                        kind if kind.is_dir() => dirs.push(entry.path()),
+                        kind if kind.is_file() && std::fs::read(entry.path()).is_ok_and(|held| held == plate) => found.push(entry.path()),
+                        _ => {}
+                    }
+                }
+            }
+            found
+        };
+        assert!(!holds().is_empty());
+        until("the render is over", &|| { let walk = folder.walk_now().unwrap().walk; walk.runs.is_empty() && walk.landing.is_empty() }).await;
+        // The source first: the edited film needs it until it goes too.
+        for name in ["Film", "Part"] {
+            let _ = assets::delete(State(api.clone()), Path((project.id.clone(), name.to_owned()))).await.unwrap();
+            purge::purge(folder, now_ms() + purge::window_ms() + 1).unwrap();
+            assert_eq!(folder.lock().unwrap().files.contains_key(&source), name == "Film", "encrypted {encrypted}, {name} deleted");
+        }
+        copies::clear(&api, folder).unwrap();
+        assert!(holds().is_empty(), "encrypted {encrypted}: {:?}", holds());
         api.down().await.unwrap();
-    });
+    }); }
 }
 
 /// A shot longer than H3 makes in one go is divided where H3 can end a go, by a run of `divide`, and its box can be saved with the answer.

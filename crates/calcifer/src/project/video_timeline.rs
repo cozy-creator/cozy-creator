@@ -274,9 +274,11 @@ pub(super) fn clip(folder: &Folder, value: &Value, id: &str, plate: &str) -> Res
     let dir = scratch(folder)?;
     let file = dir.path().join("plate.mp4");
     run.materialize(index, &file).map_err(bad)?;
+    let digest = folder::hash(&file)?;
+    let clips = crate::private_io::cache(crate::private_io::of_path(&folder.dir)?.as_ref(), dir.path().to_owned(), "clips")?;
     Ok(Plate {
-        digest: folder::hash(&file)?,
-        file,
+        file: crate::runs::clip::keep(&clips, plate, &file, &digest).map_err(bad)?,
+        digest,
         warnings: run.warnings,
         _dir: dir,
     })

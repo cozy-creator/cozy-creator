@@ -336,11 +336,11 @@ async fn the_pieces_of_a_deleted_film_go_with_it() {
     let clips = folder.dir.join(crate::private_io::OWN).join("clips");
     let staged = folder.dir.join(files::STAGED);
     for dir in [&clips, &staged] { std::fs::create_dir_all(dir).unwrap(); }
-    // As `Clips::cut` names them, by the first of its source's hash.
     let cut = |of: &str, bytes: &[u8]| {
-        let digest = api::ids::Digest::of(bytes);
-        let at = [clips.join(format!("{}.0123456789abcdef.mp4", &super::folder::hex_of(of)[..48])), staged.join(hex::encode(digest.bytes()))];
-        for path in &at { std::fs::write(path, bytes).unwrap(); }
+        let (digest, made) = (api::ids::Digest::of(bytes), root.path().join("made.mp4"));
+        std::fs::write(&made, bytes).unwrap();
+        let at = [crate::runs::clip::keep(&clips, of, &made, &digest.to_string()).unwrap(), staged.join(hex::encode(digest.bytes()))];
+        std::fs::write(&at[1], bytes).unwrap();
         (digest.to_string(), at)
     };
     let (piece, at) = cut(&film, b"a piece of it");

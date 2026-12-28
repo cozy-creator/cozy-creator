@@ -292,6 +292,15 @@ fn key(source: &Path, range: Range, fps: f64) -> Option<String> {
 /// How much of its source's name a clip's has.
 const STEM: usize = 48;
 
+/// `made`, of hash `sha256`, is a piece of the project's file `source` that wasn't cut here: it goes into `dir`, the project's clips, under a name that begins
+/// with its source's hash, so it goes when that does (`project/copies.rs`).
+pub(crate) fn keep(dir: &Path, source: &str, made: &Path, sha256: &str) -> std::io::Result<PathBuf> {
+    let [source, its] = [source, sha256].map(|of| of.trim_start_matches("sha256:"));
+    let kept = dir.join(format!("{source}.{}.{}", &its[..16], made.extension().unwrap_or_default().to_string_lossy()));
+    fs::rename(made, &kept)?;
+    Ok(kept)
+}
+
 /// Whether the clip called `name` was cut from the project's file of this hash.
 pub(crate) fn is_of(name: &str, sha256: &str) -> bool {
     sha256.trim_start_matches("sha256:").get(..STEM).is_some_and(|start| name.starts_with(start))
