@@ -1,6 +1,6 @@
 // What the timeline's Render buttons say before anything is paid. Calcifer says what a render makes (`will_make`); nothing here works it out.
-import type { WillMake } from "../../api/calcifer"
-import { shotById, shotDisplayLabel, shotNameKey, type VideoPlanV2 } from "./videoPlan"
+import type { ShotFilm, WillMake } from "../../api/calcifer"
+import { playingFilmForShot, shotById, shotDisplayLabel, shotNameKey, type VideoPlanV2 } from "./videoPlan"
 
 export interface RenderButton {
   readonly label: string
@@ -12,7 +12,7 @@ export interface RenderButton {
 }
 
 /** The shots `ids`, as a person reads them. */
-export const namesOf = (plan: VideoPlanV2, ids: readonly string[]) => ids.map((id) => shotDisplayLabel(shotById(plan, id) ?? { id, frames: 1, prompt: "" }))
+const namesOf = (plan: VideoPlanV2, ids: readonly string[]) => ids.map((id) => shotDisplayLabel(shotById(plan, id) ?? { id, frames: 1, prompt: "" }))
 const listed = (names: readonly string[]) => (names.length < 2 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`)
 
 /** "Render video". One that isn't made shot by shot has no `will`. */
@@ -29,10 +29,10 @@ export function videoButton(plan: VideoPlanV2, will: WillMake | null | undefined
   return { label: `${label} (${names.length} ${names.length === 1 ? "shot" : "shots"})`, title: `Renders ${listed(names)}, then puts the video together.`, makes }
 }
 
-/** "Render shot" of one that has a film (`again`) or none. `after`: the shots that read its frames, by name. */
-export function shotButton(plan: VideoPlanV2, shotId: string, will: WillMake | null | undefined, again: boolean, after: readonly string[]): RenderButton {
+/** "Render shot". `readers`: the shots that read its frames, at first or second hand. */
+export function shotButton(plan: VideoPlanV2, shotId: string, will: WillMake | null | undefined, films: readonly ShotFilm[] | undefined, readers: readonly string[]): RenderButton {
   const shot = shotById(plan, shotId)
-  const label = again ? "Regenerate shot" : "Render shot"
+  const label = playingFilmForShot(films, shotId) ? "Regenerate shot" : "Render shot"
   if (!will) {
     const refused = shot?.prompt.trim() ? undefined : "Add a script before rendering this shot."
     return { label, title: refused ?? "Render the video", refused }
@@ -43,6 +43,7 @@ export function shotButton(plan: VideoPlanV2, shotId: string, will: WillMake | n
   if (refused) return { label, title: refused, refused, makes }
   const own = namesOf(plan, [shotId])[0]!
   const first = namesOf(plan, makes.filter((id) => shotNameKey(id) !== shotNameKey(shotId)))
+  const after = namesOf(plan, readers.filter((id) => playingFilmForShot(films, id)))
   const stale = after.length ? ` ${listed(after)} ${after.length === 1 ? "keeps its film" : "keep their films"}, marked as made for earlier words.` : ""
   return {
     label: first.length ? `Render ${makes.length} shots` : label,
