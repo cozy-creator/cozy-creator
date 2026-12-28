@@ -244,7 +244,7 @@ async fn a_box_that_came_back_after_its_time_keeps_what_it_makes() {
         ok("DELETE", &a, "assets/one", Value::Null).await;
         ends(&a);
         ok("POST", &a, "history/undo", json!({})).await;
-        assert_eq!(numbers(&a.1, "one", false), []);
+        assert!(numbers(&a.1, "one", false).is_empty());
         ok("POST", &a, "assets/one/versions", json!({"source": file})).await;
         whole(&a).await;
         assert_eq!((numbers(&a.1, "one", false), numbers(&a.1, "one", true)), (vec![2], vec![2]), "round {round}");

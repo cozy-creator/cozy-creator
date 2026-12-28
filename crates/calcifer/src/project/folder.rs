@@ -1366,7 +1366,12 @@ impl Lock {
             row.held_media = media;
             row.held = pin.filter(|pin| !row.on_record().any(|version| version.files.values().any(|file| file == pin)));
         }
-        self.bury(&key);
+        // Deleted before, and back without its files since: what a render of it still brings has its three hours from now, not from then.
+        if !self.bury(&key)
+            && let Some(row) = self.buried(name, id, |held| !id.is_empty() && held.id == id).cloned().and_then(|at| self.assets.get_mut(&at))
+        {
+            row.deleted_ms = Some(super::now_ms());
+        }
     }
 
     /// The tombstone row a delete of box `id` (else of `name`) set aside, the latest.
