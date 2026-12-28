@@ -502,13 +502,15 @@ impl ExpertFit {
     ) -> bool {
         let Some(now) = self.slots.filter(|_| self.resident) else { return false };
         self.state = state;
-        let slots = self.fewest();
-        let stays = |layers| self.fits(limits, Some(SlotLayers { layers, slots }), SPARE_BYTES);
-        let least = (1..now.layers).find(|&layers| stays(layers)).unwrap_or(now.layers);
         let (mut layers, mut given) = (now.layers, 0);
-        while given < owed && layers > least {
-            layers -= 1;
-            given += self.layers[layers].bytes_in_ram();
+        // With fewer slots than usual only for what others have to have.
+        for (slots, spare, asked) in [(self.fewest(), SPARE_BYTES, owed), (self.bare_least(), 0, needed)] {
+            let stays = |layers| self.fits(limits, Some(SlotLayers { layers, slots }), spare);
+            let least = (1..now.layers).find(|&layers| stays(layers)).unwrap_or(now.layers);
+            while given < asked && layers > least {
+                layers -= 1;
+                given += self.layers[layers].bytes_in_ram();
+            }
         }
         if given < needed {
             layers = 0;
@@ -1170,8 +1172,13 @@ pub(crate) mod tests {
         assert!(fit.give_back(card, state, (40 * layer, layer), ram_for(40)));
         assert!(fit.resident && fit.fits(card, fit.slots, 0));
         assert!(!fit.give_back(card, state, (40 * layer, 0), ram_for(40)));
+        let usual = fit.slots.unwrap();
         assert!(fit.give_back(card, state, (40 * layer, layer), ram_for(40)));
-        assert_eq!((fit.slots, fit.resident), (None, false));
+        assert!(fit.resident && fit.has_too_few() && fit.slots.unwrap().layers < usual.layers, "{:?} after {usual:?}", fit.slots);
+        while fit.resident {
+            assert!(fit.give_back(card, state, (40 * layer, layer), ram_for(40)));
+        }
+        assert_eq!(fit.slots, None);
         fit.take_back();
         assert!(fit.choose(card, state, ram_for(40)));
         assert_eq!(fit.slots, Some(all));
