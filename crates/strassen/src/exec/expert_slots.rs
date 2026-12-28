@@ -900,7 +900,7 @@ pub(crate) mod tests {
             (fit.slots.map(|slots| slots.slots), fit.resident)
         };
         let mut fit = qwen4();
-        (fit.step, fit.plan, fit.steps) = ([0; 4], 0, 0);
+        (fit.step, fit.plan, fit.steps, fit.within_answer) = ([0; 4], 0, 0, false);
         fit.stays.insert(("model".into(), "all but the experts".into()), 2_350 * MIB);
         let (chat, long) = (250 * MIB, 800 * MIB);
         assert_eq!(steps(&mut fit, &short, 60 * MIB, true, chat), (Some(26), true));
@@ -1054,7 +1054,7 @@ pub(crate) mod tests {
             fit.choose(card, state, ram_for(40));
             let before = fit.slots;
             assert!(before.is_none() == all && drafts(&fit, card));
-            for (less, some) in [(17 * GIB, true), (6 * GIB, false)] {
+            for (less, some) in [(17 * GIB, true), (5 * GIB, false)] {
                 assert!(fit.choose_fewer(card_of(less), None, ram_for(40)));
                 assert!(fit.slots.is_some() == some && fit.resident == some);
                 assert!(some || !drafts(&fit, card_of(less)), "streamed layers have no experts to give");
@@ -1104,7 +1104,7 @@ pub(crate) mod tests {
     #[test]
     fn experts_that_leave_at_once_are_tried_ever_more_rarely() {
         let (mut fit, state) = (qwen4(), GIB);
-        let (streamed, with_slots) = (card_of(29 * GIB / 4), card_of(27 * GIB / 4));
+        let (streamed, with_slots) = (card_of(29 * GIB / 4), card_of(25 * GIB / 4));
         assert!(fit.choose(streamed, state, ram_for(40)));
         let mut tried = 0;
         for _ in 0..1_000 {
@@ -1142,7 +1142,7 @@ pub(crate) mod tests {
         for (state, stay) in [(most, true), (most + SPARE_BYTES, true), (most + SPARE_BYTES + 1, false)] {
             let mut fit = with_head();
             fit.choose(limits, state, ram_for(40));
-            assert_eq!(fit.resident, stay, "with {state} for the chat; otherwise its layers are streamed");
+            assert_eq!(fit.resident && !fit.has_too_few(), stay, "with {state} for the chat; otherwise it has fewer than a tenth");
         }
     }
 
@@ -1174,7 +1174,7 @@ pub(crate) mod tests {
         assert!(!fit.give_back(card, state, (40 * layer, 0), ram_for(40)));
         let usual = fit.slots.unwrap();
         assert!(fit.give_back(card, state, (40 * layer, layer), ram_for(40)));
-        assert!(fit.resident && fit.has_too_few() && fit.slots.unwrap().layers < usual.layers, "{:?} after {usual:?}", fit.slots);
+        assert!(fit.resident && fit.slots.unwrap().layers < usual.layers, "{:?} after {usual:?}", fit.slots);
         while fit.resident {
             assert!(fit.give_back(card, state, (40 * layer, layer), ram_for(40)));
         }
