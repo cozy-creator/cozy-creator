@@ -1,0 +1,21 @@
+name: xs300-build
+# Throwaway (xs-300): the journeys' program, for a run by hand.
+on:
+  push:
+    branches: ['proof/xs-300-journeys']
+    paths: ['.github/workflows/xs300-build.yaml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --locked --profile rc-dev --bin cozy-journeys && target/rc-dev/cozy-journeys --help | head -5
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cozy-journeys
+          path: target/rc-dev/cozy-journeys
+          retention-days: 3
