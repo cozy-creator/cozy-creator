@@ -964,10 +964,17 @@ impl Pending {
         if self.job.is_empty() { key } else { &self.job }
     }
 
-    /// The part of its film it makes anew: what it was asked, else as its version holds it.
+    /// The timeline shot it makes anew: what it was asked, else as its version holds it.
     pub(crate) fn interval(&self) -> Option<&str> {
-        let made = || self.version.fields.as_ref()?.get("video_span")?.as_str();
-        self.take.as_ref().map_or_else(made, |take| take.video_span.as_deref())
+        let made = || {
+            self.version
+                .fields
+                .as_ref()?
+                .get("video_shot")
+                .or_else(|| self.version.fields.as_ref()?.get("video_span"))?
+                .as_str()
+        };
+        self.take.as_ref().map_or_else(made, Take::target_video_shot)
     }
 
     /// Approved when it lands (`--approve`).
@@ -1078,7 +1085,10 @@ pub(crate) struct Take {
     /// The destination of a generated Character take, independent of later edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
-    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    /// Render/regenerate one shot in a v2 `video_timeline` (plus transitive dependents).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_shot: Option<String>,
+    /// Legacy v1 alias for `video_shot`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_span: Option<String>,
     /// Explicit seed override for this take (`cozy render --seed`).
@@ -1096,6 +1106,11 @@ pub(crate) struct Take {
 }
 
 impl Take {
+    /// Target timeline shot ID (`video_shot`, falling back to legacy `video_span`).
+    pub(crate) fn target_video_shot(&self) -> Option<&str> {
+        self.video_shot.as_deref().or(self.video_span.as_deref())
+    }
+
     /// Someone reads a message's answer as it's written. A box rendered, a chat's too, is one of what may be many.
     pub(super) fn priority(&self) -> api::machine::Priority {
         match self.chat.as_ref().is_some_and(|asked| asked.waited) {

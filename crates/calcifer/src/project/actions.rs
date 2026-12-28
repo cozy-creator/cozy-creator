@@ -150,7 +150,7 @@ fn same(a: &Take, b: &Take, own: Option<u64>) -> bool {
         && (a.seed == b.seed || b.seed.is_none() && a.seed == own)
         && rewriter(a) == rewriter(b)
         && a.no_enhance == b.no_enhance
-        && a.video_span == b.video_span
+        && a.target_video_shot() == b.target_video_shot()
         && a.character_look == b.character_look
 }
 

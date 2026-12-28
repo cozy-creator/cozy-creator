@@ -1,10 +1,31 @@
-//! Project video timeline. All intervals are zero-based and end-exclusive.
-//! Drafts may have gaps and empty prompts. Rendering requires a complete plan.
-use std::collections::BTreeSet;
+//! Canonical `video_timeline` v2 schema, v1 -> v2 upgrade, structural validation,
+//! topological DAG scheduling, 5-tier cycle elimination, H3 frame-grid planning,
+//! and multi-track FFmpeg assembly (`cl-1845`).
+//!
+//! All frame intervals are 0-based and half-open `[start, end)` on `timeline.fps`.
+//! Drafts may contain unplaced shots or gaps; rendering/assembly compiles full `[0, frames)` coverage.
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::{MediaError, Result};
+use crate::{FrameGrid, MediaError, Result};
+
+pub const TIMELINE_V1: u32 = 1;
+pub const TIMELINE_V2: u32 = 2;
+pub const MAX_SHOT_FRAMES_H3: u32 = 362;
+pub const MAX_SHOT_KEYFRAMES: usize = 16;
+pub const MAX_ASSEMBLY_PIECES: usize = 64;
+pub const MAX_AUDIO_LANES: u8 = 4;
+pub const MAX_TAKE_HISTORY: usize = 16;
+pub const VALID_CARRIED_FRAMES: [u32; 3] = [22, 39, 56];
+
+/// Default MiniMax-H3 go cadence: 24 fps, `17n + 5` grid in `124..=362`, carrying 22 frames.
+pub const H3_DEFAULT_GOES: Goes = Goes {
+    fps: 24,
+    grid: FrameGrid::new(17, 5, 124, 362),
+    carries: 22,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,37 +34,460 @@ pub struct Rate {
     pub den: u32,
 }
 
+impl Rate {
+    /// Floating-point frames per second (`num / den`).
+    pub fn as_f64(self) -> f64 {
+        f64::from(self.num) / f64::from(self.den.max(1))
+    }
+
+    /// Whether this rate equals `fps` exactly (`num == den * fps`).
+    pub fn equals_int(self, fps: u32) -> bool {
+        self.den > 0 && u64::from(self.num) == u64::from(self.den) * u64::from(fps)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum VideoTrack {
+    V1,
+    V2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipAudioMode {
+    /// Play this clip's shot audio (default on V1).
+    UseShot,
+    /// Mute this clip's audio so underlying V1 / EditSource audio stays unbroken (default on V2).
+    Mute,
+    /// Replace underlying V1 / EditSource audio for `[clip.at, clip.at + clip.len())`.
+    Replace,
+    /// Mix V2 clip audio on top of underlying V1 / EditSource audio.
+    Mix,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShotEditMode {
+    CharacterSwap,
+    HeadSwap,
+    MotionTransfer,
+    StyleTransfer,
+    VfxEdit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShotRefRole {
+    Reference,
+    Voice,
+    Style,
+    Motion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefMediaKind {
+    Image,
+    Video,
+    Audio,
+}
+
+/// Selector for a single frame extracted from another shot in the same timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FrameSelector {
+    /// 0-based frame index inside the target shot's editorial window `[0, shot.frames)`.
+    Frame { frame: u32 },
+    /// Seconds from the target shot's start `[0.0, (shot.frames - 1) / fps]`.
+    Seconds { at_s: f64 },
+    /// Final editorial frame of the target shot (`shot.frames - 1`, never H3 tail padding).
+    Last,
+}
+
+impl FrameSelector {
+    /// Format as Cozy mention suffix without leading colon (`"172"`, `"7.2s"`, `"last"`).
+    pub fn selector_text(self) -> String {
+        match self {
+            Self::Frame { frame } => frame.to_string(),
+            Self::Seconds { at_s } => format!("{at_s}s"),
+            Self::Last => "last".to_owned(),
+        }
+    }
+
+    /// Resolve to a 0-based editorial frame index within `[0, shot_frames)`.
+    pub fn resolve_editorial_frame(self, shot_frames: u32, fps: Rate) -> Result<u32> {
+        if shot_frames == 0 {
+            return Err(MediaError::Config("Target shot has 0 frames.".into()));
+        }
+        let last = shot_frames - 1;
+        match self {
+            Self::Frame { frame } => {
+                if frame >= shot_frames {
+                    return Err(MediaError::Config(format!(
+                        "Frame {frame} is past target shot's {shot_frames} editorial frames (valid: 0..={last})."
+                    )));
+                }
+                Ok(frame)
+            }
+            Self::Seconds { at_s } => {
+                if !at_s.is_finite() || at_s < 0.0 {
+                    return Err(MediaError::Config(format!(
+                        "Timestamp {at_s}s must be finite and >= 0."
+                    )));
+                }
+                let fps_f = fps.as_f64();
+                let raw = at_s * fps_f;
+                // Allow within half a frame of the final editorial frame (e.g. `4.95s` on 120f @ 24fps).
+                if raw > f64::from(shot_frames) - 0.5 + 1e-6 {
+                    return Err(MediaError::Config(format!(
+                        "Timestamp {at_s}s is past target shot's {shot_frames} editorial frames (max {:.3}s).",
+                        f64::from(last) / fps_f
+                    )));
+                }
+                Ok((raw.round() as u32).min(last))
+            }
+            Self::Last => Ok(last),
+        }
+    }
+}
+
+/// One non-time-aligned input chip in a shot's Reference Tray.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShotRef {
+    /// Canvas node mention (`<Hero>`, `<Hero.2>`, `<Video1:48-120>`, `<Video1:7.2s>`).
+    Mention {
+        mention: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<ShotRefRole>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice_owner: Option<String>,
+    },
+    /// Cross-shot frame reference within THIS timeline (`<seg1:7.2s>`, `<seg1:172>`, `<seg1:last>`).
+    ShotFrame {
+        shot_id: String,
+        selector: FrameSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// Optional subject isolation hook for Phase 4 unified continuity (`None` = full frame).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<String>,
+    },
+    /// Content-addressed frozen project file (`sha256:<64 hex>`).
+    Digest {
+        sha256: String,
+        media: RefMediaKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        take_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+}
+
+/// Pinned keyframe inside a shot at an exact timestamp (`cr-757`).
+/// `at_s == 0.0` unifies `first_frame`; `round(at_s * fps) == shot.frames - 1` unifies `last_frame`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShotKeyframe {
+    /// `<Image>`, `<Video1:7.2s>`, `<seg1:7.2s>`, `<seg1:last>`, or frozen `sha256:<64 hex>`.
+    pub image: String,
+    /// Seconds from the start of THIS shot (`0.0 <= at_s`, `round(at_s * fps) < shot.frames`).
+    pub at_s: f64,
+}
+
+fn default_carried_frames() -> u32 {
+    22
+}
+
+fn default_track_v1() -> VideoTrack {
+    VideoTrack::V1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Latent/motion continuation from another shot in the same timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Source {
-    /// Output frame where the trimmed clip begins.
+pub struct ContinueFrom {
+    pub shot_id: String,
+    /// Must be 22, 39, or 56 (H3 `CONTEXT_FRAMES`).
+    #[serde(default = "default_carried_frames")]
+    pub carried_frames: u32,
+    /// Frame index in `shot_id` where continuation starts (`carried_frames..=prev.frames`).
+    /// `None` means `prev.frames` (enables zero-reencode latent handoff when `prev` ends on H3's grid).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_frame: Option<u32>,
+}
+
+/// Server-maintained binding to a concrete rendered take for one Shot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShotTake {
+    pub take_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Content-addressed rendered MP4 (`sha256:<64 hex>`).
+    pub video_sha256: String,
+    /// Exported H3 AVContext `.safetensors` tail latents (`sha256:<64 hex>`), if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latents_sha256: Option<String>,
+    /// Number of frames belonging to THIS shot in `video_sha256` starting at `content_offset_frames`
+    /// (`>= shot.frames`; equals H3's aligned `model_frames` or `new_model_frames`).
+    pub model_frames: u32,
+    /// Frame index in `video_sha256` where this shot's frame 0 begins:
+    /// `0` for standalone / unjoined latent pickup; `out_frame` if H3 returned a joined pickup.
+    #[serde(default)]
+    pub content_offset_frames: u32,
+    /// Number of tail frames stored in `latents_sha256` (`0`, `22`, `39`, or `56`).
+    #[serde(default)]
+    pub latents_carry_frames: u32,
+    /// Content-addressed `effective_digest` (`sha256:<64 hex>`) of all resolved inputs for staleness check.
+    pub input_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+}
+
+/// One concrete `<= 15 s` MiniMax-H3 invocation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shot {
+    /// Unique identifier matching `[A-Za-z0-9_-]+`, case-insensitively unique, not `"self"`,
+    /// and containing at least one non-digit (so `<seg1:7.2s>` and `<seg1:172>` are unambiguous).
+    pub id: String,
+    /// Optional human-friendly display label (e.g. `"Shot A"`, `"Establishing Wide"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Optional stable UI palette index (`0..8`) shared across split clip slices of this shot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u8>,
+    /// Editorial duration of this shot in timeline frames (`1..=362`; when `continue_from` is
+    /// `Some`, `frames <= 362 - carried_frames`).
+    pub frames: u32,
+    /// Exact MiniMax-H3 script sent verbatim to the model for this shot.
+    pub prompt: String,
+    /// Optional latent/motion continuation from another shot. `None` = Hard Cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_from: Option<ContinueFrom>,
+    /// Non-time-aligned Reference Tray inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<ShotRef>,
+    /// Pinned temporal keyframes (`cr-757`, max 16, distinct quantized frames).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyframes: Vec<ShotKeyframe>,
+    /// Set only when this shot overlaps an `EditSourceClip` (`_/minimax-h3/edit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_mode: Option<ShotEditMode>,
+    /// Backend/Qwen-4-inferred audio routing flags (hidden from user UI per cl-1843).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hear_source_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turbo: Option<bool>,
+    /// Active rendered take binding for caching and assembly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<ShotTake>,
+    /// Preserved earlier takes (capped at 16) for user take-picking & Phase 5 director review.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub take_history: Vec<ShotTake>,
+}
+
+impl Shot {
+    /// Push prior active take to `take_history` (capped at `MAX_TAKE_HISTORY`) and bind `next`.
+    pub fn record_take(&mut self, next: ShotTake) {
+        if let Some(prev) = self.take.replace(next) {
+            self.take_history.push(prev);
+            if self.take_history.len() > MAX_TAKE_HISTORY {
+                let drop_count = self.take_history.len() - MAX_TAKE_HISTORY;
+                self.take_history.drain(0..drop_count);
+            }
+        }
+    }
+}
+
+/// One editorial placement of a slice `[in, out)` of a `Shot` on `V1` or `V2`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clip {
+    pub id: String,
+    pub shot_id: String,
+    #[serde(default = "default_track_v1")]
+    pub track: VideoTrack,
+    /// Output timeline frame where this clip begins (0-based).
     pub at: u32,
+    /// Inclusive start frame inside `shot_id`.
     #[serde(rename = "in")]
     pub start: u32,
+    /// Exclusive end frame inside `shot_id` (`start < end <= shot.frames`).
     #[serde(rename = "out")]
     pub end: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub take_id: Option<String>,
-    pub sha256: String,
+    /// Defaults to `use_shot` on `V1` and `mute` on `V2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_mode: Option<ClipAudioMode>,
+    /// Linear gain adjustment in dB when `audio_mode` is `use_shot | replace | mix` (`[-60.0, 12.0]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_gain_db: Option<f64>,
 }
 
+impl Clip {
+    pub fn len(&self) -> u32 {
+        self.end.saturating_sub(self.start)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.end <= self.start
+    }
+
+    pub fn end_at(&self) -> u32 {
+        self.at.saturating_add(self.len())
+    }
+
+    pub fn effective_audio_mode(&self) -> ClipAudioMode {
+        self.audio_mode.unwrap_or(match self.track {
+            VideoTrack::V1 => ClipAudioMode::UseShot,
+            VideoTrack::V2 => ClipAudioMode::Mute,
+        })
+    }
+}
+
+/// Time-aligned Edit Source layer (`<Edit:Video1>`) frame-locked underneath edited shots and `Keep` windows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Span {
+pub struct EditSourceClip {
     pub id: String,
+    /// Output timeline frame where the trimmed source starts.
+    pub at: u32,
+    /// Inclusive start frame in the source video.
+    #[serde(rename = "in")]
     pub start: u32,
+    /// Exclusive end frame in the source video (`start < end`).
+    #[serde(rename = "out")]
     pub end: u32,
-    pub prompt: String,
-    /// False continues the preceding shot when there is one.
-    pub cut: bool,
-    /// What holds in all of a shot that's longer than its model makes in one go, as Qwen-4 divided it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub same: Option<Same>,
-    /// What happens in each of its segments. They fill it, and a line between two is no cut.
+    pub take_id: Option<String>,
+    pub sha256: String,
+    /// Display/rename-tracked mention (`<Video1>`); execution always resolves `sha256` from `lock.files`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub segments: Option<Vec<Segment>>,
+    pub source_mention: Option<String>,
+    /// Keep original source soundtrack continuously across `Keep` & `Edit` windows unless a shot sets `generate_audio: true`.
+    #[serde(default = "default_true")]
+    pub retain_audio: bool,
 }
 
+impl EditSourceClip {
+    pub fn len(&self) -> u32 {
+        self.end.saturating_sub(self.start)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.end <= self.start
+    }
+
+    pub fn end_at(&self) -> u32 {
+        self.at.saturating_add(self.len())
+    }
+}
+
+/// Time-aligned Audio layer (music stem, vocal stem, dialogue track).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioTrackClip {
+    pub id: String,
+    /// Audio lane index (0 = primary stem; supports stacked stems like dialogue + music, max 4 lanes).
+    #[serde(default)]
+    pub lane: u8,
+    /// Output timeline frame where this audio clip starts.
+    pub at: u32,
+    /// Start offset inside the source audio file, in seconds (`>= 0.0`).
+    #[serde(rename = "in_s")]
+    pub start_s: f64,
+    /// End offset inside the source audio file, in seconds (`> start_s`).
+    #[serde(rename = "out_s")]
+    pub end_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_id: Option<String>,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mention: Option<String>,
+    /// Slice `[start_s, end_s)` into overlapping shots' `hear_source_audio` for lip-sync / beat alignment.
+    #[serde(default = "default_true")]
+    pub feed_to_model: bool,
+    /// Final mix gain in dB (`[-60.0, 12.0]`, default `0.0`).
+    #[serde(default)]
+    pub gain_db: f64,
+    /// Mute in final output (e.g. guide rhythm/click track fed to model only).
+    #[serde(default)]
+    pub muted: bool,
+}
+
+impl AudioTrackClip {
+    /// Output timeline interval `[at, end)` covered by this audio clip (clamped to `timeline_frames`).
+    pub fn output_interval(&self, fps: Rate, timeline_frames: u32) -> (u32, u32) {
+        let dur_s = (self.end_s - self.start_s).max(0.0);
+        let dur_frames = (dur_s * fps.as_f64()).ceil().max(1.0);
+        let dur_u64 = if dur_frames.is_finite() && dur_frames <= u64::MAX as f64 {
+            dur_frames as u64
+        } else {
+            u64::from(timeline_frames)
+        };
+        let end = (u64::from(self.at).saturating_add(dur_u64)).min(u64::from(timeline_frames)) as u32;
+        (self.at.min(timeline_frames), end)
+    }
+}
+
+/// Canonical `video_timeline` v2 document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timeline {
+    pub version: u32,
+    pub fps: Rate,
+    pub frames: u32,
+    #[serde(default)]
+    pub shots: Vec<Shot>,
+    #[serde(default)]
+    pub clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edit_sources: Vec<EditSourceClip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_tracks: Vec<AudioTrackClip>,
+}
+
+/// Structured field-level diagnostic returned by `Timeline::validate_detailed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineIssue {
+    pub path: String,
+    pub code: &'static str,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remedy: Option<String>,
+}
+
+impl TimelineIssue {
+    fn new(
+        path: impl Into<String>,
+        code: &'static str,
+        message: impl Into<String>,
+        remedy: Option<String>,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            code,
+            message: message.into(),
+            remedy,
+        }
+    }
+}
+
+/// Legacy v1 long-shot shared context (kept until `divide.rs` is retired in `cl-1846`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Same {
@@ -56,43 +500,64 @@ pub struct Same {
     pub music: String,
 }
 
+/// Legacy v1 divided segment (kept until `divide.rs` is retired in `cl-1846`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Segment {
     pub start: u32,
     pub end: u32,
     pub prompt: String,
-    /// The moment it ends on, where the next one begins.
     #[serde(default)]
     pub ends: String,
-    /// Whom the picture shows at that moment, and whether it shows the place. None: nobody said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_picture: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place_in_picture: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Timeline {
-    pub version: u32,
-    pub fps: Rate,
-    pub frames: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<Source>,
-    pub generate: Vec<Span>,
+struct SourceV1 {
+    at: u32,
+    #[serde(rename = "in")]
+    start: u32,
+    #[serde(rename = "out")]
+    end: u32,
+    #[serde(default)]
+    take_id: Option<String>,
+    sha256: String,
 }
 
-impl Timeline {
-    /// Validate the editable rows without opening media, running models or changing the draft.
-    pub fn validate(&self) -> Result<()> {
-        self.ordered().map(drop)
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpanV1 {
+    id: String,
+    start: u32,
+    end: u32,
+    prompt: String,
+    cut: bool,
+    #[serde(default)]
+    same: Option<Same>,
+    #[serde(default)]
+    segments: Option<Vec<Segment>>,
+}
 
-    fn ordered(&self) -> Result<Vec<(usize, &Span)>> {
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimelineV1 {
+    version: u32,
+    fps: Rate,
+    frames: u32,
+    #[serde(default)]
+    source: Option<SourceV1>,
+    generate: Vec<SpanV1>,
+}
+
+impl TimelineV1 {
+    fn validate(&self) -> Result<Vec<&SpanV1>> {
         let invalid = |why: &str| MediaError::Config(why.to_owned());
         let limit = i32::MAX as u32;
-        if self.version != 1 {
+        if self.version != TIMELINE_V1 {
             return Err(invalid("Unsupported video timeline version."));
         }
         if self.fps.num == 0 || self.fps.den == 0 || self.frames == 0 || self.frames > limit {
@@ -110,11 +575,7 @@ impl Timeline {
                     "The source trim must fit inside the output timeline.",
                 ));
             }
-            let digest = src.sha256.strip_prefix("sha256:").unwrap_or_default();
-            if digest.len() != 64
-                || !digest
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            if !is_valid_sha256(&src.sha256)
                 || src.take_id.as_ref().is_some_and(|id| id.trim().is_empty())
             {
                 return Err(invalid(
@@ -123,10 +584,10 @@ impl Timeline {
             }
         }
         let mut ids = BTreeSet::new();
-        let mut spans: Vec<_> = self.generate.iter().enumerate().collect();
-        spans.sort_unstable_by_key(|(_, s)| s.start);
+        let mut spans: Vec<&SpanV1> = self.generate.iter().collect();
+        spans.sort_unstable_by_key(|s| s.start);
         let mut cursor = 0;
-        for &(_, span) in &spans {
+        for &span in &spans {
             if span.id.trim().is_empty() || !ids.insert(&span.id) {
                 return Err(invalid(
                     "Every Generate span needs a distinct, nonempty ID.",
@@ -138,7 +599,9 @@ impl Timeline {
                 ));
             }
             if let Some(segments) = &span.segments {
-                let filled = segments.iter().try_fold(span.start, |at, part| (part.start == at && part.end > at).then_some(part.end));
+                let filled = segments.iter().try_fold(span.start, |at, part| {
+                    (part.start == at && part.end > at).then_some(part.end)
+                });
                 if filled != Some(span.end) {
                     return Err(invalid("A shot's segments must fill it without gaps."));
                 }
@@ -147,12 +610,1363 @@ impl Timeline {
         }
         Ok(spans)
     }
+
+    fn into_v2(self) -> Result<Timeline> {
+        let sorted = self.validate()?;
+        let mut edit_sources = Vec::new();
+        let source_bounds = if let Some(src) = &self.source {
+            let stop = src.at + (src.end - src.start);
+            edit_sources.push(EditSourceClip {
+                id: "source-0".to_owned(),
+                at: src.at,
+                start: src.start,
+                end: src.end,
+                take_id: src.take_id.clone(),
+                sha256: src.sha256.clone(),
+                source_mention: None,
+                retain_audio: true,
+            });
+            Some((src.at, stop))
+        } else {
+            None
+        };
+
+        let mut used_shot_keys = BTreeSet::new();
+        let mut alloc_shot_id = |raw: &str| -> String {
+            let base = if is_valid_shot_id(raw) {
+                raw.to_owned()
+            } else {
+                let cleaned: String = raw
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c } else { '_' })
+                    .collect();
+                format!("shot_{cleaned}")
+            };
+            let mut candidate = base.clone();
+            let mut n = 2u32;
+            while !used_shot_keys.insert(name_key(&candidate)) {
+                candidate = format!("{base}_{n}");
+                n += 1;
+            }
+            candidate
+        };
+
+        let mut shots = Vec::new();
+        let mut clips = Vec::new();
+        let mut prev_gen: Option<(String, u32, u32)> = None; // (shot_id, end_on_timeline, shot_frames)
+
+        for span in sorted {
+            let overlaps_source = source_bounds.is_some_and(|(s_start, s_end)| {
+                span.start < s_end && span.end > s_start
+            });
+            let inside_source = source_bounds.is_some_and(|(s_start, s_end)| {
+                span.start >= s_start && span.end <= s_end
+            });
+
+            if let Some(parts) = &span.segments
+                && !parts.is_empty()
+            {
+                let mut prev_part_id: Option<(String, u32)> = None;
+                for (idx, part) in parts.iter().enumerate() {
+                    let len = part.end - part.start;
+                    let shot_id = alloc_shot_id(&format!("{}__p{}", span.id, idx + 1));
+                    let continue_from = if !overlaps_source && idx > 0 {
+                        prev_part_id
+                            .as_ref()
+                            .filter(|(_, pf)| *pf >= 22 && len <= MAX_SHOT_FRAMES_H3 - 22)
+                            .map(|(pid, _)| ContinueFrom {
+                                shot_id: pid.clone(),
+                                carried_frames: 22,
+                                out_frame: None,
+                            })
+                    } else {
+                        None
+                    };
+                    shots.push(Shot {
+                        id: shot_id.clone(),
+                        label: None,
+                        color: None,
+                        frames: len,
+                        prompt: part.prompt.clone(),
+                        continue_from,
+                        refs: Vec::new(),
+                        keyframes: Vec::new(),
+                        edit_mode: inside_source.then_some(ShotEditMode::VfxEdit),
+                        hear_source_audio: None,
+                        generate_audio: None,
+                        seed: None,
+                        quality: None,
+                        turbo: None,
+                        take: None,
+                        take_history: Vec::new(),
+                    });
+                    clips.push(Clip {
+                        id: format!("clip-{shot_id}"),
+                        shot_id: shot_id.clone(),
+                        track: VideoTrack::V1,
+                        at: part.start,
+                        start: 0,
+                        end: len,
+                        audio_mode: None,
+                        audio_gain_db: None,
+                    });
+                    prev_part_id = Some((shot_id.clone(), len));
+                    prev_gen = (!overlaps_source).then_some((shot_id, part.end, len));
+                }
+                continue;
+            }
+
+            let span_len = span.end - span.start;
+            if span_len <= MAX_SHOT_FRAMES_H3 || overlaps_source {
+                let shot_id = alloc_shot_id(&span.id);
+                let continue_from = if !span.cut && !overlaps_source {
+                    prev_gen
+                        .as_ref()
+                        .filter(|(_, p_end, p_frames)| {
+                            *p_end == span.start
+                                && *p_frames >= 22
+                                && span_len <= MAX_SHOT_FRAMES_H3 - 22
+                        })
+                        .map(|(pid, _, _)| ContinueFrom {
+                            shot_id: pid.clone(),
+                            carried_frames: 22,
+                            out_frame: None,
+                        })
+                } else {
+                    None
+                };
+                shots.push(Shot {
+                    id: shot_id.clone(),
+                    label: None,
+                    color: None,
+                    frames: span_len,
+                    prompt: span.prompt.clone(),
+                    continue_from,
+                    refs: Vec::new(),
+                    keyframes: Vec::new(),
+                    edit_mode: inside_source.then_some(ShotEditMode::VfxEdit),
+                    hear_source_audio: None,
+                    generate_audio: None,
+                    seed: None,
+                    quality: None,
+                    turbo: None,
+                    take: None,
+                    take_history: Vec::new(),
+                });
+                clips.push(Clip {
+                    id: format!("clip-{shot_id}"),
+                    shot_id: shot_id.clone(),
+                    track: VideoTrack::V1,
+                    at: span.start,
+                    start: 0,
+                    end: span_len,
+                    audio_mode: None,
+                    audio_gain_db: None,
+                });
+                prev_gen = (!overlaps_source).then_some((shot_id, span.end, span_len));
+            } else {
+                // Legacy un-divided `> 362`-frame v1 draft span: split along H3 cadence into chained `<= 362` shots.
+                let continues_first = !span.cut
+                    && prev_gen
+                        .as_ref()
+                        .is_some_and(|(_, p_end, p_frames)| *p_end == span.start && *p_frames >= 22);
+                let ends = H3_DEFAULT_GOES.ends(span_len, continues_first);
+                let mut from = 0u32;
+                let mut chain_prev = continues_first.then(|| prev_gen.as_ref().map(|(id, _, _)| id.clone())).flatten();
+                for (idx, to) in ends.into_iter().enumerate() {
+                    let len = to - from;
+                    let shot_id = alloc_shot_id(&format!("{}__p{}", span.id, idx + 1));
+                    let continue_from = chain_prev.take().map(|pid| ContinueFrom {
+                        shot_id: pid,
+                        carried_frames: H3_DEFAULT_GOES.carries,
+                        out_frame: None,
+                    });
+                    shots.push(Shot {
+                        id: shot_id.clone(),
+                        label: None,
+                        color: None,
+                        frames: len,
+                        prompt: span.prompt.clone(),
+                        continue_from,
+                        refs: Vec::new(),
+                        keyframes: Vec::new(),
+                        edit_mode: None,
+                        hear_source_audio: None,
+                        generate_audio: None,
+                        seed: None,
+                        quality: None,
+                        turbo: None,
+                        take: None,
+                        take_history: Vec::new(),
+                    });
+                    clips.push(Clip {
+                        id: format!("clip-{shot_id}"),
+                        shot_id: shot_id.clone(),
+                        track: VideoTrack::V1,
+                        at: span.start + from,
+                        start: 0,
+                        end: len,
+                        audio_mode: None,
+                        audio_gain_db: None,
+                    });
+                    chain_prev = Some(shot_id.clone());
+                    prev_gen = Some((shot_id, span.start + to, len));
+                    from = to;
+                }
+            }
+        }
+
+        Ok(Timeline {
+            version: TIMELINE_V2,
+            fps: self.fps,
+            frames: self.frames,
+            shots,
+            clips,
+            edit_sources,
+            audio_tracks: Vec::new(),
+        })
+    }
 }
 
+/// Case- and separator-insensitive canonical name key matching `needs::labels::name_key`.
+pub fn name_key(name: &str) -> String {
+    name.replace(['_', '-'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Exact `sha256:<64 lowercase hex>` digest format validator.
+pub fn is_valid_sha256(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Valid `Shot.id`: non-empty, `[A-Za-z0-9_-]+`, contains at least one non-digit, not `"self"`.
+pub fn is_valid_shot_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && !id.bytes().all(|b| b.is_ascii_digit())
+        && !id.eq_ignore_ascii_case("self")
+}
+
+/// Parsed single-frame selector reference from `<name:selector>` or `<slot:name:selector>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedShotMention<'a> {
+    pub name: &'a str,
+    pub selector: Option<FrameSelector>,
+    /// True if a colon span was present but is NOT a single-frame selector (e.g. `:48-120` range).
+    pub non_single_span: bool,
+}
+
+fn parse_single_frame_selector(text: &str) -> Option<FrameSelector> {
+    if text.eq_ignore_ascii_case("last") {
+        return Some(FrameSelector::Last);
+    }
+    if text.contains('-') {
+        return None;
+    }
+    if let Some(digits) = text.strip_suffix('s') {
+        let (whole, frac) = digits.split_once('.').unwrap_or((digits, "0"));
+        let plain = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+        if plain(whole) && plain(frac) {
+            let at_s = digits.parse::<f64>().ok()?;
+            if at_s.is_finite() && at_s >= 0.0 {
+                return Some(FrameSelector::Seconds { at_s });
+            }
+        }
+        return None;
+    }
+    if text.len() > 1 && text.starts_with('0') {
+        return None;
+    }
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        return text.parse::<u32>().ok().map(|frame| FrameSelector::Frame { frame });
+    }
+    None
+}
+
+fn is_known_media_slot_prefix(head: &str) -> bool {
+    let key = head.replace('-', "_").to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "first_frame" | "firstframe" | "last_frame" | "lastframe" | "plate" | "mask" | "face"
+    )
+}
+
+fn is_role_prefix(text: &str) -> bool {
+    !text.is_empty()
+        && text.as_bytes()[0].is_ascii_alphabetic()
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn looks_like_any_span(text: &str) -> bool {
+    if parse_single_frame_selector(text).is_some() {
+        return true;
+    }
+    let decimal_deg = |s: &str| -> bool {
+        let Some(digits) = s.strip_suffix("deg") else { return false };
+        let (w, f) = digits.split_once('.').unwrap_or((digits, "0"));
+        !w.is_empty()
+            && !f.is_empty()
+            && w.bytes().all(|b| b.is_ascii_digit())
+            && f.bytes().all(|b| b.is_ascii_digit())
+    };
+    if let Some((from, to)) = text.split_once('-') {
+        if from.ends_with("deg") {
+            return decimal_deg(from) && decimal_deg(to);
+        }
+        let uint = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        return uint(from) && (to.is_empty() || uint(to));
+    }
+    decimal_deg(text)
+}
+
+/// Parse the inner text of `<...>` into `(name, optional single-frame selector)`.
+/// Mirrors `calcifer::project::graph::mention` disambiguation for `<16:9>`, `<3:00>`, `<0:07>`,
+/// `<https://...>`, and `<first-frame:last>`.
+pub fn parse_inline_frame_mention(inner: &str) -> Option<ParsedShotMention<'_>> {
+    let rest = if let Some((head, tail)) = inner.split_once(':') {
+        if head.eq_ignore_ascii_case("edit") {
+            tail
+        } else if is_role_prefix(head) && !tail.starts_with("//") {
+            if !tail.contains(':') && looks_like_any_span(tail) {
+                if tail.eq_ignore_ascii_case("last") && is_known_media_slot_prefix(head) {
+                    tail
+                } else {
+                    inner
+                }
+            } else {
+                tail
+            }
+        } else {
+            inner
+        }
+    } else {
+        inner
+    };
+
+    let (head, raw_span) = match rest.split_once(':') {
+        None => (rest, None),
+        Some((h, s)) => (h, Some(s)),
+    };
+    let name = head.split('.').next()?;
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-')) {
+        return None;
+    }
+    match raw_span {
+        None => Some(ParsedShotMention {
+            name,
+            selector: None,
+            non_single_span: false,
+        }),
+        Some(span_str) => {
+            if let Some(sel) = parse_single_frame_selector(span_str) {
+                if name.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                Some(ParsedShotMention {
+                    name,
+                    selector: Some(sel),
+                    non_single_span: false,
+                })
+            } else if looks_like_any_span(span_str) {
+                Some(ParsedShotMention {
+                    name,
+                    selector: None,
+                    non_single_span: true,
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Extract every `<...>` inner slice (without nested `<`, `>`, or newline) in order.
+pub fn extract_bracketed_mentions(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        match after.find(['<', '>', '\n']) {
+            Some(end) if end > 0 && after.as_bytes()[end] == b'>' => {
+                found.push(&after[..end]);
+                rest = &after[end + 1..];
+            }
+            Some(end) => rest = &after[end..],
+            None => break,
+        }
+    }
+    found
+}
+
+/// If `text` is a single `<...>` mention, return its inner slice.
+pub fn unwrap_single_mention(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let inner = trimmed.strip_prefix('<')?.strip_suffix('>')?;
+    if inner.is_empty() || inner.contains(['<', '>', '\n']) {
+        return None;
+    }
+    Some(inner)
+}
+
+impl Timeline {
+    /// Parse canonical v2 OR seamlessly upgrade legacy v1 JSON into `Timeline` (v2).
+    pub fn from_value(value: &Value) -> Result<Self> {
+        let version = value
+            .get("version")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| MediaError::Config("Timeline needs an integer `version` (1 or 2).".into()))?;
+        match version {
+            2 => {
+                let timeline: Timeline = serde_json::from_value(value.clone())
+                    .map_err(|e| MediaError::Config(format!("Invalid video_timeline v2: {e}")))?;
+                Ok(timeline)
+            }
+            1 => {
+                let v1: TimelineV1 = serde_json::from_value(value.clone())
+                    .map_err(|e| MediaError::Config(format!("Invalid video_timeline v1: {e}")))?;
+                v1.into_v2()
+            }
+            other => Err(MediaError::Config(format!(
+                "Unsupported video timeline version {other} (expected 1 or 2)."
+            ))),
+        }
+    }
+
+    /// Look up a shot by ID (case- and separator-insensitive via `name_key`).
+    pub fn shot(&self, id: &str) -> Option<&Shot> {
+        let key = name_key(id);
+        self.shots.iter().find(|s| name_key(&s.id) == key)
+    }
+
+    /// Look up a shot mutably by ID (case- and separator-insensitive via `name_key`).
+    pub fn shot_mut(&mut self, id: &str) -> Option<&mut Shot> {
+        let key = name_key(id);
+        self.shots.iter_mut().find(|s| name_key(&s.id) == key)
+    }
+
+    /// Validate all structural, editorial, keyframe, track, and DAG invariants,
+    /// returning every structured `TimelineIssue` for UI toasts and Qwen-4 self-correction.
+    pub fn validate_detailed(&self) -> Vec<TimelineIssue> {
+        let mut issues = Vec::new();
+        let limit = i32::MAX as u32;
+
+        // 1. Clock & duration
+        if self.version != TIMELINE_V2 {
+            issues.push(TimelineIssue::new(
+                "version",
+                "invalid_version",
+                format!("Canonical timeline version must be {TIMELINE_V2}, got {}.", self.version),
+                Some(format!("Set `version` to {TIMELINE_V2}.")),
+            ));
+        }
+        if self.fps.num == 0 || self.fps.den == 0 {
+            issues.push(TimelineIssue::new(
+                "fps",
+                "invalid_fps",
+                "Timeline frame rate needs positive `num` and `den`.",
+                Some("Set `fps` to `{ \"num\": 24, \"den\": 1 }`.".into()),
+            ));
+        }
+        if self.frames == 0 || self.frames > limit {
+            issues.push(TimelineIssue::new(
+                "frames",
+                "invalid_frames",
+                format!("Timeline `frames` must be in 1..={limit}, got {}.", self.frames),
+                Some("Set `frames` to a positive integer frame count.".into()),
+            ));
+        }
+
+        // 2. Shot IDs & basic bounds (collect lookup map first)
+        let mut shot_by_key: BTreeMap<String, (usize, &Shot)> = BTreeMap::new();
+        for (si, shot) in self.shots.iter().enumerate() {
+            if !is_valid_shot_id(&shot.id) {
+                issues.push(TimelineIssue::new(
+                    format!("shots[{si}].id"),
+                    "invalid_shot_id",
+                    format!(
+                        "Shot id `{}` must match [A-Za-z0-9_-]+, contain at least one non-digit, and not be `self`.",
+                        shot.id
+                    ),
+                    Some("Use an identifier like `shot_a` or `seg1`.".into()),
+                ));
+            } else {
+                let key = name_key(&shot.id);
+                if let Some((prev_i, prev)) = shot_by_key.insert(key, (si, shot)) {
+                    issues.push(TimelineIssue::new(
+                        format!("shots[{si}].id"),
+                        "duplicate_shot_id",
+                        format!(
+                            "Shot id `{}` conflicts with `shots[{prev_i}].id` (`{}`).",
+                            shot.id, prev.id
+                        ),
+                        Some("Give every shot a distinct ID.".into()),
+                    ));
+                }
+            }
+            if shot.frames == 0 || shot.frames > MAX_SHOT_FRAMES_H3 {
+                issues.push(TimelineIssue::new(
+                    format!("shots[{si}].frames"),
+                    "shot_frames_out_of_range",
+                    format!(
+                        "Shot `{}` has {} frames, outside 1..={MAX_SHOT_FRAMES_H3} (<= 15 s at 24 fps).",
+                        shot.id, shot.frames
+                    ),
+                    Some(format!(
+                        "Split the shot into <= {MAX_SHOT_FRAMES_H3}-frame shots chained with `continue_from`."
+                    )),
+                ));
+            }
+            if let Some(color) = shot.color
+                && color >= 8
+            {
+                issues.push(TimelineIssue::new(
+                    format!("shots[{si}].color"),
+                    "invalid_shot_color",
+                    format!("Shot `{}` color index {color} must be in 0..8.", shot.id),
+                    Some("Use a palette index between 0 and 7.".into()),
+                ));
+            }
+            if let Some(take) = &shot.take {
+                validate_shot_take(&format!("shots[{si}].take"), take, shot.frames, &mut issues);
+            }
+            for (hi, hist) in shot.take_history.iter().enumerate() {
+                validate_shot_take(
+                    &format!("shots[{si}].take_history[{hi}]"),
+                    hist,
+                    shot.frames,
+                    &mut issues,
+                );
+            }
+        }
+
+        // Validate Edit Sources first so clip boundary checks can reference valid edit_sources
+        let mut es_ids = BTreeSet::new();
+        let mut es_intervals: Vec<(usize, u32, u32, &EditSourceClip)> = Vec::new();
+        for (ei, es) in self.edit_sources.iter().enumerate() {
+            if es.id.trim().is_empty() || !es_ids.insert(es.id.as_str()) {
+                issues.push(TimelineIssue::new(
+                    format!("edit_sources[{ei}].id"),
+                    "invalid_edit_source_id",
+                    format!("Edit source at index {ei} needs a distinct non-empty `id`."),
+                    None,
+                ));
+            }
+            if !is_valid_sha256(&es.sha256) {
+                issues.push(TimelineIssue::new(
+                    format!("edit_sources[{ei}].sha256"),
+                    "invalid_sha256",
+                    format!("Edit source `{}` needs an exact `sha256:<64 hex>` digest.", es.id),
+                    None,
+                ));
+            }
+            if es.take_id.as_ref().is_some_and(|t| t.trim().is_empty()) {
+                issues.push(TimelineIssue::new(
+                    format!("edit_sources[{ei}].take_id"),
+                    "invalid_take_id",
+                    format!("Edit source `{}` has an empty `take_id`.", es.id),
+                    Some("Omit `take_id` or supply a non-empty take ID.".into()),
+                ));
+            }
+            if es.start >= es.end
+                || es.end > limit
+                || es.at >= self.frames
+                || es.end - es.start > self.frames - es.at
+            {
+                issues.push(TimelineIssue::new(
+                    format!("edit_sources[{ei}]"),
+                    "edit_source_out_of_bounds",
+                    format!(
+                        "Edit source `{}` [{}, {}) at {} does not fit in timeline 0..{}.",
+                        es.id, es.start, es.end, es.at, self.frames
+                    ),
+                    None,
+                ));
+            } else {
+                es_intervals.push((ei, es.at, es.end_at(), es));
+            }
+        }
+        es_intervals.sort_by_key(|(_, start, _, _)| *start);
+        for pair in es_intervals.windows(2) {
+            if pair[1].1 < pair[0].2 {
+                issues.push(TimelineIssue::new(
+                    format!("edit_sources[{}]", pair[1].0),
+                    "overlapping_edit_sources",
+                    format!(
+                        "Edit source `{}` [{}, {}) overlaps `{}` [{}, {}).",
+                        pair[1].3.id, pair[1].1, pair[1].2, pair[0].3.id, pair[0].1, pair[0].2
+                    ),
+                    Some("Trim or reposition edit sources so their output ranges do not overlap.".into()),
+                ));
+            }
+        }
+
+        // 4. Clips (`V1` and `V2`) & Edit Source 1:1 frame-lock check
+        let mut clip_ids = BTreeSet::new();
+        let mut v1_intervals: Vec<(usize, u32, u32, &Clip)> = Vec::new();
+        let mut v2_intervals: Vec<(usize, u32, u32, &Clip)> = Vec::new();
+        let mut edit_shot_v1_clips: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut shot_has_v2_clip: BTreeSet<String> = BTreeSet::new();
+        let mut shot_inside_edit_source: BTreeSet<String> = BTreeSet::new();
+        let mut shot_outside_edit_source: BTreeSet<String> = BTreeSet::new();
+
+        for (ci, clip) in self.clips.iter().enumerate() {
+            if clip.id.trim().is_empty() || !clip_ids.insert(clip.id.as_str()) {
+                issues.push(TimelineIssue::new(
+                    format!("clips[{ci}].id"),
+                    "invalid_clip_id",
+                    format!("Clip at index {ci} needs a distinct non-empty `id`."),
+                    None,
+                ));
+            }
+            if let Some(gain) = clip.audio_gain_db
+                && (!gain.is_finite() || !(-60.0..=12.0).contains(&gain))
+            {
+                issues.push(TimelineIssue::new(
+                    format!("clips[{ci}].audio_gain_db"),
+                    "invalid_audio_gain",
+                    format!("Clip `{}` audio_gain_db ({gain}) must be finite in [-60.0, 12.0].", clip.id),
+                    None,
+                ));
+            }
+            let shot_key = name_key(&clip.shot_id);
+            let Some((_, shot)) = shot_by_key.get(&shot_key).copied() else {
+                issues.push(TimelineIssue::new(
+                    format!("clips[{ci}].shot_id"),
+                    "unknown_shot_id",
+                    format!("Clip `{}` references unknown shot `{}`.", clip.id, clip.shot_id),
+                    Some("Reference an existing shot ID in `shots`.".into()),
+                ));
+                continue;
+            };
+            if clip.start >= clip.end || clip.end > shot.frames {
+                issues.push(TimelineIssue::new(
+                    format!("clips[{ci}]"),
+                    "clip_slice_out_of_bounds",
+                    format!(
+                        "Clip `{}` slice [{}, {}) exceeds shot `{}` length {} frames.",
+                        clip.id, clip.start, clip.end, shot.id, shot.frames
+                    ),
+                    None,
+                ));
+                continue;
+            }
+            let len = clip.len();
+            if clip.at > self.frames || len > self.frames - clip.at {
+                issues.push(TimelineIssue::new(
+                    format!("clips[{ci}].at"),
+                    "clip_out_of_timeline",
+                    format!(
+                        "Clip `{}` [{}, {}) exceeds timeline length {} frames.",
+                        clip.id,
+                        clip.at,
+                        clip.at.saturating_add(len),
+                        self.frames
+                    ),
+                    None,
+                ));
+                continue;
+            }
+            let c_start = clip.at;
+            let c_end = clip.end_at();
+            match clip.track {
+                VideoTrack::V1 => {
+                    v1_intervals.push((ci, c_start, c_end, clip));
+                    // Check EditSource boundary containment
+                    let mut fully_inside = false;
+                    let mut crossed = false;
+                    for &(_, es_start, es_end, es) in &es_intervals {
+                        if c_end <= es_start || c_start >= es_end {
+                            continue;
+                        }
+                        if c_start >= es_start && c_end <= es_end {
+                            fully_inside = true;
+                        } else {
+                            crossed = true;
+                            let split_frame = if c_start < es_start { es_start } else { es_end };
+                            issues.push(TimelineIssue::new(
+                                format!("clips[{ci}]"),
+                                "clip_crosses_edit_source",
+                                format!(
+                                    "V1 clip `{}` [{c_start}, {c_end}) crosses edit source `{}` [{es_start}, {es_end}) at frame {split_frame}.",
+                                    clip.id, es.id
+                                ),
+                                Some(format!("Split the clip at frame {split_frame}.")),
+                            ));
+                        }
+                    }
+                    if !crossed {
+                        if fully_inside {
+                            shot_inside_edit_source.insert(shot_key.clone());
+                            edit_shot_v1_clips.entry(shot_key).or_default().push(ci);
+                        } else {
+                            shot_outside_edit_source.insert(shot_key);
+                        }
+                    }
+                }
+                VideoTrack::V2 => {
+                    v2_intervals.push((ci, c_start, c_end, clip));
+                    shot_has_v2_clip.insert(shot_key);
+                }
+            }
+        }
+
+        for (track_name, intervals) in [("V1", &mut v1_intervals), ("V2", &mut v2_intervals)] {
+            intervals.sort_by_key(|(_, start, _, _)| *start);
+            for pair in intervals.windows(2) {
+                if pair[1].1 < pair[0].2 {
+                    issues.push(TimelineIssue::new(
+                        format!("clips[{}]", pair[1].0),
+                        "overlapping_clips",
+                        format!(
+                            "{track_name} clip `{}` [{}, {}) overlaps `{}` [{}, {}).",
+                            pair[1].3.id, pair[1].1, pair[1].2, pair[0].3.id, pair[0].1, pair[0].2
+                        ),
+                        Some(format!(
+                            "Trim clips on {track_name} so they do not overlap, or place cutaways on V2."
+                        )),
+                    ));
+                }
+            }
+        }
+
+        // Check Edit Shot vs Generate Shot invariants + continue_from + keyframes + refs + prompt mentions
+        let fps_valid = self.fps.num > 0 && self.fps.den > 0;
+        for (si, shot) in self.shots.iter().enumerate() {
+            let skey = name_key(&shot.id);
+            let is_edit_shot = shot_inside_edit_source.contains(&skey);
+            if is_edit_shot {
+                if let Some(v1_list) = edit_shot_v1_clips.get(&skey)
+                    && v1_list.len() > 1
+                {
+                    issues.push(TimelineIssue::new(
+                        format!("shots[{si}]"),
+                        "edit_shot_multiple_clips",
+                        format!(
+                            "Edit shot `{}` has {} V1 clips; an edit shot must stay frame-locked 1:1 to a single Edit Source window.",
+                            shot.id,
+                            v1_list.len()
+                        ),
+                        Some("Use separate edit shots for distinct source intervals.".into()),
+                    ));
+                }
+                if shot_outside_edit_source.contains(&skey) {
+                    issues.push(TimelineIssue::new(
+                        format!("shots[{si}]"),
+                        "edit_shot_outside_source",
+                        format!(
+                            "Edit shot `{}` is placed both inside and outside an Edit Source.",
+                            shot.id
+                        ),
+                        None,
+                    ));
+                }
+                if shot_has_v2_clip.contains(&skey) {
+                    issues.push(TimelineIssue::new(
+                        format!("shots[{si}]"),
+                        "edit_shot_on_v2",
+                        format!(
+                            "Edit shot `{}` cannot be placed on V2; cutaways over source footage must be Generate shots on V2.",
+                            shot.id
+                        ),
+                        None,
+                    ));
+                }
+                if shot.continue_from.is_some() {
+                    issues.push(TimelineIssue::new(
+                        format!("shots[{si}].continue_from"),
+                        "edit_shot_cannot_continue",
+                        format!("Edit shot `{}` cannot set `continue_from`.", shot.id),
+                        Some("Remove `continue_from` on this edit shot.".into()),
+                    ));
+                }
+            } else if shot.edit_mode.is_some() {
+                issues.push(TimelineIssue::new(
+                    format!("shots[{si}].edit_mode"),
+                    "edit_mode_without_edit_source",
+                    format!(
+                        "Shot `{}` sets `edit_mode` but does not lie on an Edit Source.",
+                        shot.id
+                    ),
+                    Some("Remove `edit_mode` or place this shot's V1 clip inside an Edit Source.".into()),
+                ));
+            }
+
+            // continue_from validation
+            if let Some(cf) = &shot.continue_from {
+                if !VALID_CARRIED_FRAMES.contains(&cf.carried_frames) {
+                    issues.push(TimelineIssue::new(
+                        format!("shots[{si}].continue_from.carried_frames"),
+                        "invalid_carried_frames",
+                        format!(
+                            "Shot `{}` carried_frames must be one of 22, 39, or 56 (got {}).",
+                            shot.id, cf.carried_frames
+                        ),
+                        Some("Set `carried_frames` to 22, 39, or 56.".into()),
+                    ));
+                } else if shot.frames > MAX_SHOT_FRAMES_H3.saturating_sub(cf.carried_frames) {
+                    let max_new = MAX_SHOT_FRAMES_H3 - cf.carried_frames;
+                    issues.push(TimelineIssue::new(
+                        format!("shots[{si}].frames"),
+                        "continued_shot_too_long",
+                        format!(
+                            "Continued shot `{}` has {} frames, exceeding {} ({MAX_SHOT_FRAMES_H3} - {} carried).",
+                            shot.id, shot.frames, max_new, cf.carried_frames
+                        ),
+                        Some(format!(
+                            "Reduce `shots[{si}].frames` to at most {max_new} or lower `carried_frames`."
+                        )),
+                    ));
+                }
+                if let Some((_, prev)) = shot_by_key.get(&name_key(&cf.shot_id)).copied() {
+                    let out = cf.out_frame.unwrap_or(prev.frames);
+                    if out < cf.carried_frames || out > prev.frames {
+                        issues.push(TimelineIssue::new(
+                            format!("shots[{si}].continue_from.out_frame"),
+                            "invalid_continue_out_frame",
+                            format!(
+                                "Continuation from `{}` at frame {out} needs out_frame in {}..={}.",
+                                prev.id, cf.carried_frames, prev.frames
+                            ),
+                            Some(format!(
+                                "Use an `out_frame` in {}..={} or switch to a hard cut (`continue_from: null`).",
+                                cf.carried_frames, prev.frames
+                            )),
+                        ));
+                    }
+                } else {
+                    issues.push(TimelineIssue::new(
+                        format!("shots[{si}].continue_from.shot_id"),
+                        "unknown_continue_shot",
+                        format!(
+                            "Shot `{}` continues from unknown shot `{}`.",
+                            shot.id, cf.shot_id
+                        ),
+                        Some("Point `continue_from.shot_id` to an existing shot or set `continue_from: null`.".into()),
+                    ));
+                }
+            }
+
+            // Keyframes validation (`cr-757`)
+            if shot.keyframes.len() > MAX_SHOT_KEYFRAMES {
+                issues.push(TimelineIssue::new(
+                    format!("shots[{si}].keyframes"),
+                    "too_many_keyframes",
+                    format!(
+                        "Shot `{}` has {} keyframes (max {MAX_SHOT_KEYFRAMES}).",
+                        shot.id,
+                        shot.keyframes.len()
+                    ),
+                    Some(format!("Keep at most {MAX_SHOT_KEYFRAMES} keyframes per shot.")),
+                ));
+            }
+            let mut seen_kf_frames: BTreeMap<u32, usize> = BTreeMap::new();
+            for (ki, kf) in shot.keyframes.iter().enumerate() {
+                if !kf.at_s.is_finite() || kf.at_s < 0.0 {
+                    issues.push(TimelineIssue::new(
+                        format!("shots[{si}].keyframes[{ki}].at_s"),
+                        "invalid_keyframe_time",
+                        format!("Keyframe timestamp {}s must be finite and >= 0.", kf.at_s),
+                        None,
+                    ));
+                } else if fps_valid && shot.frames > 0 {
+                    let raw = kf.at_s * self.fps.as_f64();
+                    let quantized = if raw.is_finite() && raw <= u32::MAX as f64 {
+                        raw.round() as u32
+                    } else {
+                        u32::MAX
+                    };
+                    if quantized >= shot.frames {
+                        issues.push(TimelineIssue::new(
+                            format!("shots[{si}].keyframes[{ki}].at_s"),
+                            "keyframe_out_of_range",
+                            format!(
+                                "Keyframe at {}s (frame {quantized}) is past shot `{}`'s {} frames.",
+                                kf.at_s, shot.id, shot.frames
+                            ),
+                            Some(format!(
+                                "Set `at_s` below {:.3}s.",
+                                f64::from(shot.frames - 1) / self.fps.as_f64()
+                            )),
+                        ));
+                    } else if let Some(prev_ki) = seen_kf_frames.insert(quantized, ki) {
+                        issues.push(TimelineIssue::new(
+                            format!("shots[{si}].keyframes[{ki}].at_s"),
+                            "duplicate_keyframe_frame",
+                            format!(
+                                "Keyframe [{ki}] ({}s) lands on the same frame ({quantized}) as keyframe [{prev_ki}].",
+                                kf.at_s
+                            ),
+                            Some("Move one keyframe to a distinct frame timestamp.".into()),
+                        ));
+                    }
+                }
+                if !is_valid_sha256(&kf.image) {
+                    let Some(inner) = unwrap_single_mention(&kf.image) else {
+                        issues.push(TimelineIssue::new(
+                            format!("shots[{si}].keyframes[{ki}].image"),
+                            "invalid_keyframe_image",
+                            format!(
+                                "Keyframe image `{}` must be a `<Mention>` or `sha256:<64 hex>`.",
+                                kf.image
+                            ),
+                            None,
+                        ));
+                        continue;
+                    };
+                    let Some(parsed) = parse_inline_frame_mention(inner) else {
+                        issues.push(TimelineIssue::new(
+                            format!("shots[{si}].keyframes[{ki}].image"),
+                            "invalid_keyframe_mention",
+                            format!("Keyframe image `<{inner}>` is not a valid mention."),
+                            None,
+                        ));
+                        continue;
+                    };
+                    if let Some((_, target_shot)) = shot_by_key.get(&name_key(parsed.name)).copied() {
+                        match parsed.selector {
+                            Some(sel) if fps_valid => {
+                                if let Err(e) = sel.resolve_editorial_frame(target_shot.frames, self.fps) {
+                                    issues.push(TimelineIssue::new(
+                                        format!("shots[{si}].keyframes[{ki}].image"),
+                                        "shot_frame_out_of_bounds",
+                                        e.to_string(),
+                                        None,
+                                    ));
+                                }
+                            }
+                            None => {
+                                issues.push(TimelineIssue::new(
+                                    format!("shots[{si}].keyframes[{ki}].image"),
+                                    "shot_ref_needs_frame_selector",
+                                    format!(
+                                        "Keyframe `<{inner}>` references shot `{}` without a single-frame selector.",
+                                        target_shot.id
+                                    ),
+                                    Some(format!(
+                                        "Specify a single frame like `<{}:last>` or `<{}:2.0s>`.",
+                                        target_shot.id, target_shot.id
+                                    )),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            // Reference Tray validation
+            for (ri, r) in shot.refs.iter().enumerate() {
+                match r {
+                    ShotRef::ShotFrame { shot_id, selector, .. } => {
+                        let Some((_, target_shot)) = shot_by_key.get(&name_key(shot_id)).copied() else {
+                            issues.push(TimelineIssue::new(
+                                format!("shots[{si}].refs[{ri}].shot_id"),
+                                "unknown_ref_shot",
+                                format!("ShotFrame ref names unknown shot `{shot_id}`."),
+                                None,
+                            ));
+                            continue;
+                        };
+                        if fps_valid
+                            && let Err(e) = selector.resolve_editorial_frame(target_shot.frames, self.fps)
+                        {
+                            issues.push(TimelineIssue::new(
+                                format!("shots[{si}].refs[{ri}].selector"),
+                                "shot_frame_out_of_bounds",
+                                e.to_string(),
+                                None,
+                            ));
+                        }
+                    }
+                    ShotRef::Mention { mention, .. } => {
+                        if let Some(inner) = unwrap_single_mention(mention)
+                            && let Some(parsed) = parse_inline_frame_mention(inner)
+                            && let Some((_, target_shot)) = shot_by_key.get(&name_key(parsed.name)).copied()
+                        {
+                            match parsed.selector {
+                                Some(sel) if fps_valid => {
+                                    if let Err(e) = sel.resolve_editorial_frame(target_shot.frames, self.fps) {
+                                        issues.push(TimelineIssue::new(
+                                            format!("shots[{si}].refs[{ri}].mention"),
+                                            "shot_frame_out_of_bounds",
+                                            e.to_string(),
+                                            None,
+                                        ));
+                                    }
+                                }
+                                None => {
+                                    issues.push(TimelineIssue::new(
+                                        format!("shots[{si}].refs[{ri}].mention"),
+                                        "shot_ref_needs_frame_selector",
+                                        format!(
+                                            "Reference `<{inner}>` names shot `{}` without a single-frame selector.",
+                                            target_shot.id
+                                        ),
+                                        Some(format!(
+                                            "Use `<{}:last>`, `<{}:2.0s>`, or a `shot_frame` ref.",
+                                            target_shot.id, target_shot.id
+                                        )),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    ShotRef::Digest { sha256, take_id, .. } => {
+                        if !is_valid_sha256(sha256) {
+                            issues.push(TimelineIssue::new(
+                                format!("shots[{si}].refs[{ri}].sha256"),
+                                "invalid_sha256",
+                                "Digest reference needs an exact `sha256:<64 hex>` digest.",
+                                None,
+                            ));
+                        }
+                        if take_id.as_ref().is_some_and(|t| t.trim().is_empty()) {
+                            issues.push(TimelineIssue::new(
+                                format!("shots[{si}].refs[{ri}].take_id"),
+                                "invalid_take_id",
+                                "Digest reference has an empty `take_id`.",
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Prompt inline cross-shot mentions validation
+            for inner in extract_bracketed_mentions(&shot.prompt) {
+                let Some(parsed) = parse_inline_frame_mention(inner) else {
+                    continue;
+                };
+                if let Some((_, target_shot)) = shot_by_key.get(&name_key(parsed.name)).copied() {
+                    match parsed.selector {
+                        Some(sel) if fps_valid => {
+                            if let Err(e) = sel.resolve_editorial_frame(target_shot.frames, self.fps) {
+                                issues.push(TimelineIssue::new(
+                                    format!("shots[{si}].prompt"),
+                                    "shot_frame_out_of_bounds",
+                                    format!("<{inner}>: {e}"),
+                                    None,
+                                ));
+                            }
+                        }
+                        None => {
+                            issues.push(TimelineIssue::new(
+                                format!("shots[{si}].prompt"),
+                                "shot_ref_needs_frame_selector",
+                                format!(
+                                    "Prompt mention `<{inner}>` references shot `{}` without a single-frame selector.",
+                                    target_shot.id
+                                ),
+                                Some(format!(
+                                    "Specify a single frame like `<{}:last>` or `<{}:2.0s>`.",
+                                    target_shot.id, target_shot.id
+                                )),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 6. Audio tracks validation
+        let mut audio_ids = BTreeSet::new();
+        let mut lanes: BTreeMap<u8, Vec<(usize, u64, u64, &AudioTrackClip)>> = BTreeMap::new();
+        for (ai, clip) in self.audio_tracks.iter().enumerate() {
+            if clip.id.trim().is_empty() || !audio_ids.insert(clip.id.as_str()) {
+                issues.push(TimelineIssue::new(
+                    format!("audio_tracks[{ai}].id"),
+                    "invalid_audio_clip_id",
+                    format!("Audio track clip at index {ai} needs a distinct non-empty `id`."),
+                    None,
+                ));
+            }
+            if clip.lane >= MAX_AUDIO_LANES {
+                issues.push(TimelineIssue::new(
+                    format!("audio_tracks[{ai}].lane"),
+                    "invalid_audio_lane",
+                    format!(
+                        "Audio track clip `{}` lane {} must be in 0..{MAX_AUDIO_LANES}.",
+                        clip.id, clip.lane
+                    ),
+                    Some("Use lane 0, 1, 2, or 3.".into()),
+                ));
+            }
+            if !is_valid_sha256(&clip.sha256) {
+                issues.push(TimelineIssue::new(
+                    format!("audio_tracks[{ai}].sha256"),
+                    "invalid_sha256",
+                    format!("Audio track clip `{}` needs an exact `sha256:<64 hex>` digest.", clip.id),
+                    None,
+                ));
+            }
+            if clip.take_id.as_ref().is_some_and(|t| t.trim().is_empty()) {
+                issues.push(TimelineIssue::new(
+                    format!("audio_tracks[{ai}].take_id"),
+                    "invalid_take_id",
+                    format!("Audio track clip `{}` has an empty `take_id`.", clip.id),
+                    None,
+                ));
+            }
+            if !clip.start_s.is_finite()
+                || !clip.end_s.is_finite()
+                || clip.start_s < 0.0
+                || clip.end_s <= clip.start_s
+            {
+                issues.push(TimelineIssue::new(
+                    format!("audio_tracks[{ai}]"),
+                    "invalid_audio_range",
+                    format!(
+                        "Audio track clip `{}` needs finite `0.0 <= in_s < out_s` (got {}..{}).",
+                        clip.id, clip.start_s, clip.end_s
+                    ),
+                    None,
+                ));
+                continue;
+            }
+            if !clip.gain_db.is_finite() || !(-60.0..=12.0).contains(&clip.gain_db) {
+                issues.push(TimelineIssue::new(
+                    format!("audio_tracks[{ai}].gain_db"),
+                    "invalid_audio_gain",
+                    format!(
+                        "Audio track clip `{}` gain_db ({}) must be finite in [-60.0, 12.0].",
+                        clip.id, clip.gain_db
+                    ),
+                    None,
+                ));
+            }
+            if clip.at >= self.frames {
+                issues.push(TimelineIssue::new(
+                    format!("audio_tracks[{ai}].at"),
+                    "audio_clip_out_of_timeline",
+                    format!(
+                        "Audio track clip `{}` starts at frame {}, past timeline length {}.",
+                        clip.id, clip.at, self.frames
+                    ),
+                    None,
+                ));
+            } else if fps_valid {
+                let dur_f = ((clip.end_s - clip.start_s) * self.fps.as_f64()).ceil().max(1.0);
+                let dur_u64 = if dur_f.is_finite() && dur_f <= u64::MAX as f64 {
+                    dur_f as u64
+                } else {
+                    u64::MAX / 2
+                };
+                let start = u64::from(clip.at);
+                let end = start.saturating_add(dur_u64);
+                lanes.entry(clip.lane).or_default().push((ai, start, end, clip));
+            }
+        }
+        for (lane, mut items) in lanes {
+            items.sort_by_key(|(_, start, _, _)| *start);
+            for pair in items.windows(2) {
+                if pair[1].1 < pair[0].2 {
+                    issues.push(TimelineIssue::new(
+                        format!("audio_tracks[{}]", pair[1].0),
+                        "overlapping_audio_clips",
+                        format!(
+                            "Audio lane {lane} clip `{}` overlaps `{}`.",
+                            pair[1].3.id, pair[0].3.id
+                        ),
+                        Some("Move one audio clip to another lane (0..3) or trim its range.".into()),
+                    ));
+                }
+            }
+        }
+
+        // 7. DAG acyclicity
+        if let Err(cycle) = self.schedule() {
+            let chain = cycle.cycle_shots.join(" -> ");
+            let remedy = cycle.suggested_break.as_ref().map(|edge| {
+                format!(
+                    "Remove dependency `{}` -> `{}` at `{}`.",
+                    edge.from_shot, edge.to_shot, edge.field_path
+                )
+            });
+            let path = cycle
+                .participating_edges
+                .first()
+                .map(|e| e.field_path.clone())
+                .unwrap_or_else(|| "shots".to_owned());
+            issues.push(TimelineIssue::new(
+                path,
+                "timeline_dependency_cycle",
+                format!("Cyclic shot dependency detected: {chain}."),
+                remedy,
+            ));
+        }
+
+        issues
+    }
+
+    /// Validate all structural and DAG invariants, failing on the first issue.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(first) = self.validate_detailed().into_iter().next() {
+            return Err(MediaError::Config(first.message));
+        }
+        Ok(())
+    }
+
+    /// Rename a local shot ID across the entire timeline document (`shots`, `clips`,
+    /// `continue_from`, `refs`, `keyframes`, and `<old_id:...>` prompt mentions).
+    pub fn rename_shot(&mut self, old_id: &str, new_id: &str) -> Result<()> {
+        if !is_valid_shot_id(new_id) {
+            return Err(MediaError::Config(format!(
+                "Invalid shot ID `{new_id}`: use [A-Za-z0-9_-]+ with at least one non-digit and not `self`."
+            )));
+        }
+        let old_key = name_key(old_id);
+        let new_key = name_key(new_id);
+        let Some(idx) = self.shots.iter().position(|s| name_key(&s.id) == old_key) else {
+            return Err(MediaError::Config(format!("No shot called `{old_id}`.")));
+        };
+        if old_key != new_key && self.shots.iter().any(|s| name_key(&s.id) == new_key) {
+            return Err(MediaError::Config(format!("Shot `{new_id}` already exists.")));
+        }
+        self.shots[idx].id = new_id.to_owned();
+        for clip in &mut self.clips {
+            if name_key(&clip.shot_id) == old_key {
+                clip.shot_id = new_id.to_owned();
+            }
+        }
+        for shot in &mut self.shots {
+            if let Some(cf) = &mut shot.continue_from
+                && name_key(&cf.shot_id) == old_key
+            {
+                cf.shot_id = new_id.to_owned();
+            }
+            for r in &mut shot.refs {
+                match r {
+                    ShotRef::ShotFrame { shot_id, .. } if name_key(shot_id) == old_key => {
+                        *shot_id = new_id.to_owned();
+                    }
+                    ShotRef::Mention { mention, .. } => {
+                        *mention = rewrite_shot_mentions(mention, &old_key, new_id);
+                    }
+                    _ => {}
+                }
+            }
+            for kf in &mut shot.keyframes {
+                kf.image = rewrite_shot_mentions(&kf.image, &old_key, new_id);
+            }
+            shot.prompt = rewrite_shot_mentions(&shot.prompt, &old_key, new_id);
+        }
+        Ok(())
+    }
+}
+
+fn validate_shot_take(
+    prefix: &str,
+    take: &ShotTake,
+    shot_frames: u32,
+    issues: &mut Vec<TimelineIssue>,
+) {
+    if take.take_id.trim().is_empty() {
+        issues.push(TimelineIssue::new(
+            format!("{prefix}.take_id"),
+            "invalid_take_id",
+            "ShotTake needs a non-empty `take_id`.",
+            None,
+        ));
+    }
+    if !is_valid_sha256(&take.video_sha256) {
+        issues.push(TimelineIssue::new(
+            format!("{prefix}.video_sha256"),
+            "invalid_sha256",
+            "ShotTake `video_sha256` must be an exact `sha256:<64 hex>` digest.",
+            None,
+        ));
+    }
+    if let Some(latents) = &take.latents_sha256
+        && !is_valid_sha256(latents)
+    {
+        issues.push(TimelineIssue::new(
+            format!("{prefix}.latents_sha256"),
+            "invalid_sha256",
+            "ShotTake `latents_sha256` must be an exact `sha256:<64 hex>` digest.",
+            None,
+        ));
+    }
+    if !is_valid_sha256(&take.input_digest) {
+        issues.push(TimelineIssue::new(
+            format!("{prefix}.input_digest"),
+            "invalid_sha256",
+            "ShotTake `input_digest` must be an exact `sha256:<64 hex>` digest.",
+            None,
+        ));
+    }
+    if take.model_frames < shot_frames {
+        issues.push(TimelineIssue::new(
+            format!("{prefix}.model_frames"),
+            "short_shot_take",
+            format!(
+                "ShotTake `model_frames` ({}) is shorter than shot editorial frames ({shot_frames}).",
+                take.model_frames
+            ),
+            None,
+        ));
+    }
+    if take.latents_carry_frames != 0 && !VALID_CARRIED_FRAMES.contains(&take.latents_carry_frames) {
+        issues.push(TimelineIssue::new(
+            format!("{prefix}.latents_carry_frames"),
+            "invalid_carried_frames",
+            format!(
+                "ShotTake `latents_carry_frames` ({}) must be 0, 22, 39, or 56.",
+                take.latents_carry_frames
+            ),
+            None,
+        ));
+    }
+}
+
+fn rewrite_shot_mentions(text: &str, old_key: &str, new_id: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..=open]);
+        let after = &rest[open + 1..];
+        let inner = after
+            .find(['<', '>', '\n'])
+            .filter(|&end| end > 0 && after.as_bytes()[end] == b'>')
+            .map(|end| &after[..end]);
+        if let Some(inner) = inner
+            && let Some(parsed) = parse_inline_frame_mention(inner)
+            && name_key(parsed.name) == old_key
+        {
+            // Find exact byte offset of `parsed.name` inside `inner` so prefixes & selectors stay verbatim.
+            let name_offset = parsed.name.as_ptr() as usize - inner.as_ptr() as usize;
+            out.push_str(&inner[..name_offset]);
+            out.push_str(new_id);
+            out.push_str(&inner[name_offset + parsed.name.len()..]);
+            rest = &after[inner.len()..];
+        } else {
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+mod dag;
+pub use dag::{BrokenConstraint, CycleError, DepEdge, DepKind, Schedule};
+
 mod windows;
-pub use windows::{Goes, Kind, Plan, Window};
+pub use windows::{
+    AssemblyPlan, AudioLane, AudioLaneClip, AudioPiece, AudioPieceSource, EditPlateSpec, Goes,
+    ShotFramePlan, VideoPiece, VideoPieceSource,
+};
 
 #[cfg(feature = "ffmpeg")]
 mod media;
 #[cfg(feature = "ffmpeg")]
-pub use media::Prepared;
+pub use media::{Prepared, ShotMedia, extract_single_frame_png, materialize_audio_slice};
+
+#[cfg(test)]
+mod tests;

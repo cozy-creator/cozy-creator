@@ -1644,7 +1644,10 @@ pub struct Runs {
     /// Prepare one Character Look in the project walker using this stable Look id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
-    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    /// Render/regenerate one shot in a v2 `video_timeline` (plus its transitive dependents and composite assembly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_shot: Option<String>,
+    /// Legacy v1 alias for `video_shot`: render one saved span by stable ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_span: Option<String>,
     /// What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
@@ -1669,6 +1672,13 @@ pub struct Runs {
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
+}
+
+impl Runs {
+    /// Target shot ID for single-shot timeline regeneration (`video_shot`, falling back to legacy `video_span`).
+    pub fn target_video_shot(&self) -> Option<&str> {
+        self.video_shot.as_deref().or(self.video_span.as_deref())
+    }
 }
 
 fn one() -> u32 {

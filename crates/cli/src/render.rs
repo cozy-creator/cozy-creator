@@ -86,9 +86,9 @@ pub(crate) struct Args {
     /// Pick up from here: keep a take up to a frame and render the rest again. One node.
     #[arg(long, value_name = "<NAME.N>@FRAME")]
     pickup: Option<String>,
-    /// Render one saved video edit and keep the rest of the source footage.
-    #[arg(long, value_name = "SPAN_ID", conflicts_with = "pickup")]
-    video_span: Option<String>,
+    /// Render/regenerate one shot in a video timeline (plus its transitive dependents).
+    #[arg(long = "video-shot", visible_alias = "video-span", value_name = "SHOT_ID", conflicts_with = "pickup")]
+    video_shot: Option<String>,
     /// Prompt enhancer override for this render (`auto`, `native`, `qwen4` or `off`).
     #[arg(long = "rewriter", value_name = "ENHANCER")]
     rewriter: Option<String>,
@@ -120,7 +120,7 @@ pub(crate) async fn render_node(
             n: 1,
             seeds: vec![],
             pickup: None,
-            video_span: None,
+            video_shot: None,
             rewriter,
             no_enhance,
         },
@@ -179,7 +179,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             pickup,
             question: None,
             pasted: vec![],
-            character_look: None, video_span: args.video_span.clone(),
+            character_look: None, video_shot: args.video_shot.clone(), video_span: None,
             returned: vec![],
             seeds: args.seeds.clone(),
             takes: vec![],

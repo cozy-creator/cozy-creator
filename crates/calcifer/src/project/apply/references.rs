@@ -367,7 +367,7 @@ impl Checks {
                     .or_default()
                     .push((key, Some(input)));
             }
-            if matches!(read.span, Some(graph::Span::Angle(_))) && actual == "video" {
+            if read.span.is_some_and(graph::Span::is_single_frame) && actual == "video" {
                 actual = "image";
             }
             if !actual.is_empty()

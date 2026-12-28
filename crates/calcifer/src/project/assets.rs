@@ -351,15 +351,46 @@ fn remap_copied_pins(
             continue;
         }
         if field == format::VIDEO_TIMELINE {
-            if let Some(pin) = value.get_mut("source").and_then(|source| source.get_mut("take_id"))
-                && let Some(old) = pin.as_str().filter(|s| !s.is_empty())
-                && let Some(id) = take_ids
-                    .get(&name_key(&held.name))
-                    .and_then(|ids| ids.get(old))
-                    .map(String::as_str)
-                    .or_else(|| copied_takes.get(old).copied().flatten())
-            {
-                *pin = Value::String(id.to_owned());
+            let remap_take_id = |pin: &mut Value| {
+                if let Some(old) = pin.as_str().filter(|s| !s.is_empty())
+                    && let Some(id) = take_ids
+                        .get(&name_key(&held.name))
+                        .and_then(|ids| ids.get(old))
+                        .map(String::as_str)
+                        .or_else(|| copied_takes.get(old).copied().flatten())
+                {
+                    *pin = Value::String(id.to_owned());
+                }
+            };
+            // Legacy v1 single source
+            if let Some(pin) = value.get_mut("source").and_then(|source| source.get_mut("take_id")) {
+                remap_take_id(pin);
+            }
+            // Canonical v2 edit_sources & audio_tracks
+            for key in ["edit_sources", "audio_tracks"] {
+                for clip in value.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
+                    if let Some(pin) = clip.get_mut("take_id") {
+                        remap_take_id(pin);
+                    }
+                }
+            }
+            // Canonical v2 shots (take, take_history, digest refs)
+            for shot in value.get_mut("shots").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(pin) = shot.get_mut("take").and_then(|t| t.get_mut("take_id")) {
+                    remap_take_id(pin);
+                }
+                for hist in shot.get_mut("take_history").and_then(Value::as_array_mut).into_iter().flatten() {
+                    if let Some(pin) = hist.get_mut("take_id") {
+                        remap_take_id(pin);
+                    }
+                }
+                for r in shot.get_mut("refs").and_then(Value::as_array_mut).into_iter().flatten() {
+                    if r.get("kind").and_then(Value::as_str) == Some("digest")
+                        && let Some(pin) = r.get_mut("take_id")
+                    {
+                        remap_take_id(pin);
+                    }
+                }
             }
             continue;
         }

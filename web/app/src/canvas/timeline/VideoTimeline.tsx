@@ -17,7 +17,7 @@ import { lay, type Layout, timecode } from "./model"
 import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport, type Playback } from "./Player"
 import { Preview } from "./Preview"
-import { digestOf, initialPlan, rateOf, spanAt, splitAt, validPlan, type GenerationSpan, type SourceTake, type VideoPlan } from "./videoPlan"
+import { digestOf, initialPlan, planAsV1View, rateOf, spanAt, splitAt, validPlan, type GenerationSpan, type SourceTake, type VideoPlan } from "./videoPlan"
 import "./VideoTimeline.css"
 
 const FIELD = "video_timeline"
@@ -51,8 +51,8 @@ export function videoView(view: NodeRecord, plays: boolean, inspectSource = fals
       .map(Number)
       .find((n) => n > 0 && Number.isFinite(n)) ?? 5
   const original = initialPlan(take, seconds)
-  // The wire format permits any order. Never sort the project snapshot in place.
-  const plan = saved ? { ...saved, generate: [...saved.generate].sort((a, b) => a.start - b.start) } : original
+  // The wire format permits any order (v1 or v2). Never sort the project snapshot in place.
+  const plan = saved ? planAsV1View(saved) : original
   const matchesSource = Boolean(take && plan.source && plan.source.sha256 === digestOf(take.file))
   const differsFromSource = Boolean(plays && take && plan.source && !matchesSource)
   const showingTake = Boolean(differsFromSource && !inspectSource)

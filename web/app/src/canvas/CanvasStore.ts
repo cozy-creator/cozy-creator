@@ -3510,17 +3510,18 @@ export class CanvasStore {
     if (!rec || !asset) return
     const key = rec.localName
     const id = rec.id
-    // A timeline render owns the selected interval, independently of a draft prompt or pickup.
-    if (!also.videoSpan && !also.take) this.sayLeftOut(key, asset)
-    const wasEditingDraft = !also.videoSpan && Boolean(rec.ui.hereWords) && !watched(rec)
+    // A timeline render owns the selected shot/interval, independently of a draft prompt or pickup.
+    const targetedTimeline = Boolean(also.videoShot || also.videoSpan)
+    if (!targetedTimeline && !also.take) this.sayLeftOut(key, asset)
+    const wasEditingDraft = !targetedTimeline && Boolean(rec.ui.hereWords) && !watched(rec)
     if (wasEditingDraft) this.syncActiveDraftFromLive(id)
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
 
     const take = also.take ?? newTakeId()
-    if (!also.videoSpan && !also.take) this.aims.set(id, take)
+    if (!targetedTimeline && !also.take) this.aims.set(id, take)
     also = { ...also, take }
 
-    const local = !also.videoSpan && madeHere(asset.tool)
+    const local = !targetedTimeline && madeHere(asset.tool)
     const on = also.on ? [also.on] : local ? ["local"] : this.ports.machines()
     const saved = this.ready(key)
     if (!on.length) {
@@ -3591,6 +3592,7 @@ export class CanvasStore {
             pickup: asks.pickup,
             takes: [take],
             character_look: also.characterLook,
+            video_shot: also.videoShot,
             video_span: also.videoSpan,
             gpus: also.gpus,
             ...(also.asWritten ? { no_enhance: true } : {}),
@@ -3621,7 +3623,7 @@ export class CanvasStore {
   async renderQuote(name: string, { on, gpus }: { on: string; gpus?: number }, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.ready(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_span: also.videoSpan, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_shot: also.videoShot, video_span: also.videoSpan, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {

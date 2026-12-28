@@ -370,7 +370,7 @@ mod tests {
             n: 1,
             seeds: vec![],
             pickup: None,
-            video_span: None,
+            video_shot: None,
             rewriter: None,
             no_enhance: false,
         };
@@ -384,7 +384,7 @@ mod tests {
             pickup: None,
             question: None,
             pasted: vec![],
-            character_look: None, video_span: None,
+            character_look: None, video_shot: None, video_span: None,
             returned: vec![],
             seeds: vec![],
             takes: vec![],
