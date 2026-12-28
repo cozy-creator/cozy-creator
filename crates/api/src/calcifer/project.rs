@@ -2238,6 +2238,9 @@ pub struct Undone {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Deleted {
     pub items: Vec<DeletedItem>,
+    /// Another computer has a copy of the project (`cozy vault sync`): what's deleted for good here stays there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synced: bool,
 }
 
 /// A deleted box, or with `take` one take of a box that's there.

@@ -2012,6 +2012,11 @@ fn media_inventory_digest(media: &BTreeMap<String, String>) -> String {
     hex::encode(hash.finalize())
 }
 
+/// Whether the project was ever synced with another machine.
+pub(super) fn synced(folder: &folder::Folder) -> Result<bool, Error> {
+    Ok(!parse_sync_meta(db::sync_meta(&folder.db())?.as_deref()).peers.is_empty())
+}
+
 fn parse_sync_meta(raw: Option<&str>) -> SyncMetaStore {
     raw.and_then(|text| serde_json::from_str(text).ok())
         .unwrap_or_default()

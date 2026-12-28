@@ -94,6 +94,7 @@ async fn a_deleted_box_comes_back_whatever_was_done_since() {
     for n in 0..210 {
         page.ask("PATCH", "canvas", json!({"cards": {"Slogan": {"x": n, "y": 0}}})).await;
     }
+    assert!(!page.deleted().await.synced);
     let listed = page.deleted().await.items;
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!((listed[0].name.as_str(), listed[0].takes, listed[0].file.as_ref(), listed[0].words.as_deref()), ("Performer", 1, Some(&face), Some("a tall singer")));

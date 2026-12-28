@@ -242,44 +242,59 @@ async fn the_list_of_what_was_deleted_keeps_to_what_the_other_computer_did() {
     }
 }
 
-/// Both computers have a photo of a character. A takes it out and deletes the box, and its time ends; B gave the photo to a box of its own before they
-/// synced. It stays on B, and A has it again.
+/// Both computers have a photo of a character. A takes it out and deletes the box, and its time ends. It doesn't come back to A from B, nor with a read
+/// of the whole log, nor in a clone. If B gave the photo to a box of its own before they synced, it does, also if only that box's Undo still names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_photo_that_another_computer_used_meanwhile_stays() {
+async fn a_photo_deleted_for_good_comes_back_only_if_something_names_it() {
     use crate::project::{now_ms, purge};
-    let f = Fixture::new().await;
-    let hex = write_media(&f.a, "jpg", b"a face");
-    let photo = format!("sha256:{hex}");
-    edit(&f.a, |lock, written| {
-        written.stamp_vocab();
-        lock.files.insert(photo.clone(), folder::File { path: format!("files/{hex}.jpg"), ext: ".jpg".into(), row: true, ..Default::default() });
-    });
-    f.replicas().await;
-    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
-    let here = |dir: &FsPath| dir.join(folder::FILES).join(format!("{hex}.jpg")).exists();
-    let looks = json!([{"id": "default", "name": "Default", "prompt": "", "takes": []}]);
-    let with = json!({"character": {"raws": ["<Gone.1>"], "rawPins": [{"sha256": photo}], "looks": looks}});
-    let ok = async |method: &str, of: &Computer, path: &str, body: Value| {
-        let (status, said) = ask(method, of, path, body).await;
-        assert!(status < 300, "{method} {path}: {status} {said}");
-    };
-    let synced = async |order: [&Computer; 3]| {
-        for of in order {
-            f.sync_open(&of.1, &of.0).await.unwrap();
+    for on_b in ["a box", "its past", "nothing"] {
+        let f = Fixture::new().await;
+        let hex = write_media(&f.a, "jpg", b"a face");
+        let photo = format!("sha256:{hex}");
+        edit(&f.a, |lock, written| {
+            written.stamp_vocab();
+            lock.files.insert(photo.clone(), folder::File { path: format!("files/{hex}.jpg"), ext: ".jpg".into(), row: true, ..Default::default() });
+        });
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        let here = |dir: &FsPath| dir.join(folder::FILES).join(format!("{hex}.jpg")).exists();
+        let looks = json!([{"id": "default", "name": "Default", "prompt": "", "takes": []}]);
+        let with = json!({"character": {"raws": ["<Gone.1>"], "rawPins": [{"sha256": photo}], "looks": looks}});
+        let without = json!({"fields": {"character": {"raws": [], "rawPins": [], "looks": looks}}});
+        let ok = async |method: &str, of: &Computer, path: &str, body: Value| {
+            let (status, said) = ask(method, of, path, body).await;
+            assert!(status < 300, "{method} {path}: {status} {said}");
+        };
+        let synced = async |order: [&Computer; 3]| {
+            for of in order {
+                f.sync_open(&of.1, &of.0).await.unwrap();
+            }
+        };
+        ok("POST", &a, "assets", json!({"name": "actor", "exact": true, "kind": "image", "fields": with})).await;
+        synced([&a, &b, &a]).await;
+        if on_b != "nothing" {
+            ok("POST", &b, "assets", json!({"name": "two", "exact": true, "kind": "image", "fields": with})).await;
         }
-    };
-    ok("POST", &a, "assets", json!({"name": "actor", "exact": true, "kind": "image", "fields": with})).await;
-    synced([&a, &b, &a]).await;
-    ok("POST", &b, "assets", json!({"name": "two", "exact": true, "kind": "image", "fields": with})).await;
-    ok("PATCH", &a, "assets/actor", json!({"fields": {"character": {"raws": [], "rawPins": [], "looks": looks}}})).await;
-    ok("DELETE", &a, "assets/actor", Value::Null).await;
-    let ends = |of: &Computer| drop(purge::purge(&of.0.folder, now_ms() + purge::window_ms() + 1, &[]).unwrap());
-    ends(&a);
-    assert!(!here(&f.a) && here(&f.b), "only A knew nothing of the box on B");
-    synced([&a, &b, &a]).await;
-    ends(&b);
-    synced([&b, &a, &b]).await;
-    assert!(here(&f.a) && here(&f.b));
+        if on_b == "its past" {
+            ok("PATCH", &b, "assets/two", without.clone()).await;
+        }
+        ok("PATCH", &a, "assets/actor", without).await;
+        ok("DELETE", &a, "assets/actor", Value::Null).await;
+        assert!(serde_json::from_str::<Deleted>(&ask("GET", &a, "deleted", Value::Null).await.1).unwrap().synced);
+        let ends = |of: &Computer| drop(purge::purge(&of.0.folder, now_ms() + purge::window_ms() + 1, &[]).unwrap());
+        ends(&a);
+        assert!(!here(&f.a) && here(&f.b), "its time is over on A");
+        synced([&a, &b, &a]).await;
+        ends(&b);
+        synced([&b, &a, &b]).await;
+        forget_the_entry(&f.a);
+        synced([&a, &b, &a]).await;
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        let names = on_b != "nothing";
+        // What the other computer has, it keeps.
+        assert_eq!([here(&f.a), here(&f.b), here(&c)], [names, true, names], "on B: {on_b}");
+    }
 }
 
 /// An older entry asked for by its id takes no later edit with it: it goes back whole, or is refused until its turn.
