@@ -186,6 +186,19 @@ impl Here {
             Err(e) => warn!(run = %self.id, "{message}: unrecorded: {e}"),
         }
     }
+
+    /// `work` of the run, which can be stopped at `row` while it lasts: the run is canceled then as anywhere, and its driver drops it.
+    pub(crate) async fn stopped_at<T>(&self, row: &doing::Listed<&Calcifer>, work: impl Future<Output = T>) -> T {
+        tokio::pin!(work);
+        tokio::select! {
+            done = &mut work => return done,
+            () = row.stopped() => {}
+        }
+        if let Err(e) = self.calcifer.cancel(&self.id) {
+            self.say(&format!("It couldn't be canceled: {e}"));
+        }
+        work.await
+    }
 }
 
 /// A turn to write one object to one machine, and the number of the run whose turn it is.

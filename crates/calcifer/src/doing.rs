@@ -281,4 +281,39 @@ mod tests {
         film.share(0.4);
         assert_eq!((calcifer.operations_with("local", &["alpha".into()])[0].share, calcifer.operations_with("local", &[])[0].share), (Some(0.4), None));
     }
+    #[tokio::test]
+    async fn a_run_of_calcifers_own_is_canceled_at_its_row_until_its_last_step() {
+        use crate::store::RunJournal as _;
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Arc::new(Calcifer::open(dir.path()).unwrap());
+        let own = async |key: &str, sends: bool| {
+            let its = calcifer.clone();
+            let work = move |here: crate::Here| async move {
+                let row = its.listed("local", None, OperationKind::Publish, "acme/pins", 0);
+                here.stopped_at(&row, async { if sends { std::future::pending::<()>().await } }).await;
+                row.stage("committing");
+                std::future::pending::<()>().await;
+                Ok(serde_json::Value::Null)
+            };
+            calcifer.here(None, key, key, "test/own".into(), crate::store::Task::None, &Default::default(), vec![], work).await.unwrap().run.id
+        };
+        let mut told = calcifer.machines_changed();
+        let mut until = async |is: &dyn Fn(&[Operation]) -> bool| {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let rows = calcifer.operations_with("local", &[]);
+                    if is(&rows) { return rows; }
+                    told.changed().await.unwrap();
+                }
+            }).await.expect("it never came")
+        };
+        let run = own("sending", true).await;
+        let rows = until(&|rows| rows.first().is_some_and(|row| row.stops)).await;
+        assert_eq!(calcifer.stop_operation(&rows[0].id), Some(true));
+        until(&|rows| rows.is_empty()).await;
+        assert!(calcifer.store().run(run.as_str()).unwrap().unwrap().cancel_requested);
+        own("committing", false).await;
+        let rows = until(&|rows| rows.first().is_some_and(|row| row.stage == "committing")).await;
+        assert_eq!(calcifer.stop_operation(&rows[0].id), Some(false), "it's too late for that");
+    }
 }
