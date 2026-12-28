@@ -110,7 +110,6 @@ pub struct CompanionSlotSpec {
     pub component_name: &'static str,
     pub fallback_slots: &'static [&'static str],
     pub unbound_leaves: &'static [&'static str],
-    pub include_in_warm_key: bool,
 }
 
 /// Host-side custom slot mount closure executed once per warm [`crate::HostAuthorSession`].
@@ -229,7 +228,8 @@ pub enum SlotMountKind {
     /// Model-specific declarative mount executed once when opening a warm session.
     /// Mounts checkpoint weights into the single unified [`CheckpointWeightStore`], records
     /// immutable slot configs for `req.config(slot)`, and optionally populates typed host
-    /// resources accessible via `req.host_resource::<T>(key)`.
+    /// resources accessible via `req.host_resource::<T>(key)`. It's done again only when the slot's own checkpoint changes, so
+    /// whatever else it reads belongs into the plan's `warm_key`.
     Custom { mount: CustomSlotMountFn },
     /// Mount a full generative native LLM / VLM checkpoint (resolved through
     /// [`crate::LlmArchRegistry`]) with LM head, vision tower, tokenizer, optional checkpoint
@@ -321,6 +321,26 @@ impl EntrypointSlotMount {
             *extract_slot_config = Some(slot_config_extractor(extract));
         }
         self
+    }
+
+    /// The checkpoint bound to its weight slot, or to the first fallback that has one.
+    pub(crate) fn bound_checkpoint<'a>(&self, weights: &'a WeightSlots) -> Option<&'a Arc<tensorfs::store::Checkpoint>> {
+        std::iter::once(&self.weight_slot)
+            .chain(&self.fallback_weight_slots)
+            .find_map(|s| weights.checkpoint(s).or_else(|| weights.checkpoint_by_leaf(s)))
+    }
+
+    /// What it's mounted from with these `weights`, `None` if they have nothing for it.
+    pub(crate) fn source(&self, weights: &WeightSlots) -> Result<Option<String>> {
+        Ok(match &self.kind {
+            SlotMountKind::CheckpointComponent { .. } => resolve_checkpoint_component_slot(weights, self)?
+                .map(|(ck, component)| format!("{}:{component}", ck.id().sha256)),
+            SlotMountKind::NativeTextEncoder { .. } => self
+                .bound_checkpoint(weights)
+                .or_else(|| weights.checkpoints().map(|(_, ck)| ck).find(|ck| ck.header().component("text_encoder").is_some()))
+                .map(|ck| ck.id().sha256.clone()),
+            SlotMountKind::Custom { .. } | SlotMountKind::NativeLlm => self.bound_checkpoint(weights).map(|ck| ck.id().sha256.clone()),
+        })
     }
 }
 

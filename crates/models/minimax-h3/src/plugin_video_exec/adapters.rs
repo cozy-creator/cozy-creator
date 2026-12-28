@@ -20,7 +20,7 @@ use strassen_model::{
 use tensorfs::store::Checkpoint;
 
 use super::{
-    H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3_VIDEO_META_RESOURCE_KEY, LATENT_UPSCALER_SLOT,
+    H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3_LATENT_UPSCALER_RESOURCE_KEY, H3_VIDEO_META_RESOURCE_KEY, LATENT_UPSCALER_SLOT,
     VAE_DECODER_SLOT, VAE_ENCODER_SLOT,
 };
 use crate::audio_vae::{H3_AUDIO_VAE_SLOT, H3AudioVaeConfig, mount_h3_audio_vae_checkpoint};
@@ -37,7 +37,7 @@ use crate::plates::{
 };
 use crate::plugin_video_req::MinimaxH3PreparedRequest;
 use crate::runner::{detect_outlier_key_blocks, load_h3_block_norm_weights_from_store};
-use crate::upscale::{LatentResizer3DConfig, Upscale2kPlan, mount_latent_resizer_3d};
+use crate::upscale::{Upscale2kPlan, mount_latent_resizer_3d};
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig};
 use crate::video_vae::encoder::H3VaeEncoderConfig;
 use crate::{
@@ -58,7 +58,6 @@ pub struct MinimaxH3Checkpoints {
     pub audio_vae: Option<Arc<Checkpoint>>,
     pub pdd8_checkpoint: Option<Arc<Checkpoint>>,
     pub upscale_lora: Option<Arc<Checkpoint>>,
-    pub latent_upscaler: Option<Arc<Checkpoint>>,
 }
 
 /// Select the active MiniMax-H3 checkpoints for `trunk` from `WeightSlots`.
@@ -130,10 +129,6 @@ pub fn select_minimax_h3_checkpoints_from_weights(
         .or_else(|| weights.checkpoint("fl2va_regenerate"))
         .or_else(|| weights.checkpoint_by_leaf("regenerate_lora"))
         .map(Arc::clone);
-    let latent_upscaler = weights
-        .checkpoint("latent_upscaler")
-        .or_else(|| weights.checkpoint_by_leaf("latent_upscaler"))
-        .map(Arc::clone);
 
     MinimaxH3Checkpoints {
         primary,
@@ -142,7 +137,6 @@ pub fn select_minimax_h3_checkpoints_from_weights(
         audio_vae,
         pdd8_checkpoint: pdd8,
         upscale_lora,
-        latent_upscaler,
     }
 }
 
@@ -507,7 +501,6 @@ pub(crate) struct H3VideoSessionMeta {
     pub(crate) has_decoder_proj_in: bool,
     pub(crate) audio_cfg: H3AudioVaeConfig,
     pub(crate) has_audio_vae: bool,
-    pub(crate) latent_resizer: Option<(LatentResizer3DConfig, DType)>,
     pub(crate) vae_identity: String,
     pub(crate) is_cuda: bool,
     pub(crate) reference_memo: Mutex<H3ReferenceMemo>,
@@ -526,8 +519,7 @@ pub(crate) struct H3RequestAdapterBundle {
     pub(crate) plate_adapter_receipt: Option<Value>,
 }
 
-/// Mount ALL MiniMax-H3 slots (`model`, `vae_encoder`, `vae_decoder`, optional `audio_vae`,
-/// optional `latent_upscaler`) onto ONE single unified [`CheckpointWeightStore`] at 0 bytes GPU
+/// Mount MiniMax-H3's `model`, `vae_encoder`, `vae_decoder` and optional `audio_vae` onto ONE single unified [`CheckpointWeightStore`] at 0 bytes GPU
 /// VRAM (only CPU metadata & TensorFS slices are indexed at mount time).
 pub(crate) fn mount_h3_video_slots(
     requested_trunk: MinimaxH3Variant,
@@ -552,7 +544,7 @@ pub(crate) fn mount_h3_video_slots(
 
     let cfg = load_h3_trunk_config(primary_ck, trunk_name, true)?;
 
-    // Mount DiT + Video VAE encoder/decoder + optional Audio VAE + optional LatentResizer3D
+    // Mount DiT + Video VAE encoder/decoder + optional Audio VAE
     // onto ONE unified `CheckpointWeightStore`!
     mount_h3_dit_on_store(store, "model", Arc::clone(primary_ck), trunk_name)?;
     let outlier_key_blocks = detect_outlier_key_blocks(store, "model", cfg.num_layers);
@@ -585,33 +577,6 @@ pub(crate) fn mount_h3_video_slots(
         (H3AudioVaeConfig::canonical(), false)
     };
 
-    let mut latent_resizer = None;
-    if let Some(ref up_ck) = checkpoints.latent_upscaler {
-        if !up_ck.header().is_v2() {
-            return Err(ModelError::Weights(
-                tensorfs::format::V2_REQUIRED_ERROR.into(),
-            ));
-        }
-        if let Some(up_comp_name) = ["upscaler", "latent_upsampler", "upsampler"]
-            .into_iter()
-            .find(|c| up_ck.header().component(c).is_some())
-        {
-            let rcfg = mount_latent_resizer_3d(up_ck, up_comp_name, store, LATENT_UPSCALER_SLOT)
-                .map_err(|e| ModelError::Weights(format!("mount LatentResizer3D: {e}")))?;
-            let rdt = match up_ck
-                .component(up_comp_name)
-                .ok()
-                .and_then(|c| c.tensors.iter().find(|t| t.key == "conv_in.weight"))
-                .map(|t| &t.dtype)
-            {
-                Some(tensorfs::format::Dtype::F32) => DType::F32,
-                Some(tensorfs::format::Dtype::F16) => DType::Fp16,
-                _ => DType::Bf16,
-            };
-            latent_resizer = Some((rcfg, rdt));
-        }
-    }
-
     let fallback_variant = weights
         .resource::<String>(VARIANT_NAME_RESOURCE_KEY)
         .map(|s| (*s).clone())
@@ -632,12 +597,36 @@ pub(crate) fn mount_h3_video_slots(
             has_decoder_proj_in,
             audio_cfg,
             has_audio_vae,
-            latent_resizer,
             vae_identity,
             is_cuda: engine.is_cuda(),
             reference_memo: Mutex::new(H3ReferenceMemo::default_bounded()),
         }),
     );
+    Ok(())
+}
+
+/// Mounts the latent upscaler that only an upscale brings, and leaves its config and dtype for it.
+pub(crate) fn mount_h3_latent_upscaler(
+    store: &CheckpointWeightStore,
+    weights: &WeightSlots,
+    resources: &mut BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+) -> ModelResult<()> {
+    let Some(checkpoint) = weights.checkpoint(LATENT_UPSCALER_SLOT).or_else(|| weights.checkpoint_by_leaf(LATENT_UPSCALER_SLOT)) else {
+        return Ok(());
+    };
+    let component = ["upscaler", "latent_upsampler", "upsampler"]
+        .into_iter()
+        .find(|c| checkpoint.header().component(c).is_some())
+        .ok_or_else(|| ModelError::Weights("the latent upscaler's checkpoint has no upscaler".into()))?;
+    let config = mount_latent_resizer_3d(checkpoint, component, store, LATENT_UPSCALER_SLOT)
+        .map_err(|e| ModelError::Weights(format!("mount LatentResizer3D: {e}")))?;
+    let first = checkpoint.component(component).ok().and_then(|c| c.tensors.iter().find(|t| t.key == "conv_in.weight"));
+    let dtype = match first.map(|t| &t.dtype) {
+        Some(tensorfs::format::Dtype::F32) => DType::F32,
+        Some(tensorfs::format::Dtype::F16) => DType::Fp16,
+        _ => DType::Bf16,
+    };
+    resources.insert(H3_LATENT_UPSCALER_RESOURCE_KEY.to_owned(), Arc::new((config, dtype)));
     Ok(())
 }
 
