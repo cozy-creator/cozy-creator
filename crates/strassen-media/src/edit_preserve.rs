@@ -10,8 +10,8 @@
 //!   (`KEEP_MAX_MOVE`), or whose place can't be told, was framed anew or painted over: it's left as the model made it.
 //! - **Drift or wish:** an edit always asks for something. What changed evenly, all over, is a slight change of each channel (Lab), fitted where the
 //!   structure is the same. If nothing in particular has changed beside it (`KEEP_IN_PARTICULAR`), or it's larger than drift gets
-//!   (`KEEP_EVEN_DELTA_E`), it *is* the edit, and the result stays. So it does if nothing was built anew and the change runs on beyond what's changed the
-//!   most, as a vignette does. Else it's drift, and what hasn't changed in particular is the original's.
+//!   (`KEEP_EVEN_DELTA_E`), it *is* the edit, and the result stays. So it does if the change fades from its strongest place
+//!   over the picture, as a vignette or a low sun does. Else it's drift, and what hasn't changed in particular is the original's.
 //! - **Exact 2D L2 EDT Smoothstep Feather & CIE-Lab Ring Shade-Match (`cr-667`):** replaces square
 //!   box dilation + Gaussian blur with an exact `O(W·H)` Felzenszwalb-Huttenlocher 2D L2 Euclidean
 //!   distance transform + cubic smoothstep feather (`t * t * (3 - 2*t)`) on the measurement grid
@@ -47,12 +47,14 @@ pub const KEEP_EVEN_DELTA_E: f32 = 7.0;
 /// What's kept lies at most this far off the original, in ΔE (the median, without the even change). After 44 local edits it's up to 2.5, in a scene
 /// that became winter 3.6 and 3.7: there the sky and the water only look as if nothing had happened to them (cr-667).
 pub const KEEP_FITS_DELTA_E: f32 = 3.0;
-/// An edit ends: along its seam what's kept is at most this far off, in ΔE (the median, without the even change). After 95 of 96 local edits it's up to
-/// 3.3, after a vignette, a light from one side or a low sun 5.6 to 9.5: there the original would show in patches (cr-667).
-const SEAM_DELTA_E: f32 = 4.0;
+/// Beside what changed in particular the rest is at most this far off, in ΔE (the median, without the even change). In some 120 local edits it was up to
+/// 4.6, after a low sun, a light from one side or a vignette 5.7 to 13: there the original would show in patches (cr-667).
+const FADES_DELTA_E: f32 = 5.3;
 /// So far, in ΔE, from what the even change makes of the original's, a colour has nothing of it any more. From [`KEEP_CHANGED_DELTA_E`] up to here the
 /// original's light fades out: over less, the glow around a lamp would get a ring.
 const NEW_DELTA_E: f32 = 30.0;
+/// So far off, in ΔE, a colour is still the ground's. From here up to [`KEEP_CHANGED_DELTA_E`] the ground's light fades out.
+const SAME_DELTA_E: f32 = 3.0;
 /// A colour this far, in ΔE, from what the even change makes of the original's is one of its own: something was painted.
 const OWN_COLOUR_DELTA_E: f32 = 16.0;
 /// CIE76 ΔE threshold above which a blurred region counts as edited (`keep.py::CHANGED_DELTA_E`).
@@ -463,23 +465,38 @@ fn compute_keep_plan(
     let within: Vec<f32> = moved.iter().zip(&small_source).enumerate().map(|(i, (new, own))| if is_valid(i % shw) { *new } else { *own }).collect();
     let restructured = structure_differs(&small_source, &within, sh, sw);
     let compared = |i: usize| is_valid(i) && nearest(i) == i && !restructured[i];
-    let off = |line: [[f32; 2]; 3]| -> Vec<f32> {
+    let off = |line: [[f32; 2]; 3], most: f32| -> Vec<f32> {
+        let at = |v: &[f32], i: usize| [0, 1, 2].map(|c| v[nearest(i) + c * shw]);
         (0..shw)
-            .map(|i| (0..3).map(|c| nearest(i) + c * shw).enumerate().map(|(c, i)| (lab_moved[i] - line[c][0] * lab_source[i] - line[c][1]).powi(2)).sum::<f32>().sqrt())
+            .into_par_iter()
+            .map(|i| {
+                apart(at(&lab_moved, i), with_even(line, at(&lab_source, i), most))
+            })
             .collect()
     };
     let (even, whole) = even_change(&lab_source, &lab_moved, compared, 0.8, 4.0);
-    let de_corr = off(even);
+    let de_corr = off(even, KEEP_EVEN_DELTA_E);
     // A wish may take the colours to nothing, as in black and white. No more than that: a light wall that became white would be explained too.
-    let wished = off(even_change(&lab_source, &lab_moved, compared, 0.0, 8.0).0);
+    let wished = off(even_change(&lab_source, &lab_moved, compared, 0.0, 8.0).0, f32::INFINITY);
     let particular = mostly(sh, sw, |i| is_valid(i) && (restructured[nearest(i)] || wished[i] > OWN_COLOUR_DELTA_E));
-    let particular = particular.iter().filter(|p| **p).count() as f64 / valid_count as f64;
     // An outpaint asks for the margin, so nothing within has to have changed.
-    if outpaint_mask.is_none() && (whole > cfg.even_delta_e || particular < cfg.in_particular) {
-        return left_alone("nothing changed but the whole picture evenly");
+    let total_reach = (2.0 * cfg.grow_fraction.max(0.0) * sh.max(sw) as f64) as f32;
+    let core_pad = total_reach * 0.25;
+    if outpaint_mask.is_none() {
+        if whole > cfg.even_delta_e || (particular.iter().filter(|p| **p).count() as f64 / valid_count as f64) < cfg.in_particular {
+            return left_alone("nothing changed but the whole picture evenly");
+        }
+        // An edit ends where it ends, a new light fades over the picture. Looked at from beyond the blur on.
+        let Some(particular) = without_gaps(&particular, 2.0 * total_reach, sh, sw) else { return left_alone("the edit changed most of the picture") };
+        let from = euclidean_distance_transform_sq(&particular, sw, sh);
+        let near = core_pad.max(2.0 * cfg.blur_sigma);
+        let mut beside: Vec<f32> = (0..shw).filter(|&i| (near * near..(near + total_reach - core_pad).powi(2)).contains(&from[i])).map(|i| de_corr[i]).collect();
+        let middle = beside.len() / 2;
+        if !beside.is_empty() && *beside.select_nth_unstable_by(middle, f32::total_cmp).1 > FADES_DELTA_E {
+            return left_alone("a new light over the whole picture");
+        }
     }
     let restructured = mostly(sh, sw, |i| restructured[nearest(i)]);
-    let built_anew = restructured.iter().filter(|r| **r).count() as f64 / valid_count as f64 >= cfg.in_particular;
 
     let mut core = vec![false; shw];
     let mut changed_count = 0usize;
@@ -494,14 +511,9 @@ fn compute_keep_plan(
     }
     // What's kept is an area, not an island: a gap between changed parts that no disc twice as wide as the seam fits into goes with them. Else a new
     // season would show the old water in round blotches.
-    let disc = ((4.0 * cfg.grow_fraction.max(0.0) * sh.max(sw) as f64) as f32).powi(2);
     if outpaint_mask.is_none() && changed_count > 0 {
-        let deep: Vec<bool> = euclidean_distance_transform_sq(&core, sw, sh).iter().map(|d| *d >= disc).collect();
-        if !deep.contains(&true) {
-            return left_alone("the edit changed most of the picture");
-        }
-        let to_an_area = euclidean_distance_transform_sq(&deep, sw, sh);
-        core.iter_mut().zip(to_an_area).for_each(|(core, d)| *core |= d > disc);
+        let Some(area) = without_gaps(&core, 2.0 * total_reach, sh, sw) else { return left_alone("the edit changed most of the picture") };
+        core = area;
         changed_count = core.iter().filter(|c| **c).count();
         let mut off: Vec<f32> = core.iter().zip(&de_corr).filter(|(core, _)| !**core).map(|(_, off)| *off).collect();
         let middle = off.len() / 2;
@@ -528,20 +540,12 @@ fn compute_keep_plan(
     }
 
     // 7. Exact 2D Felzenszwalb-Huttenlocher L2 EDT + cubic smoothstep feather on measurement grid.
-    //    Total reach = `2 * grow_fraction * long_meas` (~3% of longest side: ~30 px @ 1K,
+    //    Total reach = `2 * grow_fraction` of the longest side (~3%: ~30 px @ 1K,
     //    ~61 px @ 2K, ~123 px @ 4K): inner 25% is isotropic L2 `core_pad` (alpha = 1.0, protecting
     //    tight object edges & cast shadows), outer 75% is C¹ cubic smoothstep `t*t*(3 - 2*t)`
     //    with compact support (exact 0.0 outside `total_reach` -> bit-exact source copy!).
     let dist_sq = euclidean_distance_transform_sq(&core, sw, sh);
-    let long_meas = sh.max(sw) as f64;
-    let total_reach = (2.0 * cfg.grow_fraction.max(0.0) * long_meas) as f32;
-    let core_pad = total_reach * 0.25;
     let feather = (total_reach - core_pad).max(0.0);
-    let mut seam: Vec<f32> = (0..shw).filter(|&i| (core_pad * core_pad..total_reach * total_reach).contains(&dist_sq[i])).map(|i| de_corr[i]).collect();
-    let middle = seam.len() / 2;
-    if outpaint_mask.is_none() && !built_anew && !seam.is_empty() && *seam.select_nth_unstable_by(middle, f32::total_cmp).1 > SEAM_DELTA_E {
-        return left_alone("the change runs on beyond what was edited");
-    }
 
     let mut alpha_low_small = vec![0.0_f32; shw];
     if total_reach > 0.0 && feather > 0.0 {
@@ -1991,8 +1995,8 @@ pub(crate) fn match_edges(a: &[f32], b: &[f32], h: usize, w: usize) -> f64 {
 /// is changed, and the ground that goes on from it where a thing was taken away: a new white background stays white.
 struct Shade {
     even: [[f32; 2]; 3],
-    /// `[8, h, w]`: the rest (Lab), how much of a place is still the original's, the ground's colour around it (Lab), as the model painted it, and how much
-    /// ground there is.
+    /// `[8, h, w]`: the rest (Lab), how much of a place is still the original's, the colour of the ground around it (Lab), in the
+    /// model's light, and how much ground there is.
     near: Vec<f32>,
     h: usize,
     w: usize,
@@ -2004,19 +2008,22 @@ impl Shade {
         /// So little of what's kept around it, and the even change alone counts.
         const LITTLE: f32 = 0.02;
         let hw = h * w;
+        let lab = |v: &[f32], i: usize| [0, 1, 2].map(|c| v[c * hw + i]);
         let mut planes = vec![0.0_f32; 8 * hw];
         for i in (0..hw).filter(|&i| still(i)) {
+            let back = without_even(even, lab(moved, i));
             for c in 0..3 {
-                planes[c * hw + i] = (source[c * hw + i] - (moved[c * hw + i] - even[c][1]) / even[c][0]).clamp(-KEEP_STILL_DELTA_E, KEEP_STILL_DELTA_E);
+                planes[c * hw + i] = (source[c * hw + i] - back[c]).clamp(-KEEP_STILL_DELTA_E, KEEP_STILL_DELTA_E);
             }
             planes[3 * hw + i] = 1.0;
         }
-        let ground = goes_on(moved, still, within, h, w);
-        for i in (0..hw).filter(|&i| ground[i]) {
+        let was = |i: usize| with_even(even, lab(source, i), KEEP_EVEN_DELTA_E);
+        let ground = goes_on(|i| lab(moved, i), was, still, within, h, w);
+        for (i, &(much, from)) in ground.iter().enumerate() {
             for c in 0..3 {
-                planes[(4 + c) * hw + i] = moved[c * hw + i];
+                planes[(4 + c) * hw + i] = was(from)[c] * much;
             }
-            planes[7 * hw + i] = 1.0;
+            planes[7 * hw + i] = much;
         }
         let mut near = gaussian_blur_chw(&planes, 8, h, w, sigma.max(0.5))?;
         for i in 0..hw {
@@ -2024,7 +2031,7 @@ impl Shade {
                 near[c * hw + i] /= near[3 * hw + i] + LITTLE;
                 near[(4 + c) * hw + i] /= near[7 * hw + i].max(1e-6);
             }
-            near[3 * hw + i] = if ground[i] { 1.0 } else { fades(off[i], KEEP_CHANGED_DELTA_E, NEW_DELTA_E) };
+            near[3 * hw + i] = ground[i].0.max(fades(off[i], KEEP_CHANGED_DELTA_E, NEW_DELTA_E));
         }
         Ok(Self { even, near, h, w })
     }
@@ -2033,12 +2040,34 @@ impl Shade {
     /// beside it, as the sky between hairs, it goes into the original's light.
     fn without(&self, rgb: [f32; 3], source: [f32; 3], near: [f32; 8]) -> [f32; 3] {
         let (lab, own) = (rgb_pixel_to_lab(rgb), rgb_pixel_to_lab(source));
-        let back: [f32; 3] = std::array::from_fn(|c| (lab[c] - self.even[c][1]) / self.even[c][0] + near[c]);
-        let off = |a: [f32; 3], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
-        let like_the_ground = fades(off(lab, &near[4..7]), KEEP_CHANGED_DELTA_E / 2.0, KEEP_CHANGED_DELTA_E) * (near[7] * 5.0).min(1.0);
-        let part = near[3].max(fades(off(back, &own), KEEP_CHANGED_DELTA_E, NEW_DELTA_E)).max(like_the_ground);
+        let even = without_even(self.even, lab);
+        let back: [f32; 3] = std::array::from_fn(|c| even[c] + near[c]);
+        let like_the_ground = fades(apart(lab, [near[4], near[5], near[6]]), SAME_DELTA_E, KEEP_CHANGED_DELTA_E) * (near[7] * 5.0).min(1.0);
+        let part = near[3].max(fades(apart(back, own), KEEP_CHANGED_DELTA_E, NEW_DELTA_E)).max(like_the_ground);
         if part <= 0.0 { rgb } else { lab_pixel_to_rgb(std::array::from_fn(|c| lab[c] + (back[c] - lab[c]) * part)) }
     }
+}
+
+fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|c| (a[c] - b[c]).powi(2)).sum::<f32>().sqrt()
+}
+
+/// `lab` with the even change `line`, which moves it by at most `most`.
+fn with_even(line: [[f32; 2]; 3], lab: [f32; 3], most: f32) -> [f32; 3] {
+    let by = at_most(std::array::from_fn(|c| line[c][0] * lab[c] + line[c][1] - lab[c]), most);
+    std::array::from_fn(|c| lab[c] + by[c])
+}
+
+/// `lab` without the even change `line`.
+fn without_even(line: [[f32; 2]; 3], lab: [f32; 3]) -> [f32; 3] {
+    let by = at_most(std::array::from_fn(|c| (lab[c] - line[c][1]) / line[c][0] - lab[c]), KEEP_EVEN_DELTA_E);
+    std::array::from_fn(|c| lab[c] + by[c])
+}
+
+/// `by`, but no longer than `most`. Far from the colours it was fitted on an even change says nothing: after a dark thing alone, white would become grey.
+fn at_most(by: [f32; 3], most: f32) -> [f32; 3] {
+    let long = apart(by, [0.0; 3]);
+    if long <= most { by } else { by.map(|v| v * most / long) }
 }
 
 /// 1 up to `from`, 0 at `to`.
@@ -2046,25 +2075,31 @@ fn fades(off: f32, from: f32, to: f32) -> f32 {
     ((to - off) / (to - from)).clamp(0.0, 1.0)
 }
 
-/// Where a picture (Lab, `[3, h, w]`) is `still` the original's, and what goes on from there without an edge and in much the same colour: the wall behind
-/// a thing that was taken away. Only `within` is looked at.
-fn goes_on(moved: &[f32], still: impl Fn(usize) -> bool, within: impl Fn(usize) -> bool, h: usize, w: usize) -> Vec<bool> {
+/// Where a picture is `still` the original's, and what goes on from there without an edge and in much the same colour: the wall behind a thing that was
+/// taken away. `is` is a place's colour, `was` the one it would have had without the edit. Only `within` is looked at. It's 1 there and fades to 0 as the
+/// colour gets another one, else a new thing's soft shadow would get an edge. With each comes the place it goes on from.
+fn goes_on(is: impl Fn(usize) -> [f32; 3], was: impl Fn(usize) -> [f32; 3], still: impl Fn(usize) -> bool, within: impl Fn(usize) -> bool, h: usize, w: usize) -> Vec<(f32, usize)> {
     /// An edge of 10 ΔE rises by so much from pixel to pixel, as soft as the small picture is.
     const EDGE: f32 = 2.0;
-    let apart = |i: usize, k: usize| (0..3).map(|c| (moved[c * h * w + i] - moved[c * h * w + k]).powi(2)).sum::<f32>().sqrt();
-    let mut ground: Vec<bool> = (0..h * w).map(still).collect();
-    // Each with the place it goes on from.
-    let mut next: VecDeque<(usize, usize)> = (0..h * w).filter(|&i| ground[i]).map(|i| (i, i)).collect();
-    while let Some((i, from)) = next.pop_front() {
-        let (x, y) = (i % w, i / w);
+    let as_from = |k: usize, from: usize| fades(apart(is(k), was(from)), SAME_DELTA_E, KEEP_CHANGED_DELTA_E);
+    let mut ground: Vec<(f32, usize)> = (0..h * w).map(|i| (if still(i) { as_from(i, i) } else { 0.0 }, i)).collect();
+    let mut next: VecDeque<usize> = (0..h * w).filter(|&i| ground[i].0 > 0.0).collect();
+    while let Some(i) = next.pop_front() {
+        let (x, y, from) = (i % w, i / w, ground[i].1);
         for (inside, k) in [(x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (y > 0, i.wrapping_sub(w)), (y + 1 < h, i + w)] {
-            if inside && !ground[k] && within(k) && apart(i, k) < EDGE && apart(from, k) < KEEP_CHANGED_DELTA_E {
-                ground[k] = true;
-                next.push_back((k, from));
+            if inside && ground[k].0 == 0.0 && within(k) && apart(is(i), is(k)) < EDGE && as_from(k, from) > 0.0 {
+                ground[k] = (as_from(k, from), from);
+                next.push_back(k);
             }
         }
     }
     ground
+}
+
+/// `is`, and with it every gap that no disc of `radius` fits into. Nothing if one fits nowhere.
+fn without_gaps(is: &[bool], radius: f32, h: usize, w: usize) -> Option<Vec<bool>> {
+    let deep: Vec<bool> = euclidean_distance_transform_sq(is, w, h).iter().map(|d| *d >= radius * radius).collect();
+    deep.contains(&true).then(|| euclidean_distance_transform_sq(&deep, w, h).iter().zip(is).map(|(d, is)| *is || *d > radius * radius).collect())
 }
 
 /// Where most of the 5 by 5 pixels around one are so. A single one that is stands for nothing.
@@ -2592,14 +2627,54 @@ mod tests {
         let off_middle = |x: usize, y: usize| ((x as f64 - 256.0).powi(2) + (y as f64 - 262.0).powi(2)).sqrt();
         let with = |mut rgb: Vec<u8>, r: f64, colour: [u8; 3]| { for i in (0..w * h).filter(|i| off_middle(i % w, i / w) < r) { rgb[i * 3..][..3].copy_from_slice(&colour); } rgb };
         let original = SourceImage::rgb8(w, h, with(wall.clone(), 90.0, [38, 34, 30])).unwrap();
-        let result = with(tinted(&wall, [1.0; 3], [-9.0; 3]), 25.0, [190, 60, 20]);
+        let mut result = with(tinted(&wall, [1.0; 3], [-9.0; 3]), 25.0, [190, 60, 20]);
+        // Hairs stand out from it, and between them there's wall.
+        let turn = |i: usize| ((i / w) as f64 - 262.0).atan2((i % w) as f64 - 256.0) / std::f64::consts::TAU * 29.0;
+        let hair = |i: usize| (25.0..31.0).contains(&off_middle(i % w, i / w)) && turn(i).rem_euclid(1.0) < 0.5;
+        for i in (0..w * h).filter(|&i| hair(i)) { result[i * 3..][..3].copy_from_slice(&[190, 60, 20]); }
         let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
         assert!(kept.skipped.is_none(), "{kept:?}");
         let light = |v: &[u8], from: f64, to: f64| { let of: Vec<f64> = (0..w * h).filter(|i| (from..to).contains(&off_middle(i % w, i / w))).map(|i| f64::from(v[i * 3 + 1])).collect(); of.iter().sum::<f64>() / of.len() as f64 };
-        for r in [32.0, 50.0, 70.0, 80.0, 88.0, 100.0] {
+        let between: Vec<f64> = (0..w * h).filter(|&i| (26.0..31.0).contains(&off_middle(i % w, i / w)) && !hair(i)).map(|i| f64::from(wall[i * 3 + 1]) - f64::from(out[i * 3 + 1])).collect();
+        assert!(between.iter().sum::<f64>() / (between.len() as f64) < 4.0, "between the hairs the wall is as dark as the model made it");
+        for r in [34.0, 50.0, 70.0, 80.0, 88.0, 100.0] {
             let (is, was) = (light(&out, r, r + 6.0), light(&wall, r, r + 6.0));
             assert!((is - was).abs() < 1.5, "{r} from the middle the wall is at {is:.1}, it was at {was:.1}, the model's is 9 darker");
         }
+    }
+
+    /// Where a large dark thing stood there's now a small one with a soft shadow, and the model darkened everything a little. What's taken back of that
+    /// fades into the shadow without an edge.
+    #[test]
+    fn a_new_things_soft_shadow_gets_no_edge() {
+        let (w, h) = (512usize, 384usize);
+        let mut wall = seen(w, h, 100.0, 100.0, 1.0);
+        for i in (0..w * h).filter(|i| i / w >= 110) { wall[i * 3..][..3].copy_from_slice(&[178, 176, 170]); }
+        let off_middle = |i: usize| ((i % w) as f64 - 256.0).hypot((i / w) as f64 - 250.0);
+        let mut original = wall.clone();
+        for i in (0..w * h).filter(|&i| off_middle(i) < 110.0) { original[i * 3..][..3].copy_from_slice(&[38, 34, 30]); }
+        let mut result = tinted(&wall, [1.0; 3], [-9.0; 3]);
+        for i in (0..w * h).filter(|&i| off_middle(i) < 100.0) {
+            let shadow = 70.0 * (1.0 - off_middle(i) / 100.0).powi(2) * 1.8;
+            for c in 0..3 { result[i * 3 + c] = if off_middle(i) < 20.0 { [190, 60, 20][c] } else { (f64::from(result[i * 3 + c]) - shadow).round() as u8 }; }
+        }
+        let (out, kept) = snapback_localized_edit_rgb8(&SourceImage::rgb8(w, h, original).unwrap(), &result, w, h).unwrap();
+        assert!(kept.skipped.is_none(), "{kept:?}");
+        let taken_back = |r: f64| { let of: Vec<f64> = (0..w * h).filter(|&i| (r..r + 2.0).contains(&off_middle(i))).map(|i| f64::from(out[i * 3 + 1]) - f64::from(result[i * 3 + 1])).collect(); of.iter().sum::<f64>() / of.len() as f64 };
+        let steps: Vec<f64> = (15..52).map(|r| taken_back(2.0 * f64::from(r))).collect();
+        assert!(steps[36] > 7.0 && steps[0] < 2.0, "{steps:.1?}");
+        // The shadow itself changes by 2.5 there.
+        assert!(steps.windows(2).all(|s| (s[0] - s[1]).abs() < 2.5), "an edge in the shadow: {steps:.1?}");
+    }
+
+    /// A wall turns redder from left to right, so softly that there's no edge. The ground doesn't go on into the red, and it ends gradually.
+    #[test]
+    fn the_ground_ends_where_its_colour_does() {
+        let (w, h) = (300usize, 8usize);
+        let ground = goes_on(|i| [60.0, (i % w) as f32 * 0.3, 0.0], |i| [60.0, (i % w) as f32 * 0.3, 0.0], |i| i % w < 20, |_| true, h, w);
+        let (last, red) = (ground[..w].iter().rposition(|g| g.0 > 0.0).unwrap(), 20 + (KEEP_CHANGED_DELTA_E / 0.3) as usize);
+        assert!((red - 3..=red + 1).contains(&last), "the ground reaches {last}, its colour ends at {red}");
+        assert!(ground[..w].windows(2).all(|g| (0.0..0.1).contains(&(g[0].0 - g[1].0))), "{:?}", &ground[..60]);
     }
 
     /// Black and white, and a low sun in a corner: wishes for the whole picture, though something in particular looks changed after them. No part of the
@@ -2607,7 +2682,8 @@ mod tests {
     #[test]
     fn a_wish_for_the_whole_picture_isnt_undone_in_patches() {
         let (w, h) = (512usize, 384usize);
-        let mut scene = seen(w, h, 100.0, 100.0, 1.0);
+        let greyish = |[r, g, b]: [u8; 3]| { let light = (f32::from(r) + f32::from(g) + f32::from(b)) / 3.0; [r, g, b].map(|v| (light + (f32::from(v) - light) * 0.1).round() as u8) };
+        let mut scene: Vec<u8> = seen(w, h, 100.0, 100.0, 1.0).as_chunks::<3>().0.iter().flat_map(|px| greyish(*px)).collect();
         for i in (0..w * h).filter(|i| (330..470).contains(&(i % w)) && (200..340).contains(&(i / w))) { for c in 0..3 { scene[i * 3 + c] = [190, 30, 30][c] + scene[i * 3 + c] / 8; } }
         let original = SourceImage::rgb8(w, h, scene.clone()).unwrap();
         let grey: Vec<u8> = scene.as_chunks::<3>().0.iter().flat_map(|[r, g, b]| [(0.299 * f32::from(*r) + 0.587 * f32::from(*g) + 0.114 * f32::from(*b)).round() as u8; 3]).collect();
@@ -2615,27 +2691,27 @@ mod tests {
             let far = ((i / 3 % w) as f32).hypot((i / 3 / w) as f32);
             (f32::from(*v) + [120.0, 95.0, 50.0][i % 3] * (-(far / 170.0).powi(2)).exp()).clamp(0.0, 255.0) as u8
         }).collect();
-        for (result, why) in [(grey, "nothing changed but the whole picture evenly"), (sun, "the change runs on beyond what was edited")] {
+        for (result, why) in [(grey, "nothing changed but the whole picture evenly"), (sun, "a new light over the whole picture")] {
             let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
             assert_eq!(kept.skipped.as_deref(), Some(why), "{kept:?}");
             assert!(out == result);
         }
     }
 
-    /// Something before a grey wall gets a new white background, and the model darkened the thing a little. That's an edit of the wall, not a wish to
-    /// make everything lighter: the thing is the original's again, and the white stays white.
+    /// Something dark before a light wall gets a new white background, and the model darkened the thing a little. That's an edit of the wall, not a wish
+    /// for more contrast: the thing is the original's again, and the white stays all but white.
     #[test]
     fn a_new_background_is_an_edit() {
         let (w, h) = (512usize, 384usize);
         let scene = seen(w, h, 100.0, 100.0, 1.0);
         let thing = |i: usize| (80..432).contains(&(i % w)) && i / w >= 30;
-        let paint = |wall: u8, by: i16| (0..w * h * 3).map(|i| if thing(i / 3) { (i16::from(scene[i]) + by).clamp(0, 255) as u8 } else { wall }).collect::<Vec<u8>>();
-        let (original, result) = (SourceImage::rgb8(w, h, paint(140, 0)).unwrap(), paint(255, -8));
+        let paint = |wall: u8, by: i16| (0..w * h * 3).map(|i| if thing(i / 3) { (i16::from(scene[i] / 3) + by).clamp(0, 255) as u8 } else { wall }).collect::<Vec<u8>>();
+        let (original, result) = (SourceImage::rgb8(w, h, paint(165, 0)).unwrap(), paint(255, -8));
         let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
         assert!(kept.skipped.is_none(), "{kept:?}");
         let inner = |x: usize, y: usize| (110..400).contains(&x) && y >= 60;
         assert_eq!(apart(&out, &original.pixels, w, inner), 0.0);
-        assert!(apart(&out, &result, w, |x, y| x < 70 || y < 20) < 0.01, "the white background isn't white any more");
+        assert!(apart(&out, &result, w, |x, y| x < 70 || y < 20) < 6.0, "the white background isn't white any more");
     }
 
     /// A lamp is lit before a sky that the model darkened. The brighter its glow, the brighter the pixel: no ring where the sky ends to be the
@@ -3356,7 +3432,7 @@ mod tests {
         let pic = SourceImage::rgb8(w, h, vec![128u8; w * h * 3]).unwrap();
 
         // 1. Localized bright neutral subject (r <= 12) surrounded by a colored blue glow halo
-        //    (12 < r <= 26, `[122, 125, 141]` vs `[128, 128, 128]` -> `de_corr ≈ 7.3 ΔE` strictly
+        //    on one side (12 < r <= 26, `[122, 125, 141]` vs `[128, 128, 128]` -> `de_corr ≈ 7.3 ΔE` strictly
         //    between `still_delta_e = 6.0` and `changed_delta_e = 10.0`), covering the ENTIRE
         //    outer shade-match ring (`total_reach = 0.03 * 128 = 3.84 px`) so `< 16` genuinely
         //    still ring pixels exist. Previously `accumulate_ring(false)` fell back to averaging
@@ -3370,7 +3446,7 @@ mod tests {
                     halo_out[off] = 210;
                     halo_out[off + 1] = 210;
                     halo_out[off + 2] = 210;
-                } else if d <= 26.0 {
+                } else if d <= 26.0 && x > 64 && y > 64 {
                     // Blue halo (~7.3 ΔE after drift fit: well above still=6.0, below changed=10.0).
                     halo_out[off] = 122;
                     halo_out[off + 1] = 125;
@@ -3471,8 +3547,8 @@ mod tests {
                 if d <= 24.0 {
                     // Localized dark edited subject (`core`).
                     dit_pixels.extend_from_slice(&[30, 30, 30]);
-                } else if d <= 36.0 {
-                    // Soft darkening cast shadow (-22 u8, ~8.0 ΔE: strictly inside [6.0, 10.0) on
+                } else if d <= 36.0 && x > 128 && y > 128 {
+                    // Soft darkening cast shadow to one side (-22 u8, ~8.0 ΔE: strictly inside [6.0, 10.0) on
                     // every pore pixel so `lab_shift` skips it while 2-band outer feather ring
                     // `d in 28.5..=31.0` (`m_high == 0, m_low > 0`) transfers the negative residual).
                     let o = (178 + pore) as u8;
@@ -3499,7 +3575,7 @@ mod tests {
         for y in 0..h {
             for x in 0..w {
                 let d = (x as f32 - 128.0).hypot(y as f32 - 128.0);
-                if (28.5..=31.0).contains(&d) {
+                if (28.5..=31.0).contains(&d) && x > 131 && y > 131 {
                     let off = (y * w + x) * 3;
                     sum_delta += f64::from(snapped[off]) - f64::from(src_pixels[off]);
                     cnt += 1;
