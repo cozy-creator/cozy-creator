@@ -10,11 +10,12 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{AttentionBackend, AttentionPolicy};
-use strassen::author::{
-    BiasMode, CheckpointWeightStore, ProbeWeightResolver, derive_manifest_from_graphs,
-};
+use strassen::author::{BiasMode, CheckpointWeightStore};
+#[cfg(test)]
+use strassen::author::{ProbeWeightResolver, derive_manifest_from_graphs};
 use strassen::exec::WeightEncoding;
 use strassen::exec::ulysses::{UlyssesRankConfig, UlyssesRowShardPlan};
+#[cfg(test)]
 use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
 pub use strassen_model::canonical_f32_bits;
@@ -22,9 +23,11 @@ pub use strassen_model::canonical_f32_bits;
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeads};
 use crate::plates::H3AdalnCurveStack;
 use crate::ref2va::Ref2VaPackedPlan;
+#[cfg(test)]
+use crate::{H3_AUDIO_TAG, H3_TEXT_TAG, MinimaxH3Modulation};
 use crate::{
-    H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error,
-    MinimaxH3Modulation, Result, build_h3_rope_tables, timestep_sinusoidal_f32,
+    H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error, Result, build_h3_rope_tables,
+    timestep_sinusoidal_f32,
 };
 
 #[inline]
@@ -67,6 +70,7 @@ pub fn detect_outlier_key_blocks(
         store,
         slot,
         "transformer_blocks",
+        "attn",
         num_layers,
         &["norm_k"],
         false,
@@ -243,11 +247,9 @@ impl H3DitBlockSpec {
 
         if use_sol {
             Approx::sol_block_sparse(self.protected_prefix, self.attn_policy.tau)
-        } else if matches!(self.attn_policy.backend, AttentionBackend::Int8Mma)
-            || matches!(
-                self.attn_policy.dense_step_backend,
-                AttentionBackend::Int8Mma
-            )
+        } else if self.attn_policy.backend == AttentionBackend::Int8Mma
+            || (self.attn_policy.backend.is_sparse()
+                && self.attn_policy.dense_step_backend == AttentionBackend::Int8Mma)
         {
             Approx::Int8Dense
         } else {
@@ -2130,6 +2132,7 @@ impl H3AdalnSource {
 
 /// Derive the exact single-source-of-truth [`WeightManifest`] for `MiniMaxH3Transformer3DModel`
 /// purely from `Ops::record` (638 canonical tensors, 313 quantizable linears).
+#[cfg(test)]
 pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManifest> {
     let probe = ProbeWeightResolver;
     let h = cfg.hidden_size as usize;

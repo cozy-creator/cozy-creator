@@ -1650,9 +1650,21 @@ pub struct Machine {
     /// hold is what was asked, this what it runs (cl-1196).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unheld: Option<String>,
+    /// On `local`, while its machine doesn't run: its disk is full (cl-1857).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_full: Option<DiskFull>,
     /// What Calcifer itself does with it (cl-1761), beside what the machine does (`status.activity`): said without a status too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operations: Vec<Operation>,
+}
+
+/// This computer's disk with too little room for its machine to start: what a person reads, and the models they can remove
+/// (`POST /v1/machines/local/models/remove`), least recently used first. None on another disk is listed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DiskFull {
+    pub line: String,
+    pub models: Vec<project::Removable>,
 }
 
 /// A dev home's rental and the open RC's newest builds (cl-922).
