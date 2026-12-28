@@ -2270,10 +2270,13 @@ impl AuthorSession {
         let policy = self.spec.plan_search_policy_for(graph);
         finer::plans_that_fit(graph, self.room_beside(graph, planned), self.may_go_in_parts, |graph, pieces| {
             let policy = match pieces {
-                Some(pieces) => PlanSearchPolicy { tight: true, over_operands: pieces == Pieces::Rows, ..policy },
+                Some(pieces) => PlanSearchPolicy { tight: true, over_operands: pieces != Pieces::Heads, ..policy },
                 None => policy,
             };
-            compile_plan_for_with_policy(graph, &self.backend, &self.spec.hw_budget, policy)
+            let budget = &self.spec.hw_budget;
+            let without_limit = HardwareBudget { usable_vram_bytes: u64::MAX / 4, vram_cap_bytes: None, ..budget.clone() };
+            let budget = if pieces == Some(Pieces::InRam { any_room: true }) { &without_limit } else { budget };
+            compile_plan_for_with_policy(graph, &self.backend, budget, policy)
         })
     }
 

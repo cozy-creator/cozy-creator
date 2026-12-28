@@ -10,6 +10,7 @@ use super::heads::{has_groups, in_groups};
 use super::kernels::ExecTarget;
 use super::kernels::PlanError;
 use super::parts::{has_parts, in_parts};
+use super::waiting::plans_with_values_in_ram;
 use super::planner::PlanLadder;
 #[cfg(any(test, feature = "test-hooks"))]
 use super::planner::{HardwareBudget, PlanSearchPolicy, compile_plan_ladder_prepared_with_policy};
@@ -21,6 +22,9 @@ pub(crate) enum Pieces {
     Heads,
     /// What lies between its norms, by parts of the picture's rows (cr-681).
     Rows,
+    /// Its attention by groups of heads, whose results wait in RAM (cr-732). `any_room`: to see what lies in the way, however much
+    /// it needs.
+    InRam { any_room: bool },
 }
 
 /// Whether `graph` has pieces at all. Those by rows are the caller's to allow.
@@ -58,6 +62,7 @@ pub(crate) fn plans_that_fit(
         let (cut, by) = match pieces {
             Pieces::Heads => (in_groups(graph, count), "groups of heads"),
             Pieces::Rows => (in_parts(graph, count), "parts of the picture's rows"),
+            Pieces::InRam { .. } => continue,
         };
         let Some(cut) = cut else { continue };
         tracing::info!(count, needs_mib = needs >> 20, room_mib = room >> 20, "a step doesn't fit, and goes by {by}");
@@ -66,6 +71,13 @@ pub(crate) fn plans_that_fit(
         if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {
             (plans, chosen_for.end) = (cut, needs + block);
         }
+    }
+    if by_heads
+        && let Some(needs) = least(&plans).filter(|&needs| needs > room)
+        && let Some(waits) = plans_with_values_in_ram(graph, room, |cut, any_room| compile(cut, Some(Pieces::InRam { any_room })).ok())
+    {
+        chosen_for = waits.least_bytes()?..needs + block;
+        plans = Ok(waits);
     }
     plans.map(|plans| (plans, chosen_for))
 }
@@ -86,7 +98,7 @@ pub fn gets_through(graph: &OpGraph, said: u64, there: u64, by_rows: bool, space
     loop {
         let compile = |graph: &OpGraph, pieces: Option<Pieces>| {
             let budget = HardwareBudget { usable_vram_bytes: 1 << 40, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
-            let policy = PlanSearchPolicy { tight: pieces.is_some(), over_operands: pieces == Some(Pieces::Rows), ..PlanSearchPolicy::default() };
+            let policy = PlanSearchPolicy { tight: pieces.is_some(), over_operands: pieces.is_some_and(|pieces| pieces != Pieces::Heads), ..PlanSearchPolicy::default() };
             compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |node, _| Ok(space(graph, node)))
         };
         let needs = plans_that_fit(graph, counted, by_rows, compile).ok()?.0.least_bytes().ok()?;

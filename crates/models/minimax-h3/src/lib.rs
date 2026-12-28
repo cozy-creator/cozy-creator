@@ -1462,8 +1462,12 @@ mod tests {
     /// The least a plan of `graph` needs. Every plan there is within `usable` is checked as it is before it runs, those whose
     /// weights come and go too.
     fn least(graph: &strassen::exec::graph::OpGraph, kernel: &str, tight: bool, usable: u64) -> u64 {
+        ladder(graph, kernel, tight, false, usable).least_bytes().unwrap()
+    }
+
+    fn ladder(graph: &strassen::exec::graph::OpGraph, kernel: &str, tight: bool, over_operands: bool, usable: u64) -> strassen::exec::planner::PlanLadder {
         let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
-        let policy = PlanSearchPolicy { tight, ..PlanSearchPolicy::default() };
+        let policy = PlanSearchPolicy { tight, over_operands, ..PlanSearchPolicy::default() };
         let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |node, _| Ok(room_of_its_own(graph, node))).unwrap();
         for plan in ladder.plans().unwrap() {
             assert!(!tight || plan.quant_act_scratch_bytes > 0);
@@ -1471,7 +1475,7 @@ mod tests {
             bind_cuda_plan(graph, plan).unwrap();
             assert!(plan.arena.kernel_choices.iter().any(|choice| choice.kernel_id == kernel));
         }
-        ladder.least_bytes().unwrap()
+        ladder
     }
 
     fn least_in_groups(graph: &strassen::exec::graph::OpGraph, kernel: &str, groups: usize) -> u64 {
@@ -1511,6 +1515,61 @@ mod tests {
         }
     }
 
+    /// The least that a step needs with its sums by rows and its attention's results in RAM: the last thing the session tries
+    /// (`plans_with_values_in_ram`).
+    fn least_with_values_in_ram(step: &strassen::exec::graph::OpGraph, kernel: &str) -> u64 {
+        use strassen::exec::{heads::{in_groups, sums_by_rows}, waiting::{in_ram, next_kind, of_kinds}};
+        let on_the_card = sums_by_rows(&in_groups(step, 8).unwrap()).unwrap();
+        let plans = ladder(&on_the_card, kernel, true, true, 60 << 30);
+        let results = next_kind(&on_the_card, &plans.primary().unwrap().arena).into_iter().collect();
+        let waits = in_ram(&on_the_card, &of_kinds(&on_the_card, &results)).map(|graph| ladder(&graph, kernel, true, true, 60 << 30).least_bytes().unwrap());
+        waits.unwrap_or(u64::MAX).min(plans.least_bytes().unwrap())
+    }
+
+    /// What an operation is merged with in `plan`: each merged step by the names of what is in it, in the order they run.
+    fn merged_steps(graph: &strassen::exec::graph::OpGraph, plan: &strassen::exec::planner::CompiledPlan) -> Vec<String> {
+        use strassen::exec::planner::ScheduleOp;
+        let name = |op: usize| match &plan.schedule[op] {
+            ScheduleOp::ComputeNode { node_id, .. } => format!("{} {}", graph.nodes[node_id.index()].op.tag(), graph.nodes[node_id.index()].name),
+            other => format!("{other:?}"),
+        };
+        let value = |value: strassen::exec::graph::ValId| (graph.values[value.index()].name.clone(), graph.values[value.index()].desc.shape.clone());
+        let mut steps = Vec::new();
+        for plan in plan.segment_opts.iter().map(|segment| &segment.plan) {
+            // A slice is skipped where it's read in its place, which merges nothing. What waits in RAM comes back as rows of its own.
+            steps.extend(plan.skip_ops.iter().map(|&op| format!("skipped {}", name(op))).filter(|step| !step.starts_with("skipped slice ")));
+            steps.extend(plan.fused_mod_quant.iter().map(|(&op, &norm)| format!("{} with {:?}", name(op), value(norm))));
+            steps.extend(plan.fused_act_prologues.keys().map(|&op| format!("{} with what is before it", name(op))));
+            steps.extend(plan.swiglu_linear_out.keys().map(|&op| format!("{} with its gate", name(op))));
+            steps.extend(plan.segmented_broadcast.iter().map(|(&of, segments)| format!("{:?} from {} rows", value(of), segments.len())));
+        }
+        steps.sort_unstable();
+        steps
+    }
+
+    /// 15 s and 5 s by a clip of 15 s (cr-732), in what a card with 7.5 and with 5.5 GiB free leaves the step: that takes the
+    /// attention's results in RAM. Every step is merged with the same others as with all of them on the card.
+    #[test]
+    fn a_long_clip_fits_on_smaller_cards_with_values_in_ram() {
+        use strassen::exec::{heads::{in_groups, sums_by_rows}, waiting::plans_with_values_in_ram};
+        for (frames, room, ram) in [(362, 6_900 << 20, 3_189), (124, 4_900 << 20, 2_213)] {
+            for (step, rows, kernel) in steps(frames, 362, 8) {
+                let plans = plans_with_values_in_ram(&step, room, |graph, _| Some(ladder(graph, kernel, true, true, 60 << 30))).unwrap();
+                let (needs, plan) = (plans.least_bytes().unwrap(), plans.primary().unwrap());
+                eprintln!("{frames} frames by 362, {rows} tokens, {kernel}: {} MiB, {} in RAM", needs >> 20, plan.arena.ram_bytes >> 20);
+                assert_eq!(plan.arena.ram_bytes >> 20, ram);
+                let on_the_card = sums_by_rows(&in_groups(&step, 8).unwrap()).unwrap();
+                let without = ladder(&on_the_card, kernel, true, true, 60 << 30);
+                let (merged, before) = (merged_steps(&plans.graph, plan), merged_steps(&on_the_card, without.primary().unwrap()));
+                let mut differs = std::collections::BTreeMap::<&str, i64>::new();
+                merged.iter().for_each(|step| *differs.entry(step).or_default() += 1);
+                before.iter().for_each(|step| *differs.entry(step).or_default() -= 1);
+                differs.retain(|_, more| *more != 0);
+                assert!(!merged.is_empty() && differs.is_empty(), "{} merged steps, {} before: {:#?}", merged.len(), before.len(), differs.iter().take(12).collect::<Vec<_>>());
+            }
+        }
+    }
+
     /// A clip's rows are used up before the blocks. On the card for the whole step they'd be missing there: at 10 GiB it has 912
     /// MiB to spare with a clip of 15 s, by the log on an RTX 4090 (cr-664). From 512 MiB on, inputs are read in place.
     #[test]
@@ -1546,8 +1605,8 @@ mod tests {
                 let given = HardwareBudget { usable_vram_bytes: budget, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
                 let parts = strassen::exec::recommend_ffn_row_stripes(&given, rows, ff);
                 for (step, _, kernel) in steps(frames, clip, parts) {
-                    let needs = least_in_groups(&step, kernel, 8);
-                    eprintln!("{frames} frames by {clip}, {rows} tokens, {} MiB, {parts} parts, {kernel}: {} MiB", budget / MIB, needs / MIB);
+                    let needs = least_with_values_in_ram(&step, kernel);
+                    eprintln!("{frames} frames by {clip}, {rows} tokens, {} MiB, {parts} parts, {kernel}: {} MiB, tables {}, kept {}", budget / MIB, needs / MIB, tables / MIB, kept / MIB);
                     if needs + kept > budget {
                         short.push(format!("{rows} tokens in {parts} parts need {} and {} of {} MiB", needs / MIB, kept / MIB, budget / MIB));
                     }

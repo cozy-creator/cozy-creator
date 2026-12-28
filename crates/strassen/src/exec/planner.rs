@@ -101,10 +101,18 @@ impl ArenaSlice {
     /// Where the slices of what an arena has no room for start, a graph's `in_place` inputs and its `unwritten` values: past
     /// any arena, each with bytes of its own.
     const OUTSIDE: u64 = 1 << 60;
+    /// Where the places in page-locked RAM start, of what [`OpKind::ToRam`] leaves there: past all of the others.
+    const RAM: u64 = 1 << 61;
 
-    /// Whether this isn't in the arena: the owner of an `in_place` input holds it, and nobody an `unwritten` value.
+    /// Whether this isn't in the arena: the owner of an `in_place` input holds it, RAM what waits there, and nobody an
+    /// `unwritten` value.
     pub const fn is_outside(&self) -> bool {
         self.offset >= Self::OUTSIDE
+    }
+
+    /// Where this lies in the step's page-locked RAM, if it waits there.
+    pub const fn in_ram(&self) -> Option<u64> {
+        self.offset.checked_sub(Self::RAM)
     }
 
     /// Checked exclusive end offset (`offset + len`).
@@ -146,6 +154,10 @@ pub struct ArenaLayout {
     pub peak_workspace_bytes: u64,
     pub total_arena_bytes: u64,
     pub vmm_window_bytes: u64,
+    /// The page-locked RAM for what waits there ([`OpKind::ToRam`]). Values whose times don't meet share their bytes, as in
+    /// the arena.
+    #[serde(default)]
+    pub ram_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -568,10 +580,20 @@ fn allocate_arena_from_byte_lens(
 
     // 3. Best-fit interval coloring in 1D checked byte space.
     let mut slices = place(&items, base_va, align_bytes)?;
+    let mut other_orders = Vec::new();
     if pack_again {
         // Among values of about the same size, those that live longest first: short ones between them leave holes.
         let mut others = items.clone();
         others.sort_by_key(|item| (std::cmp::Reverse((item.len.max(1).ilog2(), item.last_use - item.first_def, item.len)), item.first_def));
+        other_orders.push(others);
+    }
+    if over_operands {
+        // From the end of the step to its start: what is joined from large values finds its place first, and they lie around it.
+        let mut others = items.clone();
+        others.sort_by_key(|item| std::cmp::Reverse((item.first_def, item.len)));
+        other_orders.push(others);
+    }
+    for others in other_orders {
         let packed = place(&others, base_va, align_bytes)?;
         if highest_end(&packed)? < highest_end(&slices)? {
             (items, slices) = (others, packed);
@@ -627,8 +649,23 @@ fn allocate_arena_from_byte_lens(
         ws.len *= (best.0 / ws.len).min(rows.unwrap_or(1).max(1) as u64);
     }
 
+    let mut in_ram: Vec<AllocItem> = Vec::new();
+    for val in graph.values.iter().map(|val| val.id).filter(|&val| graph.in_ram(val)) {
+        let len = value_byte_lens.get(&val).copied().ok_or_else(|| PlanError::InvalidGraph(format!("missing byte length for value {val}")))?;
+        let (first_def, last_use) = intervals.get(&val).copied().unwrap_or((0, 0));
+        in_ram.push(AllocItem { kind: AllocItemKind::Value(val), len, first_def, last_use });
+    }
+    in_ram.sort_by_key(|item| (std::cmp::Reverse(item.len), item.first_def));
+    let places = place(&in_ram, 0, align_bytes)?;
+    let ram_bytes = highest_end(&places)?;
+    for (item, at) in in_ram.iter().zip(places) {
+        if let AllocItemKind::Value(val) = item.kind {
+            value_slices.insert(val, ArenaSlice { offset: ArenaSlice::RAM + at.offset, ..at });
+        }
+    }
+
     let mut outside = ArenaSlice::OUTSIDE;
-    for val in graph.values.iter().map(|val| val.id).filter(|&val| graph.has_no_room(val, target)) {
+    for val in graph.values.iter().map(|val| val.id).filter(|&val| graph.has_no_room(val, target) && !graph.in_ram(val)) {
         let len = value_byte_lens.get(&val).copied().ok_or_else(|| {
             PlanError::InvalidGraph(format!("missing byte length for value {val}"))
         })?;
@@ -670,6 +707,7 @@ fn allocate_arena_from_byte_lens(
         peak_workspace_bytes,
         total_arena_bytes,
         vmm_window_bytes,
+        ram_bytes,
     })
 }
 

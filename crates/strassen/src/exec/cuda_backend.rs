@@ -1205,6 +1205,8 @@ struct CudaExecState {
     merged_copies: Vec<Arc<Vec<u8>>>,
     /// For merging adapters into streamed weights whose merged copy doesn't fit in RAM.
     merge_work: Option<Arc<MergeWork>>,
+    /// Page-locked, for the values of a step that wait in RAM ([`OpKind::ToRam`]). Kept from one step to the next.
+    step_ram: Option<PinnedHostBuf>,
     events: BTreeMap<EventId, SyncEvent>,
     graph_owner: Arc<()>,
     graph_ns: usize,
@@ -1351,6 +1353,7 @@ impl CudaExecState {
             staged: BTreeMap::new(),
             merged_copies: Vec::new(),
             merge_work: None,
+            step_ram: None,
             events: BTreeMap::new(),
             graph_owner: Arc::new(()),
             graph_ns: NEXT_GRAPH_NS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1496,6 +1499,8 @@ pub struct LiveExecBackend {
     weight_source: Option<Arc<dyn WeightByteSource>>,
     tap_sink: Option<TapSink>,
     cpu_arena: Vec<u8>,
+    /// What waits in RAM ([`OpKind::ToRam`]), where the CPU computes.
+    cpu_ram: Vec<u8>,
     cpu_prepared_outputs: BTreeMap<ValId, Vec<u8>>,
     /// This run's outputs that leave the arena, and whether each has.
     leaving: BTreeMap<ValId, bool>,
@@ -1686,6 +1691,7 @@ impl LiveExecBackend {
             weight_source: None,
             tap_sink: None,
             cpu_arena: Vec::new(),
+            cpu_ram: Vec::new(),
             cpu_prepared_outputs: BTreeMap::new(),
             leaving: BTreeMap::new(),
             in_place: BTreeMap::new(),
@@ -1780,6 +1786,7 @@ impl LiveExecBackend {
                 state.dma_ring = None;
             }
             state.prepared_outputs.clear();
+            state.step_ram = None;
             state.direct_device_input_ptrs.clear();
             state.import_staging_cursor = 0;
             state.cached_quant_act = None;
@@ -2349,6 +2356,12 @@ impl LiveExecBackend {
         for (val, slice) in read.iter_mut().filter(|(_, slice)| slice.is_outside()) {
             let val = &*val;
             let away = |detail: &str| ExecError::Backend { context: format!("input {val}"), detail: detail.to_owned() };
+            if let Some(at) = slice.in_ram() {
+                let waits = self.cpu_ram.get(at as usize..(at + slice.len) as usize).ok_or_else(|| away("nothing waits there"))?;
+                slice.offset = self.cpu_arena.len() as u64;
+                self.cpu_arena.extend_from_slice(waits);
+                continue;
+            }
             let (tensor, _) = self.in_place.get(val).ok_or_else(|| away("only a GPU's kernels read it in place"))?;
             let bytes = match self.cpu_slot_inputs.get(val) {
                 Some((slot, at)) => {
@@ -11530,6 +11543,7 @@ impl LiveExecBackend {
                 state.last_residency_mode = None;
                 state.events.clear();
                 state.merged_copies.clear();
+                state.step_ram = None;
                 state.trim_scratch(target);
                 state.alloc_witness = None;
                 state.cached_quant_act = None;
@@ -13219,6 +13233,19 @@ impl LiveExecBackend {
         let may_forget = self.may_forget() && self.dist.is_none();
         let state = self.cuda_state.get_or_insert_with(CudaExecState::new);
         state.prepared_outputs.clear();
+        // Only page-locked: the system could write other RAM to a disk. Without it there's no such step.
+        let step_ram = plan.arena.ram_bytes as usize;
+        if step_ram > state.step_ram.as_ref().map_or(0, PinnedHostBuf::len) {
+            cuda.sync_compute_stream().map_err(|e| map_strassen_err("prepare_cuda_step_ram", 0, e))?;
+            state.step_ram = None;
+            let taken = PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&driver), step_ram, varena::global_pinned_host_budget());
+            state.step_ram = taken.map_err(|e| map_strassen_err("prepare_cuda_step_ram", step_ram as u64, e))?;
+            if state.step_ram.is_none() {
+                let short = Shortage { asked: Some(step_ram as u64), ..Shortage::of(Memory::Ram, crate::ShortAt::Prepare) };
+                let lacks = Error::OutOfMemory(crate::OutOfMemory { short, detail: "page-locked RAM for the values of a step that wait there".to_owned() });
+                return Err(map_strassen_err("prepare_cuda_step_ram", step_ram as u64, lacks));
+            }
+        }
         let mut exec_layout_changed = false;
         if state.last_residency_mode != Some(plan.residency_mode) {
             retire_graphs(&self.engine, state, false);
@@ -18733,6 +18760,19 @@ impl LiveExecBackend {
                     )
                     .map_err(|e| map_strassen_err(&node.name, 0, e))
                 }
+            }
+            OpKind::ToRam | OpKind::FromRam { .. } => {
+                let (from, to) = (input_slices[0].1, output_slices[0].1);
+                let lacks = || ExecError::Backend { context: node.name.clone(), detail: "the step's RAM has no place for it".to_owned() };
+                let ram = state.step_ram.as_ref().ok_or_else(lacks)?;
+                let copied = match &node.op {
+                    OpKind::FromRam { axis, start, .. } => {
+                        let row = input_descs[0].shape[axis + 1..].iter().product::<usize>() * input_descs[0].dtype.byte_size();
+                        ram.copy_to_device(from.in_ram().ok_or_else(lacks)? as usize + start * row, ptr_of(&to)?, to.len as usize, stream)
+                    }
+                    _ => ram.copy_from_device(to.in_ram().ok_or_else(lacks)? as usize, in_ptr(0)?, to.len as usize, stream),
+                };
+                copied.map_err(|e| map_strassen_err(&node.name, to.len, e))
             }
             OpKind::WriteSlice { axes, const_starts } => {
                 let base_desc = input_descs[0];
@@ -26697,7 +26737,15 @@ impl LiveExecBackend {
                     .copy_within(src_start..src_start + len, dst_start);
                 Ok(())
             }
-            OpKind::Slice { axis, start, len } => {
+            OpKind::ToRam => {
+                let (from, to) = (input_slices[0].1, output_slices[0].1);
+                let at = to.in_ram().ok_or_else(|| ExecError::Backend { context: node.name.clone(), detail: "it has no place in RAM".to_owned() })? as usize;
+                let len = to.len as usize;
+                self.cpu_ram.resize(self.cpu_ram.len().max(at + len), 0);
+                self.cpu_ram[at..at + len].copy_from_slice(&self.cpu_arena[from.offset as usize..][..len]);
+                Ok(())
+            }
+            OpKind::Slice { axis, start, len } | OpKind::FromRam { axis, start, len } => {
                 let in_desc = input_descs[0];
                 let elem_bytes = in_desc.dtype.byte_size();
                 let outer: usize = in_desc.shape[..*axis].iter().product();
@@ -31135,7 +31183,7 @@ mod cr444_runtime_safety_tests {
         let mut astray = plan.clone();
         for op in &mut astray.schedule {
             if let ScheduleOp::ComputeNode { output_slices, .. } = op {
-                output_slices[0].1.offset = 2 * plan.arena.value_slices[&x].offset;
+                output_slices[0].1.offset = plan.arena.value_slices[&x].offset + (1 << 40);
             }
         }
         let refused = verify_schedule(&in_place, &astray).unwrap_err();
