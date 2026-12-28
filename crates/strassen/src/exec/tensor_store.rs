@@ -1326,6 +1326,12 @@ impl DeviceTensorStore {
         }
     }
 
+    /// The bytes on the card that can go to RAM without those in `in_use`: all that
+    /// [`Self::evict_lru_to_host_ram_candidates_excluding`] would name.
+    pub(crate) fn bytes_that_can_leave(&self, in_use: &BTreeSet<u64>) -> u64 {
+        self.evict_lru_to_host_ram_candidates_excluding(u64::MAX, &BTreeSet::new(), in_use).iter().map(DeviceTensorId::byte_len).sum()
+    }
+
     /// Return currently device-resident handles covering at least `target_bytes`: [saved](Self::is_saved) ones, of them
     /// [what's needed least](Self::set_earlier_points) first, then the coldest (LRU), preferring tensors NOT in `protected_ids` first (`Q1 Option-B`) and strictly excluding any
     /// handle in `never_evict_ids` (such as active in-place `DeviceDirect` decode state buffers) and those that
