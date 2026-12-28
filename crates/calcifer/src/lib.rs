@@ -5052,22 +5052,41 @@ impl Calcifer {
         }
     }
 
-    /// The pictures that were found in the film of shot `run` as it was made go: the segment that's shown them has them staged, and nobody
-    /// asked for them. What can't go now goes as the shot ends.
+    /// The film that a shot had searched by `finder`. None: it's another run, or a person's own search.
+    fn searched_film(&self, finder: &RunRow) -> Option<String> {
+        let key = || self.with_run_store(finder.id.as_str(), |store| store.key(finder.id.as_str())).ok().flatten();
+        if !finder.target.starts_with(::api::calcifer::goes::FINDER) || !key()?.starts_with(vlm::OWN_KEY) { return None }
+        let asked: serde_json::Value = serde_json::from_str(finder.spec.payload.as_ref()?.get()).ok()?;
+        asked["video"].as_str().map(str::to_owned)
+    }
+
+    /// The pictures that a shot had found by `finder` go.
+    fn forget_pictures(&self, finder: &RunRow) {
+        let gone = match project::of_landing(&finder.out_dir) {
+            Some(project) => project::drop_run(project, &finder.id).map_err(|error| error.code.clone()),
+            None => self.record(finder).map_err(|error| error.to_string()).map(|made| made.output.iter().filter_map(|output| output.path.as_ref()).for_each(|path| drop(std::fs::remove_file(path)))),
+        };
+        if let Err(why) = gone { warn!(run = %finder.id, "the pictures found in a shot's film stay: {why}"); }
+    }
+
+    /// The pictures that shot `run` had found in its film as it was made go: the segment that's shown them has them staged, and nobody asked
+    /// for them. What can't go now goes as the shot ends.
     fn forget_found(&self, run: &RunId, goes: &::api::calcifer::goes::Goes) {
         let filter = store::RunFilter { target: Some(::api::calcifer::goes::FINDER.into()), limit: 1000, ..Default::default() };
         let Ok((finders, ..)) = self.with_run_store(run.as_str(), |store| store.runs(&filter)) else { return };
-        let of_it = |finder: &RunRow| {
-            let asked: Option<serde_json::Value> = finder.spec.payload.as_ref().and_then(|asked| serde_json::from_str(asked.get()).ok());
-            asked.is_some_and(|asked| goes.made.iter().any(|made| asked["video"] == made.film.digest))
+        let of_it = |finder: &&RunRow| finder.state == State::Settled && self.searched_film(finder).is_some_and(|film| goes.has_made(&film));
+        finders.iter().filter(of_it).for_each(|finder| self.forget_pictures(finder));
+    }
+
+    /// Something of `run` has landed. A picture that was found for a shot goes at once if the shot has ended meanwhile: nobody else lets it go.
+    pub(crate) fn found_late(&self, run: &RunRow) {
+        let Some(film) = self.searched_film(run) else { return };
+        let Ok(unsettled) = self.with_run_store(run.id.as_str(), |store| store.unsettled()) else { return };
+        let its = |id: &RunId| {
+            let shot = self.with_run_store(id.as_str(), |store| store.run(id.as_str())).ok().flatten();
+            shot.and_then(|shot| self.prompt(&shot).ok()?.goes).is_some_and(|goes| goes.has_made(&film))
         };
-        for finder in finders.iter().filter(|finder| finder.state == State::Settled && of_it(finder)) {
-            let gone = match project::of_landing(&finder.out_dir) {
-                Some(project) => project::drop_run(project, &finder.id).map_err(|error| error.code.clone()),
-                None => self.record(finder).map_err(|error| error.to_string()).map(|made| made.output.iter().filter_map(|output| output.path.as_ref()).for_each(|path| drop(std::fs::remove_file(path)))),
-            };
-            if let Err(why) = gone { warn!(run = %finder.id, "the pictures found in a shot's film stay: {why}"); }
-        }
+        if !unsettled.iter().any(its) { self.forget_pictures(run); }
     }
 
     /// Deletes the staged inputs of a settled run that no unsettled run names.

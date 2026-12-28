@@ -813,6 +813,9 @@ async fn ask_calcifer_run(
     .await
 }
 
+/// What the key of each run begins with that Calcifer asks for by itself.
+pub(crate) const OWN_KEY: &str = "vlm-";
+
 #[allow(clippy::too_many_arguments)]
 async fn submit_internal_run(
     api: &Arc<Api>,
@@ -895,7 +898,7 @@ async fn submit_internal_run(
         let mut tail = api.calcifer.subscribe();
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("OS provides randomness");
-        let key = format!("vlm-{}", hex::encode(nonce));
+        let key = format!("{OWN_KEY}{}", hex::encode(nonce));
         // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
         let (owner, ask, turn) = (api.clone(), ask.clone(), turn.clone());
         let submitting = async move {

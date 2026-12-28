@@ -1175,7 +1175,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         &crate::placement::Work::named(ask.project.as_deref(), &ask.on),
     )?;
     // A person's run says it, not what Cozy asks a model for itself (`submit_internal_run`).
-    let ended = opened.as_ref().filter(|_| purpose == For::Run && ask.on.is_empty() && !key.starts_with("vlm-")).and_then(|store| store.machines_ended());
+    let ended = opened.as_ref().filter(|_| purpose == For::Run && ask.on.is_empty() && !key.starts_with(crate::vlm::OWN_KEY)).and_then(|store| store.machines_ended());
     drop(opened);
     let set = candidates.machines;
     let (encrypted, placement_warnings) = (candidates.encrypted, candidates.warnings);
@@ -3010,12 +3010,26 @@ pub(crate) mod tests {
 
         /// `finder` finds the place, its first picture, and the fox, its second.
         fn finds(&self, finder: &crate::store::RunRow) {
-            self.told["rental"].made.lock().unwrap().insert((finder.sent_id().as_str().to_owned(), "pictures".into()), "a still".into());
+            self.finds_as(finder, "a still");
+        }
+
+        /// Both are `picture`.
+        fn finds_as(&self, finder: &crate::store::RunRow, picture: &'static str) {
+            self.told["rental"].made.lock().unwrap().insert((finder.sent_id().as_str().to_owned(), "pictures".into()), picture.into());
             let still = |index| ::api::machine::Product {
-                output: "pictures".into(), index, rev: 1, length: 7, digest: Self::hash("a still"), media_type: "image/webp".into(), ..Default::default()
+                output: "pictures".into(), index, rev: 1, length: picture.len() as u64, digest: Self::hash(picture), media_type: "image/webp".into(), ..Default::default()
             };
             let result = ::api::machine::Json::parse(r#"{"of": [1, 0]}"#).ok();
             self.settle_run(&finder.id, ::api::machine::Outcome { status: "succeeded".into(), result, outputs: vec![still(1), still(2)], ..Default::default() });
+        }
+
+        /// Both pictures of `finder` have landed.
+        async fn landed(&self, finder: &::api::ids::RunId) {
+            use crate::store::RunJournal as _;
+            let landed = |index| self.store().output(finder.as_str(), "pictures", index).unwrap().is_some_and(|item| item.exported_rev == Some(item.rev));
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while !(landed(1) && landed(2)) { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+            }).await.unwrap_or_else(|_| panic!("the pictures of {finder} haven't landed"));
         }
 
         fn arrive(&self) {
@@ -3165,10 +3179,21 @@ pub(crate) mod tests {
                 let root = crate::project::vault::resolve_path(crate::project::of_landing(&shot.row().out_dir).unwrap()).unwrap();
                 let here = |texts: &[&str]| traces(&root, &root, texts);
                 staged_only(&root, &["a still"], 1).await;
+                if !boxed {
+                    // A person has the same film searched meanwhile: those pictures are theirs.
+                    let look = serde_json::json!([{"looks": "a fox", "place": false, "from_s": 0, "until_s": 5}]);
+                    let input = serde_json::json!({"video": Shooting::hash("film 4"), "look_for": look}).as_object().cloned();
+                    let ask = RunRequest { target: "_/character/find_in_video".into(), on: vec![super::On::Machine("rental".into())], project: Some(shot.id.clone()), input, ..Default::default() };
+                    let mine = super::request(&shot.api, "mine", ask).await.unwrap().run.id;
+                    shot.finds_as(&run_that(&shot.api, &shot.id, "is sent", |row| row.id == mine && row.state == crate::store::State::Accepted).await, "my picture");
+                    shot.landed(&mine).await;
+                }
                 shot.makes(5, &fifth, &[]);
                 shot.ended(5, &[1, 2, 3, 4, 5]).await;
-                staged_only(&root, &["a still", "film 4"], 0).await;
+                // What a person's own run read stays with that run.
+                staged_only(&root, if boxed { &["a still", "film 4"] } else { &["a still"] }, 0).await;
                 assert!(!here(&["film 5"]).is_empty());
+                assert_eq!(here(&["my picture"]).is_empty(), boxed);
                 if boxed {
                     let deleted = reqwest::Client::new().delete(format!("{}/v1/projects/{}/assets/Walk", shot.base, shot.id)).header("idempotency-key", "gone").send().await.unwrap();
                     assert!(deleted.status().is_success(), "{}", deleted.text().await.unwrap());
@@ -3177,6 +3202,28 @@ pub(crate) mod tests {
                 }
                 shot.api.down().await.unwrap();
             }
+        });
+    }
+
+    /// A shot is stopped as its pictures are found but not here yet: they don't stay either.
+    #[test]
+    fn the_stills_of_a_stopped_shot_go_as_they_land() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let shot = Shooting::begun_by(dir.path(), false, false, &[2]).await;
+            for n in 1..=2 {
+                shot.makes(n, &shot.sent(n, n as u32).await, &[]);
+            }
+            let finder = shot.finder().await;
+            shot.told["rental"].slow.send_modify(|slow| drop(slow.insert((finder.sent_id().as_str().to_owned(), "pictures".into()))));
+            shot.finds(&finder);
+            shot.api.calcifer.cancel(&shot.run).unwrap();
+            run_that(&shot.api, &shot.id, "ends", |row| row.id == shot.run && row.state == crate::store::State::Settled).await;
+            shot.arrive();
+            shot.landed(&finder.id).await;
+            let root = crate::project::vault::resolve_path(crate::project::of_landing(&shot.row().out_dir).unwrap()).unwrap();
+            staged_only(&root, &["a still"], 0).await;
+            shot.api.down().await.unwrap();
         });
     }
 

@@ -250,6 +250,11 @@ impl Goes {
         self.ready != attempt || self.made.last().is_some_and(|made| made.attempt == attempt)
     }
 
+    /// Whether `film` is what one of its goes made.
+    pub fn has_made(&self, film: &str) -> bool {
+        self.made.iter().any(|made| made.film.digest == film)
+    }
+
     /// Whether another go follows the one in hand.
     pub fn goes_on(&self) -> bool {
         self.made.len() + 1 < self.ends.len()
