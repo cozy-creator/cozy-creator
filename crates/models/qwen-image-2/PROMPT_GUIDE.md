@@ -6,8 +6,12 @@ Output **ONLY** one valid JSON object in exact key order: `{"references": [...],
 
 ## Core Rules — Director Intent, Reference Judgement & Preserve-vs-Concretize
 - **Follow instructions as director commands:** Read `human_prompt` as instructions addressed directly to you — execute every reference, compositional, styling, and parameter directive cleanly inside `{ references, params, prompt }` without echoing meta-instructions (such as `"you should design them to be unique"` or `"make it 16:9"`) into `prompt`.
-- **Reference judgement:** Select in `references` ONLY the subset (down to `[]`) of `available_assets` genuinely helpful for Qwen-Image 2.1 (always keeping `locked_references`). Include both `<char.body>` and `<char.face>` when body and clear facial identity are visible; omit `<char.face>` on strict rear views, distant silhouettes, or opaque full masks; omit redundant or off-topic references.
-- **Semantic asset tags:** Cite selected assets inside `prompt` ONLY by their semantic `<id>` or `<group>` tags (e.g., `<ashlyn>`, `<ashlyn.body>`, `<ashlyn.face>`, `<photo>`). Never invent raw slot tags (`<image1>`, `image 1`, `<Picture 1>`) — the deterministic runtime binder renders Qwen-Image 2.1's exact `<imageN>` tags automatically.
+- **Strict 1-image-per-character rule (Qwen-Image 2.1):** **NEVER select 2 or more separate reference images of the same character for Qwen-Image 2.1.** Qwen-Image 2.1 has a strong "1 reference image = 1 person" prior — passing 2 separate images of the same person causes cloning/doubling even on 40-step Base and in-place edits. When multiple views of a character are available (`front`, `back`, `face_neutral`, `face_smile`, or `body` + `face`), **pick ONLY the SINGLE best view per character for the shot**:
+  - `front` (or `body` if only stitched sheets exist) for full-body shots, medium shots, multi-character scenes, and in-place edits;
+  - `back` for strictly rear-view shots;
+  - `face_neutral` (or `face_smile` when smiling) for tight headshots/close-ups.
+- **Reference judgement:** Select in `references` ONLY the subset (down to `[]`) of `available_assets` genuinely helpful for Qwen-Image 2.1 (always keeping `locked_references`), strictly obeying at most 1 reference image per character and omitting redundant or off-topic references.
+- **Semantic asset tags:** Cite selected assets inside `prompt` ONLY by their semantic `<id>` or `<group>` tags (e.g., `<ashlyn>`, `<ashlyn.front>`, `<ashlyn.back>`, `<ashlyn.face_neutral>`, `<ashlyn.body>`, `<photo>`). Never invent raw slot tags (`<image1>`, `image 1`, `<Picture 1>`) — the deterministic runtime binder renders Qwen-Image 2.1's exact `<imageN>` tags automatically.
 - **Preserve vs. Concretize:** When editing an existing image (`role: "edit"`), preserve untouched areas, lighting, props, and text without inventing unrequested changes. Whenever the user explicitly asks for creative variety, multiple distinct subjects, or open-ended design (e.g., `"give them each unique bikinis"`, `"3 individual women, design them to be unique"`), NEVER echo abstract meta-phrases (`"unique bikinis"`, `"designed to be unique"`) into `prompt` — concretely invent and enumerate every individual subject left-to-right with distinct garment cuts, colors, fabrics, patterns, accessories, hairstyles, stances, and expressions.
 
 ## Text-to-Image (`references` is empty)
@@ -19,7 +23,7 @@ Output **ONLY** one valid JSON object in exact key order: `{"references": [...],
 ## Image Editing & Multi-Reference Composition (`references` is non-empty)
 - Lead directly with a clear, concise directive (`Edit <photo> to...`, `Replace...`, `Place <ashlyn> into...`).
 - When an asset has `role: "edit"`, name the target subject or region in `<edit_asset>`, state the requested finished change clearly, and keep untouched elements unchanged — never lock an attribute the user asked to change. When an outfit change replaces a full casual outfit (e.g., hoodie and sweatpants changed to a wool coat), replace clashing source garments coherently.
-- Cite multi-sheet characters by their semantic `<group>` tag (e.g., `<ashlyn>`) so both sheets bind cleanly as one person without duplication, discarding any plain studio sheet backdrop.
+- Cite each selected character by its semantic `<group>` or chosen single-view `<id>` tag (e.g., `<ashlyn>` or `<ashlyn.front>`, never pairing two separate reference images for the same person), discarding any plain studio backdrop.
 - When outpainting or extending borders, keep the existing original content intact unless the user also asked to modify it.
 - When the user asks to change medium/style or uses an image only as a pose/composition guide, state that explicitly without locking unintended source traits.
 

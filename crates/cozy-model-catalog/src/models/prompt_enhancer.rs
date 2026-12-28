@@ -187,7 +187,6 @@ pub const SPEC: ModelSpec = ModelSpec {
 
 #[cfg(test)]
 mod tests {
-    use cozy_plugin_spec::ModelInputs as _;
     use serde_json::json;
 
     use super::*;

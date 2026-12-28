@@ -556,7 +556,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "prompt-enhancer",
         "function": "enhance",
         "title": "Prompt Enhancer",
-        "summary": "Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation.",
+        "summary": "Plan a generative model invocation ({ references, params, prompt }) using Qwen-4 with JSON Schema constrained decoding and the target model's PROMPT_GUIDE.md, or the target model's declared official upsampler, capping attached reference images at 1024 px.",
         "runtime": "strassen",
         "output": "multi",
         "internal": False,
