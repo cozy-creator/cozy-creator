@@ -2752,6 +2752,28 @@ N/A";
         json!({"references": references, "params": {}, "prompt": prompt}).to_string()
     }
 
+    /// Two that must pass at the first go: lines spoken in any language, and a model without a rewriter of its own, asked for that one.
+    #[test]
+    fn spoken_lines_in_any_language_pass_and_qwen4_stands_in_for_an_official_rewriter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (mode, prompt, line) in [
+            ("qwen4", "Un homme crie « Au revoir, Paris ! » sur un toit, dix secondes, format carré", "[French] Au revoir, Paris !"),
+            ("qwen4", "Мужчина говорит: «Привет, я дома!»", "[Russian] Привет, я дома!"),
+            ("official", "a man calls: \"Dinner!\"", "[English] Dinner!"),
+        ] {
+            let rewrite = format!("integrated_multimodal_description: [Shot 1] A man (S1) calls out: <d>{line}</d> He lowers his arms.\n\noverall_soundscape: Wind.\n\nnon_diegetic_music: N/A");
+            let (made, calls) = run_enhance_with_mock(
+                json!({"prompt": prompt, "mode": mode, "target_model": "minimax-h3/generate", "generate_audio": true}),
+                StagedInputs::new(),
+                dir.path().to_path_buf(),
+                json!({"texts": [planned(&[], json!(rewrite))], "finish_reason": "stop"}),
+            );
+            let made: EnhanceOutput = serde_json::from_value(made.expect(prompt)).unwrap();
+            assert_eq!((made.prompt, made.rewriter.as_str(), made.rewriter_label.as_deref(), made.checkpoint.as_str()), (rewrite, "qwen4", Some("Qwen-4"), default_qwen4_checkpoint()), "{prompt}");
+            assert_eq!((calls.len(), calls[0].module.as_str(), calls[0].export.as_str(), calls[0].schema_hash), (1, "_/qwen4", "ask", qwen4_ask_schema_hash()), "{prompt}");
+        }
+    }
+
     /// Refused is what the writer got wrong. A card without room for the answer is the machine's failure, in both questions, and says so.
     #[test]
     fn an_answer_that_cant_be_used_is_refused_and_a_full_card_is_not() {
