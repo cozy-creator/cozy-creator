@@ -4564,6 +4564,7 @@ impl Pool {
 
     /// What run `id` of `construction` waits for after its worker, on the GPUs at `ordinals`, had too little memory for it; `beside` is what
     /// its next worker takes for itself. None: it ends. The scheduler ends one that no GPU here can have that much free for.
+    #[allow(clippy::too_many_arguments)]
     fn waits_for_vram(&self, engine: &Engine, id: &str, construction: &str, usual: u64, ordinals: &[u32], beside: u64, reply: &Frame) -> io::Result<Option<u64>> {
         const MORE: u64 = 64 << 20;
         if !reply.ok || !reply.quiescent || !reply.poisoned.is_empty() { return Ok(None) }
