@@ -5441,16 +5441,20 @@ mod tests {
         assert!(byp_probe.has_audio);
 
         // Verify bypassed `for_keeping()` MP4 is directly `splice::WRITTEN`-compatible!
+        // Use a >= 2 s part (`49` frames = 2.04 s @ 24 fps, matching `tests/splice.rs`): FFmpeg
+        // 6.1's `acrossfade` emits 0 audio frames for parts shorter than 2 s.
         let part_path = dir.path().join("join_part.mp4");
+        let part_frames = 49usize;
+        let part_audio = vec![0.1f32; part_frames * 32_000 / 24];
         let mut pw = Mp4StreamWriter::start(
             Mp4StreamWriterConfig::new(&part_path, gen_w, gen_h)
                 .with_fps(24)
                 .with_color_range(VideoColorRange::Limited)
                 .for_splicing(),
-            Some((&tone, &tone)),
+            Some((&part_audio, &part_audio)),
         )
         .unwrap();
-        pw.push_rgb8_chunk(&vec![128u8; n_frames * gen_w as usize * gen_h as usize * 3], n_frames).unwrap();
+        pw.push_rgb8_chunk(&vec![128u8; part_frames * gen_w as usize * gen_h as usize * 3], part_frames).unwrap();
         pw.finish().unwrap();
         let spliced = crate::splice::splice_video(
             &stream_bypass,
