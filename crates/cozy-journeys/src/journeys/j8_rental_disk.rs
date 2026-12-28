@@ -1,12 +1,13 @@
 //! J8 (`cpu`) — Nothing of an encrypted project is ever written to a rental's disk.
 //!
-//! A rental's engine without a card runs here on a disk of its own, an image whose every write is kept in a log. An encrypted and a
+//! A rental's engine runs here on a disk of its own, an image whose every write is kept in a log. It has a stand-in for a card
+//! (`card.c`), as a machine without one isn't sent a model's run. An encrypted and a
 //! plain project use it, with a marker in all they send it. The log is searched, so what was deleted or written over at once is found
 //! too: while runs go and wait and the rental is ready for the box a page has selected, after the engine is killed, after its next
 //! start, and after a lock. Of a plain project only its own packages are there, and while a run goes its files in and out (cl-1688),
 //! which have a marker of their own. Pictures that a function of Cozy's takes out of a video have none: a piece of each is looked for.
 //!
-//! Not seen: a digest of what a project sent, and what the engine writes for a card. Needs FUSE, `mkfs.ext4`, `fuse2fs`, and
+//! Not seen: a digest of what a project sent, and what the engine writes for a card. Needs FUSE, `mkfs.ext4`, `fuse2fs`, `cc`, and
 //! `qemu-storage-daemon`, which keeps the log, and a computer that doesn't swap to a disk: its rental would refuse the encrypted runs.
 use std::{
     path::{Path, PathBuf},
@@ -150,10 +151,11 @@ fn looked(forms: &[(&'static str, Vec<u8>)], raw: &[u8]) -> Vec<(&'static str, S
     }).collect()
 }
 
-/// A rental's engine as its first process starts it, with its home and temporary files on `at`.
+/// A rental's engine as its first process starts it, with its home and temporary files on `at`, and its card's driver in `driver`.
 struct Rental<'a> {
     cozy: &'a Path,
     at: &'a Path,
+    driver: PathBuf,
     port: String,
     engine: Option<Child>,
 }
@@ -165,7 +167,7 @@ impl Rental<'_> {
         serve.args(["machine", "serve", "--rental"]).current_dir(self.at).env_clear();
         serve.envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
         serve.env("HOME", self.at).env("TMPDIR", self.at.join("tmp")).env("COZY_WORKER_ID", "w-journey").env("COZY_WORKER_INTERNAL_PORT", &self.port);
-        serve.env("TENSORHUB_ORIGIN", "https://hub.invalid").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+        serve.env("TENSORHUB_ORIGIN", "https://hub.invalid").env("LD_LIBRARY_PATH", &self.driver).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut serve, 0);
         self.engine = Some(serve.spawn()?);
@@ -375,7 +377,13 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let update = disk.at.join("root/var/lib/cozy/engine/update");
     std::fs::create_dir_all(&update)?;
     std::fs::write(update.join("manual-engine-override"), "")?;
-    let mut rental = Rental { cozy: &config.cozy_bin, at: &disk.at, port: free_loopback_port()?.to_string(), engine: None };
+    let driver = home.path().join("driver");
+    std::fs::create_dir(&driver)?;
+    let [source, nvml, cuda] = ["card.c", "libnvidia-ml.so.1", "libcuda.so.1"].map(|name| driver.join(name));
+    std::fs::write(&source, include_str!("card.c"))?;
+    tool("cc", &["-shared".as_ref(), "-fPIC".as_ref(), "-o".as_ref(), nvml.as_ref(), source.as_ref()])?;
+    std::fs::copy(&nvml, &cuda)?;
+    let mut rental = Rental { cozy: &config.cozy_bin, at: &disk.at, driver, port: free_loopback_port()?.to_string(), engine: None };
     rental.start()?;
     let cert = std::fs::read_to_string(disk.at.join("root/run/cozy/bootstrap/tls.crt"))?;
     let cert: String = cert.lines().skip(1).take_while(|line| !line.starts_with("---")).collect();
@@ -406,6 +414,11 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         found => Err(failed(format!("{when}: what a project sent was written {} times to the rental's disk: {:#?}", found.len(), &found[..found.len().min(8)]))),
     };
 
+    let status = || runner.run_json("machine show", &["machine", "show", RENTAL, "--json"], home.path()).map(|shown| shown["status"].clone());
+    let cards = status()?["gpus"].clone();
+    if cards.as_array().is_none_or(|cards| cards.len() != 1) {
+        return Err(failed(format!("the rental should have its stand-in for a card: {cards}")));
+    }
     let plain_pictures = other.begin()?;
     let none: &[Vec<u8>] = &[];
     for (what, markers, pictures) in [("packages", vec![other.package.as_str()], none), ("files", vec![other.files.as_str()], none), ("pictures", vec![], &plain_pictures[..])] {
@@ -420,7 +433,6 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     until("the end of the ended runs' files", || Ok(left()?.is_empty())).map_err(|late| failed(format!("{late}: {:?}", left())))?;
     *pictures.borrow_mut() = encrypted.begin()?;
     install(&home, &runner).await?;
-    let status = || runner.run_json("machine show", &["machine", "show", RENTAL, "--json"], home.path()).map(|shown| shown["status"].clone());
     // What the rental is ready for though no run asks for it.
     let ready = || status().map(|now| now["ahead"].as_array().into_iter().flatten().filter(|item| item["state"] == "succeeded").map(|item| item["id"].clone()).collect::<Vec<_>>());
     let ready_for = |boxes: usize, but: &[Value]| {
