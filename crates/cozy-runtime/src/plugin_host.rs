@@ -1915,6 +1915,10 @@ impl PluginHost {
             strassen_model::INVOKE_UNBOUND_RESOURCE_KEY,
             Arc::new(bind.invoke_unbound.clone()),
         );
+        load_weights.insert_resource(strassen_model::INVOKE_STRENGTHS_RESOURCE_KEY, Arc::new(bind.invoke_strengths.clone()));
+        // A LoRA in a slot of its own runs at the strength asked for, unless the package sets one.
+        let mut lora_activations: BTreeMap<String, f32> = bind.invoke_strengths.iter().map(|(slot, strength)| (slot.clone(), *strength as f32)).collect();
+        lora_activations.extend(call.hints.lora_activations.clone());
         if let Some(cap) = load_ctx.vram_cap_bytes {
             load_weights.insert_resource(
                 strassen_model::VRAM_CAP_BYTES_RESOURCE_KEY,
@@ -2074,7 +2078,7 @@ impl PluginHost {
                     bind.active_slots()
                         .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
                         .filter(|(k, _)| !pkg.is_excluded_adapter_slot(k)),
-                    &call.hints.lora_activations,
+                    &lora_activations,
                 );
                 let active_loras = if lora_slots.is_empty() {
                     LoraSet::empty_arc()
@@ -2261,7 +2265,7 @@ impl PluginHost {
                 bind.active_slots()
                     .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
                     .filter(|(k, _)| !pkg.is_excluded_adapter_slot(k)),
-                &call.hints.lora_activations,
+                &lora_activations,
             );
             let active_lora_slot_names: Vec<String> =
                 lora_slots.iter().map(|(name, _, _)| name.clone()).collect();
@@ -3988,6 +3992,7 @@ mod tests {
             invoke_unbound: &empty_unbound,
             store_root: None,
             invoke_sources: &empty_sources,
+            invoke_strengths: &BTreeMap::new(),
             invoke_store: None,
             object_fetcher: None,
         };
@@ -4139,6 +4144,7 @@ mod tests {
             invoke_unbound: &empty_unbound,
             store_root: None,
             invoke_sources: &empty_sources,
+            invoke_strengths: &BTreeMap::new(),
             invoke_store: None,
             object_fetcher: None,
         };

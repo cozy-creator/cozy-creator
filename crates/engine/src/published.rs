@@ -5003,6 +5003,7 @@ mod tests {
                 manifest: orb360_sha.clone(),
                 length: 1024,
                 components: vec![],
+                strength: None,
             }],
             unbound: BTreeMap::new(),
             degree: 1,

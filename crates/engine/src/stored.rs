@@ -95,6 +95,9 @@ pub(crate) struct ModelChoice {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
     pub adapters: Vec<DownloadAdapterRef>,
+    /// Of a slot whose model is a LoRA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

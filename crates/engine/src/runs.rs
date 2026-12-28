@@ -5259,6 +5259,37 @@ mod model_need_tests {
         assert!(refused.contains("vfx_edit"), "{refused}");
     }
 
+    /// The strength of an edit's own LoRA reaches the plan, and with it the executor and the memo: no run gets what another strength made.
+    #[test]
+    fn a_lora_in_a_slot_of_its_own_runs_at_the_strength_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let shared = ["base_model", "text_encoder", "turbo_lora"].map(|slot| local_choice(slot, if slot == "base_model" { "base" } else { "other" }, &[]));
+        // What's chosen for the other kinds of edit, a strength included, has no part in this one.
+        let beside = |strength: Option<&str>, others: &str| {
+            let slot = |slot: &str, strength: Option<&str>| stored::ModelChoice { strength: strength.map(Into::into), ..local_choice(slot, "other", &[]) };
+            let others = ["character_swap", "head_swap", "style_transfer", "motion_transfer"].map(|kind| slot(kind, Some(others)));
+            [&shared[..], &others, &[slot("vfx_edit", strength)]].concat()
+        };
+        let ask = |strength: Option<&str>| prepared(&runs, "edit", json!({"edit": "vfx_edit"}), &beside(strength, "0.3"));
+        let plans = || runs.service.engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap().len();
+        let mut memos = BTreeSet::new();
+        for (asked, strength) in [(None, None), (Some("0.7"), Some(0.7)), (Some("0"), Some(0.0))] {
+            let plan = ask(asked).unwrap().0;
+            assert_eq!(plan.sources.iter().map(|source| (source.parameter.as_str(), source.strength)).collect::<Vec<_>>(), [("vfx_edit", strength)]);
+            let memo = call_memo::models(Some(&plan), &[]).to_string();
+            let made = plans();
+            prepare(&runs, asked_of("edit", json!({"edit": "vfx_edit"}), &beside(asked, "0.9"), (true, ""))).unwrap();
+            assert_eq!(plans(), made, "another kind's strength makes no other plan");
+            assert_eq!(memo.contains("strength"), strength.is_some(), "one that says nothing keeps its memo");
+            memos.insert(memo);
+        }
+        assert_eq!(memos.len(), 3);
+        for wrong in ["1e39", "1e-50", "strong"] {
+            assert!(ask(Some(wrong)).unwrap_err().message.contains(wrong));
+        }
+    }
+
     #[test]
     fn child_prediction_resolves_h3_edit_slots_without_inheriting_the_plate() {
         use crate::gpu_service::ModelGrant;
