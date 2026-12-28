@@ -7748,11 +7748,12 @@ impl Walk {
         let asset = &doc.assets[i];
         let name = asset.name.clone();
         let key = next.key.clone();
+        let has_take = next.take.is_some();
         let settle = |owed: &mut folder::Owed| {
             let Some(mine) = owed.asks.iter_mut().find(|mine| mine.id == ask.id) else { return };
             // Tried once either way: a take that fails isn't owed again for what reads it. Only a new render asks again.
             mine.sent.insert(name_key(&self.called(&key, &name)));
-            if next.take.is_some() {
+            if has_take {
                 mine.takes.retain(|take| take.key != key);
             }
         };

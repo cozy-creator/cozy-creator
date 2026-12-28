@@ -12,7 +12,7 @@ use crate::video::decode_audio_file_stereo_f32;
 
 fn make_av_clip(path: &Path, video_pattern: &str, freq_hz: Option<u32>, seconds: u32) -> Result<()> {
     let filename = ffmpeg_file_arg(path)?;
-    let mut args: Vec<OsString> = vec![
+    let args: Vec<OsString> = vec![
         "-nostdin".into(),
         "-loglevel".into(),
         "error".into(),
@@ -62,7 +62,7 @@ fn make_av_clip(path: &Path, video_pattern: &str, freq_hz: Option<u32>, seconds:
 
 fn make_wav(path: &Path, freq_hz: u32, seconds: u32, amp: f64) -> Result<()> {
     let filename = ffmpeg_file_arg(path)?;
-    let mut args: Vec<OsString> = vec![
+    let args: Vec<OsString> = vec![
         "-nostdin".into(),
         "-loglevel".into(),
         "error".into(),
@@ -320,8 +320,8 @@ fn split_shot_v2_cutaway_and_double_audio_suppression_real_ffmpeg() -> Result<()
     let plan = tl.compile_assembly(&H3_DEFAULT_GOES)?;
     let prep = plan.prepare(&BTreeMap::new(), &audio_paths)?;
     prep.assemble_with(&shots, &out_suppressed, true)?;
-    let decoded_sup = decode_audio_file_stereo_f32(&out_suppressed, 48000)?;
-    let rms_sup = rms_window(&decoded_sup.left, 1.0, 5.0, 48000);
+    let (left_sup, _) = decode_audio_file_stereo_f32(&out_suppressed, 48000)?;
+    let rms_sup = rms_window(&left_sup, 1.0, 5.0, 48000);
     assert!(
         (rms_sup - 0.177).abs() < 0.05,
         "expected suppressed single song RMS ~0.177, got {rms_sup}"
@@ -333,8 +333,8 @@ fn split_shot_v2_cutaway_and_double_audio_suppression_real_ffmpeg() -> Result<()
     let plan_gen = tl_gen.compile_assembly(&H3_DEFAULT_GOES)?;
     let prep_gen = plan_gen.prepare(&BTreeMap::new(), &audio_paths)?;
     prep_gen.assemble_with(&shots, &out_doubled, true)?;
-    let decoded_gen = decode_audio_file_stereo_f32(&out_doubled, 48000)?;
-    let rms_gen = rms_window(&decoded_gen.left, 1.0, 5.0, 48000);
+    let (left_gen, _) = decode_audio_file_stereo_f32(&out_doubled, 48000)?;
+    let rms_gen = rms_window(&left_gen, 1.0, 5.0, 48000);
     assert!(
         rms_gen > rms_sup * 2.0,
         "expected mixed audio RMS ({rms_gen}) >> suppressed RMS ({rms_sup})"
