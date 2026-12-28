@@ -52,7 +52,7 @@ def told(since, what):
             l = re.sub(r"\x1b\[[0-9;]*m", "", l); m = re.match(r"\S*?(\d{4}-\d\d-\d\dT[\d:]+\.\d+)Z", l)
             if m and re.search(what, l) and (t := datetime.datetime.fromisoformat(m[1][:26] + "+00:00").timestamp()) >= since: seen.add((t, l[m.end():].strip()[:330]))
     return sorted(seen)
-LINES = r"TRIAL|experts on the card|lets go of loaded|released confirmed|left the card|leave RAM|lacked|streamed|scheduler_yield.*job_(paused|resumed)|panicked|ERROR"
+LINES = r"tile_batch|TRIAL|experts on the card|lets go of loaded|released confirmed|left the card|leave RAM|lacked|streamed|scheduler_yield.*job_(paused|resumed)|panicked|ERROR"
 say(cozy("--version").stdout.strip(), f"{END - time.time():.0f} s left"); made = json.loads(cozy("new", P, "--unencrypted", "--no-open", "--json", cwd=OUT).stdout or "{}"); PROJECT = made.get("id") or (made.get("project") or {}).get("id"); cozy("machine", "use", "local"); GUIDE = cozy("explain", "--guide", "flux.3-klein", quiet=True).stdout or "Rewrite the prompt for a picture in 120 words."; say("guide", len(GUIDE), "characters"); began = time.time()
 if "way" in PARTS:
     rows = [picture(i, w + f", {ARM[-1]}", 100 + i) for i, w in enumerate(WORDS) if END - time.time() > 25]; whole = rows[1:]
