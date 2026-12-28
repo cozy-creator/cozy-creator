@@ -3667,6 +3667,28 @@ mod tests {
         }
     }
 
+    /// A weight stays merged when a LoRA for others joins, so the next process has to merge it the same.
+    #[test]
+    fn a_lora_for_other_weights_changes_nothing_in_this_one() {
+        let (rows, cols) = (4usize, 256usize);
+        let wave = |step: usize, size: f32| (0..rows * cols).map(|i| ((i * step % 97) as f32 / 97.0 - 0.5) * size).collect::<Vec<f32>>();
+        let first = rank_one("first", "proj", &wave(7, 0.1)[..cols], &wave(5, 0.1)[..rows], None);
+        let other = rank_one("other", "text.proj", &[1.0], &[1.0], None);
+        let both = Arc::new(LoraSet::clone(&first).with_adapter(other.adapters()[0].clone()));
+        let base = crate::exec::adapter_cache::encode_int8_convrot_packed(&wave(31, 1.0), rows, cols).unwrap();
+        let merged = |set: Option<&Arc<LoraSet>>| {
+            let src = CheckpointWeightStore::new();
+            src.insert_bytes("model", "proj.weight", [rows, cols], WeightEncoding::Int8, base.clone()).unwrap();
+            if let Some(set) = set {
+                src.set_adapters(Arc::clone(set)).unwrap();
+            }
+            src.load_weight_bytes("model", "proj.weight").unwrap()
+        };
+        assert_eq!(merged(Some(&first)), merged(Some(&both)));
+        assert_ne!(merged(Some(&first)), base);
+        assert_eq!(merged(None), base);
+    }
+
     #[test]
     fn a_merge_that_ends_after_the_lora_changed_does_not_reach_later_runs() {
         let src = CheckpointWeightStore::new();
@@ -4791,6 +4813,8 @@ mod tests {
         for row in 1..n {
             base_w[row * k] = 0.0625;
         }
+        // NVFP4 keeps the scale of the whole weight: no merged value gets larger than the weight's largest was.
+        base_w[(n - 1) * k + 2] = 1.0;
         let mut down_pos = vec![0.0_f32; k];
         down_pos[1] = 1.0;
         let mut down_neg = vec![0.0_f32; k];
