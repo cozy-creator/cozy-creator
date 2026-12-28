@@ -1490,6 +1490,7 @@ mod tests {
                 provider: None,
                 datacenter: None,
                 nfs_drive: false,
+                volume_id: None,
             }),
             ssh: None,
             status: Some(MachineStatus {

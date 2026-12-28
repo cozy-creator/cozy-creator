@@ -28,11 +28,14 @@ pub(crate) struct Rent {
     ssh: Option<Option<std::path::PathBuf>>,
     // Dev-only. The Hub prefers a datacenter with an NFS drive for this provider.
     /// Choose the GPU provider.
-    #[arg(long, requires = "sku", value_parser = ["runpod", "vast"])]
+    #[arg(long, requires = "sku", value_parser = ["runpod", "vast", "cozy_pool"])]
     provider: Option<String>,
     /// Worker container image override (e.g. `strassen-cu132-linux-x86`).
     #[arg(long, requires = "sku", value_name = "IMAGE")]
     image: Option<String>,
+    /// Regional volume scope (e.g. `us-central1`) for portable encrypted user volumes.
+    #[arg(long, requires = "sku", value_name = "REGION")]
+    volume_region: Option<String>,
 }
 
 pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
@@ -40,6 +43,12 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
     let provider = rent.provider.clone();
     let image = rent
         .image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let volume_region = rent
+        .volume_region
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -60,6 +69,7 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
         agreed,
         ssh_key: ssh_key.clone(),
         image: image.clone(),
+        volume_region: volume_region.clone(),
     };
     let calcifer = ctx.calcifer().await?;
     // The Hub's price for exactly this order, agreed before it is placed or resumed. Calcifer

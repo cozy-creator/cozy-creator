@@ -4,9 +4,29 @@
 //! is its empty value, a `null` list or map is empty, and a wrong shape names its field. A missing
 //! object refuses, by name.
 use std::collections::BTreeMap;
+use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
+use zeroize::Zeroizing;
+
+mod opt_zeroizing_string {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(
+        val: &Option<Zeroizing<String>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        val.as_deref().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Zeroizing<String>>, D::Error> {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        Ok(opt.map(Zeroizing::new))
+    }
+}
 
 /// A `null` list or map is an empty one: Go writes a nil slice as `null`.
 fn null_is_empty<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
@@ -828,7 +848,7 @@ pub struct PackageYank {
 }
 
 /// A rental's product intent; a quote takes the same body.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RentalRequest {
     /// 1-32 lowercase letters, digits and hyphens, beginning with a letter.
@@ -853,6 +873,52 @@ pub struct RentalRequest {
     /// Optional worker container image override (e.g. `"strassen-cu132-linux-x86"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// Optional portable regional volume ID (`Option #1` user-held volume key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    /// Optional transient 512-bit user-held dm-crypt volume key (128 lowercase hex chars).
+    /// Redacted in `Debug`, never logged, and never persisted to Calcifer's `state.db`.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_zeroizing_string")]
+    pub user_volume_key_hex: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for RentalRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RentalRequest")
+            .field("name", &self.name)
+            .field("sku", &self.sku)
+            .field("provider", &self.provider)
+            .field("accelerator_count", &self.accelerator_count)
+            .field("media_token_sha256", &self.media_token_sha256)
+            .field("creator_public_key", &self.creator_public_key)
+            .field("container_disk_gb", &self.container_disk_gb)
+            .field("development", &self.development)
+            .field("max_usd_micros_per_hour", &self.max_usd_micros_per_hour)
+            .field("image", &self.image)
+            .field("volume_id", &self.volume_id)
+            .field("user_volume_key_hex", &self.user_volume_key_hex.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Optional body for `POST /v1/rentals/{id}/wake` carrying Option #1 portable volume credentials.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WakeRentalRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    /// Transient 512-bit user-held dm-crypt volume key (128 lowercase hex chars); redacted in `Debug`.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_zeroizing_string")]
+    pub user_volume_key_hex: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for WakeRentalRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WakeRentalRequest")
+            .field("volume_id", &self.volume_id)
+            .field("user_volume_key_hex", &self.user_volume_key_hex.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// The SSH key a development rental lets root log in with.
@@ -942,6 +1008,9 @@ pub struct Rental {
     pub provider_cost_usd_micros: Option<i64>,
     pub provider_cost_basis: Option<String>,
     pub container_disk_gb: i64,
+    /// Optional portable regional volume ID attached to this rental (non-secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
     pub created_at: String,
     pub ended_at: Option<String>,
     pub release_cause: Option<String>,
@@ -1295,6 +1364,49 @@ mod model_representation_tests {
         assert_eq!(wire_some["image"], "strassen-cu132-linux-x86");
         let parsed_some: RentalRequest = serde_json::from_value(wire_some).unwrap();
         assert_eq!(parsed_some.image.as_deref(), Some("strassen-cu132-linux-x86"));
+    }
+
+    #[test]
+    fn rental_request_and_wake_volume_key_serde_backward_compat_and_redacted_debug() {
+        let base = RentalRequest {
+            name: "rent-00112233".into(),
+            sku: "rtx-pro-6000-frac-std".into(),
+            ..Default::default()
+        };
+        let wire_none = serde_json::to_value(&base).unwrap();
+        assert!(wire_none.get("volume_id").is_none());
+        assert!(wire_none.get("user_volume_key_hex").is_none());
+
+        let secret = format!("{}{}", "ab".repeat(32), "cd".repeat(32));
+        let with_vol = RentalRequest {
+            volume_id: Some("vol-0123456789abcdef".into()),
+            user_volume_key_hex: Some(Zeroizing::new(secret.clone())),
+            ..base
+        };
+        let dbg = format!("{with_vol:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&secret[..16]), "RentalRequest Debug leaked key!");
+
+        let wire_some = serde_json::to_value(&with_vol).unwrap();
+        assert_eq!(wire_some["volume_id"], "vol-0123456789abcdef");
+        assert_eq!(wire_some["user_volume_key_hex"], secret);
+        let parsed: RentalRequest = serde_json::from_value(wire_some).unwrap();
+        assert_eq!(parsed.volume_id.as_deref(), Some("vol-0123456789abcdef"));
+        assert_eq!(parsed.user_volume_key_hex.as_deref().map(String::as_str), Some(secret.as_str()));
+
+        let wake_empty = WakeRentalRequest::default();
+        assert_eq!(serde_json::to_value(&wake_empty).unwrap(), serde_json::json!({}));
+
+        let wake = WakeRentalRequest {
+            volume_id: Some("vol-0123456789abcdef".into()),
+            user_volume_key_hex: Some(Zeroizing::new(secret.clone())),
+        };
+        let wake_dbg = format!("{wake:?}");
+        assert!(wake_dbg.contains("[REDACTED]"));
+        assert!(!wake_dbg.contains(&secret[..16]), "WakeRentalRequest Debug leaked key!");
+        let wake_wire = serde_json::to_value(&wake).unwrap();
+        assert_eq!(wake_wire["volume_id"], "vol-0123456789abcdef");
+        assert_eq!(wake_wire["user_volume_key_hex"], secret);
     }
 
     #[test]

@@ -3251,6 +3251,7 @@ pub(crate) async fn quote(
         agreed: _,
         ssh_key,
         image,
+        volume_region,
     } = parse::<NewMachine>(&body)?;
     let hub = crate::hub::origin(&api, Some(&hub))?.to_string();
     // The product asked for is honoured or refused, never widened to another.
@@ -3263,7 +3264,7 @@ pub(crate) async fn quote(
         agreed: None,
         ssh_key,
         image,
-        ..Shape::default()
+        volume_region,
     };
     Ok(Json(api.machines.quote(&hub, &sku, shape).await.map_err(Refusal)?))
 }
@@ -3317,6 +3318,7 @@ pub(crate) async fn create(
             agreed,
             ssh_key,
             image,
+            volume_region,
         } => {
             let key = headers
                 .get("idempotency-key")
@@ -3341,7 +3343,7 @@ pub(crate) async fn create(
                 agreed,
                 ssh_key,
                 image,
-                ..Shape::default()
+                volume_region,
             };
             let rented = (api.machines.rent(key, &hub, &sku, shape).await).map_err(Refusal)?;
             let status = match rented.replay {
@@ -3413,6 +3415,24 @@ pub(crate) async fn keepalive(
     UrlPath(name): UrlPath<String>,
 ) -> Result<Json<Keepalive>, Refusal> {
     Ok(Json(api.machines.keepalive(&name).await.map_err(Refusal)?))
+}
+
+pub(crate) async fn wake(
+    State(api): State<Arc<Api>>,
+    UrlPath(name): UrlPath<String>,
+    body: Bytes,
+) -> Result<Json<wire::Machine>, Refusal> {
+    let req: wire::WakeMachineRequest = if body.is_empty() {
+        wire::WakeMachineRequest::default()
+    } else {
+        parse(&body)?
+    };
+    Ok(Json(
+        api.machines
+            .wake_rental(&name, req.volume_region.as_deref())
+            .await
+            .map_err(Refusal)?,
+    ))
 }
 
 pub(crate) async fn evict(

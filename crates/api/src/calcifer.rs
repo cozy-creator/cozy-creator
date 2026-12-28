@@ -1754,6 +1754,9 @@ pub struct Rental {
     pub datacenter: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nfs_drive: bool,
+    /// Optional portable regional volume ID attached to this rental (non-secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
 }
 
 /// A machine's `Status`, as it last sent it.
@@ -2691,7 +2694,22 @@ pub enum NewMachine {
         /// Optional worker image override (e.g. `"strassen-cu132-linux-x86"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image: Option<String>,
+        /// Optional portable regional volume scope (e.g. `"us-central1"`). Calcifer persists one
+        /// per-(Hub, region) 512-bit key under `~/.cozy/keys/volumes/` and forwards it transiently
+        /// on Create/Wake (omitted for SSH or external-provider-pinned rentals).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume_region: Option<String>,
     },
+}
+
+/// Optional body for `POST /v1/machines/{name}/wake`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
+pub struct WakeMachineRequest {
+    /// Optional regional volume scope override when looking up the user's persisted volume key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_region: Option<String>,
 }
 
 /// `GET /v1/machines/{name}/logs/{log}`: the logs a machine keeps.
@@ -3275,13 +3293,15 @@ mod tests {
                 agreed: None,
                 ssh_key: None,
                 image: None,
+                volume_region: None,
             }
         );
-        // When `image` is `None`, it is omitted on the wire.
+        // When `image` and `volume_region` are `None`, they are omitted on the wire.
         let wire_none = serde_json::to_value(&parsed).unwrap();
         assert!(wire_none.get("image").is_none());
+        assert!(wire_none.get("volume_region").is_none());
 
-        // When `image` is `Some`, it serializes and round-trips faithfully.
+        // When `image` and `volume_region` are `Some`, they serialize and round-trip faithfully.
         let with_image = NewMachine::Rent {
             sku: "rtx-5090".into(),
             hub: String::new(),
@@ -3291,9 +3311,11 @@ mod tests {
             agreed: None,
             ssh_key: None,
             image: Some("strassen-cu132-linux-x86".into()),
+            volume_region: Some("us-central1".into()),
         };
         let wire_some = serde_json::to_value(&with_image).unwrap();
         assert_eq!(wire_some["image"], "strassen-cu132-linux-x86");
+        assert_eq!(wire_some["volume_region"], "us-central1");
         let roundtrip: NewMachine = serde_json::from_value(wire_some).unwrap();
         assert_eq!(roundtrip, with_image);
     }
@@ -3354,6 +3376,7 @@ mod tests {
                 provider: None,
                 datacenter: None,
                 nfs_drive: false,
+                volume_id: None,
             });
         }
         machine

@@ -599,6 +599,19 @@ impl Origin {
         home.keys().join(format!("device-{}.bearer.json", self.key_name()))
     }
 
+    /// This computer's portable 512-bit regional volume key for `(self, region)` (`hub::VolumeKey`),
+    /// mode 0600 under `~/.cozy/keys/volumes/`.
+    pub fn volume_key(&self, home: &Home, region: &str) -> PathBuf {
+        let norm = region.trim().to_ascii_lowercase();
+        let region = if norm.is_empty() { "default" } else { norm.as_str() };
+        let mut hasher = Sha256::new();
+        hasher.update(self.0.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(region.as_bytes());
+        home.volumes_dir()
+            .join(format!("volume-{}.json", hex::encode(hasher.finalize())))
+    }
+
     fn key_name(&self) -> String {
         hex::encode(Sha256::digest(self.0.as_bytes()))
     }

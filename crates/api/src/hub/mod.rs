@@ -8,6 +8,7 @@ mod client;
 pub mod datasets;
 mod device;
 pub mod types;
+pub mod volume_key;
 pub mod workload;
 
 use crate::error::{Error as Refusal, Kind};
@@ -17,6 +18,10 @@ pub use client::{Client, Credential, WorkerSigner, worker_message};
 pub use device::{Bearer, DeviceKey, DeviceKeyFile, Enrollment, LEGACY_KEY_HINT, UserSession};
 pub use types::{
     DiscoverModel, DiscoverResponse, ModelExpert, ModelExpertPrompting, ModelExpertRecommended,
+};
+pub use volume_key::{
+    DEFAULT_VOLUME_REGION, VOLUME_KEY_BYTES, VOLUME_KEY_HEX_LEN, VolumeKey,
+    decode_volume_key_hex, normalize_volume_region, validate_volume_id,
 };
 
 /// What every Hub call goes over: cozy's one outbound client (`tensorfs::fetch::http`; 5 s to connect) with cozy's own

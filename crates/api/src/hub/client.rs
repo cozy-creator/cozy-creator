@@ -948,6 +948,19 @@ impl Client {
             .map(drop)
     }
 
+    /// Wakes a parked Cozy-hosted rental in place, optionally forwarding its portable regional
+    /// `volume_id` and transient 512-bit `user_volume_key_hex` (never persisted by the Hub).
+    pub async fn wake_rental(
+        &self,
+        id: &str,
+        request: &WakeRentalRequest,
+    ) -> Result<Rental, Error> {
+        let request = self
+            .at(Method::POST, "/v1/rentals/{id}/wake", &[id])
+            .json(request);
+        self.json(request).await
+    }
+
     /// Releases the rental: its person's end (`owner_stop`), or with `by_pod` its machine's own idle
     /// release, which this client heard and passes on (`released_by_pod`).
     pub async fn release_rental(&self, id: &str, by_pod: bool) -> Result<(), Error> {

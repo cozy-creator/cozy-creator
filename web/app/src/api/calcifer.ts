@@ -2288,7 +2288,13 @@ ssh_key?: string | null,
 /**
  * Optional worker image override (e.g. `"strassen-cu132-linux-x86"`).
  */
-image?: string | null, };
+image?: string | null,
+/**
+ * Optional portable regional volume scope (e.g. `"us-central1"`). Calcifer persists one
+ * per-(Hub, region) 512-bit key under `~/.cozy/keys/volumes/` and forwards it transiently
+ * on Create/Wake (omitted for SSH or external-provider-pinned rentals).
+ */
+volume_region?: string | null, };
 
 /**
  * A render waiting for a machine that can run it: its machines have no GPU, and nothing measured says its function runs without one
@@ -3230,7 +3236,11 @@ ssh_key?: boolean,
  * Where it runs and whether its pod mounted the datacenter's NFS drive: a Hub admin's read, or
  * a renter's who named the provider (dev-only `--provider`).
  */
-provider?: string | null, datacenter?: string | null, nfs_drive?: boolean, };
+provider?: string | null, datacenter?: string | null, nfs_drive?: boolean,
+/**
+ * Optional portable regional volume ID attached to this rental (non-secret).
+ */
+volume_id?: string | null, };
 
 /**
  * What a rental is expected to cost at its prices, for the expected hours plus its download.

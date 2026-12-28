@@ -203,6 +203,13 @@ impl Home {
         self.keys().join(format!("rental-{name}.pem"))
     }
 
+    /// Directory of per-(Hub, region) portable 512-bit regional volume keys (`~/.cozy/keys/volumes`,
+    /// mode 0700; each file 0600, Option #1 user-held key). Kept separate from `rental-*.pem` so
+    /// orphan rental key pruning can never delete persistent regional volume keys.
+    pub fn volumes_dir(&self) -> PathBuf {
+        self.keys().join("volumes")
+    }
+
     pub fn calcifer(&self) -> PathBuf {
         self.root.join("calcifer")
     }
