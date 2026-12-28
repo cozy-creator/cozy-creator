@@ -375,7 +375,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "minimax-h3",
     function: "generate",
     title: "MiniMax H3",
-    summary: "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
+    summary: "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
     runtime: "strassen",
     output: "video",
     internal: false,
@@ -923,13 +923,14 @@ export interface MinimaxH3Fl2vaSegmentRequest {
   latents?: boolean;
 }
 
-/** Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from. */
+/** Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from. */
 export interface MinimaxH3GenerateRequest {
   prompt?: ModelPromptInput;
   duration_s?: number;
   aspect_ratio?: string | null;
   first_frame?: ModelMediaInput | null;
   last_frame?: ModelMediaInput | null;
+  keyframes?: Array<{ image: ModelMediaInput; at_s: number }>;
   turbo?: boolean;
   hear_source_audio?: boolean;
   generate_audio?: boolean;

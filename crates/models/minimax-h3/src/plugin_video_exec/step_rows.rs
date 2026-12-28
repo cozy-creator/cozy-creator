@@ -10,7 +10,7 @@ use super::av_context::read_media_raw_bytes;
 use super::{h3_vae_latent_pixel_ranges, invalid_op};
 use super::upscale::resolve_upscale_draft_hw;
 use crate::continuation::{
-    AVContext, CONTEXT_FRAMES, RETAKE_PREFIX_FRAMES, RETAKE_SUFFIX_FRAMES, RetakePlan,
+    AVContext, RETAKE_PREFIX_FRAMES, RETAKE_SUFFIX_FRAMES, RetakePlan,
 };
 use crate::orbit::ORBIT_GENERATED_FRAMES;
 use crate::plugin_video_req::{
@@ -24,7 +24,7 @@ use crate::ref2va::{
 use crate::upscale::{LatentResizer3DConfig, Upscale2kPlan, latent_resizer_bytes};
 use crate::{
     H3_AUDIO_CHANNELS, H3_CANVAS_MULTIPLE, H3_FPS, H3_MAX_DURATION_S, H3_MAX_FRAMES,
-    H3_MIN_FRAMES, H3_PATCH_SIZE, H3SequenceGeometry, MinimaxH3Error, align_num_frames,
+    H3_MIN_FRAMES, H3_PATCH_SIZE, H3SequenceGeometry, KeyframeAnchor, MinimaxH3Error, align_num_frames,
     audio_latent_num_frames, video_latent_num_frames,
 };
 
@@ -211,9 +211,9 @@ impl MinimaxH3Request {
             stretches += 2;
         }
 
-        let last = self.last_frame.is_some()
-            || redo.as_ref().is_some_and(|redo| redo.plan.last_frame_anchor.is_some());
-        let keyframes = usize::from(self.first_frame.is_some()) + usize::from(last);
+        // A retake is held to the take's own frame at its end where no picture of its own is.
+        let own_end = self.keyframes.iter().any(|pinned| pinned.at == KeyframeAnchor::Last);
+        let keyframes = self.keyframes.len() + usize::from(!own_end && redo.as_ref().is_some_and(|redo| redo.plan.last_frame_anchor.is_some()));
         let seen = if self.qwen3vl_mode_str() == "fl2va" {
             reference_image_vision_tokens(self.width, self.height)
         } else {
@@ -233,7 +233,7 @@ impl MinimaxH3Request {
             }
             (None, Some(redo), _) => taken(redo.prefix_frames),
             (None, None, Some(pickup)) if pickup.take_video.is_some() => {
-                taken(pickup.frames_carried(pickup.frames_before()).unwrap_or(CONTEXT_FRAMES[0]))
+                taken(pickup.frames_from_video())
             }
             _ => 0,
         };

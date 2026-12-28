@@ -852,6 +852,11 @@ impl ExecHostCore {
         dropped
     }
 
+    /// See [`AuthorSession::copy_chats_ahead`].
+    pub fn copy_chats_ahead(&mut self) -> bool {
+        self.session.lock().unwrap_or_else(|e| e.into_inner()).copy_chats_ahead()
+    }
+
     /// Release ephemeral GPU scratch buffers while preserving warm pinned weights.
     pub fn release_scratch(&mut self) {
         let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());

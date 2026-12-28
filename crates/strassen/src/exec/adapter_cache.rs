@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Memory, ShortAt, Shortage};
 use crate::exec::executor::ExecError;
-use crate::exec::graph::{DType, WeightEncoding};
+use crate::exec::graph::{DType, WeightEncoding, nvfp4_scale_at};
 use crate::adapter::{LoraDelta, LoraEpochDigest, LoraSet};
 
 /// Default host-memory budget for [`BakedWeightCache`] (`2 GiB`).
@@ -965,7 +965,7 @@ pub fn encode_nvfp4_packed(
                 0.0
             };
             let sc_code = e4m3_at_least(need);
-            packed[s_off + r * num_blocks + blk] = sc_code;
+            packed[s_off + nvfp4_scale_at(r, blk, num_blocks)] = sc_code;
             let unit = decode_e4m3_f32(sc_code) * scale_2;
             for i in 0..8 {
                 let p0 = if unit > 0.0 { block[2 * i] / unit } else { 0.0 };
@@ -1029,7 +1029,7 @@ pub fn decode_nvfp4_packed(
     for r in 0..out_features {
         let dst_row = &mut out[r * in_features..(r + 1) * in_features];
         for blk in 0..num_blocks {
-            let sc_code = packed[s_off + r * num_blocks + blk] & 0x7F;
+            let sc_code = packed[s_off + nvfp4_scale_at(r, blk, num_blocks)] & 0x7F;
             let eff_scale = decode_e4m3_f32(sc_code) * scale_2;
             let col_base = blk * NVFP4_BLOCK;
             for i in 0..8 {
@@ -1440,7 +1440,7 @@ pub(crate) fn reject_refit_dora(deltas: &[LoraDelta<'_>], context: &str) -> Resu
     if deltas.iter().any(|d| d.dora_magnitude.is_some()) {
         return Err(ExecError::Unsupported {
             context: context.into(),
-            detail: "FP8/NVFP4 scale refitting requires additive LoRA deltas. \
+            detail: "FP8, NVFP4 and W4A8 scale refitting requires additive LoRA deltas. \
                      DoRA magnitude blending is unsupported".into(),
         });
     }
@@ -1677,9 +1677,9 @@ fn bake_nvfp4_cpu(
             let block = &row[blk * NVFP4_BLOCK..(blk + 1) * NVFP4_BLOCK];
             let block_amax = block.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
             let need = if scale_2 > 0.0 { block_amax / (6.0 * scale_2) } else { 0.0 };
-            let old_code = base_packed_bytes[s_off + r * num_blocks + blk] & 0x7F;
+            let old_code = base_packed_bytes[s_off + nvfp4_scale_at(r, blk, num_blocks)] & 0x7F;
             let sc_code = if need * 6.0 > decode_e4m3_f32(old_code) * 7.0 { e4m3_at_least(need) } else { old_code };
-            out[s_off + r * num_blocks + blk] = sc_code;
+            out[s_off + nvfp4_scale_at(r, blk, num_blocks)] = sc_code;
             let step = decode_e4m3_f32(sc_code) * scale_2;
             let code = |at: usize, was_neg: bool| {
                 let draw = unit(rounding.bits(WeightEncoding::NvFp4, (out_features, in_features), r, blk * NVFP4_BLOCK + at));
@@ -1799,6 +1799,7 @@ fn bake_w4a8_cpu(
     if let Some(d) = deltas.iter().find(|d| ![d.strength, d.lora_scale, d.effective_scale].iter().all(|v| v.is_finite())) {
         return Err(ExecError::Backend { context, detail: format!("LoRA adapter {:?} has non-finite scale", d.adapter_name) });
     }
+    reject_refit_dora(deltas, &context)?;
     if deltas.is_empty() {
         return Ok(base.to_vec());
     }
@@ -1989,6 +1990,21 @@ mod tests {
         assert_eq!([1, 2, 3, 4].map(|n| cache.get(&key(n)).is_some()), [true, true, false, false]);
         assert_eq!(cache.give_ram(100), 8);
         assert!(cache.get(&key(1)).is_some());
+    }
+
+    #[test]
+    fn nvfp4_scales_lie_in_cublaslts_order() {
+        use crate::exec::graph::{nvfp4_scale_bytes, nvfp4_scales_in_order};
+        // Four blocks of a row side by side, 32 rows 16 apart, the next 32 rows 4 further; then the next four blocks, then the next 128 rows.
+        for ((row, blk), at) in [((0, 3), 3), ((1, 0), 16), ((32, 1), 5), ((127, 3), 511), ((0, 4), 512), ((128, 0), 1024)] {
+            assert_eq!(nvfp4_scale_at(row, blk, 6), at, "({row}, {blk})");
+        }
+        let (n, k) = (130, 96);
+        let rows: Vec<u8> = (0..n * 6).map(|i| (i % 127) as u8).collect();
+        let mut card = vec![0; nvfp4_scale_bytes(n as u64, k as u64).unwrap() as usize];
+        nvfp4_scales_in_order(&rows, n, k, &mut card).unwrap();
+        assert!((0..n * 6).all(|i| card[nvfp4_scale_at(i / 6, i % 6, 6)] == rows[i]));
+        assert!(nvfp4_scales_in_order(&rows[1..], n, k, &mut card).is_err());
     }
 
     #[test]

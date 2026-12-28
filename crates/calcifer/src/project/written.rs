@@ -328,11 +328,19 @@ impl Written {
         Ok(())
     }
 
-    /// Each box in `names`, `(was, is)`, by its new name, as a render's snapshot takes them. False, and not to be used: it has none of them, or
-    /// a box since gone by one of the new names.
+    /// `renamed`, in a render's snapshot. A box that went by `to` when that was taken and is gone since makes way, with what mentions it, for a
+    /// name that nobody has: else `to` would find that one, and the render be made with its words (cl-1833).
+    pub(super) fn renamed_over(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        if name_key(from) != name_key(to) && self.find(from).is_some() && self.find(to).is_some() {
+            let key = super::new_key();
+            self.renamed(to, &format!("{to}_{}", &key[key.len() - 8..]))?;
+        }
+        self.renamed(from, to)
+    }
+
+    /// Each box in `names`, `(was, is)`, by its new name, as a render's snapshot takes them (`renamed_over`). False: it has none of them.
     pub(super) fn called(&mut self, names: &[(String, String)]) -> bool {
-        let renamed = names.iter().filter(|(was, is)| self.renamed(was, is).is_ok()).count();
-        renamed > 0 && self.names().len() == self.boxes.len()
+        names.iter().filter(|(was, is)| self.renamed_over(was, is).is_ok()).count() > 0
     }
 
     /// Box `name` gone, and what puts it back where it was.

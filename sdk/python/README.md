@@ -60,7 +60,7 @@ with client.run_wasm(
     pkg_run.download("hero_shot", dest="hero_shot.png")
 ```
 
-A model that is called from inside a running package gets the prompt exactly as written; nothing rewrites it. MiniMax-H3-Image wants a full description that also names what is to stay. Without one, a person can vanish from an edit.
+A model that is called from inside a running package gets the prompt exactly as written; nothing rewrites it. MiniMax-H3-Image and P-H3-Image want a full description that also names what is to stay. Without one, a person can vanish from an edit.
 
 ## Running Tests
 

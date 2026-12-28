@@ -1,7 +1,6 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::AtomicUsize;
@@ -163,7 +162,6 @@ pub struct SessionRequestHost<'a> {
     dense_attention: DenseAttention,
     inference_profile: crate::adapter::InferenceProfile,
     attention_backend: Option<crate::adapter::AttentionBackend>,
-    work_dir: Option<PathBuf>,
     host_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
     relieve_vram_cb: Option<RelieveVramFn<'a>>,
     release_ephemera_cb: Option<ReleaseEphemeraFn<'a>>,
@@ -255,7 +253,6 @@ impl<'a> SessionRequestHost<'a> {
             dense_attention: DenseAttention::default(),
             inference_profile: crate::adapter::InferenceProfile::Quality,
             attention_backend: None,
-            work_dir: None,
             host_resources: BTreeMap::new(),
             relieve_vram_cb: None,
             release_ephemera_cb: None,
@@ -436,11 +433,6 @@ impl<'a> SessionRequestHost<'a> {
         backend: Option<crate::adapter::AttentionBackend>,
     ) -> Self {
         self.attention_backend = backend;
-        self
-    }
-
-    pub fn with_work_dir(mut self, dir: PathBuf) -> Self {
-        self.work_dir = Some(dir);
         self
     }
 
@@ -896,12 +888,13 @@ impl<'a> SessionRequestHost<'a> {
         id
     }
 
-    /// What `run` does with a cache. As long as the card has no room for it, others leave: idle scratch, then weights, those
-    /// needed last first.
+    /// What `run` does with a cache. As long as the card has no room for it, others leave if they `make_way`: idle scratch,
+    /// then weights, those needed last first.
     fn with_kv_cache<T>(
         &mut self,
         cache_id: u64,
         op: &str,
+        make_way: impl Fn(&KvCacheConfig) -> bool,
         mut run: impl FnMut(&mut TieredKvStore, &mut KvExecContext<'_>) -> Result<T, ExecError>,
     ) -> AuthorResult<T> {
         loop {
@@ -910,10 +903,13 @@ impl<'a> SessionRequestHost<'a> {
                 op: op.into(),
                 detail: format!("unknown kv cache {cache_id}"),
             })?;
+            let make_way = make_way(cache.config());
             let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
             let done = run(cache, &mut KvExecContext::from_engine(store, engine, headroom));
             let lacking = match &done {
-                Err(ExecError::OutOfMemory { requested_bytes, short, .. }) if short.memory == Memory::Gpu => *requested_bytes as usize,
+                Err(ExecError::OutOfMemory { requested_bytes, short, .. }) if make_way && short.memory == Memory::Gpu => {
+                    *requested_bytes as usize
+                }
                 _ => return done.map_err(AuthorError::Exec),
             };
             let backend = self.session.backend_mut();
@@ -959,7 +955,7 @@ impl Drop for SessionRequestHost<'_> {
         let kv_caches: Vec<TieredKvStore> = self.kv_caches.drain().map(|(_, c)| c).collect();
         for mut cache in kv_caches {
             let (store, _) = self.session.backend_mut().tensor_store_and_engine_mut();
-            cache.release_all(store);
+            cache.clear(store);
         }
         let state_slots: Vec<StateSlotId> = self
             .states
@@ -1118,19 +1114,10 @@ impl RequestHost for SessionRequestHost<'_> {
         let v_dev = self
             .lookup_device("kv_cache_write_layer(v)", v_handle)?
             .clone();
-        let headroom = self.speculative_vram_headroom_bytes();
-        let cache = self
-            .kv_caches
-            .get_mut(&cache_id)
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "kv_cache_write_layer".into(),
-                detail: format!("unknown kv cache {cache_id}"),
-            })?;
-        let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
-        let mut ctx = KvExecContext::from_engine(store, engine, headroom);
-        cache
-            .write_layer(&mut ctx, layer, &k_dev, &v_dev)
-            .map_err(AuthorError::Exec)
+        let make_way = |config: &KvCacheConfig| config.vram_budget_without_ram.is_some();
+        self.with_kv_cache(cache_id, "kv_cache_write_layer", make_way, |cache, ctx| {
+            cache.write_layer(ctx, layer, &k_dev, &v_dev)
+        })
     }
 
     fn kv_cache_append_layer(
@@ -1190,9 +1177,9 @@ impl RequestHost for SessionRequestHost<'_> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let name = "kv_cache_read_layer";
-        let read = match self.with_kv_cache(cache_id, name, |cache, ctx| cache.read_on_card(ctx, layer)) {
+        let read = match self.with_kv_cache(cache_id, name, |_| true, |cache, ctx| cache.read_on_card(ctx, layer)) {
             Err(AuthorError::Exec(ExecError::OutOfMemory { .. })) => {
-                self.with_kv_cache(cache_id, name, |cache, ctx| cache.read_layer(ctx, layer))
+                self.with_kv_cache(cache_id, name, |_| true, |cache, ctx| cache.read_layer(ctx, layer))
             }
             read => read,
         };
@@ -1258,7 +1245,7 @@ impl RequestHost for SessionRequestHost<'_> {
     fn destroy_kv_cache(&mut self, cache_id: u64) {
         if let Some(mut cache) = self.kv_caches.remove(&cache_id) {
             let (store, _) = self.session.backend_mut().tensor_store_and_engine_mut();
-            cache.release_all(store);
+            cache.clear(store);
         }
     }
 
@@ -1385,6 +1372,14 @@ impl RequestHost for SessionRequestHost<'_> {
             results.push(self.register_device_handle(dev_id));
         }
         Ok(Some(results))
+    }
+
+    fn most_beside(&self, graph: &OpGraph) -> AuthorResult<u64> {
+        let whole = self.session.whole_bytes(graph)?;
+        let cap = self.session.request_spec().hw_budget.effective_cap_bytes();
+        let backend = self.session.backend();
+        let most = backend.memory_limit().map_or(cap, |limit| limit.min(cap));
+        Ok(most.saturating_sub(whole.saturating_add(backend.tensor_store().resident_tensor_bytes())))
     }
 
     fn run_graph_handles(
@@ -2303,8 +2298,7 @@ impl RequestHost for SessionRequestHost<'_> {
         // failed retain leaves both the old cache and its LRU intact.
         let mut retained = Vec::new();
         let staged = prefixes.iter_mut().try_for_each(|(entry, state)| {
-            // Other conversations begin with the system turn too: they'd get the room of the one that wrote on behind it.
-            let tokens = if entry.is_system { usize::MAX } else { entry.consumed };
+            let tokens = entry.saves();
             entry.state = state.map(|&handle| -> AuthorResult<DeviceTensorId> {
                 let dev = self.lookup_device("llm_prefix_store", handle)?.clone();
                 self.session.retain_saved(&dev, tokens)?;
@@ -2619,8 +2613,10 @@ impl RequestHost for SessionRequestHost<'_> {
             MemoryPhase::Inspect => 1,
             MemoryPhase::NeedsRam { bytes } => {
                 let short = varena::live_host_shortage(bytes);
-                let gave = if short > 0 { self.session.backend().give_ram(short) } else { 0 };
-                tracing::info!(needed_mib = bytes >> 20, short_mib = short >> 20, gave_mib = gave >> 20, "RAM is needed; weights with a LoRA worked in go for what is short");
+                // Chats of models that aren't on the card first: nothing that runs is slower without them.
+                let chats = if short > 0 { crate::author::saved_chats::drop_saved_chats(short as usize) as u64 } else { 0 };
+                let gave = if short > chats { self.session.backend().give_ram(short - chats) } else { 0 };
+                tracing::info!(needed_mib = bytes >> 20, short_mib = short >> 20, chats_mib = chats >> 20, gave_mib = gave >> 20, "RAM is needed; saved chats and weights with a LoRA worked in go for what is short");
                 1
             }
             MemoryPhase::MayGoInParts(yes) => {
@@ -2681,10 +2677,6 @@ impl RequestHost for SessionRequestHost<'_> {
             free_vram_bytes,
             ffn_row_stripes,
         }
-    }
-
-    fn work_dir(&self) -> Option<PathBuf> {
-        self.work_dir.clone()
     }
 
     fn host_resource_any(&self, key: &str) -> Option<Arc<dyn Any + Send + Sync>> {

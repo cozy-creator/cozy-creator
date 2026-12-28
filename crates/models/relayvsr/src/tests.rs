@@ -339,101 +339,37 @@ fn v2_mount_plan_config_deserializes_and_refuses_legacy_v1_and_wrong_arch_loudly
 }
 
 #[test]
-fn streaming_window_schedule_exact_across_single_tail_and_boundary_lengths() {
-    use crate::pipeline::{DEFAULT_WINDOW_SIZE, StreamWindow, plan_stream_windows};
+fn every_frame_has_its_turn_and_no_more_than_a_window_of_them_is_there() {
+    use crate::pipeline::{DEFAULT_WINDOW_SIZE, Source};
 
-    // At window_size = 16, stride = 15 (overlap by 1 endpoint keyframe).
+    // At window_size = 16, stride = 15: each window begins with the key frame the last one ended with.
     assert_eq!(DEFAULT_WINDOW_SIZE, 16);
-
-    // 1 frame: single degenerate window, 1 keyframe (no end keyframe), frame 0 emitted, no yield.
-    let w1 = plan_stream_windows(1, DEFAULT_WINDOW_SIZE);
-    assert_eq!(
-        w1,
-        vec![StreamWindow {
-            start_idx: 0,
-            end_idx: 0,
-            is_first: true,
-            is_full: false,
-        }]
-    );
-    assert!(!w1[0].needs_end_keyframe());
-    assert_eq!(w1[0].frame_steps().collect::<Vec<_>>(), vec![(0, true)]);
-
-    // 17 frames: 1 full window [0..=15] + trailing window [15..=16].
-    // Keyframes: [0, 15, 16] (3 total); frame 15 re-decoded as HistoryOnly on window 1.
-    let w17 = plan_stream_windows(17, DEFAULT_WINDOW_SIZE);
-    assert_eq!(
-        w17,
-        vec![
-            StreamWindow {
-                start_idx: 0,
-                end_idx: 15,
-                is_first: true,
-                is_full: true,
-            },
-            StreamWindow {
-                start_idx: 15,
-                end_idx: 16,
-                is_first: false,
-                is_full: false,
-            },
-        ]
-    );
-    let mut keyframes_17 = vec![0usize];
-    let mut emitted_17 = Vec::new();
-    for &w in &w17 {
-        if w.needs_end_keyframe() {
-            keyframes_17.push(w.end_idx);
-        }
-        for (f_idx, should_emit) in w.frame_steps() {
-            if should_emit {
-                emitted_17.push(f_idx);
+    let walk = |count: u8| {
+        let mut left = 0..count;
+        let read = || left.next().map(|i| RgbImage::new(1, 1, vec![i; 3])).transpose().map_err(|e| panic!("{e}"));
+        let mut source = Source::new(read, DEFAULT_WINDOW_SIZE);
+        // The first key frame is made before the first window.
+        assert_eq!(source.read().unwrap(), count > 0);
+        let (mut keyframes, mut shown, mut full) = (vec![0], Vec::new(), Vec::new());
+        while let Some(window) = source.next_window().unwrap() {
+            assert!(source.frames.len() <= DEFAULT_WINDOW_SIZE);
+            let at = |i: usize| source.frames[i].data[0];
+            if window.needs_end_keyframe() {
+                keyframes.push(at(window.end_idx));
             }
+            shown.extend(window.frame_steps().filter(|&(_, show)| show).map(|(i, _)| at(i)));
+            // Read again only for what comes after it.
+            assert_eq!(window.frame_steps().filter(|&(_, show)| !show).count(), usize::from(!window.is_first));
+            full.push(window.is_full);
         }
-    }
-    assert_eq!(keyframes_17, vec![0, 15, 16]);
-    assert_eq!(emitted_17, (0..17).collect::<Vec<_>>());
-    assert_eq!(
-        w17[1].frame_steps().collect::<Vec<_>>(),
-        vec![(15, false), (16, true)]
-    );
-
-    // 31 frames: exact 2-window boundary ([0..=15], [15..=30]), NO trailing window.
-    // Keyframes: [0, 15, 30] (3 total); both windows full; frame 15 HistoryOnly on window 1.
-    let w31 = plan_stream_windows(31, DEFAULT_WINDOW_SIZE);
-    assert_eq!(
-        w31,
-        vec![
-            StreamWindow {
-                start_idx: 0,
-                end_idx: 15,
-                is_first: true,
-                is_full: true,
-            },
-            StreamWindow {
-                start_idx: 15,
-                end_idx: 30,
-                is_first: false,
-                is_full: true,
-            },
-        ]
-    );
-    let mut keyframes_31 = vec![0usize];
-    let mut emitted_31 = Vec::new();
-    for &w in &w31 {
-        if w.needs_end_keyframe() {
-            keyframes_31.push(w.end_idx);
-        }
-        for (f_idx, should_emit) in w.frame_steps() {
-            if should_emit {
-                emitted_31.push(f_idx);
-            }
-        }
-    }
-    assert_eq!(keyframes_31, vec![0, 15, 30]);
-    assert_eq!(emitted_31, (0..31).collect::<Vec<_>>());
-    assert_eq!(w31[1].frame_steps().next(), Some((15, false)));
-    assert_eq!(w31[1].frame_steps().nth(1), Some((16, true)));
+        assert_eq!(shown, (0..count).collect::<Vec<_>>(), "{count} frames");
+        (keyframes, full)
+    };
+    assert_eq!(walk(1), (vec![0], vec![false]));
+    assert_eq!(walk(16), (vec![0, 15], vec![true]));
+    assert_eq!(walk(17), (vec![0, 15, 16], vec![true, false]));
+    assert_eq!(walk(31), (vec![0, 15, 30], vec![true, true]));
+    assert_eq!(walk(62), (vec![0, 15, 30, 45, 60, 61], vec![true, true, true, true, false]));
 }
 
 #[test]
@@ -736,16 +672,20 @@ fn a_keyframe_is_the_same_wherever_the_earlier_ones_lie() {
         store.insert_tensor(WAN_COMPONENT_NAME, key, &values).unwrap();
     }
     let store = Arc::new(store);
-    // Two more than are kept, so that each block's oldest is written over twice.
-    let made = |mode| {
+    // Two more than are kept, so that each block's oldest is written over twice. `in_ram` layers have room in RAM.
+    let made = |mode, in_ram: Option<usize>| {
         let mut host = HostAuthorSession::open_for_cpu_test(Engine::cpu(SmArch::Sm120), None, Arc::clone(&store)).unwrap();
         let mut harness = LocalRunHarness::new();
         let cfg = cfg.clone();
-        let made: Vec<Vec<f32>> = host
+        let made: (Vec<Vec<f32>>, (usize, usize)) = host
             .run_request(&mut harness.env(), 1, move |req| {
                 Box::pin(async move {
                     let prompt = wan_precompute_static_prompt(req, &cfg, 1, DType::Bf16).await?;
-                    let mut ring = WanKvRing::new(cfg.ring_keyframes, mode)?;
+                    let mut ring = WanKvRing::new(req, &cfg, mode)?;
+                    if let Some(layers) = in_ram {
+                        let bytes = (layers * 4 * cfg.dim * 2) as u64;
+                        ring.in_ram = Some(req.create_kv_cache(WanKvRing::places(&cfg).with_host_budget(bytes))?);
+                    }
                     let mut made = Vec::new();
                     for f in 0..6 {
                         let frame = HostTensor::from_f32_as(&wave(3 * 64 * 64, f), [1, 3, 64, 64], DType::Bf16)?;
@@ -755,15 +695,20 @@ fn a_keyframe_is_the_same_wherever_the_earlier_ones_lie() {
                         let latent = wan_keyframe_forward(req, &cfg, &prompt, &frame, &noise, &mut ring).await?;
                         made.push(req.readback(&latent).await?.to_f32()?);
                     }
-                    Ok(made)
+                    let in_ram = ring.in_ram.as_ref().map_or(Ok(0), |cache| cache.stats().map(|s| s.host_layers))?;
+                    Ok((made, (in_ram, ring.on_card.len())))
                 })
             })
             .unwrap();
         made
     };
-    let on_card = made(WanKvRingStorageMode::GpuResident);
+    let (on_card, _) = made(WanKvRingStorageMode::GpuResident, None);
     assert!(on_card.iter().flatten().all(|x| x.is_finite()) && on_card[4] != on_card[5]);
-    assert_eq!(made(WanKvRingStorageMode::HostStreamed), on_card);
+    for (in_ram, places) in [(None, (6, 0)), (Some(4), (4, 2)), (Some(0), (0, 6))] {
+        let (streamed, lay) = made(WanKvRingStorageMode::HostStreamed, in_ram);
+        assert_eq!(lay, places);
+        assert_eq!(streamed, on_card, "{places:?} in RAM and on the card");
+    }
 }
 
 #[test]

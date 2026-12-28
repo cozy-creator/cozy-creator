@@ -71,7 +71,7 @@ use crate::exec::schedule_opt::{
     FusedAddRmsNormPlan, FusedAddRmsNormQ81Plan, FusedGdnDecayBetaPlan, FusedGdnOutGatePlan,
     FusedGdnQkL2Plan, FusedGgmlSwigluPlan, FusedLinearArgmaxPlan, FusedSiblingLinearMember,
     FusedSiblingLinearPlan, FusedSigmoidGatePlan, FusedSsmConvPlan, ParallelQkAttnPlan,
-    ScheduleOptPlan, SegmentedSlice, WeightMirror, act_quant_layout,
+    ScheduleOptPlan, SegmentedSlice, WeightMirror, act_quant_layout, shares_quantized_input,
     estimate_full_resident_decode_scratch, weight_mirror,
 };
 #[cfg(test)]
@@ -82,7 +82,7 @@ use crate::exec::schedule_opt::{
 use crate::exec::signs::Signs;
 use crate::exec::signs::WORK_PER_SIGN;
 use crate::exec::tensor_store::{
-    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, RamForTensor, StateSlot,
+    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, InRam, RamForTensor, StateSlot,
     StateSlotId,
 };
 #[cfg(feature = "cuda")]
@@ -388,8 +388,6 @@ fn load_weight_for_dma_ref(
     } else if let Some(src) = weight_source {
         let adapters = src.adapters_for_ref(weight)?;
         let merged = match &adapters {
-            // No kernel merges into 4-bit codes yet.
-            Some(_) if weight.encoding == WeightEncoding::W4a8 => Some(Arc::new(src.load_weight_bytes_for_ref(weight)?) as Arc<dyn AsRef<[u8]> + Send + Sync>),
             Some(a) => a
                 .ram_copy()
                 .map(|b| b as Arc<dyn AsRef<[u8]> + Send + Sync>),
@@ -459,10 +457,6 @@ fn keep_merged_copies(
                 continue;
             }
             if let Some(adapters) = source.adapters_for_ref(w)? {
-                if w.encoding == WeightEncoding::W4a8 {
-                    held.push(Arc::new(source.load_weight_bytes_for_ref(w)?));
-                    continue;
-                }
                 match adapters.ram_copy() {
                     Some(copy) => held.push(copy),
                     None => missing.push((w, adapters)),
@@ -904,7 +898,7 @@ mod graph_lease_tests {
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone, Copy)]
 struct CachedQuantAct {
-    is_int8: bool,
+    encoding: WeightEncoding,
     x_val: ValId,
     x_ptr: CuDevicePtr,
     x_len: u64,
@@ -1068,7 +1062,7 @@ struct WarmGraphFastEntry {
 #[cfg(feature = "cuda")]
 #[derive(Clone, Copy)]
 struct CachedActQuant {
-    is_fp8: bool,
+    encoding: WeightEncoding,
     x_ptr: CuDevicePtr,
     x_end: CuDevicePtr,
     m: usize,
@@ -1864,6 +1858,25 @@ impl LiveExecBackend {
         &self.tensor_store
     }
 
+    pub(crate) fn tensor_store_mut(&mut self) -> &mut DeviceTensorStore {
+        &mut self.tensor_store
+    }
+
+    /// Takes a tensor out of the store and into RAM. `None` if the computer has too little: there it is still.
+    pub(crate) fn take_to_ram(&mut self, tensor: &DeviceTensorId) -> Option<InRam> {
+        let moves = self.tensor_store.idle_bytes_on_device(tensor)?;
+        let taken = self.tensor_store.take_to_ram(&self.engine, tensor)?;
+        self.stats.host_ram_evictions_total += u64::from(moves > 0);
+        self.stats.host_ram_evicted_bytes_total = self.stats.host_ram_evicted_bytes_total.saturating_add(moves);
+        self.sync_tensor_store_stats();
+        Some(taken)
+    }
+
+    /// See [`crate::exec::copies_ahead`].
+    pub(crate) fn copy_ahead(&mut self, tensor: &DeviceTensorId) -> bool {
+        self.tensor_store.copy_ahead(&self.engine, tensor, false)
+    }
+
     #[inline]
     pub(crate) fn tensor_store_and_engine_mut(
         &mut self,
@@ -2069,18 +2082,22 @@ impl LiveExecBackend {
         return 0;
     }
 
+    /// The most the model of this session could hold, were every other program gone: its limit, without what is in use beside it.
+    pub(crate) fn limit_for_model(&self) -> Option<u64> {
+        self.memory_limit().map(|limit| limit.saturating_sub(self.uncounted_bytes()))
+    }
+
     /// What the model of this session may hold of the card just now: its limit, or less while other programs hold more
     /// than that leaves, without what is in use beside it.
     pub(crate) fn room_for_model(&self) -> Option<u64> {
-        let limit = self.memory_limit()?;
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda()
             && let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal())
         {
             let ours = pool.tracked_resident_bytes().saturating_add(pool.free_bytes()) as u64;
-            return Some(limit.min(ours).saturating_sub(self.uncounted_bytes()));
+            return Some(self.memory_limit()?.min(ours).saturating_sub(self.uncounted_bytes()));
         }
-        Some(limit.saturating_sub(self.uncounted_bytes()))
+        self.limit_for_model()
     }
 
     /// The most this session could have of the card, unless another program or an idle model of another session is in that.
@@ -2120,7 +2137,7 @@ impl LiveExecBackend {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
             let missing = self.ram_missing_for(layers) as usize;
-            return experts::room_in_ram(missing).is_ok() && varena::global_pinned_host_budget().may_return(missing);
+            return varena::global_pinned_host_budget().may_return_over_spare(missing) && experts::room_in_ram(missing).is_ok();
         }
         let _ = layers;
         false
@@ -2201,10 +2218,10 @@ impl LiveExecBackend {
         }
     }
 
-    /// The page-locked RAM that experts have, and what they could still get.
+    /// The page-locked RAM that experts have, and what they could still get. Chats of models that aren't on the card make way for them.
     pub(crate) fn ram_for_experts(&self) -> u64 {
         let budget = varena::global_pinned_host_budget();
-        let free = varena::ledger::host::admission(&varena::ledger::host::budget()).max(0) as u64;
+        let free = varena::ledger::host::admission(&varena::ledger::host::budget()).saturating_add(budget.spare_bytes() as i64).max(0) as u64;
         let free = free.min(budget.remaining_bytes() as u64);
         free + self.expert_bytes_in_ram()
     }
@@ -2520,6 +2537,13 @@ impl LiveExecBackend {
         let remaining = self.tensor_store.release_saved(handle)?;
         self.sync_tensor_store_stats();
         Ok(remaining)
+    }
+
+    /// See [`DeviceTensorStore::release_replaced`].
+    pub(crate) fn release_replaced(&mut self, handle: &DeviceTensorId) -> Result<(), ExecError> {
+        self.tensor_store.release_replaced(handle)?;
+        self.sync_tensor_store_stats();
+        Ok(())
     }
 
     /// The most RAM that experts can have now: what they have, what is free, and what saved chats would leave them. Never more
@@ -5376,13 +5400,14 @@ impl LiveExecBackend {
                             (&node.op, kernel_id.as_str()),
                             (
                                 OpKind::Linear { .. },
-                                "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8"
+                                "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8" | "cublaslt_matmul_nvfp4"
                             )
                         );
                         if is_quant_cacheable
                             && let OpKind::Linear {
                                 in_features,
                                 out_features,
+                                weight,
                                 ..
                             } = &node.op
                             && let Some((x_ptr, x_len)) =
@@ -5390,11 +5415,10 @@ impl LiveExecBackend {
                             && let Some((out_ptr, out_len)) = slice_range(&resolved_outputs[0].1)
                             && let Ok(numel) = input_descs[0].numel()
                             && let Some((_, need)) =
-                                act_quant_layout(numel / (*in_features).max(1), *in_features)
+                                act_quant_layout(weight.encoding, numel / (*in_features).max(1), *in_features)
                         {
                             let x_val = resolved_inputs[0].0;
                             let rows = numel / (*in_features).max(1);
-                            let is_int8 = kernel_id == "gemm_int8_mma";
                             let y_f32_range = if kernel_id == "cublaslt_matmul_fp8" {
                                 workspace_slice
                                     .as_ref()
@@ -5412,7 +5436,7 @@ impl LiveExecBackend {
                                 None
                             };
                             let hit = state.cached_quant_act.is_some_and(|c| {
-                                c.is_int8 == is_int8
+                                c.encoding == weight.encoding.computed()
                                     && (c.x_val == x_val || (c.x_ptr != 0 && c.x_ptr == x_ptr))
                                     && c.m == rows
                                     && c.k == *in_features
@@ -5437,7 +5461,7 @@ impl LiveExecBackend {
                                             .filter(|&(_, l)| l >= need)
                                     });
                                 state.cached_quant_act = chosen_ws.map(|(ws_ptr, _)| CachedQuantAct {
-                                    is_int8,
+                                    encoding: weight.encoding.computed(),
                                     x_val,
                                     x_ptr,
                                     x_len,
@@ -7956,7 +7980,7 @@ impl LiveExecBackend {
             &input_slices[0].1,
             &node.name,
         )?;
-        let (scales_at, need) = act_quant_layout(rows, dim).ok_or_else(|| ExecError::Backend {
+        let (scales_at, need) = act_quant_layout(WeightEncoding::Int8, rows, dim).ok_or_else(|| ExecError::Backend {
             context: node.name.clone(),
             detail: "fused_modulate_int8_quant size overflow".to_owned(),
         })?;
@@ -8091,7 +8115,7 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         }
         state.cached_quant_act = Some(CachedQuantAct {
-            is_int8: true,
+            encoding: WeightEncoding::Int8,
             x_val: target_val,
             x_ptr: 0,
             x_len: 0,
@@ -8414,12 +8438,12 @@ impl LiveExecBackend {
             context: node.name.clone(),
             detail: "missing scale part".to_owned(),
         })?;
-        let (scales_at, need) = act_quant_layout(rows, *in_features).ok_or_else(|| ExecError::Backend {
+        let (scales_at, need) = act_quant_layout(weight.encoding, rows, *in_features).ok_or_else(|| ExecError::Backend {
             context: node.name.clone(),
             detail: "split_linear_in act_quant_layout overflow".to_owned(),
         })?;
         let cached = state.cached_quant_act.filter(|c| {
-            c.is_int8
+            c.encoding == WeightEncoding::Int8
                 && (c.x_val == x_val || (c.x_ptr != 0 && c.x_ptr == x_ptr))
                 && c.m == rows
                 && c.k == *in_features
@@ -8535,7 +8559,7 @@ impl LiveExecBackend {
             context: node.name.clone(),
             detail: "missing scale part".to_owned(),
         })?;
-        let (scales_at, need) = act_quant_layout(rows, ff).ok_or_else(|| ExecError::Backend {
+        let (scales_at, need) = act_quant_layout(weight.encoding, rows, ff).ok_or_else(|| ExecError::Backend {
             context: node.name.clone(),
             detail: "swiglu_linear_out act_quant_layout overflow".to_owned(),
         })?;
@@ -12138,28 +12162,35 @@ impl LiveExecBackend {
             }
             // The quantized activation `quantize_int8_hadamard` / `quantize_fp8_rowwise` writes.
             (
-                "quantize_int8_hadamard" | "quantize_fp8_rowwise",
-                OpKind::Linear { in_features, .. },
+                "quantize_int8_hadamard" | "quantize_fp8_rowwise" | "quantize_nvfp4",
+                OpKind::Linear { in_features, out_features, weight, bias },
             ) => {
                 let rows = input(0, 1)?.numel().map_err(|e| refuse(e.to_string()))?
                     / (*in_features).max(1);
-                act_quant_layout(rows, *in_features)
+                prepare_nvfp4_product(cuda, weight, bias.is_some(), [rows, *out_features, *in_features])
+                    .map_err(|e| refuse(e.to_string()))?;
+                act_quant_layout(weight.encoding, rows, *in_features)
                     .map(|(_, total)| total)
                     .ok_or_else(|| Error::Config("quantized activation size overflows".into()))
             }
             (
-                "quantize_int8_hadamard" | "quantize_fp8_rowwise",
+                "quantize_int8_hadamard" | "quantize_fp8_rowwise" | "quantize_nvfp4",
                 OpKind::SwiGluLinear {
                     in_features,
+                    out_features,
                     gate_first,
-                    ..
+                    weight,
+                    bias,
                 },
             ) => {
                 let rows = input(0, 1)?.numel().map_err(|e| refuse(e.to_string()))?
                     / (2 * *in_features).max(1);
-                let (_, quant_bytes) = act_quant_layout(rows, *in_features)
+                prepare_nvfp4_product(cuda, weight, bias.is_some(), [rows, *out_features, *in_features])
+                    .map_err(|e| refuse(e.to_string()))?;
+                let (_, quant_bytes) = act_quant_layout(weight.encoding, rows, *in_features)
                     .ok_or_else(|| refuse("swiglu quantized activation size overflows".into()))?;
-                if *gate_first {
+                // INT8 and FP8 multiply by the gate while they quantize.
+                if *gate_first || weight.encoding == WeightEncoding::NvFp4 {
                     let act_bytes = (rows as u64)
                         .checked_mul(*in_features as u64)
                         .and_then(|v| v.checked_mul(2))
@@ -12173,19 +12204,6 @@ impl LiveExecBackend {
                 } else {
                     Ok(quant_bytes)
                 }
-            }
-            (
-                "swiglu_linear_workspace_bytes",
-                OpKind::SwiGluLinear { in_features, .. },
-            ) => {
-                let x = input(0, 1)?;
-                let rows =
-                    x.numel().map_err(|e| refuse(e.to_string()))? / (2 * *in_features).max(1);
-                ((rows as u64)
-                    .checked_mul(*in_features as u64)
-                    .and_then(|v| v.checked_mul(x.dtype.byte_size() as u64))
-                    .and_then(|v| v.checked_next_multiple_of(256)))
-                .ok_or_else(|| Error::Config("swiglu_linear workspace overflow".into()))
             }
             (
                 "cublasLtMatmulAlgoGetHeuristic",
@@ -13190,7 +13208,7 @@ impl LiveExecBackend {
                             .is_some_and(|cv| cv.has_mul_spatial_gate_f32())
                         && cuda.ops().has_cast_dtype()
                 }
-                "gemm_nvfp4" => cuda.ops().has_nvfp4(),
+                "cublaslt_matmul_nvfp4" => cuda.ops().has_nvfp4(),
                 k if ggml_kernel(k).is_some() => cuda.ops().has_ggml(),
                 "cuda_backend::argmax" => cuda.has_nan_safe_argmax_f32(),
                 _ => {
@@ -14408,7 +14426,7 @@ impl LiveExecBackend {
         let is_quant_act_linear = matches!(&node.op, OpKind::Linear { .. })
             && matches!(
                 kernel_id,
-                "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8"
+                "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8" | "cublaslt_matmul_nvfp4"
             );
         if !is_quant_act_linear {
             let preserve_kind = matches!(
@@ -15046,7 +15064,7 @@ impl LiveExecBackend {
                 }
                 if matches!(
                     kernel_id,
-                    "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8" | "gemm_nvfp4"
+                    "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8" | "cublaslt_matmul_nvfp4"
                 ) {
                     let x_val = input_slices[0].0;
                     let out_len = output_slices[0].1.len;
@@ -15063,27 +15081,18 @@ impl LiveExecBackend {
                     } else {
                         None
                     };
-                    let uses_act_quant = matches!(
-                        kernel_id,
-                        "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8"
-                    );
-                    let cached_hit = if uses_act_quant {
-                        let is_int8 = kernel_id == "gemm_int8_mma";
-                        state.cached_quant_act.filter(|c| {
-                            c.is_int8 == is_int8
-                                && (c.x_val == x_val || (c.x_ptr != 0 && c.x_ptr == x_ptr))
-                                && c.m == rows
-                                && c.k == *in_features
-                                && !ranges_overlap(out_ptr, out_len, c.ws_ptr, c.ws_need)
-                                && y_f32_range.is_none_or(|(yp, yl)| {
-                                    !ranges_overlap(yp, yl, c.ws_ptr, c.ws_need)
-                                })
-                        })
-                    } else {
-                        None
-                    };
+                    let cached_hit = state.cached_quant_act.filter(|c| {
+                        c.encoding == weight.encoding.computed()
+                            && (c.x_val == x_val || (c.x_ptr != 0 && c.x_ptr == x_ptr))
+                            && c.m == rows
+                            && c.k == *in_features
+                            && !ranges_overlap(out_ptr, out_len, c.ws_ptr, c.ws_need)
+                            && y_f32_range.is_none_or(|(yp, yl)| {
+                                !ranges_overlap(yp, yl, c.ws_ptr, c.ws_need)
+                            })
+                    });
                     let scratch_ws = if uses_dedicated_quant_scratch(kernel_id) {
-                        act_quant_layout(rows, *in_features).and_then(|(_, need)| {
+                        act_quant_layout(weight.encoding, rows, *in_features).and_then(|(_, need)| {
                             state
                                 .quant_act_scratch
                                 .as_ref()
@@ -15097,19 +15106,17 @@ impl LiveExecBackend {
                         Some(c) => (Some((c.ws_ptr, c.ws_need)), true),
                         None => (scratch_ws.or(arena_ws), false),
                     };
-                    let is_fp8 = matches!(kernel_id, "gemm_fp8_tma" | "cublaslt_matmul_fp8");
                     let x_end = x_ptr.saturating_add(input_slices[0].1.len);
                     let out_end = out_ptr.saturating_add(output_slices[0].1.len);
                     let mut prequantized: Option<(CuDevicePtr, CuDevicePtr)> = if skip_quantize {
                         cached_hit.and_then(|c| {
-                            act_quant_layout(rows, *in_features)
+                            act_quant_layout(weight.encoding, rows, *in_features)
                                 .map(|(scales_at, _)| (c.ws_ptr, c.ws_ptr + scales_at))
                         })
                     } else {
                         None
                     };
                     if prequantized.is_none()
-                        && kernel_id != "gemm_nvfp4"
                         && let Ok(mut guard) = state.last_act_quant.lock()
                         && let Some(cached) = *guard
                     {
@@ -15119,7 +15126,7 @@ impl LiveExecBackend {
                                 || cuda_ranges_overlap(yp, ye, cached.q_ptr, cached.ws_end)
                         });
                         if !y_clobbers
-                            && cached.is_fp8 == is_fp8
+                            && cached.encoding == weight.encoding.computed()
                             && cached.x_ptr == x_ptr
                             && cached.m == rows
                             && cached.k == *in_features
@@ -15136,7 +15143,7 @@ impl LiveExecBackend {
                     }
                     let mut active_prologue: Option<PendingActPrologue> = None;
                     if prequantized.is_none()
-                        && kernel_id != "gemm_nvfp4"
+                        && weight.encoding != WeightEncoding::NvFp4
                         && let Ok(mut guard) = state.pending_act_prologue.lock()
                         && let Some(mut pend) = *guard
                     {
@@ -15168,9 +15175,8 @@ impl LiveExecBackend {
                     .map_err(|e| map_strassen_err(&node.name, 0, e));
                     if res.is_ok()
                         && prequantized.is_none()
-                        && kernel_id != "gemm_nvfp4"
                         && let Some((ws_ptr, ws_len)) = ws
-                        && let Some((scales_at, need)) = act_quant_layout(rows, *in_features)
+                        && let Some((scales_at, need)) = act_quant_layout(weight.encoding, rows, *in_features)
                         && ws_len >= need
                         && let Ok(mut guard) = state.last_act_quant.lock()
                     {
@@ -15185,7 +15191,7 @@ impl LiveExecBackend {
                             && !cuda_ranges_overlap(out_ptr, out_end, ws_ptr, ws_end)
                         {
                             *guard = Some(CachedActQuant {
-                                is_fp8,
+                                encoding: weight.encoding.computed(),
                                 x_ptr,
                                 x_end,
                                 m: rows,
@@ -15254,7 +15260,7 @@ impl LiveExecBackend {
                         });
                     }
                     let (scales_at, quant_need) =
-                        act_quant_layout(rows, *in_features).ok_or_else(|| ExecError::Backend {
+                        act_quant_layout(weight.encoding, rows, *in_features).ok_or_else(|| ExecError::Backend {
                             context: node.name.clone(),
                             detail: "swiglu_linear act_quant_layout overflow".to_owned(),
                         })?;
@@ -15433,25 +15439,7 @@ impl LiveExecBackend {
                         stream,
                     )
                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                if kernel_id == "gemm_nvfp4" {
-                    return dispatch_cuda_quant_linear(
-                        cuda,
-                        kernel_id,
-                        weight,
-                        in_desc.dtype,
-                        [ws_ptr, w_ptr, out_ptr],
-                        b_ptr,
-                        [rows, *out_features, *in_features],
-                        None,
-                        None,
-                        None,
-                        None,
-                        self.engine.sm_count(),
-                        stream,
-                    )
-                    .map_err(|e| map_strassen_err(&node.name, 0, e));
-                }
-                if kernel_id == "cublaslt_matmul_fp8" {
+                if matches!(kernel_id, "cublaslt_matmul_fp8" | "cublaslt_matmul_nvfp4") {
                     let sub_ws = Some((ws_ptr + act_bytes, ws_slice.len - act_bytes));
                     return dispatch_cuda_quant_linear(
                         cuda,
@@ -23757,10 +23745,23 @@ fn launch_cuda_moe_expert_ffn_offset(
 }
 
 /// Ada cuBLASLt FP8 already reserves both the activation and the F32 result
-/// in the arena. Only the legacy lanes may borrow a separate quant buffer.
+/// in the arena. The others may borrow a separate quant buffer.
 #[cfg(feature = "cuda")]
 fn uses_dedicated_quant_scratch(kernel_id: &str) -> bool {
-    matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma")
+    shares_quantized_input(kernel_id)
+}
+
+/// So few rows wait for the weight, not for the product: they go through `gemv_nvfp4`, whose input stays BF16.
+#[cfg(feature = "cuda")]
+const NVFP4_FEW_ROWS: usize = 8;
+
+/// Builds cuBLASLt's plan for `[m, n, k]` if `weight` is NVFP4, before the run.
+#[cfg(feature = "cuda")]
+fn prepare_nvfp4_product(cuda: &CudaEngineInner, weight: &WeightRef, has_bias: bool, shape: [usize; 3]) -> Result<(), Error> {
+    if weight.encoding != WeightEncoding::NvFp4 || shape[0] <= NVFP4_FEW_ROWS {
+        return Ok(());
+    }
+    cuda.cublas().prepare_linear_nvfp4(shape, has_bias, cuda.cublas_workspace().bytes())
 }
 
 /// Workspace layout for Ada `sm_89` native `cublaslt_matmul_fp8`:
@@ -23775,7 +23776,7 @@ struct CublasLtFp8WsLayout {
 
 #[cfg(feature = "cuda")]
 fn cublaslt_fp8_ws_layout(m: usize, n: usize, k: usize) -> Option<CublasLtFp8WsLayout> {
-    let (_, act_end) = act_quant_layout(m, k)?;
+    let (_, act_end) = act_quant_layout(WeightEncoding::Fp8, m, k)?;
     let y_f32_off = act_end.checked_next_multiple_of(QUANT_PART_ALIGN)?;
     let y_f32_bytes = (m as u64).checked_mul(n as u64)?.checked_mul(4)?;
     let total_bytes = y_f32_off
@@ -24239,8 +24240,8 @@ fn dequantize_ggml_row_f32(
     Ok(())
 }
 
-/// `gemm_int8_mma`, `gemm_fp8_tma`, `cublaslt_matmul_fp8`, or `gemm_nvfp4` over a weight packed per
-/// [`WeightEncoding::quant_layout`]. Int8 and fp8 first quantize `x` per row into `ws`;
+/// `gemm_int8_mma`, `gemm_fp8_tma`, `cublaslt_matmul_fp8`, or `cublaslt_matmul_nvfp4` over a weight packed per
+/// [`WeightEncoding::quant_layout`]. They first quantize `x` into `ws`;
 /// the GEMM's own scratch is the engine's workspace.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -24284,17 +24285,14 @@ fn dispatch_cuda_quant_linear(
     let dim = |v: usize| i32::try_from(v).map_err(|_| fail(format!("{v} exceeds i32")));
     let (mi, ni, ki) = (dim(m)?, dim(n)?, dim(k)?);
     let ops = cuda.ops();
-    if kernel_id == "gemm_nvfp4" {
-        let (w, scale, scale_2) = (part("weight")?, part("scale")?, part("scale_2")?);
-        return ops.nvfp4_gemm(
-            x, half, w, scale, scale_2, bias, out, half, mi, ni, ki, stream,
-        );
+    if weight.encoding == WeightEncoding::NvFp4 && m <= NVFP4_FEW_ROWS {
+        return ops.nvfp4_gemv(x, [part("weight")?, part("scale")?, part("scale_2")?], bias, out, [mi, ni, ki], stream);
     }
     let (q, scales) = if let Some(cached) = prequantized {
         cached
     } else {
         let (scales_at, need) =
-            act_quant_layout(m, k).ok_or_else(|| fail("activation size overflows".into()))?;
+            act_quant_layout(weight.encoding, m, k).ok_or_else(|| fail("activation size overflows".into()))?;
         match ws {
             Some((ptr, len)) if len >= need => (ptr, ptr + scales_at),
             _ => return Err(fail(format!("needs a {need} B workspace, got {ws:?}"))),
@@ -24400,6 +24398,14 @@ fn dispatch_cuda_quant_linear(
                 ops.add_bias_bf16(out, b, m as i64, ni, stream)?;
             }
             Ok(())
+        }
+        "cublaslt_matmul_nvfp4" => {
+            let [one, zero] = cuda.one_zero();
+            if prequantized.is_none() {
+                ops.nvfp4_quantize(x, one, q, scales, mi, ki, stream)?;
+            }
+            let w = [w, w_scale, part("scale_2")?];
+            cuda.cublas().linear_nvfp4([q, scales], w, zero, bias, out, [m, n, k], gemm_ws, stream)
         }
         other => Err(Error::Unsupported(format!(
             "{other} is not a quantized linear kernel"

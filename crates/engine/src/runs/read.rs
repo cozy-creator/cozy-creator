@@ -1861,6 +1861,7 @@ impl Runs {
                 outcome.priority = Some(record.invocation.priority());
                 // Its own time running its callable, every attempt summed (0: unknown).
                 outcome.execution_ms = record.executed_ms;
+                outcome.waited_ms = self.service.engine.waited(&record).map_err(problem)?;
                 let memo = record.memo;
                 (outcome.computation_digest, outcome.memoized, outcome.unmemoized, outcome.memo_basis) =
                     (memo.computation, memo.memoized, memo.unmemoized, memo.basis);
@@ -2262,6 +2263,27 @@ pub(super) mod lease_tests {
         }).expect("gang must emit Event::Outcome");
         assert_eq!(gang_out.gpu_width, Some(2));
 
+        pool.stop().unwrap();
+    }
+
+    /// A run's end says how long it only waited for its calls, as its log has them.
+    #[test]
+    fn an_outcome_says_how_long_its_run_only_waited() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, pool) = test_runs_and_pool(dir.path());
+        let engine = &runs.service.engine;
+        let actor = VerifiedActor { public_key: [0x55u8; 32], owner: true, owns_machine: true };
+        let run = accept_claimed(&runs, &actor_id(actor), "req-waits", 1, "", 0).id;
+        engine.with_journal(|journal| journal.register_process(&run, platform::process::Birth::own()?)).unwrap();
+        engine.with_journal(|journal| journal.running(&run, None)).unwrap();
+        let began = engine.get(&run).unwrap().started_at_ms;
+        let call = serde_json::json!({"request": "req-waits/0", "parent": "req-waits", "called_unix_ms": began, "started_unix_ms": began + 20, "finished_unix_ms": began + 21});
+        engine.append_call(&run, "1", call.to_string().as_bytes()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        engine.finish(&run, empty_completed()).unwrap();
+        let events = runs.read(actor, "req-waits", &mut Log::default()).unwrap();
+        let v1::Event::Outcome(outcome) = &events.last().unwrap().event else { panic!("{events:?}") };
+        assert!(outcome.waited_ms == 20 && outcome.execution_ms > 20, "{outcome:?}");
         pool.stop().unwrap();
     }
 

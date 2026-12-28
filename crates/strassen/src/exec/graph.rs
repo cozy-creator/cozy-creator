@@ -391,8 +391,8 @@ impl WeightEncoding {
 
     /// Device layout of a quantized `[n, k]` linear weight, the `cozytensors` parts its GEMM reads:
     /// `Int8` is `int8.convrot` (rotation 256) and `Fp8` is `fp8.rowwise` (E4M3), each `weight`
-    /// `[n, k]` plus an F32 `scale` per row; `NvFp4` is `weight` `[n, k/2]`, E4M3 `scale`
-    /// `[n, k/16]` and F32 `scale_2`; `W4a8` is `weight` `[n, k/2]`, E4M3 `group_scale` `[n, k/16]`, F32 `scale` per row
+    /// `[n, k]` plus an F32 `scale` per row; `NvFp4` is `weight` `[n, k/2]`, an E4M3 `scale` per 16
+    /// values in cuBLASLt's order ([`nvfp4_scale_at`]) and F32 `scale_2`; `W4a8` is `weight` `[n, k/2]`, E4M3 `group_scale` `[n, k/16]`, F32 `scale` per row
     /// and the 16 levels of `codebook`. `None` for other encodings or a shape that is not `[n, k]`.
     pub fn quant_layout(self, shape: &[usize]) -> Option<QuantLayout> {
         let &[n, k] = shape else { return None };
@@ -400,7 +400,7 @@ impl WeightEncoding {
         let (codes, groups, rows) = (n.checked_mul(k.div_ceil(2)), n.checked_mul(k.div_ceil(16)), n.checked_mul(4));
         let sizes: &[(&'static str, Option<u64>)] = match self {
             Self::Int8 | Self::Fp8 => &[("weight", n.checked_mul(k)), ("scale", rows)],
-            Self::NvFp4 => &[("weight", codes), ("scale", groups), ("scale_2", Some(4))],
+            Self::NvFp4 => &[("weight", codes), ("scale", nvfp4_scale_bytes(n, k)), ("scale_2", Some(4))],
             Self::W4a8 => &[("weight", codes), ("group_scale", groups), ("scale", rows), ("codebook", Some(64))],
             _ => return None,
         };
@@ -439,6 +439,33 @@ impl WeightEncoding {
             }
         }
     }
+}
+
+/// Where cuBLASLt reads the scale of block `blk` (16 values) of `row`, of a matrix with `num_blocks` in a row: tiles of 128 rows and 4
+/// blocks. As `nvfp4_scales.cuh` has it for the kernels.
+pub fn nvfp4_scale_at(row: usize, blk: usize, num_blocks: usize) -> usize {
+    let tile = row / 128 * num_blocks.div_ceil(4) + blk / 4;
+    (tile * 32 + row % 32) * 16 + row % 128 / 32 * 4 + blk % 4
+}
+
+/// Bytes of the scales of `[n, k]` in that order: whole tiles.
+pub(crate) fn nvfp4_scale_bytes(n: u64, k: u64) -> Option<u64> {
+    n.checked_next_multiple_of(128)?.checked_mul(k.div_ceil(16).checked_next_multiple_of(4)?)
+}
+
+/// A file's scales, row by row, in cuBLASLt's order.
+pub fn nvfp4_scales_in_order(rows: &[u8], n: usize, k: usize, out: &mut [u8]) -> Result<(), String> {
+    let num_blocks = k.div_ceil(16);
+    if num_blocks.checked_mul(n) != Some(rows.len()) || nvfp4_scale_bytes(n as u64, k as u64) != Some(out.len() as u64) {
+        return Err(format!("{} scales into {} bytes for an NVFP4 weight of [{n}, {k}]", rows.len(), out.len()));
+    }
+    for (row, scales) in rows.chunks_exact(num_blocks.max(1)).enumerate() {
+        for (tile, scales) in scales.chunks(4).enumerate() {
+            let at = nvfp4_scale_at(row, tile * 4, num_blocks);
+            out[at..at + scales.len()].copy_from_slice(scales);
+        }
+    }
+    Ok(())
 }
 
 /// Alignment of every part, and of the total, in a quantized weight's device buffer.
