@@ -370,7 +370,9 @@ async fn request_inner(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool,
         }
         Prepared::Run { mut submit, mut notes, offers, unwritten } => {
             submit.spec.priority = ask.priority;
-            submit.prompt = asked.clone().unwrap_or(submit.prompt);
+            if let Some(asked) = asked.clone() {
+                merge_asked_prompt(&mut submit, asked, &ask);
+            }
             // Its caller asked for a new machine, not this one: were it lost, the run is placed again.
             submit.placed |= placed || as_new.is_some();
             if let Some(auto) = auto_note {
@@ -393,7 +395,9 @@ async fn request_inner(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool,
                     }
                     let Prepared::Run { mut submit, unwritten, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
                     submit.spec.priority = ask.priority;
-                    submit.prompt = asked.unwrap_or(submit.prompt);
+                    if let Some(asked) = asked {
+                        merge_asked_prompt(&mut submit, asked, &ask);
+                    }
                     offer = None;
                     calcifer.submit_under(key, &digest, submit, task, unwritten).await.map_err(refused)?
                 }
@@ -1053,6 +1057,7 @@ impl Unwritten {
             return None;
         }
         let applied = crate::enhance::apply_inferred_params_to_payload(
+            None,
             &mut sent,
             inferred_params,
             &self.rewriting.inferable_params,
@@ -1090,6 +1095,211 @@ impl Unwritten {
         })
         .await;
     }
+}
+
+/// Preserves the prior run's prompt metadata when retrying a direct run via `request_again`.
+/// Always keeps `asked.rewriter` intact unless `ask.no_enhance` explicitly opts out (matching
+/// pre-`cl-1844` `submit.prompt = asked` semantics even when `project/mod.rs` supplies a
+/// deferred `ask.rewriter = Some("qwen4")` for a run canceled before its rewrite), while keeping
+/// any freshly populated `submit.prompt.inferred_params` from a synchronous pre-placement rewrite.
+fn merge_asked_prompt(
+    submit: &mut SubmitRun,
+    asked: api::calcifer::AskedPrompt,
+    ask: &RunRequest,
+) {
+    if !asked.typed.is_empty() {
+        submit.prompt.typed = asked.typed;
+    }
+    if !ask.no_enhance {
+        submit.prompt.rewriter = asked.rewriter;
+    }
+    if submit.prompt.inferred_params.is_empty() {
+        submit.prompt.inferred_params = asked.inferred_params;
+    }
+}
+
+/// Resolves picture digests referenced in `input["images"]` from locally staged inputs first,
+/// falling back to fetching matching remote artifact image inputs (`f.remote.is_some()`) before
+/// synchronous pre-placement prompt rewriting so the vision rewriter can inspect them.
+async fn resolve_pre_placement_picture_paths(
+    api: &Arc<Api>,
+    project: Option<&str>,
+    input: &serde_json::Map<String, serde_json::Value>,
+    staged: &[StagedInput],
+    remote_inputs: &[(String, crate::artifacts::ResolvedArtifact)],
+) -> Result<Vec<(::api::ids::Digest, PathBuf)>, Error> {
+    let pictures: Vec<::api::ids::Digest> = input
+        .get("images")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|picture| picture.as_str()?.parse().ok())
+        .collect();
+    if pictures.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    for digest in pictures {
+        if let Some(found) = staged.iter().find(|s| s.digest == digest) {
+            paths.push((digest, found.path.clone()));
+        } else if let Some((_, resolved)) = remote_inputs.iter().find(|(_, r)| r.digest == digest) {
+            let local_path = api
+                .calcifer
+                .fetch_remote_artifact(api, resolved, project)
+                .await?;
+            paths.push((digest, local_path));
+        }
+    }
+    Ok(paths)
+}
+
+/// Holds any picture digests in `input["images"]` from `staged` paths (or matching remote
+/// artifact image inputs) before synchronous pre-placement prompt rewriting so the vision
+/// rewriter can read locally or remotely supplied reference images.
+async fn hold_staged_pictures(
+    api: &Arc<Api>,
+    project: Option<&str>,
+    input: &serde_json::Map<String, serde_json::Value>,
+    staged: &[StagedInput],
+    remote_inputs: &[(String, crate::artifacts::ResolvedArtifact)],
+) -> Result<(), Error> {
+    let paths =
+        resolve_pre_placement_picture_paths(api, project, input, staged, remote_inputs).await?;
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let (api, project) = (api.clone(), project.map(str::to_owned));
+    let scope_root = crate::private_io::current().map(|scope| scope.storage.view_root);
+    let _ = tokio::task::spawn_blocking(move || {
+        for (digest, path) in paths {
+            let already_held = match scope_root.as_deref() {
+                Some(root) => files::held_for(root, &digest).is_some(),
+                None => files::held(&digest).is_some(),
+            };
+            if already_held {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path) {
+                let _ = match project.as_deref() {
+                    Some(project) => files::hold_in(&api, project, &bytes),
+                    None => files::hold(&bytes),
+                };
+            }
+        }
+    })
+    .await;
+    Ok(())
+}
+
+/// Returns `true` when any inferable parameter in `inferable_params` is referenced by a
+/// conditional `needs` expression on `callable`'s model slots (`callable.models`,
+/// `callable.calls[].models`, or `callable.calls[].needs`), meaning direct `cozy run` must
+/// resolve prompt enhancement BEFORE placement so conditional model/LoRA slots (such as
+/// `minimax-h3/edit`'s `edit` LoRA) are selected accurately (`cl-1844`).
+pub(crate) fn inferable_affects_slot_needs(
+    callable: &Callable,
+    inferable_params: &[::api::param_inference::InferableParamSpec],
+) -> bool {
+    if inferable_params.is_empty() {
+        return false;
+    }
+    let exprs = callable
+        .models
+        .iter()
+        .filter_map(|slot| slot.needs.as_deref())
+        .chain(callable.calls.iter().flat_map(|call| {
+            call.needs
+                .as_deref()
+                .into_iter()
+                .chain(call.models.iter().filter_map(|slot| slot.needs.as_deref()))
+        }));
+    for expr in exprs {
+        for spec in inferable_params {
+            if needs_expr_references_field(expr, &spec.name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Token-boundary-safe check for whether a CEL `needs` expression references `request.<field>`
+/// or `request["<field>"]` outside of string literals. Operates strictly on raw UTF-8 bytes so
+/// arbitrary non-ASCII characters in third-party manifests can never panic on char boundaries.
+fn needs_expr_references_field(expr: &str, field: &str) -> bool {
+    let field_bytes = field.as_bytes();
+    if field_bytes.is_empty() {
+        return false;
+    }
+    let bytes = expr.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"request")
+            && (i == 0 || !is_ident(bytes[i - 1]))
+            && bytes.get(i + 7).is_none_or(|&b| !is_ident(b))
+        {
+            let mut j = i + 7;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'.') {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(field_bytes)
+                    && bytes.get(j + field_bytes.len()).is_none_or(|&b| !is_ident(b))
+                {
+                    return true;
+                }
+            } else if bytes.get(j) == Some(&b'[') {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if let Some(&q @ (b'"' | b'\'')) = bytes.get(j)
+                    && bytes[j + 1..].starts_with(field_bytes)
+                    && bytes.get(j + 1 + field_bytes.len()) == Some(&q)
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Expands `explicit_fields` so any declared alias lock also locks its canonical field name when
+/// persisted into `Unwritten` without a live `Callable`.
+fn canonicalize_explicit_fields(
+    callable: &Callable,
+    explicit_fields: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    let mut locked = explicit_fields.clone();
+    for field in &callable.request.fields {
+        if ::api::param_inference::is_param_locked(callable, &field.name, explicit_fields) {
+            locked.insert(field.name.clone());
+        }
+    }
+    locked
 }
 
 enum Prepared {
@@ -1289,6 +1499,107 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         submit.goes = Some(Box::new(goes));
     }
     let several = submit.goes.as_ref().map_or(1, |goes| goes.count() as u32);
+    // `--rewriter`, `--no-enhance` and Settings (`calcifer.prompt_enhancer`) hold for a direct run too (cl-1496), never for a quote, an estimate,
+    // a warm set, a quantization or a plain call that names no rewriter.
+    if purpose == For::Run && ask.warm.is_none() && crate::project::binder::primary_prompt_field(callable).is_some() {
+        submit.prompt.rewriter = match ask.rewriter.is_some() || ask.no_enhance {
+            true => Some(direct_enhancer_mode.to_string()),
+            false => ask.plain.then(|| "off".into()),
+        };
+    }
+    let bound_for_rewrite = submit.spec.payload.as_ref().and_then(|p| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(p.get()).ok());
+    let mut pending_rewrite = if purpose == For::Run
+        && ask.warm.is_none()
+        && !ask.recipes
+        && (!ask.plain || ask.rewriter.is_some())
+        && !interface.runs_recipes(callable)
+        && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
+        && let Some(field) = crate::project::binder::primary_prompt_field(callable)
+        && let Some(bound_payload) = bound_for_rewrite.as_ref()
+        && let Some(canonical) = crate::enhance::compile_bound_prompt(callable, bound_payload, &explicit_fields)
+    {
+        let prompt = crate::enhance::PromptFor {
+            package,
+            entrypoint: &callable.name,
+            model_target: &named,
+            callable,
+            interface: Some(interface),
+            made: &direct_run_made_models(&submit.spec.models),
+            canonical: &canonical,
+            explicit_inputs: bound_payload,
+            explicit_fields: Some(&explicit_fields),
+            mode: direct_enhancer_mode,
+        };
+        prompt.rewriting().map(|rewriting| (field.to_owned(), rewriting))
+    } else {
+        None
+    };
+    // When an inferable parameter is referenced by any slot's or child call's `needs` expression
+    // (e.g. `minimax-h3/edit`'s `edit` LoRA slots), run the rewrite synchronously BEFORE placement
+    // so conditional slot selection and disk/weight placement see the inferred parameter (`cl-1844`).
+    let existing_machines: Vec<On> = if set.is_empty() {
+        matches!(&on, On::Machine(_)).then(|| on.clone()).into_iter().collect()
+    } else {
+        set.iter().filter(|m| matches!(m, On::Machine(_))).cloned().collect()
+    };
+    if submit.goes.is_none()
+        && !existing_machines.is_empty()
+        && pending_rewrite
+            .as_ref()
+            .is_some_and(|(_, rw)| inferable_affects_slot_needs(callable, &rw.inferable_params))
+        && let Some((field, rewriting)) = pending_rewrite.take()
+    {
+        hold_staged_pictures(
+            api,
+            submit.project.as_deref(),
+            &rewriting.input,
+            &submit.inputs,
+            &remote_inputs,
+        )
+        .await?;
+        let place = crate::enhance::Place {
+            project: submit.project.clone(),
+            on: existing_machines,
+            placed: ask.on.is_empty(),
+            hub: hub.clone(),
+            priority: ask.priority.max(v1::Priority::Normal),
+            ..Default::default()
+        };
+        match api.enhancer.rewritten(api, rewriting.clone(), place, false, false).await? {
+            crate::enhance::EnhanceOutcome::Enhanced(made) => {
+                if let Some(typed) = bound_for_rewrite {
+                    let mut sent = typed.clone();
+                    if crate::enhance::apply_enhanced_prompt_to_payload(&field, &mut sent, &made.prompt) {
+                        let applied = crate::enhance::apply_inferred_params_to_payload(
+                            Some(callable),
+                            &mut sent,
+                            &made.params,
+                            &rewriting.inferable_params,
+                            &explicit_fields,
+                        );
+                        let mut said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
+                        if !applied.is_empty() {
+                            let summary: Vec<String> = applied.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                            said = format!("{said} Inferred params: {}.", summary.join(", "));
+                        }
+                        submit.prompt.typed = crate::enhance::typed_words(&typed, &sent);
+                        submit.prompt.inferred_params = applied;
+                        submit.spec.payload = Some(bind::json_object(&sent));
+                        notes.push(Note { level: NoteLevel::Info, message: said });
+                    }
+                }
+            }
+            crate::enhance::EnhanceOutcome::Skipped { note, .. } => {
+                notes.push(Note { level: NoteLevel::Warning, message: note });
+            }
+            crate::enhance::EnhanceOutcome::Unwritten(error) => {
+                let why = error.remedy.as_deref().unwrap_or_default();
+                let remedy = format!("{why} Run it again, or with --no-enhance to send your prompt as you wrote it.");
+                return Err(error.remedy(remedy.trim().to_owned()));
+            }
+            crate::enhance::EnhanceOutcome::Off => {}
+        }
+    }
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
     // What its package won't do is said before a machine is asked, a rental priced or anything downloaded (cr-760).
@@ -1381,45 +1692,17 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     if purpose == For::Run && !remote_inputs.is_empty() {
         resolve_remote_inputs_for_target(api, &mut submit, &mut notes, remote_inputs).await?;
     }
-    // `--rewriter`, `--no-enhance` and Settings (`calcifer.prompt_enhancer`) hold for a direct run too (cl-1496), never for a quote, an estimate,
-    // a warm set, a quantization or a plain call that names no rewriter.
-    let bound = submit.spec.payload.as_ref().and_then(|p| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(p.get()).ok());
     let mut unwritten = None;
-    if purpose == For::Run && ask.warm.is_none() && crate::project::binder::primary_prompt_field(callable).is_some() {
-        submit.prompt.rewriter = match ask.rewriter.is_some() || ask.no_enhance {
-            true => Some(direct_enhancer_mode.to_string()),
-            false => ask.plain.then(|| "off".into()),
-        };
-    }
-    if purpose == For::Run
-        && ask.warm.is_none()
-        && !ask.recipes
-        && (!ask.plain || ask.rewriter.is_some())
-        && !interface.runs_recipes(callable)
-        && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
-        && let Some(field) = crate::project::binder::primary_prompt_field(callable)
-        && let Some(bound_payload) = bound.as_ref()
-        && let Some(canonical) = crate::enhance::compile_bound_prompt(callable, bound_payload)
-    {
-        let prompt = crate::enhance::PromptFor {
-            package,
-            entrypoint: &callable.name,
-            model_target: &named,
-            callable,
-            interface: Some(interface),
-            made: &direct_run_made_models(&submit.spec.models),
-            canonical: &canonical,
-            explicit_inputs: bound_payload,
-            explicit_fields: Some(&explicit_fields),
-            mode: direct_enhancer_mode,
-        };
-        if let Some(rewriting) = prompt.rewriting() {
-            match submit.goes.as_mut() {
-                Some(goes) => goes.divide = true,
-                None => {
-                    notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
-                    unwritten = Some(Unwritten { rewriting, field: field.to_owned(), explicit_fields });
-                }
+    if let Some((field, rewriting)) = pending_rewrite {
+        match submit.goes.as_mut() {
+            Some(goes) => goes.divide = true,
+            None => {
+                notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
+                unwritten = Some(Unwritten {
+                    rewriting,
+                    field,
+                    explicit_fields: canonicalize_explicit_fields(callable, &explicit_fields),
+                });
             }
         }
     }
@@ -4498,7 +4781,8 @@ pub(crate) mod tests {
             }),
         )
         .unwrap();
-        let canonical = crate::enhance::compile_bound_prompt(klein_call, &payload)
+        let explicit = ::api::param_inference::collect_explicit_fields(&payload);
+        let canonical = crate::enhance::compile_bound_prompt(klein_call, &payload, &explicit)
             .expect("compile_bound_prompt extracts structured prompt");
         assert_eq!(canonical.prompt, "Put image 1 on a skateboard");
         assert_eq!(canonical.media.len(), 1);
@@ -4514,6 +4798,405 @@ pub(crate) mod tests {
             "A vivid shot of image 1 riding a maple skateboard down a sunlit street."
         );
         assert_eq!(payload["prompt"]["references"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn direct_run_needs_aware_rewrite_selects_inferred_edit_lora_slot() {
+        use std::collections::BTreeMap;
+        use ::api::param_inference::{collect_explicit_fields, collect_inferable_params};
+        use super::{inferable_affects_slot_needs, needs_expr_references_field};
+
+        // 1. Token-boundary and non-ASCII UTF-8 safety on CEL `needs` field matching.
+        assert!(needs_expr_references_field("request.edit == \"character_swap\"", "edit"));
+        assert!(needs_expr_references_field("has(request.edit) && request.edit != \"\"", "edit"));
+        assert!(needs_expr_references_field("request[\"edit\"] == \"head_swap\"", "edit"));
+        assert!(!needs_expr_references_field("request.edit_frame != null", "edit"));
+        assert!(!needs_expr_references_field("request.mode == \"request.edit\"", "edit"));
+        assert!(!needs_expr_references_field("my_request.edit == \"vfx_edit\"", "edit"));
+        assert!(needs_expr_references_field("/* 日本語 🚀 */ request.edit == \"character_swap\"", "edit"));
+        assert!(needs_expr_references_field("café == \"x\" && request[\"edit\"] == \"head_swap\"", "edit"));
+        assert!(!needs_expr_references_field("π == 3.14 && request.mode == \"日本語 request.edit\"", "edit"));
+        assert!(!needs_expr_references_field("日本語", "edit"));
+        assert!(!needs_expr_references_field("request.edit == \"vfx_edit\"", ""));
+
+        let h3 = ::api::builtins::find("minimax-h3").expect("minimax-h3 builtin");
+        let h3_doc = h3.interface_value();
+        let h3_iface = h3.interface();
+        let edit_call = h3_iface.callables.iter().find(|c| c.name == "edit").expect("edit callable");
+        let gen_call = h3_iface.callables.iter().find(|c| c.name == "generate").expect("generate callable");
+        let edit_entry = ::api::interface::entrypoint(&h3_doc, "edit").expect("edit entrypoint");
+
+        // 2. Unset `minimax-h3/edit` triggers pre-placement rewrite; explicit `edit` and `minimax-h3/generate` do not.
+        let mut unset_payload: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
+                "plate": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "prompt": { "text": "Replace the person with <hero>" }
+            }),
+        )
+        .unwrap();
+        let unset_explicit = collect_explicit_fields(&unset_payload);
+        let unset_inferable = collect_inferable_params(edit_call, &unset_payload, &unset_explicit);
+        assert!(
+            inferable_affects_slot_needs(edit_call, &unset_inferable),
+            "unset minimax-h3/edit must rewrite before placement because EDIT_SLOTS `needs` depends on `request.edit`"
+        );
+
+        let locked_payload: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
+                "plate": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "edit": "head_swap",
+                "prompt": { "text": "Replace the head with <hero>" }
+            }),
+        )
+        .unwrap();
+        let locked_explicit = collect_explicit_fields(&locked_payload);
+        let locked_inferable = collect_inferable_params(edit_call, &locked_payload, &locked_explicit);
+        assert!(
+            !inferable_affects_slot_needs(edit_call, &locked_inferable),
+            "explicit `edit` leaves no slot-`needs`-referenced inferable params"
+        );
+
+        let gen_payload: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({ "prompt": { "text": "A lone cyclist at dusk" } }),
+        )
+        .unwrap();
+        let gen_inferable =
+            collect_inferable_params(gen_call, &gen_payload, &collect_explicit_fields(&gen_payload));
+        assert!(
+            !inferable_affects_slot_needs(gen_call, &gen_inferable),
+            "minimax-h3/generate slot/call `needs` do not reference inferable params"
+        );
+
+        // 3. Before rewrite, `needs::answers` defaults to `vfx_edit`; applying inferred `edit = "character_swap"`
+        //    before placement switches slot selection strictly to `character_swap`.
+        let before = ::needs::answers(edit_entry, &serde_json::Value::Object(unset_payload.clone()));
+        assert!(before.needed.contains("vfx_edit"));
+        assert!(before.unneeded.contains("character_swap"));
+
+        let inferred = BTreeMap::from([
+            ("edit".to_owned(), serde_json::json!("character_swap")),
+            ("duration_s".to_owned(), serde_json::json!(8.0)),
+            ("generate_audio".to_owned(), serde_json::json!(false)),
+        ]);
+        let applied = crate::enhance::apply_inferred_params_to_payload(
+            Some(edit_call),
+            &mut unset_payload,
+            &inferred,
+            &unset_inferable,
+            &unset_explicit,
+        );
+        assert_eq!(applied.get("edit"), Some(&serde_json::json!("character_swap")));
+
+        let after = ::needs::answers(edit_entry, &serde_json::Value::Object(unset_payload));
+        assert!(after.needed.contains("character_swap"), "expected character_swap needed: {after:?}");
+        assert!(after.unneeded.contains("vfx_edit"), "expected vfx_edit unneeded: {after:?}");
+        assert!(after.unneeded.contains("head_swap"));
+        assert!(after.unneeded.contains("style_transfer"));
+        assert!(after.unneeded.contains("motion_transfer"));
+    }
+
+    #[test]
+    fn direct_run_retry_preserves_asked_rewriter_instead_of_clobbering_with_off() {
+        use super::{On, RunKind, SubmitRun, merge_asked_prompt, v1};
+
+        let make_submit = |rewriter: Option<&str>, typed: BTreeMap<String, String>| SubmitRun {
+            project: None,
+            agreed: None,
+            stays: vec![],
+            placed: false,
+            prompt: ::api::calcifer::AskedPrompt {
+                typed,
+                rewriter: rewriter.map(str::to_owned),
+                inferred_params: BTreeMap::new(),
+            },
+            goes: None,
+            on: On::Machine("gpu-1".into()),
+            hub: String::new(),
+            kind: RunKind::Call,
+            target: "_/minimax-h3/generate".into(),
+            spec: v1::RunSpec::default(),
+            inputs: vec![],
+            held: vec![],
+            out: None,
+            warnings: vec![],
+        };
+
+        // 1. Retrying an already-rewritten direct run (`plain: true, rewriter: None, no_enhance: false`):
+        //    `prepare_scoped` sets `submit.prompt.rewriter = Some("off")`, so `merge_asked_prompt`
+        //    must restore `asked.rewriter` (whether `Some("qwen4")`, `Some("official")`, or `None`).
+        for prior_rewriter in [Some("qwen4"), Some("official"), None] {
+            let mut submit = make_submit(Some("off"), BTreeMap::new());
+            let asked = ::api::calcifer::AskedPrompt {
+                typed: BTreeMap::from([("prompt".into(), "original words".into())]),
+                rewriter: prior_rewriter.map(str::to_owned),
+                inferred_params: BTreeMap::from([("duration_s".into(), serde_json::json!(10.0))]),
+            };
+            let ask = RunRequest {
+                target: "_/minimax-h3/generate".into(),
+                plain: true,
+                rewriter: None,
+                no_enhance: false,
+                ..Default::default()
+            };
+            merge_asked_prompt(&mut submit, asked, &ask);
+            assert_eq!(submit.prompt.rewriter.as_deref(), prior_rewriter);
+            assert_eq!(
+                submit.prompt.typed.get("prompt").map(String::as_str),
+                Some("original words")
+            );
+            assert_eq!(
+                submit.prompt.inferred_params.get("duration_s"),
+                Some(&serde_json::json!(10.0))
+            );
+        }
+
+        // 2. Retrying an unwritten direct run (`plain: true, rewriter: Some("qwen4")`) where
+        //    `prepare_scoped` ran a fresh pre-placement rewrite preserves `asked.rewriter` (`None`
+        //    when the user never pinned an explicit rewriter, matching `a_run_canceled_before_its_prompt_is_rewritten_ends_its_rewrite`)
+        //    while keeping the freshly populated `inferred_params` (and `submit.prompt.typed` when `asked.typed` is empty).
+        let mut fresh_submit = make_submit(
+            Some("qwen4"),
+            BTreeMap::from([("prompt".into(), "freshly rewritten".into())]),
+        );
+        fresh_submit
+            .prompt
+            .inferred_params
+            .insert("edit".into(), serde_json::json!("head_swap"));
+        let empty_asked = ::api::calcifer::AskedPrompt {
+            typed: BTreeMap::new(),
+            rewriter: None,
+            inferred_params: BTreeMap::new(),
+        };
+        let retry_unwritten = RunRequest {
+            target: "_/minimax-h3/edit".into(),
+            plain: true,
+            rewriter: Some("qwen4".into()),
+            no_enhance: false,
+            ..Default::default()
+        };
+        merge_asked_prompt(&mut fresh_submit, empty_asked, &retry_unwritten);
+        assert_eq!(fresh_submit.prompt.rewriter.as_deref(), None);
+        assert_eq!(
+            fresh_submit.prompt.typed.get("prompt").map(String::as_str),
+            Some("freshly rewritten")
+        );
+        assert_eq!(
+            fresh_submit.prompt.inferred_params.get("edit"),
+            Some(&serde_json::json!("head_swap"))
+        );
+
+        // 3. Explicit `--no-enhance` keeps `submit.prompt.rewriter = Some("off")`.
+        let mut no_enh_submit = make_submit(Some("off"), BTreeMap::new());
+        let prior_asked = ::api::calcifer::AskedPrompt {
+            typed: BTreeMap::new(),
+            rewriter: Some("qwen4".into()),
+            inferred_params: BTreeMap::new(),
+        };
+        let no_enh_ask = RunRequest {
+            target: "_/minimax-h3/generate".into(),
+            plain: true,
+            rewriter: None,
+            no_enhance: true,
+            ..Default::default()
+        };
+        merge_asked_prompt(&mut no_enh_submit, prior_asked, &no_enh_ask);
+        assert_eq!(no_enh_submit.prompt.rewriter.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn on_new_rental_unwritten_payload_selects_inferred_edit_lora_and_respects_alias_locks() {
+        use std::path::PathBuf;
+        use ::api::canonical_prompt::EnhancerMode;
+        use ::api::param_inference::collect_explicit_fields;
+        use super::{On, RunKind, Unwritten, canonicalize_explicit_fields, v1};
+
+        // `--on new:<sku>` leaves `existing_machines` empty so `prepare_scoped` defers rewriting
+        // into `Unwritten`; once the rental boots, `Calcifer::write_prompt` applies
+        // `Unwritten::payload` -> `store.prepared()` before `deliver()`, so Engine's
+        // `needs::answers` / `needs::wants` evaluate the inferred `edit` LoRA slot cleanly.
+        let h3 = ::api::builtins::find("minimax-h3").expect("minimax-h3 builtin");
+        let h3_doc = h3.interface_value();
+        let h3_iface = h3.interface();
+        let edit_call = h3_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "edit")
+            .expect("edit callable");
+        let edit_entry = ::api::interface::entrypoint(&h3_doc, "edit").expect("edit entrypoint");
+
+        // User supplies `duration=8` (alias of `duration_s`) and leaves `edit` unset.
+        let bound_payload: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
+                "plate": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "duration_s": 8.0,
+                "prompt": { "text": "Swap the person's head with <hero>" }
+            }),
+        )
+        .unwrap();
+        let mut raw_explicit = collect_explicit_fields(&bound_payload);
+        raw_explicit.remove("duration_s");
+        raw_explicit.insert("duration".to_owned());
+
+        let canonical = crate::enhance::compile_bound_prompt(edit_call, &bound_payload, &raw_explicit)
+            .expect("canonical prompt");
+        let rewriting = crate::enhance::PromptFor {
+            package: h3.package,
+            entrypoint: "edit",
+            model_target: "_/minimax-h3/edit",
+            callable: edit_call,
+            interface: Some(&h3_iface),
+            made: &serde_json::Map::new(),
+            canonical: &canonical,
+            explicit_inputs: &bound_payload,
+            explicit_fields: Some(&raw_explicit),
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("rewriting built");
+
+        let unwritten = Unwritten {
+            rewriting,
+            field: "prompt".to_owned(),
+            explicit_fields: canonicalize_explicit_fields(edit_call, &raw_explicit),
+        };
+        assert!(
+            unwritten.explicit_fields.contains("duration_s"),
+            "alias `duration` must canonicalize to `duration_s` inside Unwritten"
+        );
+
+        let initial_json = super::bind::json_object(&bound_payload);
+        let run = crate::store::RunRow {
+            project_root: None,
+            owner: String::new(),
+            id: ::api::ids::RunId::mint([0xab; 12]),
+            number: 1,
+            kind: RunKind::Call,
+            target: "_/minimax-h3/edit".into(),
+            hub: None,
+            machine: None,
+            pinned: false,
+            spec: v1::RunSpec {
+                entrypoint: "edit".into(),
+                payload: Some(initial_json),
+                ..Default::default()
+            },
+            out_dir: PathBuf::new(),
+            state: crate::store::State::Queued,
+            cancel_requested: false,
+            cursor: 0,
+            machine_number: None,
+            machine_state: None,
+            status: None,
+            reason: None,
+            state_seq: 0,
+            created_at_ms: 0,
+            accepted_at_ms: None,
+            started_at_ms: None,
+            settled_at_ms: None,
+            warnings: vec![],
+            inputs: vec![],
+            outcome: None,
+            wants: On::New("rtx-4090".into()).to_string(),
+            agreed: None,
+            attempt: 0,
+        };
+
+        let inferred = BTreeMap::from([
+            ("edit".to_owned(), serde_json::json!("head_swap")),
+            ("duration_s".to_owned(), serde_json::json!(12.0)),
+            ("generate_audio".to_owned(), serde_json::json!(true)),
+        ]);
+        let (updated_json, typed, applied) = unwritten
+            .payload(
+                &run,
+                "integrated_multimodal_description: [Shot 1] Replace the head with <Picture 1>.",
+                &inferred,
+            )
+            .expect("Unwritten::payload applies rewrite");
+
+        assert_eq!(
+            typed.get("prompt").map(String::as_str),
+            Some("Swap the person's head with <hero>")
+        );
+        assert_eq!(applied.get("edit"), Some(&serde_json::json!("head_swap")));
+        assert_eq!(applied.get("generate_audio"), Some(&serde_json::json!(true)));
+        assert!(
+            !applied.contains_key("duration_s"),
+            "explicit `duration` alias must stay locked inside Unwritten::payload"
+        );
+
+        let updated_val: serde_json::Value = serde_json::from_str(updated_json.get()).unwrap();
+        assert_eq!(updated_val["duration_s"], serde_json::json!(8.0));
+        assert_eq!(updated_val["edit"], serde_json::json!("head_swap"));
+
+        let after = ::needs::answers(edit_entry, &updated_val);
+        assert!(after.needed.contains("head_swap"), "expected head_swap needed: {after:?}");
+        assert!(after.unneeded.contains("vfx_edit"), "expected vfx_edit unneeded: {after:?}");
+        let wants = ::needs::wants(&h3_doc, &[], "edit", &after);
+        assert!(
+            wants.needed.iter().any(|p| p == "edit.models.head_swap"),
+            "Engine `needs::wants` must select edit.models.head_swap on updated payload: {wants:?}"
+        );
+        assert!(
+            !wants.needed.iter().any(|p| p == "edit.models.vfx_edit"),
+            "Engine `needs::wants` must not select default edit.models.vfx_edit after head_swap inference: {wants:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_placement_picture_resolution_fetches_remote_artifact_images() {
+        use super::resolve_pre_placement_picture_paths;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config::default();
+        let machines = crate::machines::Machines::start_with_resume(
+            calcifer.clone(),
+            home,
+            dir.path(),
+            &cfg,
+            false,
+        );
+        let api = crate::api::Api::new(calcifer.clone(), machines.clone(), "remote-pic-test");
+
+        let img_bytes = b"fake-png-bytes-for-remote-image-ref";
+        let img_path = dir.path().join("remote-hero.png");
+        std::fs::write(&img_path, img_bytes).unwrap();
+        let digest = ::api::ids::Digest::of(img_bytes);
+
+        let remote_inputs = vec![(
+            "prompt".to_owned(),
+            crate::artifacts::ResolvedArtifact {
+                digest,
+                length: img_bytes.len() as u64,
+                media_type: "image/png".to_owned(),
+                project_id: None,
+                machine: Some("gpu-remote".to_owned()),
+                run_id: None,
+                sent_id: None,
+                output: None,
+                lease_id: None,
+                local_path: Some(img_path.clone()),
+            },
+        )];
+        let input: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({ "images": [digest.to_string()] }),
+        )
+        .unwrap();
+
+        // Remote artifact image is absent from `submit.inputs` (filtered by `spec.rs:106`) until
+        // `resolve_remote_inputs_for_target`, so pre-placement resolution must resolve it from
+        // `remote_inputs` before calling the vision rewriter.
+        let resolved =
+            resolve_pre_placement_picture_paths(&api, None, &input, &[], &remote_inputs)
+                .await
+                .expect("remote artifact image resolves");
+        assert_eq!(resolved, vec![(digest, img_path)]);
+
+        machines.close();
+        calcifer.close();
     }
 }
 
