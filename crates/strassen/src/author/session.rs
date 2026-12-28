@@ -2463,7 +2463,7 @@ impl AuthorSession {
         if let Err(err) = done {
             let [with_blocks, on_card] = if ways.stays { [before, Some(err)] } else { [Some(err), before] };
             // The way with blocks takes less of the card. The other goes finer only if that one lacks RAM.
-            ways.stays = !with_blocks.as_ref().is_some_and(AuthorError::lacks_room_on_card);
+            ways.stays = with_blocks.as_ref().is_none_or(AuthorError::lacks_ram);
             let (failed, left) = if ways.stays { (on_card, with_blocks) } else { (with_blocks, on_card) };
             done = match (failed, left) {
                 (Some(err), left) => run(self, ways.stays, Some(err)).map_err(|err| match left {
@@ -2973,23 +2973,28 @@ mod tests {
     }
 
     /// With all it reads on the card a step finds no room: it goes whole with its blocks taking their own along, and only if
-    /// that has none either it goes finer (cr-741).
+    /// that has none either it goes finer (cr-741). That way does, or the one on the card if there's no RAM for the other.
     #[test]
     fn both_ways_of_a_step_are_tried_whole_before_it_goes_finer() {
         let (graph, kept, store) = two_blocks_that_read_kept_rows();
-        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
-        session.rebind_weights(store);
-        let tensors = [(); 4].map(|()| session.backend_mut().import_tensor(kept.clone(), &vec![0; 4 << 20]).unwrap());
-        let x = vec![0; 4 << 20];
-        let mut inputs: BTreeMap<_, _> = graph.inputs[1..].iter().copied().zip(tensors.map(ExecInput::DeviceDirect)).collect();
-        inputs.insert(graph.inputs[0], ExecInput::Host(&x));
-        session.backend_mut().inject_oom_above = Some((0, u32::MAX, crate::Memory::Gpu));
-        assert!(session.execute_graph_with_bindings(&graph, &inputs, &BTreeMap::new()).unwrap_err().lacks_room_on_card());
-        let mut tried = std::mem::take(&mut session.backend_mut().refused_plans);
-        tried.dedup();
-        let whole = graph.nodes.len();
-        assert_eq!(tried[..2], [(0, whole), (4, whole)], "what travels, and how many nodes: {tried:?}");
-        assert!(tried.len() > 2 && tried[2..].iter().all(|&(travels, nodes)| travels == 4 && nodes > whole), "{tried:?}");
+        for ram_to_travel in [true, false] {
+            let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+            session.rebind_weights(store.clone());
+            let tensors = [(); 4].map(|()| session.backend_mut().import_tensor(kept.clone(), &vec![0; 4 << 20]).unwrap());
+            let x = vec![0; 4 << 20];
+            let mut inputs: BTreeMap<_, _> = graph.inputs[1..].iter().copied().zip(tensors.map(ExecInput::DeviceDirect)).collect();
+            inputs.insert(graph.inputs[0], ExecInput::Host(&x));
+            session.backend_mut().inject_oom_above = Some((0, u32::MAX, crate::Memory::Gpu));
+            session.backend_mut().inject_no_ram_to_travel = !ram_to_travel;
+            let err = session.execute_graph_with_bindings(&graph, &inputs, &BTreeMap::new()).unwrap_err();
+            assert_eq!(err.lacks_ram(), !ram_to_travel, "what the way with blocks lacked says more: {err}");
+            let mut tried = std::mem::take(&mut session.backend_mut().refused_plans);
+            tried.dedup();
+            let whole = graph.nodes.len();
+            assert_eq!(tried[..2], [(0, whole), (4, whole)], "what travels, and how many nodes: {tried:?}");
+            let finer = if ram_to_travel { 4 } else { 0 };
+            assert!(tried.len() > 2 && tried[2..].iter().all(|&(travels, nodes)| travels == finer && nodes > whole), "{tried:?}");
+        }
     }
 
     #[test]
