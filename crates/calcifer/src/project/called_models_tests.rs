@@ -206,6 +206,8 @@ fn a_render_whose_rental_never_came_waits_as_before() {
             for (run, event) in taken { api.calcifer.publish(&run, vec![event]); }
             let left = async { while !matches!(heard.recv().await.unwrap().1, api::calcifer::Event::Waiting { reason, .. } if reason.contains("it on a new rental")) {} };
             tokio::time::timeout(Duration::from_secs(60), left).await.unwrap_or_else(|_| panic!("nobody looked for {name}"));
+            // And again for each event it still had: none is left to make it look once it's noted.
+            tokio::time::sleep(Duration::from_millis(500)).await;
         };
         // One that had served and stops: its prompt's rewrite is lost there, and the render isn't sent as it was typed.
         rental(&api, "served", 5, Some(1 << 40));
