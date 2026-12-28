@@ -2412,6 +2412,448 @@ mod tests {
         assert_eq!(made.expect("goes as its tool does")["params"].get("edit"), None);
     }
 
+    #[test]
+    fn build_models_override_preserves_component_qualified_loras() {
+        let out = build_child_model_override(
+            "model",
+            "org/base@0.1.0",
+            &[
+                "model=org/lora-weighted@0.1.0,0.75".into(),
+                "org/lora-components@0.1.0:a,b".into(),
+                "org/lora-both@0.1.0:a,b,0.5".into(),
+                "org/lora-plain@0.1.0".into(),
+            ],
+        );
+        assert_eq!(
+            out,
+            json!({
+                "model": {
+                    "ref": "org/base@0.1.0",
+                    "lora": [
+                        { "ref": "org/lora-weighted@0.1.0", "strength": 0.75 },
+                        { "ref": "org/lora-components@0.1.0:a,b" },
+                        { "ref": "org/lora-both@0.1.0:a,b", "strength": 0.5 },
+                        { "ref": "org/lora-plain@0.1.0" },
+                    ]
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn parse_canonical_media_preserves_lenient_defaults_and_trimming() {
+        let parsed = parse_canonical_media(&[
+            json!("not-an-object"),
+            json!({
+                "slot": 0,
+                "role": "  ",
+                "kind": 42,
+                "label": " <Picture 2> ",
+                "asset": "  sha256:abcd  ",
+                "description": "   "
+            }),
+            json!({
+                "slot": 7,
+                "role": " edit ",
+                "kind": " video ",
+                "label": "<Video 1>",
+                "asset": "sha256:ef01",
+                "description": "  walking dog  "
+            }),
+        ]);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].slot, 2);
+        assert_eq!(parsed[0].role, "reference");
+        assert_eq!(parsed[0].kind, "image");
+        assert_eq!(parsed[0].label, " <Picture 2> ");
+        assert_eq!(parsed[0].asset, "sha256:abcd");
+        assert_eq!(parsed[0].description, None);
+        assert_eq!(parsed[1].slot, 7);
+        assert_eq!(parsed[1].role, "edit");
+        assert_eq!(parsed[1].kind, "video");
+        assert_eq!(parsed[1].label, "<Video 1>");
+        assert_eq!(parsed[1].asset, "sha256:ef01");
+        assert_eq!(parsed[1].description.as_deref(), Some("walking dog"));
+    }
+
+    #[test]
+    fn enhance_official_mode_extracts_wh_ratio_only_when_aspect_ratio_is_inferable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reply = json!({
+            "texts": ["{\"rewritten_prompt\":\"A sweeping panoramic neon skyline.\",\"wh_ratio\":\"16:9\",\"ratio_follow\":\"1:1\"}"],
+            "finish_reason": "stop"
+        });
+
+        // 1. When `aspect_ratio` is in `inferable_params`, `wh_ratio` is returned in `params`.
+        let req_infer = json!({
+            "prompt": "a wide panoramic neon skyline",
+            "mode": "official",
+            "target_model": "qwen-image-2/image",
+            "inferable_params": [{
+                "name": "aspect_ratio",
+                "type": "aspect_ratio",
+                "min_ratio": 0.0625,
+                "max_ratio": 16.0
+            }]
+        });
+        let (ok_infer, _) = run_enhance_with_mock(
+            req_infer,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            reply.clone(),
+        );
+        let out_infer: EnhanceOutput =
+            serde_json::from_value(ok_infer.expect("official infer succeeds")).unwrap();
+        assert_eq!(out_infer.prompt, "A sweeping panoramic neon skyline.");
+        assert_eq!(out_infer.params.get("aspect_ratio"), Some(&json!("16:9")));
+
+        // 2. When `inferable_params` omits `aspect_ratio` (user-locked), `params` stays empty.
+        let req_locked = json!({
+            "prompt": "a wide panoramic neon skyline",
+            "mode": "official",
+            "target_model": "qwen-image-2/image",
+            "aspect_ratio": "1:1"
+        });
+        let (ok_locked, _) = run_enhance_with_mock(
+            req_locked,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            reply,
+        );
+        let out_locked: EnhanceOutput =
+            serde_json::from_value(ok_locked.expect("official locked succeeds")).unwrap();
+        assert_eq!(out_locked.prompt, "A sweeping panoramic neon skyline.");
+        assert!(out_locked.params.is_empty());
+    }
+
+    #[test]
+    fn enhance_official_mode_dispatches_to_qwen35_with_resolved_checkpoint_and_unwraps_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "a neon street market at night",
+            "mode": "official",
+            "target_model": "qwen-image-2/image"
+        });
+        let (ok, calls) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["{\"rewritten_prompt\":\"A bustling neon-lit night street market with glowing lanterns.\"}"],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("official enhance succeeds")).expect("decode");
+        assert_eq!(out.rewriter, "official");
+        assert_eq!(
+            out.prompt,
+            "A bustling neon-lit night street market with glowing lanterns."
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].module, "_/qwen3.5");
+        assert_eq!(calls[0].export, "ask");
+        assert_eq!(calls[0].schema_hash, qwen3_5_ask_schema_hash());
+    }
+
+    #[test]
+    fn enhance_official_minimax_h3_image_extracts_aspect_ratio_recovers_quotes_and_rejects_broken_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "a storefront sign saying OPEN at dusk",
+            "mode": "official",
+            "target_model": "minimax-h3-image/generate",
+            "inferable_params": [{
+                "name": "aspect_ratio",
+                "type": "aspect_ratio",
+                "min_ratio": 0.42857142857142855,
+                "max_ratio": 2.3333333333333335
+            }]
+        });
+
+        // 1. Loose quote recovery + target_aspect_ratio extraction in Official mode.
+        let (ok, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["<think>plan</think>{\"expanded_caption\": \"A glowing storefront sign reading \"OPEN\" at dusk.\", \"target_aspect_ratio\": \"16:9\"}"],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("loose typography quotes recover cleanly")).unwrap();
+        assert_eq!(out.prompt, r#"A glowing storefront sign reading "OPEN" at dusk."#);
+        assert_eq!(out.params.get("aspect_ratio"), Some(&json!("16:9")));
+
+        // 2. Irrecoverably broken JSON envelope is rejected as malformed JSON (never leaked raw).
+        let (err, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["{\"expanded_caption\": \"Truncated caption without closing"],
+                "finish_reason": "stop"
+            }),
+        );
+        let err_msg = err.expect_err("broken official JSON envelope must fail cleanly").to_string();
+        assert!(
+            err_msg.contains("it isn't one valid JSON object"),
+            "expected malformed JSON diagnostic, got {err_msg}"
+        );
+
+        // 3. Think-only response still reports empty output (not malformed JSON).
+        let (empty_err, _) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["<think>only reasoning</think>   "],
+                "finish_reason": "stop"
+            }),
+        );
+        let empty_msg = empty_err.expect_err("think-only official response must fail").to_string();
+        assert!(
+            empty_msg.contains("it's empty"),
+            "think-only response must report empty output, got {empty_msg}"
+        );
+    }
+
+    #[test]
+    fn enhance_official_ph3_i2i_formats_inline_and_validates_with_parse_ph3_upsampler_answer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "change the coat in <Picture 1> to deep emerald velvet",
+            "mode": "official",
+            "target_model": "p-h3-image/generate",
+            "media": [{
+                "slot": 1,
+                "role": "edit",
+                "kind": "image",
+                "label": "<Picture 1>",
+                "asset": "sha256:1111"
+            }]
+        });
+
+        // 1. Valid post-thinking edit paragraph (as emitted by qwen3.5/ask after splitting Part::Thinking).
+        let (ok_single, calls) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["Edit <Picture 1>. Replace the coat with deep emerald velvet tailored cleanly to the torso. Keep the pose, facial expression, background, and soft lighting unchanged."],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok_single.expect("valid ph3 edit must succeed")).unwrap();
+        assert_eq!(out.rewriter, "official");
+        assert!(out.prompt.starts_with("Edit <Picture 1>."));
+        assert_eq!(
+            calls[0].payload["payload"]["prompt"],
+            json!("<Picture 1>: <__media__>Edit <Picture 1>. change the coat in <Picture 1> to deep emerald velvet")
+        );
+
+        // 2. Valid raw `<think>...</think>` + 6-section brief also succeeds.
+        let six_section = "<think>Preserve subject identity and replace coat.</think>\n\
+subject_definitions:\n\
+<Picture 1> is the portrait subject.\n\
+summary:\n\
+[keyframe completion] Replace the coat on <Picture 1> with emerald velvet.\n\
+retention_analysis:\n\
+<Picture 1> (subject): fully_preserved - Keep face, pose, and lighting unchanged.\n\
+detailed_description:\n\
+The subject wears a deep emerald velvet coat while everything else stays identical.\n\
+overall_soundscape:\n\
+N/A\n\
+non_diegetic_music:\n\
+N/A";
+        let (ok_brief, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({ "texts": [six_section], "finish_reason": "stop" }),
+        );
+        let out_brief: EnhanceOutput =
+            serde_json::from_value(ok_brief.expect("valid 6-section ph3 brief must succeed")).unwrap();
+        assert!(out_brief.prompt.starts_with("subject_definitions:"));
+
+        // 3. Invalid edit forms (missing "Keep", wrong prefix, too short, multiline non-section)
+        //    are no rewrite.
+        for bad in [
+            "Edit <Picture 1>. Replace the coat with deep emerald velvet.",
+            "Replace the coat on <Picture 1> with deep emerald velvet. Keep pose identical.",
+            "Edit <Picture 1>. Change coat.\nKeep the rest unchanged.",
+            "Edit <Picture 1>. Keep.",
+            "<think>a</think>extra</think>Edit <Picture 1>. Keep everything else unchanged here.",
+        ] {
+            let (err, _) = run_enhance_with_mock(
+                req.clone(),
+                StagedInputs::new(),
+                dir.path().to_path_buf(),
+                json!({ "texts": [bad], "finish_reason": "stop" }),
+            );
+            assert!(
+                err.is_err(),
+                "malformed P-H3 upsampler edit output must be rejected for fallback: {bad:?}"
+            );
+        }
+
+        // A picture that's only used asks for no edit, and its answer needn't be one.
+        let mut plain = req.clone();
+        plain["prompt"] = json!("<Picture 1> reads in a cafe");
+        plain["media"][0]["role"] = json!("reference");
+        let answer = "<Picture 1> sits by the window of a small cafe and reads a paperback in warm afternoon light.";
+        let (ok_plain, calls) = run_enhance_with_mock(
+            plain,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({ "texts": [answer], "finish_reason": "stop" }),
+        );
+        let out: EnhanceOutput = serde_json::from_value(ok_plain.expect("no edit is asked for")).unwrap();
+        assert_eq!(out.prompt, answer);
+        assert_eq!(calls[0].payload["payload"]["prompt"], json!("<Picture 1>: <__media__><Picture 1> reads in a cafe"));
+
+        // 4. Raw `images` without explicit `media` still emits inline `<Picture 1>: <__media__>Edit <Picture 1>. `.
+        let raw_img_path = dir.path().join("raw.webp");
+        let tiny_webp = strassen_media::encode_webp_rgba(&vec![180u8; 32 * 32 * 4], 32, 32).unwrap();
+        std::fs::write(&raw_img_path, &tiny_webp).unwrap();
+        let raw_digest = format!("sha256:{}", hex::encode(Sha256::digest(&tiny_webp)));
+        let mut raw_staged = StagedInputs::new();
+        raw_staged.insert(ResolvedStagedMedia::from_path(
+            raw_digest.clone(),
+            MediaKind::Image,
+            raw_img_path,
+        ));
+        let raw_images_req = json!({
+            "prompt": "make it snowy winter",
+            "mode": "official",
+            "target_model": "p-h3-image/generate",
+            "images": [raw_digest]
+        });
+        let (ok_raw_imgs, raw_calls) = run_enhance_with_mock(
+            raw_images_req,
+            raw_staged,
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["Edit <Picture 1>. Add gentle winter snow across the scene. Keep the subject and framing identical."],
+                "finish_reason": "stop"
+            }),
+        );
+        assert!(ok_raw_imgs.is_ok(), "{ok_raw_imgs:?}");
+        assert_eq!(
+            raw_calls[0].payload["payload"]["prompt"],
+            json!("<Picture 1>: <__media__>Edit <Picture 1>. make it snowy winter")
+        );
+    }
+
+    /// An answer with `references`, as Qwen4 gives it.
+    fn planned(references: &[&str], prompt: Value) -> String {
+        json!({"references": references, "params": {}, "prompt": prompt}).to_string()
+    }
+
+    /// Refused is what the writer got wrong. A card without room for the answer is the machine's failure, in both questions, and says so.
+    #[test]
+    fn an_answer_that_cant_be_used_is_refused_and_a_full_card_is_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ask = |mode: &str, target: &str, settings: Value, answers: Value| {
+            let mut request = json!({"prompt": "make the coat in <Picture 1> red", "mode": mode, "target_model": target, "inferable_params": settings});
+            if mode == "official" {
+                request["media"] = json!([{"slot": 1, "role": "edit", "kind": "image", "label": "<Picture 1>", "asset": "sha256:1111"}]);
+            }
+            let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), answers);
+            (made.map(|made| made["prompt"].as_str().unwrap().to_owned()).map_err(|error| error.to_string()), calls.len())
+        };
+        let said = |text: &str, finish: &str| json!({"texts": [text], "finish_reason": finish});
+        let sound = json!([{"name": "generate_audio", "type": "bool", "default": true}]);
+        let mut chosen_then_full = said("{}", "stop");
+        chosen_then_full["again"] = said("{\"references\": [], \"pa", "capacity");
+        for (mode, target, settings, answer, why, refused, asked) in [
+            ("qwen4", "ideogram-4-6/generate", json!([]), said("{\"references\": [], \"pa", "capacity"), "no room for the whole answer", false, 2),
+            ("qwen4", "minimax-h3/generate", sound.clone(), said("{\"gene", "capacity"), "no room for the whole answer", false, 1),
+            ("qwen4", "minimax-h3/generate", sound, chosen_then_full, "no room for the whole answer", false, 3),
+            ("qwen4", "ideogram-4-6/generate", json!([]), said("{\"references\": [], \"pa", "length"), "its token limit", true, 2),
+            ("qwen4", "minimax-h3/generate", json!([]), said(&planned(&[], json!("I cannot fulfill this request")), "stop"), "it talks to the person", true, 2),
+            ("official", "p-h3-image/generate", json!([]), said("The coat in <Picture 1> is red now, and so is the hat.", "stop"), "form P-H3-Image reads", true, 2),
+        ] {
+            let (none, calls) = ask(mode, target, settings, answer);
+            let none = none.unwrap_err();
+            assert!(calls == asked && none.contains(why) && none.contains(AuthorError::REFUSED) == refused, "{target}, asked {calls} times: {none}");
+        }
+        let edit = "Edit <Picture 1>. Make the coat red. Keep everything else as it is.";
+        let mut second = said("The coat in <Picture 1> is red now.", "stop");
+        second["again"] = said(edit, "stop");
+        assert_eq!(ask("official", "p-h3-image/generate", json!([]), second), (Ok(edit.to_owned()), 2));
+    }
+
+    #[test]
+    fn a_rewrite_is_in_the_form_its_model_reads_or_there_is_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let picture = |id: &str, role: &str| json!([{"id": id, "kind": "image", "role": role, "asset": "sha256:1111", "locked_edit": role == "edit", "locked_include": true}]);
+        let poster = json!({"high_level_description": "A summer poster.", "compositional_deconstruction": {"background": "A lake.", "elements": []}});
+        let edit = json!({"instruction_caption": {"high_level_instruction": "Make the coat in <coat> red.", "content_change_instructions": []}});
+        let shot = "integrated_multimodal_description: [Shot 1] A fox crosses a snowy road at dusk.\noverall_soundscape: Wind.\nnon_diegetic_music: N/A";
+        let film = "subject_definitions:\n<Subject 1> is the woman in <woman>.\nsummary:\n[reference generation] She waves.\nretention_analysis:\n<Subject 1>: fully_preserved - Her face.\n\
+            detailed_description:\n[Shot 1] <Subject 1> waves.\noverall_soundscape:\nN/A\nnon_diegetic_music:\nN/A";
+        let (none, coat, woman): (&[&str], &[&str], &[&str]) = (&[], &["coat"], &["woman"]);
+        let caption = |words: &str| json!({"expanded_caption": words}).to_string();
+        let cases = [
+            ("qwen4", "ideogram-4-6/generate", "A poster for a swim club", json!([]), planned(none, poster.clone()), planned(none, json!("A poster for a swim club, with a lake.")), planned(none, json!("A poster for a swim club")), "high_level_description"),
+            ("qwen4", "ideogram-4-6/generate", "Make the coat in <coat> red", picture("coat", "edit"), planned(coat, edit), planned(coat, poster), planned(coat, json!("Make the coat in <coat> red")), "instruction_caption"),
+            ("qwen4", "minimax-h3/generate", "A fox crosses a road", json!([]), planned(none, json!(shot)), planned(none, json!("A fox crosses a snowy road at dusk.")), planned(none, json!("A fox crosses a road")), "no part under"),
+            ("qwen4", "minimax-h3/generate", "<woman> waves", picture("woman", "reference"), planned(woman, json!(film)), planned(woman, json!("[summary]\n<woman> waves at the camera.")), planned(woman, json!("<woman> waves")), "no part under"),
+            ("qwen4", "flux.3-klein/image", "a red moth", json!([]), planned(none, json!("A red moth rests on black velvet.")), planned(none, json!("A red moth!")), planned(none, json!("a red moth")), "it only repeats the request"),
+            ("official", "minimax-h3-image/generate", "a red moth", json!([]), caption("A red moth rests on black velvet."), caption("a red moth"), caption("A red moth."), "it only repeats the request"),
+        ];
+        for (mode, target, prompt, assets, right, wrong, echo, why) in cases {
+            let ask = |first: &str, again: &str| {
+                let request = json!({"prompt": prompt, "mode": mode, "target_model": target, "available_assets": assets, "seed": 41});
+                let said = |text: &str| json!({"texts": [text], "finish_reason": "stop"});
+                let mut answers = said(first);
+                answers["again"] = said(again);
+                let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), answers);
+                (made.map(|made| serde_json::from_value::<EnhanceOutput>(made).unwrap().prompt).map_err(|error| error.to_string()), calls)
+            };
+            let (at_once, calls) = ask(&right, &wrong);
+            assert_eq!((at_once.is_ok(), calls.len()), (true, 1), "{target}: {at_once:?}");
+            let (second, calls) = ask(&wrong, &right);
+            assert_eq!((&second, calls.len()), (&at_once, 2), "{target}");
+            // Only Qwen4 is told: a model's own rewriter is asked the same with another seed.
+            let (first, again) = (&calls[0].payload["payload"], &calls[1].payload["payload"]);
+            assert_eq!((again["seed"].as_u64(), again["prompt"] == first["prompt"]), (Some(42), true), "{target}");
+            let told = again["system"].as_str().unwrap_or_default().split_once("Reason: ").map(|(_, told)| told);
+            assert_eq!(told.map(|told| told.contains(why)), (mode == "qwen4").then_some(true), "{target}: {told:?}");
+            for (wrong, why) in [(&wrong, why), (&echo, "it only repeats the request")] {
+                let (none, calls) = ask(wrong, wrong);
+                let none = none.unwrap_err();
+                assert!(calls.len() == 2 && none.contains(AuthorError::REFUSED) && none.contains("gave no usable answer, twice") && none.contains(why), "{target}: {none}");
+            }
+        }
+        // Written in the form by the person, the same words back are fine.
+        let request = json!({"prompt": shot, "target_model": "minimax-h3/generate"});
+        let (kept, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), json!({"texts": [planned(none, json!(shot))], "finish_reason": "stop"}));
+        assert_eq!((kept.expect("kept")["prompt"].as_str(), calls.len()), (Some(shot), 1));
+    }
+
+    /// A prompt that comes as text for a model that reads an object, with its last brackets miscounted.
+    #[test]
+    fn brackets_miscounted_at_the_end_are_put_right() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ask = |prompt: &str| {
+            let request = json!({"prompt": "a chalkboard with tomorrow's weather", "target_model": "ideogram-4-6/image"});
+            let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), json!({"texts": [planned(&[], json!(prompt))], "finish_reason": "stop"}));
+            (made.map(|made| serde_json::from_str::<Value>(made["prompt"].as_str().unwrap()).unwrap()).ok(), calls.len())
+        };
+        let text = r#"{"high_level_description":"A chalkboard displaying tomorrow's weather.","compositional_deconstruction":{"background":"Slate, a \"{\" in chalk.","elements":[{"type":"text","text":"SUN ]","desc":"Loose lettering."}"#;
+        let whole: Value = serde_json::from_str(&format!("{text}]}}}}")).unwrap();
+        for end in ["]}}", "]}", "]}]}", "]", "", "]}}}", "]}\n"] {
+            assert_eq!(ask(&format!("{text}{end}")), (Some(whole.clone()), 1), "{end:?}");
+        }
+        for broken in [text.replace(r#"chalk.","#, r#"chalk."],"#), text[..text.len() - 6].to_owned()] {
+            assert_eq!(ask(&broken), (None, 2), "{broken}");
+        }
+    }
+
     /// H3 reads what it's sent as words, LTX any text: a prompt with the settings in it is asked for again, and then not sent (cl-1844).
     #[test]
     fn a_prompt_with_the_settings_in_it_is_refused() {
