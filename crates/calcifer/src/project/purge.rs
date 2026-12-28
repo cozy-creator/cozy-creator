@@ -293,7 +293,18 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
         let doc = Doc::load(folder)?;
         let kept = kept(&doc, &lock, &gone, &stray);
         let strays = lock.runs.iter().filter(|row| stray.contains(&row_key(row))).map(|row| row.sha256.clone());
-        let freed: BTreeSet<String> = gone.iter().flat_map(|key| lock.assets[key].files().cloned()).chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
+        let mut freed: BTreeSet<String> = gone.iter().flat_map(|key| lock.assets[key].files().cloned()).chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
+        // What a box had only named itself, now or earlier, another's edit or draft can name too: its Undo puts it back.
+        let made: BTreeSet<&String> = gone.iter().flat_map(|key| lock.assets[key].on_record()).flat_map(super::folder::Version::kept).collect();
+        if gone.iter().any(|key| !lock.assets[key].held_media.is_empty()) {
+            let (over, stay): (Vec<_>, Vec<_>) = lock.assets.iter().partition(|(key, held)| set_aside(key) && held.lapsed(now));
+            // Undo can have brought one back since, without its files and beside this row: what it names counts again.
+            let back = |held: &super::folder::Asset| if held.id.is_empty() { doc.find(&held.name).is_some() } else { doc.assets.iter().any(|asset| asset.id == held.id) };
+            let boxes: Vec<(String, String)> = over.into_iter().filter(|(_, held)| !back(held)).map(|(_, held)| (held.id.clone(), held.name.clone())).collect();
+            let takes = stay.into_iter().flat_map(|(_, held)| held.on_record()).chain(lock.pending.values().map(|pending| &pending.version));
+            let named = history::named_beside(folder, &boxes, takes)?;
+            freed.retain(|sha256| made.contains(sha256) || !gone.iter().any(|key| lock.assets[key].held_media.contains(sha256)) || named.as_ref().is_some_and(|named| !named.has(sha256)));
+        }
         let paths: Vec<PathBuf> = freed
             .iter()
             .filter_map(|sha256| lock.files.get(sha256))

@@ -121,44 +121,88 @@ async fn a_file_that_only_its_boxs_own_undo_brings_back_is_no_leftover() {
     server.abort();
 }
 
-/// Cut was made with the first film, got the second, and was deleted. While it can come back, no matter how much was done since, the history names both,
-/// so neither is a leftover. Once it's deleted for good, the second goes with it, and the first, which only its past had, is one.
+/// Cut had the first film, got the second, and was deleted. While it can come back, no matter how much was done since, the history names both, so neither
+/// is a leftover. Deleted for good, or once its time ends, it takes both along, but not one that another box had too: that one's Undo puts it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_films_of_a_deleted_box_are_leftovers_only_once_it_is_gone_for_good() {
+async fn the_films_of_a_deleted_box_go_only_once_it_is_gone_for_good() {
+    for (shared, now) in [(false, true), (true, true), (false, false), (true, false)] {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let folder = &project.folder;
+        let ((first, past), (second, last)) = (film(&project, "the first film"), film(&project, "the second film"));
+        let mut made = made_by_a_run(&first, "the first film");
+        made.extend(made_by_a_run(&second, "the second film"));
+        let left = || found(&project, &made).unwrap().unwrap().into_iter().map(|file| file.sha256).collect::<Vec<_>>();
+        let named = |film: &str| history::named(folder).unwrap().unwrap().has(film);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
+        let routes = super::super::routes(&api).with_state(api.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let http = reqwest::Client::new();
+        let ask = async |method: &str, path: &str, body: Value| {
+            let answer = http.request(method.parse().unwrap(), format!("{base}/{path}")).json(&body).send().await.unwrap();
+            let (status, said) = (answer.status(), answer.text().await.unwrap());
+            assert!(status.is_success(), "{method} {path}: {said}");
+            said
+        };
+        let shows = |film: &str| json!({"video_timeline": {"version": 1, "fps": {"num": 24, "den": 1}, "frames": 48, "source": {"at": 0, "in": 0, "out": 48, "take_id": null, "sha256": film}, "generate": []}});
+        ask("POST", "assets", json!({"name": "Cut", "exact": true, "kind": "video", "fields": {}})).await;
+        ask("PATCH", "assets/Cut", json!({"fields": shows(&first)})).await;
+        ask("PATCH", "assets/Cut", json!({"fields": shows(&second)})).await;
+        ask("PUT", "assets/Cut/drafts/a", json!({"number": 1, "at_ms": 1, "active": false, "tool": "fixture/video", "fields": shows(&first)})).await;
+        if shared {
+            ask("POST", "assets", json!({"name": "Other", "exact": true, "kind": "video", "fields": {}})).await;
+            ask("PATCH", "assets/Other", json!({"fields": shows(&first)})).await;
+            ask("PATCH", "assets/Other", json!({"fields": {"video_timeline": null}})).await;
+        }
+        ask("DELETE", "assets/Cut", Value::Null).await;
+        for n in 0..205 {
+            ask("PATCH", "canvas", json!({"cards": {"Slogan": {"x": n, "y": 0}}})).await;
+        }
+        assert!(named(&first) && named(&second) && left().is_empty());
+
+        let listed: api::calcifer::project::Deleted = serde_json::from_str(&ask("GET", "deleted", Value::Null).await).unwrap();
+        if now {
+            ask("DELETE", &format!("deleted/{}", listed.items[0].id), Value::Null).await;
+            assert_eq!((named(&first), named(&second)), (shared, false));
+        }
+        purge::purge(folder, now_ms() + if now { 0 } else { purge::window_ms() + 1 }, &[]).unwrap();
+        assert_eq!((left(), past.exists(), last.exists()), (vec![], shared, false));
+        assert_eq!(draft_takes::stored(folder, &[]).unwrap().is_empty(), now, "its drafts went with it");
+        server.abort();
+    }
+}
+
+/// Cut had the first film, got the second, and was deleted. An older Cozy cut the history, so nothing there names them any more: both are the deleted
+/// box's still, and no leftovers, until its time is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_boxs_films_are_no_leftovers_though_no_edit_names_them() {
     let root = tempfile::tempdir().unwrap();
     let (api, project, _) = plain_tests::stage(root.path()).await;
     let folder = &project.folder;
-    let ((first, kept), (second, gone)) = (film(&project, "the first film"), film(&project, "the second film"));
+    let ((first, _), (second, _)) = (film(&project, "the first film"), film(&project, "the second film"));
     let mut made = made_by_a_run(&first, "the first film");
     made.extend(made_by_a_run(&second, "the second film"));
-    let left = || found(&project, &made).unwrap().unwrap().into_iter().map(|file| file.sha256).collect::<Vec<_>>();
-    let named = |film: &str| history::named(folder).unwrap().unwrap().has(film);
+    let left = || found(&project, &made).unwrap().unwrap().len();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
     let routes = super::super::routes(&api).with_state(api.clone());
     let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-    let http = reqwest::Client::new();
-    let ask = async |method: &str, path: &str, body: Value| {
-        let answer = http.request(method.parse().unwrap(), format!("{base}/{path}")).json(&body).send().await.unwrap();
-        let (status, said) = (answer.status(), answer.text().await.unwrap());
-        assert!(status.is_success(), "{method} {path}: {said}");
-        said
-    };
-    let shows = |film: &str| json!({"video_timeline": {"version": 1, "fps": {"num": 24, "den": 1}, "frames": 48, "source": {"at": 0, "in": 0, "out": 48, "take_id": null, "sha256": film}, "generate": []}});
-    ask("POST", "assets", json!({"name": "Cut", "exact": true, "kind": "video", "fields": {}})).await;
-    ask("PATCH", "assets/Cut", json!({"fields": shows(&first)})).await;
-    ask("PATCH", "assets/Cut", json!({"fields": shows(&second)})).await;
-    ask("PUT", "assets/Cut/drafts/a", json!({"number": 1, "at_ms": 1, "active": false, "tool": "fixture/video", "fields": shows(&first)})).await;
-    ask("DELETE", "assets/Cut", Value::Null).await;
-    for n in 0..205 {
-        ask("PATCH", "canvas", json!({"cards": {"Slogan": {"x": n, "y": 0}}})).await;
+    let shows = |film: &str| json!({"fields": {"video_timeline": {"version": 1, "fps": {"num": 24, "den": 1}, "frames": 48, "source": {"at": 0, "in": 0, "out": 48, "take_id": null, "sha256": film}, "generate": []}}});
+    for (method, path, body) in [
+        ("POST", "assets", json!({"name": "Cut", "exact": true, "kind": "video", "fields": {}})),
+        ("PATCH", "assets/Cut", shows(&first)),
+        ("PATCH", "assets/Cut", shows(&second)),
+        ("DELETE", "assets/Cut", Value::Null),
+    ] {
+        let answer = reqwest::Client::new().request(method.parse().unwrap(), format!("{base}/{path}")).json(&body).send().await.unwrap();
+        assert!(answer.status().is_success(), "{method} {path}: {}", answer.text().await.unwrap());
     }
-    assert!(named(&first) && named(&second) && left().is_empty());
-
-    let listed: api::calcifer::project::Deleted = serde_json::from_str(&ask("GET", "deleted", Value::Null).await).unwrap();
-    ask("DELETE", &format!("deleted/{}", listed.items[0].id), Value::Null).await;
-    purge::purge(folder, now_ms(), &[]).unwrap();
-    assert!(!named(&first) && !named(&second) && draft_takes::stored(folder).unwrap().is_empty());
-    assert_eq!((left(), kept.exists(), gone.exists()), (vec![first], true, false));
     server.abort();
+    let cut = folder.ops().unwrap().into_iter().map(|row| (row.uid, row.id)).collect();
+    folder.act(|| folder.write_ops(vec![], cut)).unwrap();
+    assert!(!history::named(folder).unwrap().unwrap().has(&second));
+    assert_eq!(left(), 0);
+    purge::purge(folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
+    assert_eq!((left(), folder.lock().unwrap().files.contains_key(&first)), (0, false));
 }

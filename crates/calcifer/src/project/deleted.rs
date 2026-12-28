@@ -73,10 +73,11 @@ fn there(folder: &Folder, written: &Written, lock: &Lock) -> Vec<There> {
                     if is_live || !seen.insert(known) {
                         return None;
                     }
-                    let held = held(lock, back);
+                    // A row that's over or emptied is of an earlier deletion: Undo brought the box back without its files, and it held none as it went again.
+                    let held = held(lock, back).filter(|held| held.holds() && !held.lapsed(now));
                     // A box that held no file has no row.
                     let at_ms = held.and_then(|held| held.deleted_ms).unwrap_or(of.at_ms);
-                    if held.is_some_and(|held| held.lapsed(now) || !held.holds()) || at_ms + purge::window_ms() <= now {
+                    if at_ms + purge::window_ms() <= now {
                         return None;
                     }
                     let approved = format::approved_file(back.get("approved"), lock);
@@ -164,11 +165,12 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, item)): Path<(
         if is.take.is_some() && lock.asset(&is.name).is_some_and(|held| purge::Used::of(folder, &lock).uses(held)) {
             return Err(Error::new(Kind::Conflict, "deleted_in_use", format!("A render that waits or runs may still read {}. Delete it once that's over.", is.name)));
         }
+        let entries = history::without(folder, &of.gone)?;
         folder.update_lock(|lock| match &of.gone {
             Gone::Box { back, .. } => lock.end(&back.name, &back.id, ended),
             Gone::Take { .. } => lock.end_take(&is.name, is.take.unwrap_or_default(), ended),
         })?;
-        Ok((history::without(folder, &of.gone)?, of.gone))
+        Ok((entries, of.gone))
     });
     let (entries, gone) = done.map_err(Refusal)?;
     history::committed(folder, Some(entries));

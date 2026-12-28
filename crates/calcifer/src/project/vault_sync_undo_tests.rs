@@ -360,6 +360,46 @@ async fn the_list_of_what_was_deleted_keeps_to_what_the_other_computer_did() {
     }
 }
 
+/// Both computers have a photo of a character. A takes it out and deletes the box, and its time ends; B gave the photo to a box of its own before they
+/// synced. It stays on B, and A has it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_photo_that_another_computer_used_meanwhile_stays() {
+    use crate::project::{now_ms, purge};
+    let f = Fixture::new().await;
+    let hex = write_media(&f.a, "jpg", b"a face");
+    let photo = format!("sha256:{hex}");
+    edit(&f.a, |lock, written| {
+        written.stamp_vocab();
+        lock.files.insert(photo.clone(), folder::File { path: format!("files/{hex}.jpg"), ext: ".jpg".into(), row: true, ..Default::default() });
+    });
+    f.replicas().await;
+    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+    let here = |dir: &FsPath| dir.join(folder::FILES).join(format!("{hex}.jpg")).exists();
+    let looks = json!([{"id": "default", "name": "Default", "prompt": "", "takes": []}]);
+    let with = json!({"character": {"raws": ["<Gone.1>"], "rawPins": [{"sha256": photo}], "looks": looks}});
+    let ok = async |method: &str, of: &Computer, path: &str, body: Value| {
+        let (status, said) = ask(method, of, path, body).await;
+        assert!(status < 300, "{method} {path}: {status} {said}");
+    };
+    let synced = async |order: [&Computer; 3]| {
+        for of in order {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+    };
+    ok("POST", &a, "assets", json!({"name": "actor", "exact": true, "kind": "image", "fields": with})).await;
+    synced([&a, &b, &a]).await;
+    ok("POST", &b, "assets", json!({"name": "two", "exact": true, "kind": "image", "fields": with})).await;
+    ok("PATCH", &a, "assets/actor", json!({"fields": {"character": {"raws": [], "rawPins": [], "looks": looks}}})).await;
+    ok("DELETE", &a, "assets/actor", Value::Null).await;
+    let ends = |of: &Computer| drop(purge::purge(&of.0.folder, now_ms() + purge::window_ms() + 1, &[]).unwrap());
+    ends(&a);
+    assert!(!here(&f.a) && here(&f.b), "only A knew nothing of the box on B");
+    synced([&a, &b, &a]).await;
+    ends(&b);
+    synced([&b, &a, &b]).await;
+    assert!(here(&f.a) && here(&f.b));
+}
+
 /// An older entry asked for by its id takes no later edit with it: it goes back whole, or is refused until its turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_named_step_takes_no_later_edit_with_it() {

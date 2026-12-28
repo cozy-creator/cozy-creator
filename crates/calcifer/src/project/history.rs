@@ -540,14 +540,15 @@ impl Named {
 
 /// None: an edit on record is one that only a newer Cozy can read, so what it names can't be told.
 pub(super) fn named(folder: &Folder) -> Result<Option<Named>, Error> {
-    if folder.ops_unread()? {
-        return Ok(None);
-    }
+    if folder.ops_unread()? { Ok(None) } else { Ok(named_by(folder.ops()?)) }
+}
+
+fn named_by(rows: impl IntoIterator<Item = db::OpRow>) -> Option<Named> {
     let mut named = Named::default();
-    for row in folder.ops()? {
+    for row in rows {
         // As it's stored: a field that a newer Cozy added to a change it knows may name a file too.
         named.add("", &Value::String(row.changes.clone()));
-        let Some(entry) = Entry::of(row) else { return Ok(None) };
+        let entry = Entry::of(row)?;
         for change in &entry.changes {
             match change {
                 Change::Asset { before, after, .. } => [before, after].into_iter().flatten().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value)),
@@ -556,6 +557,32 @@ pub(super) fn named(folder: &Folder) -> Result<Option<Named>, Error> {
             }
         }
     }
+    Some(named)
+}
+
+/// The files that box `name` named itself at any time the history knows of (`media_refs`).
+pub(super) fn past_files(folder: &Folder, id: &str, name: &str) -> BTreeSet<String> {
+    let its = &Its::of_box(id, name);
+    let entries = book(folder).entries();
+    entries.iter().flat_map(|entry| entry.changes.iter().filter(move |change| its.whole(entry) || its.has(change))).flat_map(super::media_refs::of_change).collect()
+}
+
+/// What's named by an edit, a box, a draft or one of `takes`, as it was made with it, but for all that is of the deleted boxes `gone`, each by its id and
+/// name. None, as [`named`].
+pub(super) fn named_beside<'a>(folder: &Folder, gone: &[(String, String)], takes: impl Iterator<Item = &'a super::folder::Version>) -> Result<Option<Named>, Error> {
+    if folder.ops_unread()? {
+        return Ok(None);
+    }
+    let its: Vec<Its> = gone.iter().map(|(id, name)| Its::of_box(id, name)).collect();
+    let entries = book(folder).entries();
+    let beside = entries.iter().filter(|entry| !its.iter().any(|its| its.whole(entry))).map(|entry| {
+        let changes = entry.changes.iter().filter(|change| !its.iter().any(|its| its.has(change))).cloned().collect();
+        Entry { changes, ..entry.clone() }.row()
+    });
+    let Some(mut named) = named_by(beside) else { return Ok(None) };
+    folder.written()?.boxes.iter().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value));
+    super::draft_takes::stored(folder, gone)?.into_iter().for_each(|draft| named.add("", &draft.into()));
+    takes.for_each(|take| named.add("", &serde_json::to_string(take).unwrap_or_default().into()));
     Ok(Some(named))
 }
 
@@ -658,33 +685,53 @@ pub(super) fn documented(folder: &Folder, back: Boxed) -> Result<Boxed, Error> {
     })
 }
 
+/// What in the history is of one box or one take.
+struct Its {
+    of_box: Option<String>,
+    of_take: Option<String>,
+    /// The scope of what was done in the box.
+    inside: Option<String>,
+}
+
+impl Its {
+    fn of_box(id: &str, name: &str) -> Self {
+        Self { of_box: Some(box_key(name, id)), of_take: None, inside: Some(node_scope(id, name)) }
+    }
+
+    fn whole(&self, entry: &Entry) -> bool {
+        self.inside.as_ref() == Some(&entry.scope)
+    }
+
+    fn has(&self, change: &Change) -> bool {
+        match change {
+            Change::Asset { before, after, .. } => before.iter().chain(after).any(|held| self.of_box.as_ref() == Some(&box_key(&held.name, &held.id))),
+            Change::Take { name, id, number, .. } => self.of_take.as_ref() == Some(&take_key(name, id, *number)),
+            _ => false,
+        }
+    }
+}
+
 /// The history without `ended`, so that neither Undo nor Redo nor the list brings it back: a box with each time it was made, deleted or brought back and
 /// all that was done in it, a take with each time it came and went. An entry of nothing else goes. In the act that ends it; `committed` once that has.
 pub(super) fn without(folder: &Folder, ended: &Gone) -> Result<Vec<Entry>, Error> {
-    let (of_box, of_take, inside) = match ended {
-        Gone::Box { back, .. } => (Some(box_key(&back.name, &back.id)), None, Some(node_scope(&back.id, &back.name))),
-        Gone::Take { name, id, number, .. } => (None, Some(take_key(name, id, *number)), None),
+    let its = match ended {
+        Gone::Box { back, .. } => Its::of_box(&back.id, &back.name),
+        Gone::Take { name, id, number, .. } => Its { of_box: None, of_take: Some(take_key(name, id, *number)), inside: None },
     };
     let mut entries = Vec::clone(&book(folder).entries());
     let (mut rows, mut gone) = (vec![], vec![]);
     entries.retain_mut(|entry| {
-        if inside.as_ref() == Some(&entry.scope) {
+        if its.whole(entry) {
             gone.push((entry.uid.clone(), entry.number));
             return false;
         }
-        let is = |held: &Boxed| of_box.as_ref() == Some(&box_key(&held.name, &held.id));
-        let goes = |change: &Change| match change {
-            Change::Asset { before, after, .. } => before.iter().chain(after).any(is),
-            Change::Take { name, id, number, .. } => of_take.as_ref() == Some(&take_key(name, id, *number)),
-            _ => false,
-        };
         // Its place goes with it, unless another box of its name is in the same entry.
-        let names = |going: bool| -> Vec<String> { entry.changes.iter().filter(|change| matches!(change, Change::Asset { .. }) && goes(change) == going).map(|change| name_key(change.name())).collect() };
+        let names = |going: bool| -> Vec<String> { entry.changes.iter().filter(|change| matches!(change, Change::Asset { .. }) && its.has(change) == going).map(|change| name_key(change.name())).collect() };
         let (going, staying) = (names(true), names(false));
         let was = entry.changes.len();
         entry.changes.retain(|change| match change {
             Change::Card { name, .. } => !going.contains(&name_key(name)) || staying.contains(&name_key(name)),
-            change => !goes(change),
+            change => !its.has(change),
         });
         if entry.changes.len() == was {
             return true;

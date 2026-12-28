@@ -1,8 +1,20 @@
 //! What a purge takes, and when, while something of its project is still being made.
-use serde_json::json;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
 use sha2::Digest as _;
 
-use super::{Landed, RunStatus, Walk, assets, audit_tests::sample_run, chat_tests::make, folder, graph::name_key, now_ms, plain_tests, purge};
+use super::{
+    Landed, RunStatus, Walk, assets,
+    audit_tests::sample_run,
+    chat_tests::make,
+    folder,
+    graph::name_key,
+    migrate_tests::build_test_api,
+    now_ms, plain_tests, purge,
+    vault::{locking_tests, start_tests},
+};
+use crate::api::Api;
 
 /// A box is deleted as its take is made, and the take's file is still on its way here when Undo's time is over: the file goes too, whether the
 /// take was listed before that or after.
@@ -111,6 +123,122 @@ async fn a_deleted_box_waits_only_for_a_render_that_uses_it() {
     folder.update_walk(|walk| walk.walk.asks.clear()).unwrap();
     assert_eq!(purge::purge(folder, late, &[]).unwrap(), None);
     assert_eq!(here(), [false; 5]);
+}
+
+/// `steps` as a page asks them of project `id`.
+async fn asked(api: &Arc<Api>, id: &str, steps: Vec<(&str, String, Value)>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects/{id}", listener.local_addr().unwrap());
+    let routes = super::routes(api).with_state(api.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    for (method, path, body) in steps {
+        let answer = reqwest::Client::new().request(method.parse().unwrap(), format!("{at}/{path}")).json(&body).send().await.unwrap();
+        assert!(answer.status().is_success(), "{method} {path}: {}", answer.text().await.unwrap());
+    }
+    server.abort();
+}
+
+/// Actor had a photo that was taken out again before the box was deleted. Its time ends while Cozy is off, or the project locked: as it's looked at
+/// next, the photo goes too. If Other had it once as well, or a take was made with it, it stays until that box is gone for good too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_photo_taken_out_earlier_goes_as_its_boxs_time_ends() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for (encrypted, other) in [(false, None), (true, None), (false, Some("Other")), (false, Some("Performer"))] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut api, vault, dir) = if encrypted {
+            let api = locking_tests::make_api(root.path());
+            let vault = locking_tests::open_test_vault(&api, root.path(), "film", "a passphrase of some length");
+            let dir = vault.root.clone();
+            (api, Some(vault), dir)
+        } else {
+            let (api, project, _) = plain_tests::stage(root.path()).await;
+            (api, None, project.root.clone())
+        };
+        let photo = root.path().join("photo.jpg");
+        std::fs::write(&photo, "a face, before").unwrap();
+        let project = api.projects.open(&api, &dir).unwrap();
+        let sha256 = project.folder.keep(&photo).unwrap();
+        let there = |api: &Arc<Api>| {
+            let project = api.projects.open(api, &dir).unwrap();
+            let mut files = std::fs::read_dir(project.folder.dir.join(folder::FILES)).unwrap().flatten();
+            files.any(|file| file.file_name().to_string_lossy().contains(folder::hex_of(&sha256)))
+        };
+        let looks = json!([{"id": "default", "name": "Default", "prompt": "", "takes": []}]);
+        let mut steps = vec![];
+        let with = json!({"raws": ["<Gone.1>"], "rawPins": [{"sha256": sha256}], "looks": looks});
+        if other == Some("Performer") {
+            project.folder.update_lock(|lock| lock.asset_mut("Performer", "image").versions[0].fields = json!({"character": with}).as_object().cloned()).unwrap();
+        }
+        for name in ["Actor"].into_iter().chain(other.filter(|other| *other == "Other")) {
+            steps.push(("POST", "assets".to_owned(), json!({"name": name, "exact": true, "kind": "image", "fields": {"character": with}})));
+            steps.push(("PATCH", format!("assets/{name}"), json!({"fields": {"character": {"raws": [], "rawPins": [], "looks": looks}}})));
+        }
+        steps.push(("DELETE", "assets/Actor".to_owned(), Value::Null));
+        asked(&api, &project.id, steps).await;
+        let id = project.id.clone();
+        drop(project);
+        let ends = |api: &Arc<Api>| {
+            let project = api.projects.open(api, &dir).unwrap();
+            purge::purge(&project.folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
+        };
+        assert!(there(&api), "Undo can still bring it back");
+        match &vault {
+            Some(vault) => locking_tests::locked_and_opened(&api, vault),
+            None => {
+                api.down().await.unwrap();
+                start_tests::closed(&api);
+                api.machines.close();
+                api.calcifer.close();
+                api = build_test_api(root.path());
+            }
+        }
+        ends(&api);
+        assert_eq!(there(&api), other.is_some(), "encrypted: {encrypted}, {other:?}");
+        if let Some(other) = other {
+            asked(&api, &id, vec![("DELETE", format!("assets/{other}"), Value::Null)]).await;
+            ends(&api);
+            assert!(!there(&api), "nothing names it any more");
+        }
+    }
+}
+
+/// Performer's time is over, and Undo brings it back without its picture. It gets a photo, which then only its past or a draft of it names. Other had
+/// that once too, and as Other's time ends, the photo stays for Performer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_that_came_back_after_its_time_keeps_its_photo() {
+    for by in ["an edit", "a draft"] {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let (folder, id) = (&project.folder, project.id.as_str());
+        let photo = root.path().join("photo.jpg");
+        std::fs::write(&photo, "a face, before").unwrap();
+        let sha256 = folder.keep(&photo).unwrap();
+        let at = folder.path(&folder.lock().unwrap().files[&sha256].path).unwrap();
+        let looks = json!([{"id": "default", "name": "Default", "prompt": "", "takes": []}]);
+        let with = json!({"character": {"raws": ["<Gone.1>"], "rawPins": [{"sha256": sha256}], "looks": looks}});
+        let without = json!({"fields": {"character": {"raws": [], "rawPins": [], "looks": looks}}});
+        let ends = || drop(purge::purge(folder, now_ms() + purge::window_ms() + 1, &[]).unwrap());
+        // An older edit keeps the row of what's over.
+        let moved = json!({"cards": {"Slogan": {"x": 40.0, "y": 60.0}}});
+        asked(&api, id, vec![("PATCH", "canvas".to_owned(), moved), ("DELETE", "assets/Performer".to_owned(), Value::Null)]).await;
+        ends();
+        let mut steps = vec![("POST", "history/undo".to_owned(), json!({}))];
+        match by {
+            "an edit" => steps.extend([
+                ("PATCH", "assets/Performer".to_owned(), json!({"fields": with})),
+                ("PATCH", "assets/Performer".to_owned(), without.clone()),
+            ]),
+            _ => steps.push(("PUT", "assets/Performer/drafts/a".to_owned(), json!({"number": 1, "at_ms": 1, "active": false, "tool": "fixture/video", "fields": with}))),
+        }
+        steps.extend([
+            ("POST", "assets".to_owned(), json!({"name": "Other", "exact": true, "kind": "image", "fields": with})),
+            ("PATCH", "assets/Other".to_owned(), without),
+            ("DELETE", "assets/Other".to_owned(), Value::Null),
+        ]);
+        asked(&api, id, steps).await;
+        ends();
+        assert!(at.exists(), "{by} of Performer still names it");
+    }
 }
 
 /// Boat was deleted, its time ended, and Undo brought it back. It's deleted again while it renders: the take that comes then has three hours from this
