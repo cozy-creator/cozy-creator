@@ -487,7 +487,13 @@ impl Capability {
                 }
                 Err(error) => {
                     let why = format!("{} didn't redeem the run's capability: {error}", self.origin);
-                    match backoff.again(&why, false, error.stated_wait()) {
+                    // A person's own computer may have no network: its reads don't wait for one.
+                    let own = engine.upgrade().is_some_and(|engine| !engine.is_zero_trace());
+                    let again = match error {
+                        ::api::hub::Error::Unreached(_) if own => None,
+                        _ => backoff.again(&why, false, error.stated_wait()),
+                    };
+                    match again {
                         Some((pause, said)) => {
                             (failing, retry_at) = (pause, now_ms() + pause.as_millis() as i64);
                             tracing::warn!(origin = %self.origin, "{said}");
@@ -696,6 +702,12 @@ impl Catalog {
 
     pub(crate) fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// Its reads aren't waited for where a connection didn't come about, if `own`: a person's own computer, which may have no network.
+    pub(crate) fn at_once(mut self, own: bool) -> Self {
+        self.hub = self.hub.at_once(own);
+        self
     }
 
     /// The software machines run, PyTorch among it.

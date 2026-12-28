@@ -2305,7 +2305,7 @@ impl Calcifer {
             .await
             .map_err(|denied| match denied {
                 access::Denied::Refused(reason) => Stop::Refused(reason),
-                access::Denied::Unreachable(message) => Stop::Waiting(message),
+                access::Denied::Unreachable(message) | access::Denied::NoConnection(message) => Stop::Waiting(message),
             })
     }
 

@@ -2081,6 +2081,19 @@ impl Engine {
         self.plan_with(|at| crate::plans::bind_named(at, name, &named))
     }
 
+    /// Whether a Hub served the checkpoint of `tree` here to no sign-in once.
+    pub(crate) fn is_public(&self, tree: &str) -> bool {
+        self.read_journal(|j| j.is_public(tree)).unwrap_or(false)
+    }
+
+    /// A Hub served the checkpoint of `tree` here to no sign-in, for `caller`: what's planned ahead of a run writes nothing.
+    pub(crate) fn keep_public(&self, caller: &str, tree: &str) -> io::Result<()> {
+        if crate::ahead::hidden(caller) || self.is_public(tree) {
+            return Ok(());
+        }
+        self.with_journal(|j| j.keep_public(tree))
+    }
+
     /// `name` reads as `named` from now on. Whether that's new: then no plan made under the old is used again (`Journal::move_catalog`). A
     /// project's name changes after that, as a break in between then costs only plans.
     pub(crate) fn rename(&self, name: &str, named: &str) -> io::Result<bool> {
