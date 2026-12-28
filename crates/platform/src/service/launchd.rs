@@ -65,6 +65,27 @@ fn running(name: &str) -> bool {
         })
 }
 
+pub(super) fn ended(spec: &ServiceSpec) -> Option<String> {
+    let out = launchctl(&["print", &target(&spec.name)]).output().ok()?;
+    match out.status.success() {
+        true => ending(&String::from_utf8_lossy(&out.stdout)),
+        false => Some("launchd doesn't have it".into()),
+    }
+}
+
+/// How the job `print` describes ended last, unless it runs, or ended well: `last exit code = 78: EX_CONFIG`.
+fn ending(print: &str) -> Option<String> {
+    let says = |key: &str| print.lines().find_map(|line| line.trim().strip_prefix(key)?.strip_prefix(" = "));
+    if says("state") == Some("running") {
+        return None;
+    }
+    if let Some(signal) = says("last terminating signal") {
+        return Some(format!("signal {signal}"));
+    }
+    let code = says("last exit code").filter(|code| *code != "0" && *code != "(never exited)")?;
+    Some(format!("exit code {code}"))
+}
+
 pub(super) fn clear(_: &Path, _: &ServiceSpec) -> Result<()> {
     Ok(())
 }
@@ -136,4 +157,19 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ending;
+
+    #[test]
+    fn a_job_says_how_it_ended() {
+        let job = |lines: &str| format!("gui/501/com.cozy-creator.calcifer = {{\n{lines}\tdomain = gui/501 [100003]\n}}\n");
+        assert_eq!(ending(&job("\tstate = running\n\tlast exit code = 1\n")), None);
+        assert_eq!(ending(&job("\tstate = spawn scheduled\n\tlast exit code = 78: EX_CONFIG\n")).as_deref(), Some("exit code 78: EX_CONFIG"));
+        assert_eq!(ending(&job("\tstate = not running\n\tlast terminating signal = Killed: 9\n")).as_deref(), Some("signal Killed: 9"));
+        assert_eq!(ending(&job("\tstate = not running\n\tlast exit code = 0\n")), None);
+        assert_eq!(ending(&job("\tstate = spawn scheduled\n\tlast exit code = (never exited)\n")), None);
+    }
 }
