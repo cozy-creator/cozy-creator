@@ -491,8 +491,8 @@ impl Service {
     /// [`Self::stop`] for a machine that nobody uses. A thread may work for a project just then, as one that the lease's return woke:
     /// it's waited for. A job, or a thread that doesn't move any more, ends that.
     pub(crate) fn stop_unused(&self) -> io::Result<bool> {
-        let projects = self.engine.projects();
         loop {
+            let projects = self.engine.projects();
             let left = crate::private_io::wait_out(&projects, || !crate::private_io::working(&projects) || !self.idle().unwrap_or(false));
             if self.stop()? {
                 return Ok(true);
@@ -1663,6 +1663,29 @@ mod tests {
         let why = service.room_for("run", 2_000_000_000, 0).unwrap_err();
         assert!(why.starts_with("machine_disk_full: This needs 2 GB of models, and this computer has no more room."), "{why}");
         assert_ne!(crate::reclaim::usage().unwrap().reclaimable, OLD);
+    }
+
+    /// Threads that work for a project just now are waited for, one of a project opened meanwhile too (cr-721).
+    #[test]
+    fn an_unused_service_stops_once_its_threads_are_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let service = Service::open(&dir.path().join("engine"), &dir.path().join("generations"), 1, store).unwrap();
+        service.engine.opened("unused-a");
+        let (engine, (begun, begins)) = (service.engine.clone(), std::sync::mpsc::channel());
+        let busy = std::thread::spawn(move || {
+            let first = crate::private_io::at_work("unused-a");
+            begun.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            engine.opened("unused-b");
+            drop(first);
+            let _second = crate::private_io::at_work("unused-b");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        begins.recv().unwrap();
+        assert!(!service.stop().unwrap(), "a thread is at work");
+        assert!(service.stop_unused().unwrap());
+        busy.join().unwrap();
     }
 
     /// A rental's runs are all projects', so its log says nothing of what one waits for, or that it goes.

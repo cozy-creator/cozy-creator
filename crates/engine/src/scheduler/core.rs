@@ -74,6 +74,12 @@ impl GpuRecord {
             .map_or(self.total_vram, |f| f.saturating_add(self.reclaimable));
         if self.total_vram > 0 { raw.min(self.total_vram) } else { raw }
     }
+    /// What `lease` leaves a model here. Its limit holds for all that the worker has on the GPU, CUDA and its reserve too; one for the whole
+    /// GPU limits nothing, and what's free lacks those already.
+    fn leased_room(&self, lease: &ExternalGpuLease) -> u64 {
+        let whole = self.total_vram > 0 && lease.vram_cap_bytes >= self.total_vram;
+        if whole { lease.vram_cap_bytes } else { lease.vram_cap_bytes.saturating_sub(LEAST_VRAM_BYTES) }
+    }
     pub(super) fn is_live(&self) -> bool {
         self.registered && !matches!(self.state, GpuState::Out { .. })
     }
@@ -86,11 +92,6 @@ fn least_width(spec: &JobSpec) -> usize {
 /// What an idle GPU has free at least for a job to be sent there: with less, no worker has room for CUDA and its reserve.
 /// A job starts with this little only where waiting would bring no more (`Core::asks`), and its worker knows what it really needs.
 const LEAST_VRAM_BYTES: u64 = 512 << 20;
-
-/// What a lease leaves a model: its limit holds for all that the worker has on the GPU, CUDA and its reserve too.
-fn leased_room(lease: &ExternalGpuLease) -> u64 {
-    lease.vram_cap_bytes.saturating_sub(LEAST_VRAM_BYTES)
-}
 
 /// The least `spec` can start with, as far as is known.
 fn least_vram(spec: &JobSpec) -> u64 {
@@ -372,7 +373,11 @@ impl Core {
             return 0;
         }
         let kept = if self.has_suspended_parent_on_gpu(gpu) { r.pinned } else { 0 };
-        has.min(leased_room(lease).saturating_sub(kept))
+        has.min(r.leased_room(lease).saturating_sub(kept))
+    }
+    /// What the lease leaves on each of its GPUs. One that's out of service counts, as it may come back: the lease is as large as before.
+    fn lease_rooms(&self, lease: &ExternalGpuLease) -> Vec<u64> {
+        self.gpus.values().filter(|r| lease.gpu_indices.contains(&r.ordinal)).map(|r| r.leased_room(lease)).collect()
     }
     fn lease_has_gpus(&self, gpus: &[PhysicalGpuId]) -> bool {
         self.external_lease.as_ref().is_none_or(|lease| {
@@ -386,14 +391,13 @@ impl Core {
         }) else {
             return false;
         };
-        // One that's out of service counts, as it may come back: the lease is as large as before.
-        let gpus = self.gpus.values().filter(|r| lease.gpu_indices.contains(&r.ordinal)).count();
+        let rooms = self.lease_rooms(lease);
         let mut waiting = self.queued.values().map(|e| &e.spec).chain(self.paused.values().map(|p| &p.spec));
-        !waiting.any(|spec| gpus >= least_width(spec) && least_vram(spec) <= leased_room(lease))
+        !waiting.any(|spec| rooms.iter().filter(|&&room| least_vram(spec) <= room).count() >= least_width(spec))
     }
     /// Compute `(job_id, min_vram_bytes, ideal_vram_bytes, gpu_count, priority)` for the
     /// highest-priority waiting (paused or queued) job when requesting a lease from an external
-    /// GPU arbiter. Both numbers have what its worker takes for itself in them.
+    /// GPU arbiter. Both numbers have what its worker takes for itself in them, up to the whole GPU.
     pub(super) fn external_lease_request_spec(&self) -> Option<(JobId, u64, u64, u32, Priority)> {
         let best = self
             .paused
@@ -411,7 +415,9 @@ impl Core {
         let min_vram = best.needs_vram_bytes.unwrap_or(best.per_rank_vram_bytes);
         let ideal_vram = best.effective_concurrent_vram_bytes().max(min_vram);
         let gpu_count = self.effective_widths(best).into_iter().max().unwrap_or(1).max(1);
-        Some((best.id, min_vram.saturating_add(LEAST_VRAM_BYTES), ideal_vram.saturating_add(LEAST_VRAM_BYTES), gpu_count, best.priority))
+        let largest = self.gpus.values().map(|r| if r.total_vram > 0 { r.total_vram } else { u64::MAX }).max().unwrap_or(u64::MAX);
+        let with_worker = |needs: u64| needs.saturating_add(LEAST_VRAM_BYTES).min(largest.max(needs));
+        Some((best.id, with_worker(min_vram), with_worker(ideal_vram), gpu_count, best.priority))
     }
 
     /// All currently parked GPU ancestors of `start`, walking `caller_id` through `running`
@@ -2157,7 +2163,7 @@ impl Core {
                 let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
                 format!(
                     "the GPU lease is too small for a run that another one called: it needs {:.2} GiB on {} GPU(s), and the lease gives {:.2} GiB on {}, less what its caller holds",
-                    gib(least), least_width(spec), gib(leased_room(lease)), lease.gpu_indices.len()
+                    gib(least), least_width(spec), gib(self.lease_rooms(lease).into_iter().max().unwrap_or(0)), lease.gpu_indices.len()
                 )
             }),
             _ => blocked(false),
@@ -2933,7 +2939,8 @@ impl Core {
             }
         }
 
-        let leased = |bytes: u64| self.external_lease.as_ref().map_or(bytes, |lease| if bytes > 0 { bytes.min(leased_room(lease)) } else { leased_room(lease) });
+        let largest = self.external_lease.as_ref().map(|lease| self.lease_rooms(lease).into_iter().max().unwrap_or(0));
+        let leased = |bytes: u64, room: Option<u64>| room.map_or(bytes, |room| if bytes > 0 { bytes.min(room) } else { room });
         let gpu_slots: Vec<GpuSlot> = self
             .ordered_gpus()
             .into_iter()
@@ -2964,7 +2971,7 @@ impl Core {
                 Some(GpuSlot {
                     gpu: g.clone(),
                     ordinal: r.ordinal,
-                    total_vram_bytes: leased(r.total_vram),
+                    total_vram_bytes: leased(r.total_vram, self.external_lease.as_ref().map(|lease| r.leased_room(lease))),
                     avail_vram_bytes: self.lease_room(&g, r, self.has_when_idle(&g)),
                     step_yield: r.step_yield,
                     warm_models: r.warm_models.clone(),
@@ -3004,7 +3011,7 @@ impl Core {
                 workload_tokens: p.spec.workload_tokens,
                 estimated_one_gpu_ms: remaining_one_gpu_ms,
                 cold_load_ms: p.spec.cold_load_ms,
-                per_rank_vram_bytes: leased(p.spec.per_rank_vram_bytes),
+                per_rank_vram_bytes: leased(p.spec.per_rank_vram_bytes, largest),
                 free_vram_bytes: self.asks(&p.spec),
                 per_rank_host_ram_bytes: p.spec.per_rank_host_ram_bytes,
                 paused_state_bytes: p.state_bytes,
@@ -3039,7 +3046,7 @@ impl Core {
                 workload_tokens: e.spec.workload_tokens,
                 estimated_one_gpu_ms: e.spec.estimated_one_gpu_ms,
                 cold_load_ms: e.spec.cold_load_ms,
-                per_rank_vram_bytes: leased(e.spec.per_rank_vram_bytes),
+                per_rank_vram_bytes: leased(e.spec.per_rank_vram_bytes, largest),
                 free_vram_bytes: self.asks(&e.spec),
                 per_rank_host_ram_bytes: e.spec.per_rank_host_ram_bytes,
                 paused_state_bytes: 0,
@@ -4636,6 +4643,16 @@ mod tests {
         assert!(dispatched(&short.apply(Tick(6), of(least - MIB))).is_empty() && short.held_external_lease_insufficient_for_waiting());
         assert_eq!(dispatched(&c.apply(Tick(6), of(least))), [JobId(1)]);
         assert_eq!(least, 1_203 * MIB + LEAST_VRAM_BYTES);
+
+        // One that needs nearly the whole GPU asks for no more than there is, and runs.
+        let mut c = leased(1, 0, 0);
+        let _ = c.apply(Tick(4), Event::ExternalLeaseReleased { lease_id: "lease-a".into() });
+        let mut large = job(2, Priority::Normal, "h3", vec![1]);
+        (large.per_rank_vram_bytes, large.needs_vram_bytes) = (24_269 * MIB, Some(24_269 * MIB));
+        assert!(dispatched(&c.apply(Tick(5), Event::SubmitJob(large))).is_empty());
+        let (_, least, ..) = c.external_lease_request_spec().unwrap();
+        assert_eq!(least, 24 * GIB);
+        assert_eq!(dispatched(&c.apply(Tick(6), of(least))), [JobId(2)]);
     }
 
     /// The GPU is asked back while a run waits for one that it called: both end first, with what it calls after that, and nothing else starts.
