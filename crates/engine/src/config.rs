@@ -30,6 +30,16 @@ pub struct Flags {
     /// bypasses pinned SHA-256 digest enforcement while still enforcing ABI/schema_hash/SM checks).
     #[arg(long = "allow-unpinned-kernels", hide = true)]
     pub allow_unpinned_kernels: bool,
+    /// Unix domain socket path for an external GPU lease arbiter (`cozy-arbiter/1`, Unix only).
+    #[arg(long = "gpu-arbiter-socket", value_name = "PATH")]
+    pub gpu_arbiter_socket: Option<PathBuf>,
+    /// Drop resident GPU weights and voluntarily release any held arbiter lease after N idle
+    /// seconds while keeping the engine warm in host RAM.
+    #[arg(long = "idle-vram-release-secs", value_name = "SECS")]
+    pub idle_vram_release_secs: Option<u64>,
+    /// Drain/flush engine state and exit cleanly (exit code 0) after N idle seconds.
+    #[arg(long = "idle-exit-secs", value_name = "SECS")]
+    pub idle_exit_secs: Option<u64>,
 }
 
 impl Flags {
@@ -80,6 +90,24 @@ pub(crate) struct Config {
     /// Explicit CLI override (`cozy machine serve --allow-unpinned-kernels`) permitting unpinned
     /// local kernel sidecars while keeping ABI/schema_hash/SM checks active (`cl-1446`).
     pub allow_unpinned_kernels: bool,
+    /// Optional Unix socket path for an external GPU lease arbiter (`cr-721`).
+    pub gpu_arbiter_socket: Option<PathBuf>,
+    /// Optional idle VRAM release threshold in seconds (`cr-721`).
+    pub idle_vram_release_secs: Option<u64>,
+    /// Optional idle clean-exit threshold in seconds (`cr-721`).
+    pub idle_exit_secs: Option<u64>,
+}
+
+/// The three settings of a GPU that another program hands out.
+pub(crate) fn arbiter_flags(flags: &Flags) -> io::Result<(Option<PathBuf>, Option<u64>, Option<u64>)> {
+    let (socket, release, exit) = (flags.gpu_arbiter_socket.clone(), flags.idle_vram_release_secs, flags.idle_exit_secs);
+    if socket.is_none() && (release.is_some() || exit.is_some()) {
+        return Err(invalid("--idle-vram-release-secs and --idle-exit-secs need --gpu-arbiter-socket"));
+    }
+    if cfg!(not(unix)) && socket.is_some() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "--gpu-arbiter-socket works on Linux and macOS only"));
+    }
+    Ok((socket, release, exit))
 }
 
 /// The one load, which declares the origins this machine fetches at a local address.
@@ -118,6 +146,9 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
         vault_quota_bytes: machine.vault_quota_bytes,
         encrypt_objects: encrypt_objects(Lifetime::Local, machine),
         allow_unpinned_kernels: false,
+        gpu_arbiter_socket: None,
+        idle_vram_release_secs: None,
+        idle_exit_secs: None,
     })
 }
 
@@ -206,6 +237,9 @@ fn from_loaded(
         vault_quota_bytes: machine.vault_quota_bytes,
         encrypt_objects: encrypt_objects(lifetime, machine),
         allow_unpinned_kernels: false,
+        gpu_arbiter_socket: None,
+        idle_vram_release_secs: None,
+        idle_exit_secs: None,
     })
 }
 
@@ -441,5 +475,20 @@ mod tests {
         assert!(!default.flags.allow_unpinned_kernels);
         let explicit = TestServe::try_parse_from(["serve", "--allow-unpinned-kernels"]).unwrap();
         assert!(explicit.flags.allow_unpinned_kernels);
+    }
+
+    #[test]
+    fn the_idle_flags_need_the_arbiter_socket() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct TestServe {
+            #[command(flatten)]
+            flags: super::Flags,
+        }
+        let read = |args: &[&str]| super::arbiter_flags(&TestServe::try_parse_from([&["serve"], args].concat()).unwrap().flags);
+        assert_eq!(read(&[]).unwrap(), (None, None, None));
+        assert!(read(&["--idle-exit-secs", "60"]).unwrap_err().to_string().contains("need --gpu-arbiter-socket"));
+        #[cfg(unix)]
+        assert_eq!(read(&["--gpu-arbiter-socket", "/run/a.sock", "--idle-exit-secs", "60"]).unwrap(), (Some("/run/a.sock".into()), None, Some(60)));
     }
 }
