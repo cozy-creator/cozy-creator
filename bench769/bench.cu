@@ -45,7 +45,9 @@ struct Lt {   // cuBLASLt's product: weight A (transposed), input B, BF16 out; t
         found.resize(most); int got = 0; const int e = cublasLtMatmulAlgoGetHeuristic(h, d, a, b, c, c, p, most, found.data(), &got); if (e || !got) printf("cuBLASLt offers nothing: status %d\n", e); found.resize(got); cublasLtMatmulPreferenceDestroy(p);
     }
     void scales(const void* ws, const void* xs) { CK(cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &ws, sizeof ws)); CK(cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &xs, sizeof xs)); }
-    void run(const void* w, const void* ws, const void* x, const void* xs, void* out, int i = 0) { scales(ws, xs); CK(cublasLtMatmul(h, d, wscale, w, a, x, b, zero, out, c, out, c, &found[i].algo, work, room, nullptr)); }
+    int best = 0;   // takes algorithm 67 with tile 24 where it's offered
+    void prefer(const char* want) { best = 0; for (size_t i = 0; i < found.size(); ++i) if (name(i).rfind(want, 0) == 0) { best = i; return; } }
+    void run(const void* w, const void* ws, const void* x, const void* xs, void* out, int i = -1) { if (i < 0) i = best; scales(ws, xs); CK(cublasLtMatmul(h, d, wscale, w, a, x, b, zero, out, c, out, c, &found[i].algo, work, room, nullptr)); }
     std::string name(int i) { std::string s; for (auto id : {CUBLASLT_ALGO_CONFIG_ID, CUBLASLT_ALGO_CONFIG_TILE_ID, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, CUBLASLT_ALGO_CONFIG_STAGES_ID, CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION}) { int v = -1; size_t z; cublasLtMatmulAlgoConfigGetAttribute(&found[i].algo, id, &v, sizeof v, &z); s += std::to_string(v) + "/"; } return s; }
     ~Lt() { cublasLtMatrixLayoutDestroy(a); cublasLtMatrixLayoutDestroy(b); cublasLtMatrixLayoutDestroy(c); cublasLtMatmulDescDestroy(d); cublasLtDestroy(h); }
 };
@@ -108,8 +110,9 @@ static void product(int m, Shape sh, double secs, bool all, int cold) {
 }
 static void duel(int m, Shape sh, double secs) {
     const int n = sh.n, k = sh.k; void* work = dev<char>(256u << 20); auto* x = dev<bf16>(size_t(m) * k); fill(x, size_t(m) * k, 1.f, 7, 977, 0); auto *xq = dev<uint8_t>(size_t(m) * k / 2), *xs = dev<uint8_t>(scale_bytes(m, k)); CK(cudaMemset(xs, 0, scale_bytes(m, k))); quant(x, one, xq, xs, m, k); CK(cudaDeviceSynchronize()); CK(cudaFree(x));
-    Weight w = weight(n, k, 0); auto* out = dev<bf16>(size_t(m) * n); Lt lt(work, m, n, k, w.s, xs); const float al = WMAX / 2688.f; printf("-- %s, in turns\n", sh.what);
-    std::vector<std::pair<const char*, std::function<void()>>> arms = {{"cuBLASLt", [&] { lt.run(w.q, w.s, xq, xs, out); }}};
+    Weight w = weight(n, k, 0); auto* out = dev<bf16>(size_t(m) * n); Lt lt(work, m, n, k, w.s, xs, 40); const float al = WMAX / 2688.f; printf("-- %s, in turns\n", sh.what);
+    std::vector<std::pair<const char*, std::function<void()>>> arms = {{"cuBLASLt's first", [&] { lt.run(w.q, w.s, xq, xs, out); }}};
+    for (const char* want : {"67/23/1/", "67/24/1/"}) for (size_t i = 0; i < lt.found.size(); ++i) if (lt.name(i).rfind(want, 0) == 0) { arms.push_back({want[4] == '3' ? "cuBLASLt 67, tile 23" : "cuBLASLt 67, tile 24", [&, i] { lt.run(w.q, w.s, xq, xs, out, i); }}); break; }
 #define ARM(N) if (gemm_##N) arms.push_back({"CUTLASS " #N, [&] { gemm_##N(xq, xs, w.q, w.s, out, m, n, k, al, 0, SMS, work, nullptr); }});
     ARM(c128) ARM(m256) ARM(mm256) ARM(sw256)
     timed(arms[0].second, 3 * secs); for (int turn = 0; turn < 3; ++turn) for (auto& a : arms) { timed(a.second, secs / 3); a.second(); char more[64]; snprintf(more, sizeof more, "turn %d error %.4f", turn, error(out, n, k)); say(a.first, m, n, k, timed(a.second, secs), more); }
@@ -126,22 +129,26 @@ static void step(int m, double secs) {
     auto swi = (Swiglu)slot("swiglu_bf16"); auto ada = (Adaln)slot("adaln_layer_norm_bf16"); if (!swi || !ada) return; const int d = 3072, ff = 9216, blocks = 6; void* work = dev<char>(256u << 20);
     auto *x = dev<bf16>(size_t(m) * d), *nx = dev<bf16>(size_t(m) * d), *h = dev<bf16>(size_t(m) * 2 * ff), *g = dev<bf16>(size_t(m) * ff), *qkv = dev<bf16>(size_t(m) * (3 * d)), *o1 = dev<bf16>(size_t(m) * d), *o2 = dev<bf16>(size_t(m) * d), *mod = dev<bf16>(2 * d), *wide = dev<bf16>(size_t(m) * (3 * d + 2 * ff));
     fill(x, size_t(m) * d, 1.f, 7, 977, 0); fill(mod, 2 * d, 0.1f, 3, 17, 5); auto *q = dev<uint8_t>(size_t(m) * ff / 2), *s = dev<uint8_t>(scale_bytes(m, ff)), *q2 = dev<uint8_t>(size_t(m) * ff / 2), *s2 = dev<uint8_t>(scale_bytes(m, ff)); struct B { Weight a, b, c, o, in, out, joined; }; std::vector<B> w; for (int i = 0; i < blocks; ++i) w.push_back({weight(d, d, 1), weight(d, d, 2), weight(d, d, 3), weight(d, d, 4), weight(2 * ff, d, 5), weight(d, ff, 6), weight(3 * d + 2 * ff, d, 7)});
-    Lt small(work, m, d, d, w[0].a.s, s), in(work, m, 2 * ff, d, w[0].in.s, s), out(work, m, d, ff, w[0].out.s, s), join(work, m, 3 * d + 2 * ff, d, w[0].joined.s, s);
+    Lt small(work, m, d, d, w[0].a.s, s, 40), in(work, m, 2 * ff, d, w[0].in.s, s, 40), out(work, m, d, ff, w[0].out.s, s, 40), join(work, m, 3 * d + 2 * ff, d, w[0].joined.s, s, 40);
     auto fast = [&](const void* from, int k, bool sw) { q_strip(from, one, q, s, m, k, 2, 8, true, sw, nullptr); };
     auto body = [&](bool quick, bool fused, bool joined) { for (int i = 0; i < blocks; ++i) { B& b = w[i];
         CK(ada(nx, x, nullptr, nullptr, mod, mod + d, m, d, m, 1e-6f, nullptr)); if (quick) fast(nx, d, false); else quant(nx, one, q, s, m, d);
         if (joined) join.run(b.joined.q, b.joined.s, q, s, wide); else { small.run(b.a.q, b.a.s, q, s, qkv); small.run(b.b.q, b.b.s, q, s, qkv + size_t(m) * d); small.run(b.c.q, b.c.s, q, s, qkv + size_t(m) * 2 * d); in.run(b.in.q, b.in.s, q, s, h); }
         if (fused) fast(h, ff, true); else { CK(swi(h, nullptr, g, m, ff, 0, 0, 1, nullptr)); if (quick) fast(g, ff, false); else quant(g, one, q, s, m, ff); }
         out.run(b.out.q, b.out.s, q, s, o2); if (quick) fast(qkv, d, false); else quant(qkv, one, q, s, m, d); small.run(b.o.q, b.o.s, q, s, o1); } };
-    std::map<int, std::unique_ptr<Lt>> inS, outS; auto stripes = [&](int count, GemmFn f) { const int part = m / count; if (!inS[count]) { inS[count].reset(new Lt(work, part, 2 * ff, d, w[0].in.s, s)); outS[count].reset(new Lt(work, part, d, ff, w[0].out.s, s)); }
+    const char* tile = "-"; std::map<int, std::unique_ptr<Lt>> inS, outS; auto stripes = [&](int count, GemmFn f) { const int part = m / count; if (!inS[count]) { inS[count].reset(new Lt(work, part, 2 * ff, d, w[0].in.s, s, 40)); outS[count].reset(new Lt(work, part, d, ff, w[0].out.s, s, 40)); }
+        for (Lt* l : {inS[count].get(), outS[count].get()}) l->prefer(tile);
         const float al = WMAX / 2688.f; auto mul = [&](Lt& lt, Weight& W, const uint8_t* xq, const uint8_t* xs, void* o, int rows, int n, int k) { if (f) f(xq, xs, W.q, W.s, o, rows, n, k, al, 0, SMS, work, nullptr); else lt.run(W.q, W.s, xq, xs, o); };
         for (int i = 0; i < blocks; ++i) { B& b = w[i]; CK(ada(nx, x, nullptr, nullptr, mod, mod + d, m, d, m, 1e-6f, nullptr)); fast(nx, d, false); mul(small, b.a, q, s, qkv, m, d, d); mul(small, b.b, q, s, qkv + size_t(m) * d, m, d, d); mul(small, b.c, q, s, qkv + size_t(m) * 2 * d, m, d, d);
             for (int t = 0; t < count; ++t) { const size_t at = size_t(t) * part; mul(*inS[count], b.in, q + at * d / 2, s + at * (d / 16), h, part, 2 * ff, d); q_strip(h, one, q2, s2, part, ff, 2, 8, true, true, nullptr); mul(*outS[count], b.out, q2, s2, o2 + at * d, part, d, ff); }
             fast(qkv, d, false); mul(small, b.o, q, s, o1, m, d, d); } };
     auto srow = [&](int count, const char* which, GemmFn f) { if (m / count % 128) return; const Row r = timed([&] { stripes(count, f); }, secs * 2); printf("%-26s fused, MLP in %2d stripes of %5d rows   %7.4f ms a block  %6.1f ms for 86  %4.0f MHz %3.0f W mem %3.0f %%\n", which, count, m / count, r.ms / blocks, r.ms / blocks * 86, r.mhz, r.watt, r.mem); fflush(stdout); };
     auto row = [&](const char* name, bool a, bool b, bool c) { const Row r = timed([&] { body(a, b, c); }, secs * 2); printf("%-60s %7.4f ms a block  %6.1f ms for 86  %4.0f MHz %3.0f W mem %3.0f %% why %llx\n", name, r.ms / blocks, r.ms / blocks * 86, r.mhz, r.watt, r.mem, r.why); fflush(stdout); };
-    printf("-- Klein's block without its attention, %d rows\n", m); for (int twice = 0; twice < 2; ++twice) { row("as in #6356", false, false, false); row("+ faster quantizer", true, false, false); row("+ SwiGLU in the same pass", true, true, false); row("+ Q, K, V and MLP in as one product", true, true, true);
-        for (int c : {1, 2, 3, 4, 6, 9, 11, 12, 22}) { srow(c, "cuBLASLt", nullptr); if (gemm_m256 && m / c % 256 == 0) srow(c, "CUTLASS m256", gemm_m256); } }
+    printf("-- Klein's block without its attention, %d rows\n", m);
+    for (int twice = 0; twice < 2; ++twice) for (const char* t : {"-", "67/24/1/"}) {
+        tile = t; for (Lt* l : {&small, &in, &out, &join}) l->prefer(t); if (*t != '-' && small.best == 0) { printf("(no algorithm 67 in this cuBLASLt)\n"); continue; } printf("cuBLASLt's %s\n", *t == '-' ? "first" : "67 with tile 24");
+        row("as in #6356 (its quantizer)", false, false, false); row("SwiGLU in the quantizer's pass", true, true, false); row("and Q, K, V and MLP in as one product", true, true, true);
+        for (int c : {1, 2, 3, 4, 6, 9, 12, 22}) srow(c, "in stripes", nullptr); }
 }
 int main(int argc, char** argv) {
     if (argc < 4) { printf("bench <library|-> <quant|prod|cold|algos|fixed|step> <rows> [seconds]\n"); return 1; } const std::string mode = argv[2]; const int m = atoi(argv[3]); const double secs = argc > 4 ? atof(argv[4]) : 0.9;

@@ -325,7 +325,7 @@ jobs:
           K=$PWD/third_party/comfy-kitchen/comfy_kitchen/backends/cuda; C=$PWD/third_party/cutlass; mkdir -p dist obj; cd bench769
           N="nvcc -std=c++20 -O3 --expt-relaxed-constexpr --generate-code arch=compute_120a,code=sm_120a --ptxas-options=-v -Xcompiler=-fPIC"
           $N -I $K -I $K/ops -c quant.cu -o ../obj/quant.o > ../dist/quant.log 2>&1 && $N -I $K -I $K/ops -c $K/ops/quantize_nvfp4.cu -o ../obj/up.o > ../dist/up.log 2>&1 && $N -c bench.cu -o ../obj/bench.o > ../dist/bench.log 2>&1 || { cat ../dist/*.log | tail -60; exit 1; }
-          cuobjdump -sass ../obj/quant.o > ../dist/quant.sass; cuobjdump -sass ../obj/up.o > ../dist/up.sass
+          cuobjdump -sass ../obj/quant.o > ../dist/quant.sass; cuobjdump -sass ../obj/up.o > ../dist/up.sass; nvcc -std=c++20 -O3 -arch=sm_120 -I $K -I $K/ops -c $K/ops/quantize_nvfp4.cu -o ../dist/up120.o; cuobjdump -sass ../dist/up120.o > ../dist/up120.sass
           P=cutlass::gemm::KernelTmaWarpSpecializedPingpong
           one() { name=$1; shift; timeout 1500 $N -I $C/include -I $C/tools/util/include -DNAME=$name "$@" -c cutlass_gemm.cu -o ../obj/$name.o > ../dist/$name.log 2>&1 && echo "$name built" || { echo "$name FAILED"; grep -m6 -E 'error|assert' ../dist/$name.log; rm -f ../obj/$name.o; }; }
           one c128 -DTM=128 -DTN=128 -DTK=128 & one m256 -DTM=256 -DTN=128 -DTK=128 & wait
