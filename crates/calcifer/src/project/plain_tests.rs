@@ -904,7 +904,7 @@ fn joined_render_records_take_note_when_in_flight_rewrite_is_canceled_cl1855() {
         .0;
         assert!(applied.applied && applied.errors.is_empty(), "{applied:?}");
 
-        // Idle ready machine holding Qwen-4 -> speculative rewrite enters Computing immediately.
+        // Idle ready machine holding Qwen-4; rewrite enters Computing once accepted with a GPU grant.
         super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
         has_qwen4(&api);
         let store = api.projects.store(&api, &project.id).await.unwrap();
@@ -935,26 +935,64 @@ fn joined_render_records_take_note_when_in_flight_rewrite_is_canceled_cl1855() {
         .await
         .expect("speculative rewrite run must be recorded");
         tokio::time::timeout(Duration::from_secs(10), async {
-            while api.enhancer.run_display_label(&rewrite_row.id).is_none()
-                || api.enhancer.is_run_waiting(&rewrite_row.id)
-            {
+            while api.enhancer.run_display_label(&rewrite_row.id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("speculative rewrite must register its box label");
+
+        // Let the fake machine accept the run and emit its GPU grant before waiting for Computing.
+        if rewrite_row.machine.is_none() {
+            store.place(rewrite_row.id.as_str(), "rental").unwrap();
+        }
+        store.mark_sent(rewrite_row.id.as_str(), "rental").unwrap();
+        let accepted = store
+            .accept(
+                rewrite_row.id.as_str(),
+                "rental",
+                &v1::RunState {
+                    id: rewrite_row.id.to_string(),
+                    number: 1,
+                    state: "running".into(),
+                    gpus: vec![0],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut frame = api.machines.live_frame("rental").unwrap();
+        frame.runs.push(v1::RunState {
+            id: rewrite_row.id.to_string(),
+            number: 1,
+            state: "running".into(),
+            gpus: vec![0],
+            ..Default::default()
+        });
+        api.machines.stream_test_frame("rental", frame);
+        {
+            let mut live = crate::lock(&api.calcifer.live);
+            let entry = live.entry(rewrite_row.id.clone()).or_default();
+            entry.had_gpu = true;
+            entry.width = 1;
+            entry.gpu_indices = vec![0];
+            entry.waits_no_more();
+        }
+        match accepted {
+            crate::store::Acceptance::Fresh(events) => api.calcifer.publish(&rewrite_row.id, events),
+            other => panic!("expected fake machine to accept speculative rewrite run, got {other:?}"),
+        }
+        let _ = api.calcifer.events.send((
+            rewrite_row.id.clone(),
+            ::api::calcifer::Event::Waiting { reason: String::new(), gpus: None },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while api.enhancer.is_run_waiting(&rewrite_row.id) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("speculative rewrite on idle machine must enter computing state");
-
-        if rewrite_row.machine.is_none() {
-            store.place(rewrite_row.id.as_str(), "rental").unwrap();
-        }
-        store.mark_sent(rewrite_row.id.as_str(), "rental").unwrap();
-        store
-            .accept(
-                rewrite_row.id.as_str(),
-                "rental",
-                &v1::RunState { id: rewrite_row.id.to_string(), number: 1, state: "running".into(), gpus: vec![0], ..Default::default() },
-            )
-            .unwrap();
 
         // Explicit render joins the computing rewrite (no duplicate enhance run submitted).
         super::render(
