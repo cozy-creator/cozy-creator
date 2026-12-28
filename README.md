@@ -96,6 +96,7 @@ cozy run seedvr2/upscale_image --file image=./photo.png
 ### Models, LoRAs and your computer
 
 ```sh
+cozy package ls      # what's built in, and packages on the Hub
 cozy model ls        # search the models on the Hub, and those you have
 cozy lora ls         # the same for LoRAs
 cozy top             # what's running, live
