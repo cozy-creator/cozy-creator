@@ -1676,5 +1676,9 @@ detailed_description:
         assert!(guide.contains("mouth movement follow the guide plate"));
         assert!(!guide.contains("never `N/A` when active source audio is locked"));
         assert!(!guide.contains("suppresses on-camera lip-sync"));
+        // A kept sound is never described, and music alone gives no mouth to follow.
+        assert!(guide.contains("always when `generate_audio` is `false`, also while the source's"));
+        assert!(guide.contains("mouth movement follow the guide plate (or `<Video N>`)."));
+        assert!(guide.contains("With only an `<Audio N>` and no guide plate"));
     }
 }
