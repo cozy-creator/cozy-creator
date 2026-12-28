@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use cozy_model_catalog::models::minimax_h3::{
-    EditInput, Fl2vaSegmentInput, GenerateInput, H3EditMode, H3Quality, Ref2vaSegmentInput,
+    EditInput, Fl2vaSegmentInput, GenerateInput, H3EditMode, H3KeyframeInput, H3Quality, Ref2vaSegmentInput,
     RegenerateShotInput, RetakeInput, UpscaleInput, VideoCompositeMode,
 };
 use cozy_model_catalog::models::orbit::OrbitInput;
@@ -39,7 +39,7 @@ use crate::upscale::{H3_UPSCALE_STARTS, UpscalePreset, UpscaleResolution};
 use crate::{
     CanvasSize, H3_AUDIO_CHANNELS, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH,
     H3_FPS, H3_FRAMES_PER_CHUNK, H3_LATENTS_PER_CHUNK, H3_MAX_DURATION_S, H3_MAX_FRAMES,
-    H3_MIN_DURATION_S, H3_MIN_FRAMES, MinimaxH3Variant, align_num_frames,
+    H3_MIN_DURATION_S, H3_MIN_FRAMES, KeyframeAnchor, MinimaxH3Variant, align_num_frames,
     audio_latent_num_frames, frames_for_duration, resolve_canvas_size, video_latent_num_frames,
 };
 
@@ -103,6 +103,42 @@ const H3_FRAME_GRID: FrameGrid = FrameGrid::new(
     H3_MIN_FRAMES,
     H3_MAX_FRAMES,
 );
+
+/// A picture that the video shows at one of its frames: it moves towards it and on from it. The first and the last one are such pictures too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinnedPicture {
+    pub at: KeyframeAnchor,
+    pub picture: MediaSource,
+}
+
+impl PinnedPicture {
+    fn ends(first: Option<&StagedMedia>, last: Option<&StagedMedia>) -> Vec<Self> {
+        let end = |field, at, media: Option<&StagedMedia>| MediaSource::from_opt_staged(field, media).map(|picture| Self { at, picture });
+        end("first_frame", KeyframeAnchor::First, first).into_iter().chain(end("last_frame", KeyframeAnchor::Last, last)).collect()
+    }
+
+    /// Its frame in a video of `frames`.
+    fn frame(&self, frames: u32) -> u32 {
+        match self.at {
+            KeyframeAnchor::First => 0,
+            KeyframeAnchor::At(frame) => frame,
+            KeyframeAnchor::Last => frames - 1,
+        }
+    }
+
+    /// `keyframes` by their times in a video of `frames`, which begins after `carried` frames of the take it goes on from. Each by its
+    /// number, also one at an end: that a request has any means Ref2VA, and `GENERATE_CALLS` brings its model by that alone.
+    fn at_times(keyframes: &[H3KeyframeInput], frames: u32, carried: u32) -> ModelResult<Vec<Self>> {
+        keyframes.iter().enumerate().map(|(n, keyframe)| {
+            let frame = carried + (keyframe.at_s * f64::from(H3_FPS)).round() as u32;
+            if frame >= frames {
+                let most = f64::from(frames - 1 - carried) / f64::from(H3_FPS);
+                return Err(ModelError::InvalidInput(format!("`keyframes[{n}].at_s`: {} s is past the video's last picture, at {most:.2} s", keyframe.at_s)));
+            }
+            Ok(Self { at: KeyframeAnchor::At(frame), picture: MediaSource::from_staged_media(&format!("keyframes[{n}].image"), &keyframe.image) })
+        }).collect()
+    }
+}
 
 /// Input media source carried in a prepared MiniMax-H3 request.
 #[derive(Debug, Clone, PartialEq)]
@@ -317,8 +353,8 @@ pub struct MinimaxH3Request {
     pub prompt: String,
     pub effective_prompt: String,
     pub references: Vec<H3ReferenceInput>,
-    pub first_frame: Option<MediaSource>,
-    pub last_frame: Option<MediaSource>,
+    /// The pictures it holds to on its way, its first and last one among them.
+    pub keyframes: Vec<PinnedPicture>,
     pub plate: Option<PlateMode>,
     pub guide_video: Option<MediaSource>,
     pub has_ref_anchor: bool,
@@ -432,16 +468,14 @@ pub enum H3ExecutionMode {
 }
 
 impl H3ExecutionMode {
-    #[allow(clippy::too_many_arguments)]
-    pub const fn resolve(
+    pub fn resolve(
         has_references: bool,
         is_plate_edit: bool,
         has_guide_video: bool,
         has_continuation: bool,
         has_pickup: bool,
         has_retake: bool,
-        has_first_frame: bool,
-        has_last_frame: bool,
+        keyframes: &[PinnedPicture],
     ) -> Self {
         if has_references
             || is_plate_edit
@@ -449,9 +483,10 @@ impl H3ExecutionMode {
             || has_continuation
             || has_pickup
             || has_retake
+            || keyframes.iter().any(|pinned| matches!(pinned.at, KeyframeAnchor::At(_)))
         {
             Self::Ref2va
-        } else if has_first_frame || has_last_frame {
+        } else if !keyframes.is_empty() {
             Self::Fl2va
         } else {
             Self::T2va
@@ -737,12 +772,13 @@ fn resolve_duration_and_frames(
     Ok((H3_DEFAULT_DURATION_S, aligned, false))
 }
 
-struct StandardH3Plan {
+struct StandardH3Plan<'a> {
     prompt: String,
     parsed_refs: Vec<ParsedPromptRef>,
     bound_count: usize,
-    first_frame: Option<MediaSource>,
-    last_frame: Option<MediaSource>,
+    keyframes: Vec<PinnedPicture>,
+    /// More of them, by their times.
+    timed_keyframes: &'a [H3KeyframeInput],
     plate: Option<PlateMode>,
     guide_video: Option<MediaSource>,
     continuation: Option<ContinuationRequest>,
@@ -765,14 +801,14 @@ struct StandardH3Plan {
     successor_carry_audio: bool,
 }
 
-impl Default for StandardH3Plan {
+impl Default for StandardH3Plan<'_> {
     fn default() -> Self {
         Self {
             prompt: String::new(),
             parsed_refs: Vec::new(),
             bound_count: 0,
-            first_frame: None,
-            last_frame: None,
+            keyframes: Vec::new(),
+            timed_keyframes: &[],
             plate: None,
             guide_video: None,
             continuation: None,
@@ -797,7 +833,7 @@ impl Default for StandardH3Plan {
     }
 }
 
-fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Request> {
+fn build_standard_h3_request(mut plan: StandardH3Plan<'_>) -> ModelResult<MinimaxH3Request> {
     let mut warnings = Vec::new();
     let mut guide_video = plan.guide_video;
     let anchor_ref_indices: Vec<usize> = plan
@@ -842,6 +878,11 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         guide_video.as_ref(),
         &mut warnings,
     )?;
+    let carried = plan.pickup.as_ref().map_or(0, |pickup| pickup.carry_frames);
+    plan.keyframes.extend(PinnedPicture::at_times(plan.timed_keyframes, num_frames, carried)?);
+    if (1..plan.keyframes.len()).any(|n| plan.keyframes[..n].iter().any(|earlier| earlier.frame(num_frames) == plan.keyframes[n].frame(num_frames))) {
+        return Err(ModelError::InvalidInput("two pictures are pinned to the same moment: `keyframes`, `first_frame` and `last_frame` count together".into()));
+    }
 
     let (references, call_prompt_opt) = if !plan.parsed_refs.is_empty() || is_plate_edit {
         let mut ignored_audio_names: Vec<String> = Vec::new();
@@ -913,7 +954,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
                 &prompt_refs,
                 &SegmentCallOptions {
                     forced,
-                    keyframes: plan.first_frame.is_some() || plan.last_frame.is_some(),
+                    keyframes: !plan.keyframes.is_empty(),
                     continues: picked_up || plan.retake.is_some(),
                     picked_up,
                     allow_audio_conditioning: allow_any_audio,
@@ -996,14 +1037,14 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         plan.continuation.is_some(),
         plan.pickup.is_some(),
         plan.retake.is_some(),
-        plan.first_frame.is_some(),
-        plan.last_frame.is_some(),
+        &plan.keyframes,
     );
+    let pinned_at = |at| plan.keyframes.iter().any(|pinned| pinned.at == at);
     let raw_synthesized_prompt = if execution_mode.is_base_mode() {
         h3_prompt::fl2va_prompt(
             &plan.prompt,
-            plan.first_frame.is_some(),
-            plan.last_frame.is_some(),
+            pinned_at(KeyframeAnchor::First),
+            pinned_at(KeyframeAnchor::Last),
             f64::from(duration_s),
         )
     } else if let Some(call_prompt) = call_prompt_opt {
@@ -1076,8 +1117,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         prompt: plan.prompt,
         effective_prompt,
         references,
-        first_frame: plan.first_frame,
-        last_frame: plan.last_frame,
+        keyframes: plan.keyframes,
         plate: plan.plate,
         guide_video,
         has_ref_anchor,
@@ -1155,8 +1195,8 @@ pub fn prepare_generate_request(
         prompt: input.prompt.text.clone(),
         parsed_refs,
         bound_count,
-        first_frame: MediaSource::from_opt_staged("first_frame", input.first_frame.as_ref()),
-        last_frame: MediaSource::from_opt_staged("last_frame", input.last_frame.as_ref()),
+        keyframes: PinnedPicture::ends(input.first_frame.as_ref(), input.last_frame.as_ref()),
+        timed_keyframes: &input.keyframes,
         continuation,
         pickup,
         explicit_frames: pickup_frames,
@@ -1300,8 +1340,7 @@ pub fn prepare_fl2va_segment_request(
     let canvas_wh = parse_positive_canvas_pair(&input.canvas)?;
     let req = build_standard_h3_request(StandardH3Plan {
         prompt: input.prompt.clone(),
-        first_frame: MediaSource::from_opt_staged("first_frame", input.first_frame.as_ref()),
-        last_frame: MediaSource::from_opt_staged("last_frame", input.last_frame.as_ref()),
+        keyframes: PinnedPicture::ends(input.first_frame.as_ref(), input.last_frame.as_ref()),
         explicit_duration_s: Some(input.duration_s as f64),
         canvas_wh,
         dim_overrides,
@@ -1405,8 +1444,7 @@ pub fn prepare_ref2va_segment_request(
         prompt: input.prompt.clone(),
         parsed_refs,
         bound_count,
-        first_frame: MediaSource::from_opt_staged("first_frame", input.first_frame.as_ref()),
-        last_frame: MediaSource::from_opt_staged("last_frame", input.last_frame.as_ref()),
+        keyframes: PinnedPicture::ends(input.first_frame.as_ref(), input.last_frame.as_ref()),
         continuation,
         pickup,
         explicit_frames: (input.frames > 0).then_some(input.frames as u32),
@@ -1490,8 +1528,7 @@ impl MinimaxH3Request {
                 preserve_white_margin: false,
                 began_s: None,
             }],
-            first_frame: Some(frame.clone()),
-            last_frame: Some(frame),
+            keyframes: [KeyframeAnchor::First, KeyframeAnchor::Last].map(|at| PinnedPicture { at, picture: frame.clone() }).into(),
             plate: None,
             guide_video: None,
             has_ref_anchor: false,
@@ -1529,8 +1566,7 @@ impl MinimaxH3Request {
             self.continuation.is_some(),
             self.pickup.is_some(),
             self.retake.is_some(),
-            self.first_frame.is_some(),
-            self.last_frame.is_some(),
+            &self.keyframes,
         )
     }
 
@@ -1618,8 +1654,7 @@ impl MinimaxH3Request {
         hints.set_feature("qwen3vl_mode", self.qwen3vl_mode_str());
         hints.set_feature("trunk", self.target_trunk().component_name());
         hints.set_feature("num_references", self.references.len());
-        hints.set_feature("has_first_frame", self.first_frame.is_some());
-        hints.set_feature("has_last_frame", self.last_frame.is_some());
+        hints.set_feature("keyframes", self.keyframes.len());
         hints.set_feature("has_guide_video", self.guide_video.is_some());
         hints.set_feature("has_continuation", self.continuation.is_some());
         hints.set_feature("has_pickup", self.pickup.is_some());
@@ -1725,15 +1760,7 @@ impl MinimaxH3Request {
         if self.explicit_dimensions {
             return;
         }
-        if let Some((iw, ih)) = self
-            .first_frame
-            .as_ref()
-            .and_then(MediaSource::probe_image_dimensions)
-            .or_else(|| {
-                self.last_frame
-                    .as_ref()
-                    .and_then(MediaSource::probe_image_dimensions)
-            })
+        if let Some((iw, ih)) = self.keyframes.iter().find_map(|pinned| pinned.picture.probe_image_dimensions())
             && let Some((w, h)) = resolve_canvas_from_media_dims(iw, ih)
         {
             self.width = w;
@@ -2856,6 +2883,26 @@ mod tests {
         assert!(validate_time_range("retake", -0.5, 2.0).is_err());
     }
 
+    /// `keyframes` are pinned to their own frames, beside the first and last picture, and a time without a picture of its own is refused.
+    #[test]
+    fn a_picture_with_a_time_is_pinned_to_that_frame() {
+        let asked = |keyframes: serde_json::Value| {
+            let input = GenerateInput::from_wire_value(json!({ "prompt": "She crosses the hall.", "duration_s": 5, "last_frame": "end_img", "keyframes": keyframes })).unwrap();
+            match prepare_generate_request(&input, (None, None)) {
+                Ok(MinimaxH3PreparedRequest::Standard(req)) => Ok(req),
+                Ok(_) => unreachable!(),
+                Err(refused) => Err(refused.to_string()),
+            }
+        };
+        let req = asked(json!([{ "image": "door_img", "at_s": 2.5 }])).unwrap();
+        assert_eq!(req.keyframes.iter().map(|pinned| pinned.at).collect::<Vec<_>>(), [KeyframeAnchor::Last, KeyframeAnchor::At(60)]);
+        assert_eq!(req.target_trunk(), MinimaxH3Variant::Ref2va);
+        assert!(asked(json!([{ "image": "door_img", "at_s": 5.125 }])).unwrap_err().contains("same moment"));
+        assert!(asked(json!([{ "image": "door_img", "at_s": 9 }])).unwrap_err().contains("past the video's last picture, at 5.12 s"));
+        assert_eq!(asked(json!([{ "image": "door_img", "at_s": 0 }])).unwrap().target_trunk(), MinimaxH3Variant::Ref2va);
+        assert_eq!(asked(json!([])).unwrap().target_trunk(), MinimaxH3Variant::Fl2va);
+    }
+
     /// One turn, pinned to its picture at both ends, under its caption alone. Its sound is computed with it: without that the picture is another.
     #[test]
     fn an_orbit_computes_its_sound_and_begins_and_ends_on_its_picture() {
@@ -2872,7 +2919,9 @@ mod tests {
         let (_, plan) = prepare_orbit_plan(&req, |_| Ok((64, 64, picture.clone()))).unwrap();
         let turn = build_orbit_h3_request(&req, &plan, &picture, 64, 64).unwrap();
         assert!(turn.generate_audio && !turn.export_av_context);
-        assert!(turn.first_frame.is_some() && turn.first_frame == turn.last_frame);
+        let [first, last] = turn.keyframes.as_slice() else { panic!("{:?}", turn.keyframes) };
+        assert_eq!((first.at, last.at), (KeyframeAnchor::First, KeyframeAnchor::Last));
+        assert_eq!(first.picture, last.picture);
         assert_eq!((turn.references.len(), turn.num_frames, turn.profile), (1, ORBIT_GENERATED_FRAMES, InferenceProfile::Quality));
         assert_eq!(turn.warnings, Vec::<String>::new());
         let tasks = "[keyframe completion + reference generation] ";

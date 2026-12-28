@@ -24,7 +24,7 @@ use crate::ref2va::{
 use crate::upscale::{LatentResizer3DConfig, Upscale2kPlan, latent_resizer_bytes};
 use crate::{
     H3_AUDIO_CHANNELS, H3_CANVAS_MULTIPLE, H3_FPS, H3_MAX_DURATION_S, H3_MAX_FRAMES,
-    H3_MIN_FRAMES, H3_PATCH_SIZE, H3SequenceGeometry, MinimaxH3Error, align_num_frames,
+    H3_MIN_FRAMES, H3_PATCH_SIZE, H3SequenceGeometry, KeyframeAnchor, MinimaxH3Error, align_num_frames,
     audio_latent_num_frames, video_latent_num_frames,
 };
 
@@ -211,9 +211,9 @@ impl MinimaxH3Request {
             stretches += 2;
         }
 
-        let last = self.last_frame.is_some()
-            || redo.as_ref().is_some_and(|redo| redo.plan.last_frame_anchor.is_some());
-        let keyframes = usize::from(self.first_frame.is_some()) + usize::from(last);
+        // A retake is held to the take's own frame at its end where no picture of its own is.
+        let own_end = self.keyframes.iter().any(|pinned| pinned.at == KeyframeAnchor::Last);
+        let keyframes = self.keyframes.len() + usize::from(!own_end && redo.as_ref().is_some_and(|redo| redo.plan.last_frame_anchor.is_some()));
         let seen = if self.qwen3vl_mode_str() == "fl2va" {
             reference_image_vision_tokens(self.width, self.height)
         } else {

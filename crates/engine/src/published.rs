@@ -4481,6 +4481,17 @@ mod tests {
         assert!(!h3_pickup_comps.contains(&"transformer".to_string()), "pickup ref2va must not pull fl2va transformer: {h3_pickup_comps:?}");
         assert_eq!(te_pickup_comps, vec!["text_encoder".to_string()]);
         assert_eq!(turbo_pickup_comps, vec!["ref2va_turbo".to_string()]);
+
+        // 4. Pictures at moments of their own are Ref2VA's as well, also with no reference, and one that stands at the start.
+        for at_s in [0.0, 2.5] {
+            let request = json!({"prompt": {"text": "a walk", "references": []}, "duration_s": 5.0, "keyframes": [{"image": "sha256:aa", "at_s": at_s}]});
+            let answers = needs::answers(generate, &request);
+            assert!(answers.unanswered.is_empty(), "unanswered: {:?}", answers.unanswered);
+            let needed = plan.needs(&needs::wants(&promoted, &[], "generate", &answers)).needed;
+            let h3 = comps_for(&needed, &h3_sha);
+            assert!(h3.contains(&"transformer_ref".to_string()) && !h3.contains(&"transformer".to_string()), "{at_s}: {h3:?}");
+            assert_eq!(comps_for(&needed, &turbo_sha), ["ref2va_turbo"]);
+        }
     }
 
     #[test]
