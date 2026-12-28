@@ -8234,8 +8234,7 @@ impl Walk {
             let fixed = input.contains_key("seed");
             let seeded = !fixed && maker.accepts.contains("seed");
             let holds = now
-                .asset(&name)
-                .and_then(|held| held.made_of(&inputs, seed, own_seed))
+                .made_of(&name, &inputs, seed, own_seed)
                 .map(|version| version.number);
             let going = now
                 .pending

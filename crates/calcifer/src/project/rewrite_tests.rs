@@ -991,6 +991,33 @@ fn a_box_renders_with_its_own_seed_after_another() {
     });
 }
 
+/// A take with a set seed isn't made twice, but asked for once its file is gone it's made again (cl-1862). One a machine keeps isn't gone.
+#[test]
+fn a_take_whose_file_is_gone_is_made_again_when_asked() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS, "seed": 5}, "rewriter": "off"})).await;
+        let first = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        sent(&project, &first).await;
+        lands(&api, &project, &first).await;
+        let kept = |machine: &str| {
+            project.folder.update_lock(|lock| {
+                let sha256 = lock.asset("shot").unwrap().version(1).unwrap().main().unwrap().clone();
+                lock.files.get_mut(&sha256).unwrap().machine = machine.into();
+            }).unwrap();
+        };
+        kept("studio");
+        for take in asked(&api, &project, json!({})).await.unwrap().takes {
+            assert!(decided(&project, &take).await.is_none(), "a machine has it");
+        }
+        kept("");
+        let again = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        assert_eq!(sent(&project, &again).await.version.number, 2);
+        api.down().await.unwrap();
+    });
+}
+
 /// A failed take asked again has its own seed, though another of its box failed after it, and no other take gets that one. `cozy render`
 /// joins the one with the seed it would go on with.
 #[test]
