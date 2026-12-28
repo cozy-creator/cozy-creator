@@ -434,7 +434,6 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
-            preserve_blank_edit: false,
         }
     }
 
@@ -453,6 +452,7 @@ mod tests {
                 slot_only: false,
                 asset_type: Some("character".into()),
                 metadata: Map::new(),
+                raw_ref: None,
             },
             AvailableAsset {
                 id: "ashlyn.face".into(),
@@ -467,6 +467,7 @@ mod tests {
                 slot_only: false,
                 asset_type: Some("character".into()),
                 metadata: Map::new(),
+                raw_ref: None,
             },
         ]
     }

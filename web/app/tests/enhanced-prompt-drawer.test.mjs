@@ -62,7 +62,9 @@ registerHooks({
 
 const {
   activeEnhancedModelKey,
+  buildEnhanceRequestBody,
   mergePinnedReferences,
+  removePinnedReference,
   selectActiveEnhancedEntry,
   skippedRefsPillText,
 } = await import("../src/canvas/EnhancedPromptDrawer.tsx")
@@ -242,6 +244,25 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
     assert.deepEqual(mergePinnedReferences(undefined, "ashlyn.face"), ["ashlyn.face"])
     assert.deepEqual(mergePinnedReferences(["ashlyn.face"], "ASHLYN.FACE"), ["ashlyn.face"])
     assert.deepEqual(mergePinnedReferences(["ashlyn.face"], "beach"), ["ashlyn.face", "beach"])
+
+    assert.deepEqual(removePinnedReference(["ashlyn.face", "beach"], "ASHLYN.FACE"), ["beach"])
+    assert.deepEqual(removePinnedReference(["ashlyn.face"], "ashlyn.face"), [])
+    assert.deepEqual(removePinnedReference(undefined, "ashlyn.face"), [])
+
+    // Omitting `pinnedReferences` leaves `pinned_references` absent (backend preserves pins);
+    // explicit `[]` sends `pinned_references: []` so unpinning the last pin clears it cleanly.
+    assert.deepEqual(buildEnhanceRequestBody({ speculative: true, force: false }), {
+      speculative: true,
+      force: false,
+    })
+    assert.deepEqual(
+      buildEnhanceRequestBody({ speculative: false, force: true, pinnedReferences: [] }),
+      { speculative: false, force: true, pinned_references: [] },
+    )
+    assert.deepEqual(
+      buildEnhanceRequestBody({ speculative: false, force: true, pinnedReferences: ["ashlyn.face"] }),
+      { speculative: false, force: true, pinned_references: ["ashlyn.face"] },
+    )
 
     assert.equal(matchOmittedReferenceLabel(["ashlyn.face"], "Ashlyn"), "Face skipped")
     assert.equal(matchOmittedReferenceLabel(["ashlyn.body"], "Ashlyn"), "Body skipped")

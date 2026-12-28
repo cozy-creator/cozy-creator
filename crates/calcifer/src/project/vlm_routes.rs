@@ -537,8 +537,29 @@ struct EnhanceAssetRequest {
     #[serde(default)]
     on: Vec<::api::calcifer::On>,
     /// Optional semantic reference IDs explicitly pinned via UI "Include" (`locked_include: true`, `cl-1851`).
+    /// - `None` (omitted): preserve existing saved pins on this box/model.
+    /// - `Some(ids)` (including `Some([])`): replace saved pins with `ids`, enabling toggle-off / unpinning.
     #[serde(default)]
-    pinned_references: Vec<String>,
+    pinned_references: Option<Vec<String>>,
+}
+
+fn resolve_effective_pinned_references(
+    existing: &[String],
+    requested: Option<&[String]>,
+) -> Vec<String> {
+    let Some(requested) = requested else {
+        return existing.to_vec();
+    };
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in requested {
+        let trimmed = raw.trim();
+        let key = trimmed.to_ascii_lowercase();
+        if !trimmed.is_empty() && seen.insert(key) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
 }
 
 pub(super) fn resolve_tool_interface(
@@ -691,13 +712,10 @@ pub(super) async fn enhance_asset(
             .get(&model_key)
             .map(|ep| ep.pinned_references.clone())
             .unwrap_or_default();
-        let mut effective_pinned = existing_pinned.clone();
-        for id in &asked.pinned_references {
-            let trimmed = id.trim();
-            if !trimmed.is_empty() && !effective_pinned.iter().any(|p| p == trimmed) {
-                effective_pinned.push(trimmed.to_owned());
-            }
-        }
+        let effective_pinned = resolve_effective_pinned_references(
+            &existing_pinned,
+            asked.pinned_references.as_deref(),
+        );
         let pins_changed = effective_pinned != existing_pinned;
 
         if !asked.force
@@ -1537,5 +1555,30 @@ mod tests {
         assert_eq!(compiled_qwen.media[0].role, "edit");
         assert_eq!(compiled_qwen.media[0].label, "<image1>");
         assert_eq!(compiled_qwen.media[0].asset, photo_sha);
+    }
+
+    #[test]
+    fn resolve_effective_pinned_references_preserves_on_none_and_supports_unpin_toggle_off() {
+        let existing = vec!["ashlyn.face".to_owned(), "beach".to_owned()];
+        // Omitted (`None`, e.g. speculative enhance or Refresh) keeps existing pins untouched.
+        assert_eq!(
+            resolve_effective_pinned_references(&existing, None),
+            existing
+        );
+        // Explicit subset removes toggled-off pin.
+        assert_eq!(
+            resolve_effective_pinned_references(&existing, Some(&["beach".to_owned()])),
+            vec!["beach".to_owned()]
+        );
+        // Explicit empty array clears all pins (toggle-off on last pinned reference).
+        assert!(resolve_effective_pinned_references(&existing, Some(&[])).is_empty());
+        // Deduplicates case-insensitively and trims whitespace.
+        assert_eq!(
+            resolve_effective_pinned_references(
+                &[],
+                Some(&[" ashlyn.face ".to_owned(), "ASHLYN.FACE".to_owned(), "".to_owned()])
+            ),
+            vec!["ashlyn.face".to_owned()]
+        );
     }
 }

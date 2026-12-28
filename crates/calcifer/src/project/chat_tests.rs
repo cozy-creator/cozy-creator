@@ -370,7 +370,7 @@ async fn plain_words_name_no_box() {
     for (plain, sent) in [(true, "And <title> again"), (false, "And Moby Dick again")] {
         let holding = super::Holding::new(api.calcifer.clone(), project.folder.dir.clone()).plain(plain);
         let fields = asked.as_object().unwrap().clone();
-        let (payload, _, warnings, _) = holding.bound(TOOL, "qwen3", "Qwen", write, fields, &clips, &[], &[]).await.unwrap();
+        let (payload, _, warnings, _, _) = holding.bound(TOOL, "qwen3", "Qwen", write, fields, &clips, &[], &[]).await.unwrap();
         assert_eq!(payload["prompt"]["text"], sent);
         if plain {
             assert_eq!((&payload["system"], &payload["messages"], &payload["prompt"]), (&asked["system"], &asked["messages"], &asked["prompt"]));
@@ -404,12 +404,161 @@ async fn a_run_goes_on_from_a_take_whose_rental_is_gone() {
         let callable = interface.callables.iter().find(|callable| callable.name == function).unwrap();
         let holding = super::Holding::new(api.calcifer.clone(), project.folder.dir.clone());
         let fields = asked.as_object().unwrap().clone();
-        let (payload, files, warnings, _) = holding.bound(function, "minimax-h3", "H3", callable, fields, &clips, &[], &[]).await.unwrap();
+        let (payload, files, warnings, _, _) = holding.bound(function, "minimax-h3", "H3", callable, fields, &clips, &[], &[]).await.unwrap();
         let take = Value::Object(payload).pointer(field).unwrap().clone();
         assert_eq!((&take["file"], &take["latents"]), (&json!(video), &Value::Null), "{function}");
         assert_eq!(files.len(), 1, "{function}");
         assert_eq!(warnings.iter().any(|said| said.contains("ended-rental")), warned, "{function}: {warnings:?}");
     }
+}
+
+/// `cozy run` inside a project passes the exact same expanded semantic prompt to Qwen-4 as a
+/// project box (`Doc::worded` text-box expansion + `<first_frame:...>` / deleted-box stripping).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cozy_run_in_project_sends_exact_same_expanded_semantic_prompt_as_project_box() {
+    use std::collections::{BTreeSet, HashMap};
+
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    make(
+        &api,
+        &project,
+        json!({
+            "name": "style_notes",
+            "exact": true,
+            "kind": "text",
+            "fields": { "text": "35mm Kodak Portra film, warm golden hour" }
+        }),
+    )
+    .await;
+    make(&api, &project, json!({"name": "Hero", "exact": true, "kind": "image", "fields": {}})).await;
+    make(&api, &project, json!({"name": "Photo", "exact": true, "kind": "image", "fields": {}})).await;
+
+    let hero_webp = strassen_media::encode_webp_rgba(&vec![180u8; 16 * 16 * 4], 16, 16).unwrap();
+    let first_webp = strassen_media::encode_webp_rgba(&vec![90u8; 16 * 16 * 4], 16, 16).unwrap();
+    let hero_file = root.path().join("hero.webp");
+    let first_file = root.path().join("first.webp");
+    std::fs::write(&hero_file, &hero_webp).unwrap();
+    std::fs::write(&first_file, &first_webp).unwrap();
+    let hero_sha = project.folder.keep(&hero_file).unwrap();
+    let first_sha = project.folder.keep(&first_file).unwrap();
+    project
+        .folder
+        .update_lock(|lock| {
+            lock.joined_import("Hero", "image", [("image".into(), hero_sha.clone())].into());
+            lock.joined_import("Photo", "image", [("image".into(), first_sha.clone())].into());
+        })
+        .unwrap();
+
+    let prompt_str =
+        "<Hero> standing by the harbor, <style_notes> <first_frame:Photo> <DeletedBox>";
+    make(
+        &api,
+        &project,
+        json!({
+            "name": "Shot",
+            "exact": true,
+            "kind": "video",
+            "fields": { "tool": "minimax-h3/generate", "prompt": prompt_str }
+        }),
+    )
+    .await;
+
+    let h3 = ::api::builtins::find("minimax-h3").unwrap();
+    let h3_iface = h3.interface();
+    let h3_call = h3_iface.callables.iter().find(|c| c.name == "generate").unwrap();
+    let reserved = h3_call
+        .tool
+        .as_ref()
+        .map(|t| t.reserved.clone())
+        .unwrap_or_default();
+
+    // 1. Project box path (`compile_project_bundle`).
+    let doc = super::format::Doc::load(&project.folder).unwrap();
+    let lock = project.folder.lock().unwrap();
+    let stand = doc.stand(&lock);
+    let shot_idx = doc.find("Shot").unwrap();
+    let shot_fields = doc.inputs_of(shot_idx);
+    let gone = BTreeSet::new();
+    let box_call = super::binder::Call {
+        name: "Shot",
+        tool: "minimax-h3/generate",
+        package: h3.package,
+        title: h3.spec.title,
+        callable: h3_call,
+        fields: &shot_fields,
+        reserved: &reserved,
+        doc: &doc,
+        own: Some(shot_idx),
+        lock: &lock,
+        stand: &stand,
+        gone: &gone,
+        pickup: None,
+        inline: &[],
+        enhanced: None,
+    };
+    let (box_bundle, _) = crate::enhance::compile_project_bundle(&box_call, &[])
+        .expect("box bundle compiles")
+        .expect("some box bundle");
+
+    // 2. Direct `cozy run` in project path (`runs::bind::bind` -> `compile_bound_bundle`).
+    let clips = crate::runs::clip::Clips {
+        dir: root.path().join("clips"),
+        home: api.machines.hubs.home().clone(),
+    };
+    let terms = crate::runs::bind::Terms {
+        input: Some(serde_json::Map::from_iter([("prompt".into(), json!(prompt_str))])),
+        inputs: vec![],
+        input_text: None,
+        assets: vec![],
+        fidelities: vec![],
+        loras: vec![],
+        key: "item10-test-key".into(),
+        paths: std::collections::BTreeMap::new(),
+        digests: None,
+        clips,
+        project: Some(super::Holding::new(api.calcifer.clone(), project.folder.dir.clone())),
+        artifacts: crate::runs::bind::ArtifactResolver::None,
+    };
+    let bound_run = crate::runs::bind::bind(
+        "minimax-h3/generate",
+        None,
+        h3.spec.title,
+        &h3_iface,
+        h3_call,
+        &terms,
+    )
+    .await
+    .expect("runs::bind::bind succeeds in project");
+    let run_kinds: HashMap<&str, &str> = bound_run
+        .files
+        .iter()
+        .filter_map(|f| {
+            let kind = f.media_type.split('/').next()?;
+            matches!(kind, "image" | "video" | "audio").then_some((f.shown.as_str(), kind))
+        })
+        .collect();
+    let (run_bundle, _) = crate::enhance::compile_bound_bundle(
+        h3.package,
+        h3_call,
+        &bound_run.payload,
+        bound_run.raw_prompt_text.as_deref(),
+        &bound_run.explicit_fields,
+        &run_kinds,
+    )
+    .expect("run bundle compiles");
+
+    assert_eq!(
+        box_bundle.human_prompt,
+        "<Hero> standing by the harbor, 35mm Kodak Portra film, warm golden hour"
+    );
+    assert_eq!(
+        run_bundle.human_prompt, box_bundle.human_prompt,
+        "cozy run in a project must pass the exact same expanded semantic prompt to Qwen-4 as a project box"
+    );
+    assert!(!run_bundle.human_prompt.contains("<style_notes>"));
+    assert!(!run_bundle.human_prompt.contains("<first_frame:Photo>"));
+    assert!(!run_bundle.human_prompt.contains("<DeletedBox>"));
 }
 
 /// Runs `test` on Calcifer's own stack size, which submitting a run and a walk need in a debug build (`serve::runtime`, cl-1069).

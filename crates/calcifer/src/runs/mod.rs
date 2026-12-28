@@ -1139,9 +1139,22 @@ impl Unwritten {
                 true,
             );
             // Never apply a rewrite that dropped below the tool's required reference minimum
-            // (e.g. `minimax-h3/edit` character_swap / head_swap / motion_transfer or `orbit`).
-            if let Some(min) = bundle.ref_limits.as_ref().and_then(|l| l.min_total)
-                && bundle.selectable_asset_ids().len() >= min
+            // (e.g. `minimax-h3/edit` character_swap / head_swap / motion_transfer — explicit or
+            // inferred by Qwen-4 — or `orbit`).
+            let min_refs =
+                ::api::invocation_plan::effective_min_references(bundle, &bound.applied_params)
+                    .or_else(|| {
+                        ::api::invocation_plan::effective_min_references(bundle, &made.params)
+                    });
+            let inferred_requires_ref = bundle.edit_mode.is_none()
+                && bound
+                    .applied_params
+                    .get("edit")
+                    .or_else(|| made.params.get("edit"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|m| ::api::invocation_plan::edit_mode_requires_reference(Some(m)));
+            if let Some(min) = min_refs
+                && (bundle.selectable_asset_ids().len() >= min || inferred_requires_ref)
                 && bound.references.len() < min
             {
                 return None;
@@ -1572,6 +1585,15 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             false => ask.plain.then(|| "off".into()),
         };
     }
+    let media_kinds: std::collections::HashMap<&str, &str> = submit
+        .spec
+        .inputs
+        .iter()
+        .filter_map(|inp| {
+            let kind = inp.media_type.split('/').next()?;
+            matches!(kind, "image" | "video" | "audio").then_some((inp.digest.as_str(), kind))
+        })
+        .collect();
     if purpose == For::Run
         && ask.warm.is_none()
         && !ask.recipes
@@ -1586,6 +1608,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             bound_payload,
             raw_prompt_text.as_deref(),
             &explicit_fields,
+            &media_kinds,
         )
     {
         let prompt = crate::enhance::PromptFor {
@@ -4837,8 +4860,15 @@ pub(crate) mod tests {
             }),
         )
         .unwrap();
-        let canonical = crate::enhance::compile_bound_prompt(klein_call, &payload)
-            .expect("compile_bound_prompt extracts structured prompt");
+        let (_, canonical) = crate::enhance::compile_bound_bundle(
+            "flux.3-klein",
+            klein_call,
+            &payload,
+            None,
+            &std::collections::BTreeSet::new(),
+            &std::collections::HashMap::new(),
+        )
+        .expect("compile_bound_bundle extracts structured prompt");
         assert_eq!(canonical.prompt, "Put image 1 on a skateboard");
         assert_eq!(canonical.media.len(), 1);
         assert_eq!(canonical.media[0].label, "image 1");
@@ -4909,6 +4939,7 @@ pub(crate) mod tests {
                     slot_only: false,
                     asset_type: Some("character".into()),
                     metadata: Map::new(),
+                    raw_ref: None,
                 },
                 AvailableAsset {
                     id: "hero.face".into(),
@@ -4923,6 +4954,7 @@ pub(crate) mod tests {
                     slot_only: false,
                     asset_type: Some("character".into()),
                     metadata: Map::new(),
+                    raw_ref: None,
                 },
             ],
             target_model: format!("{wasm_pkg}/generate"),
@@ -4963,7 +4995,6 @@ pub(crate) mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
-            preserve_blank_edit: false,
         };
 
         let rewriting: crate::enhance::Rewriting = serde_json::from_value(json!({
@@ -5081,6 +5112,220 @@ pub(crate) mod tests {
         assert_eq!(reordered_inputs[0].field, "prompt.references.0.file");
         assert_eq!(reordered_inputs[1].digest, digest_body);
         assert_eq!(reordered_inputs[1].field, "prompt.references.1.file");
+    }
+
+    #[test]
+    fn cozy_run_rewrite_preserves_caller_reference_objects_unnamed_pictures_and_typeless_videos() {
+        use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+        use super::{Unwritten, bind, v1};
+        use ::api::canonical_prompt::EnhancerMode;
+        use serde_json::{Map, Value, json};
+
+        let h3 = ::api::builtins::find("minimax-h3").expect("minimax-h3");
+        let h3_iface = h3.interface();
+        let h3_call = h3_iface.callables.iter().find(|c| c.name == "generate").unwrap();
+
+        let img_digest = format!("sha256:{}", "1".repeat(64));
+        let vid_digest = format!("sha256:{}", "2".repeat(64));
+        let aud_digest = format!("sha256:{}", "3".repeat(64));
+
+        // Caller sends:
+        // 1. Voice audio ref with `voice_owner` + `began_s`
+        // 2. Video ref WITHOUT `type`, carrying `use_audio: true` + `box`
+        // 3. Unnamed picture ref (no `key`)
+        let voice_ref = json!({
+            "key": "Voice",
+            "type": "audio",
+            "file": aud_digest,
+            "voice_owner": "<Subject 1>",
+            "began_s": 2.5
+        });
+        let video_ref = json!({
+            "key": "Clip",
+            "file": vid_digest,
+            "use_audio": true,
+            "box": [0.1, 0.2, 0.8, 0.9]
+        });
+        let unnamed_pic_ref = json!({
+            "file": img_digest,
+            "role": "reference"
+        });
+
+        let payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "Speaker with <Voice> matching <Clip>",
+                "references": [voice_ref, video_ref, unnamed_pic_ref]
+            },
+            "hear_source_audio": true,
+            "generate_audio": true
+        }))
+        .unwrap();
+
+        let media_kinds = HashMap::from([
+            (img_digest.as_str(), "image"),
+            (vid_digest.as_str(), "video"),
+            (aud_digest.as_str(), "audio"),
+        ]);
+        let explicit = ::api::param_inference::collect_explicit_fields(&payload);
+        let (bundle, canonical) = crate::enhance::compile_bound_bundle(
+            h3.package,
+            h3_call,
+            &payload,
+            Some("Speaker with <Voice> matching <Clip>"),
+            &explicit,
+            &media_kinds,
+        )
+        .expect("bundle compiled");
+
+        // Unnamed picture is NEVER silently skipped, and typeless video is inferred as "video" (NOT "image")!
+        assert_eq!(bundle.available_assets.len(), 3);
+        assert_eq!(bundle.available_assets[0].id, "Voice");
+        assert_eq!(bundle.available_assets[0].kind, "audio");
+        assert_eq!(bundle.available_assets[1].id, "Clip");
+        assert_eq!(bundle.available_assets[1].kind, "video");
+        assert_eq!(bundle.available_assets[2].id, "ref_3");
+        assert_eq!(bundle.available_assets[2].kind, "image");
+
+        // Qwen-4 wire input only attaches the image digest (never the typeless video or audio)
+        // and does not leak internal `raw_ref`.
+        let wire = crate::enhance::build_bundle_enhancer_input(
+            &bundle,
+            "qwen4",
+            "minimax-h3/generate",
+            None,
+            None,
+            vec![],
+            &[],
+        );
+        assert_eq!(wire["images"], json!([img_digest]));
+        for asset in wire["available_assets"].as_array().unwrap() {
+            assert!(asset.get("raw_ref").is_none(), "raw_ref must not be sent to Qwen-4");
+        }
+        assert_eq!(canonical.media[1].kind, "video");
+
+        // Round-trip Unwritten through JSON persistence (SQLite job path) and apply a rewrite.
+        let rewriting: crate::enhance::Rewriting = serde_json::from_value(json!({
+            "target": "_/prompt-enhancer/enhance",
+            "input": wire,
+            "cache_key": "item9-h3-test",
+            "mode": EnhancerMode::Qwen4,
+            "label": "Qwen-4",
+            "inferable_params": [],
+            "bundle": bundle,
+            "pinned_references": [],
+            "model": "MiniMax-H3",
+            "in_form": false
+        }))
+        .unwrap();
+        let unwritten = Unwritten {
+            rewriting,
+            field: "prompt".into(),
+            package: h3.package.into(),
+            entrypoint: "generate".into(),
+            explicit_fields: explicit,
+            callable_doc: None,
+        };
+        let encoded = serde_json::to_vec(&unwritten).unwrap();
+        let unwritten: Unwritten = serde_json::from_slice(&encoded).unwrap();
+
+        let spec = v1::RunSpec {
+            payload: Some(bind::json_object(&payload)),
+            inputs: vec![
+                v1::InputFile {
+                    field: "prompt.references.0.file".into(),
+                    digest: aud_digest.clone(),
+                    length: 512,
+                    media_type: "audio/wav".into(),
+                    order: 0,
+                },
+                v1::InputFile {
+                    field: "prompt.references.1.file".into(),
+                    digest: vid_digest.clone(),
+                    length: 2048,
+                    media_type: "video/mp4".into(),
+                    order: 1,
+                },
+                v1::InputFile {
+                    field: "prompt.references.2.file".into(),
+                    digest: img_digest.clone(),
+                    length: 1024,
+                    media_type: "image/png".into(),
+                    order: 2,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let made = crate::enhance::EnhancedResult {
+            prompt: "subject_definitions:\n<Subject 1> is the speaker in <ref_3>.\n<Voice> is the voice-timbre reference for <Subject 1>.\n<Clip> is the motion clip.\n\ndetailed_description:\n[Shot 1] <Subject 1> speaks <d>[English] Hello.</d>".into(),
+            rewriter: "qwen4".into(),
+            rewriter_label: "Qwen-4".into(),
+            checkpoint: String::new(),
+            reused: false,
+            timing_ms: 50,
+            params: BTreeMap::new(),
+            selected_references: vec!["Voice".into(), "Clip".into(), "ref_3".into()],
+            omitted_references: vec![],
+            pinned_references: vec![],
+        };
+        let applied = unwritten
+            .apply_plan_spec(&spec, &made)
+            .expect("apply_plan_spec succeeds for H3");
+        let sent: Value = serde_json::from_str(applied.payload.get()).unwrap();
+        let refs = sent["prompt"]["references"].as_array().unwrap();
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[0], voice_ref, "voice_owner and began_s must survive intact");
+        assert_eq!(refs[1], video_ref, "use_audio, box, and absent type must survive intact");
+        assert!(refs[1].get("type").is_none(), "typeless video must not be coerced to image");
+        assert_eq!(refs[2], unnamed_pic_ref, "unnamed picture must survive intact without fabricated key");
+        assert!(refs[2].get("key").is_none());
+
+        // Also test unnamed picture reference on Klein (positional label `image 1`) with rewrite.
+        let klein = ::api::builtins::find("flux.3-klein").expect("flux.3-klein");
+        let klein_iface = klein.interface();
+        let klein_call = klein_iface.callables.iter().find(|c| c.name == "image").unwrap();
+        let klein_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "Portrait of image 1",
+                "references": [unnamed_pic_ref]
+            }
+        }))
+        .unwrap();
+        let (klein_bundle, _) = crate::enhance::compile_bound_bundle(
+            klein.package,
+            klein_call,
+            &klein_payload,
+            Some("Portrait of image 1"),
+            &BTreeSet::new(),
+            &media_kinds,
+        )
+        .unwrap();
+        assert_eq!(klein_bundle.available_assets.len(), 1);
+        assert_eq!(klein_bundle.available_assets[0].id, "ref_1");
+        let klein_plan = ::api::invocation_plan::InvocationPlan {
+            references: Some(vec![::api::invocation_plan::SelectedRef::new("ref_1")]),
+            params: BTreeMap::new(),
+            prompt: ::api::invocation_plan::PromptBody::Text("Warm 35mm portrait of <ref_1>.".into()),
+        };
+        let klein_spec = klein_call
+            .request
+            .fields
+            .iter()
+            .find_map(|f| match f.ty.plain() {
+                ::api::interface::Type::Prompt(s) => Some(s),
+                _ => None,
+            });
+        let bound_klein = ::needs::bind_invocation_plan(
+            &klein_bundle,
+            klein_plan,
+            klein_call,
+            klein_spec,
+            &klein_payload,
+            true,
+        );
+        assert_eq!(bound_klein.prompt_text, "Warm 35mm portrait of image 1.");
+        assert_eq!(bound_klein.references, vec![unnamed_pic_ref]);
     }
 }
 

@@ -26,13 +26,14 @@ pub mod official;
 pub mod schema;
 pub mod validate;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
-use api::canonical_prompt::{CanonicalMedia, CanonicalPrompt};
+use api::canonical_prompt::{CanonicalMedia, CanonicalPrompt, contains_media_label};
 use api::invocation_plan::{
     AssetRole, AvailableAsset, InvocationPlan, PromptBody, PromptBundle, RefLimits, SelectedRef,
-    edit_mode_requires_reference, missing_selected_tags, resolve_plan_references,
+    edit_mode_requires_reference, effective_min_references, expand_semantic_tags,
+    missing_selected_tags, resolve_plan_references,
 };
 use api::param_inference::{
     InferableParamSpec, extract_json_object_lenient, sanitize_param_value, strip_markdown_fence,
@@ -62,7 +63,7 @@ pub use official::{
 pub use schema::build_invocation_plan_schema;
 pub use validate::{
     ValidationError, holds_notes, read_rewrite, validate_enhanced_output, validate_prompt_body,
-    validate_prompt_text,
+    validate_prompt_text, validate_semantic_tags_and_slots,
 };
 
 /// Typed output returned by `_/prompt-enhancer/enhance`.
@@ -194,8 +195,12 @@ fn parse_available_assets(raw_assets: &[Value]) -> Vec<AvailableAsset> {
         .collect()
 }
 
-fn media_to_available_assets(media: &[CanonicalMedia]) -> Vec<AvailableAsset> {
-    media
+fn media_to_available_assets(
+    media: &[CanonicalMedia],
+    lock_all_selectable: bool,
+) -> (Vec<AvailableAsset>, HashMap<String, String>) {
+    let mut legacy_labels = HashMap::new();
+    let assets = media
         .iter()
         .enumerate()
         .map(|(idx, m)| {
@@ -220,6 +225,10 @@ fn media_to_available_assets(media: &[CanonicalMedia]) -> Vec<AvailableAsset> {
                         | AssetRole::Keyframe
                 );
             let locked_edit = role == AssetRole::Edit && !slot_only;
+            let locked_include = locked_edit || (lock_all_selectable && !slot_only);
+            if !slot_only && !trimmed_label.is_empty() {
+                legacy_labels.insert(id.clone(), trimmed_label.to_owned());
+            }
             AvailableAsset {
                 id,
                 group: None,
@@ -229,13 +238,15 @@ fn media_to_available_assets(media: &[CanonicalMedia]) -> Vec<AvailableAsset> {
                 description: m.description.clone(),
                 mentioned: true,
                 locked_edit,
-                locked_include: locked_edit,
+                locked_include,
                 slot_only,
                 asset_type: None,
                 metadata: Map::new(),
+                raw_ref: None,
             }
         })
-        .collect()
+        .collect();
+    (assets, legacy_labels)
 }
 
 fn raw_image_digests_from_input(input: &prompt_enhancer::EnhanceInput) -> Vec<String> {
@@ -587,10 +598,16 @@ fn whole(answer: &ChildCallResponse) -> std::result::Result<&str, Unused> {
 
 /// Parse and validate Qwen-4's `InvocationPlan` JSON (`{ references, params, prompt }`) against
 /// `bundle` and `form`. Accepts BOTH native nested JSON objects and strings for `prompt`.
+///
+/// When `legacy_media_labels` is `Some` (caller sent the legacy `media` form without
+/// `available_assets`, e.g. SDKs or in-flight runs during upgrades), semantic `<id>` tags are
+/// expanded back to the caller's exact given native labels (e.g. `image 1`, NOT `<image 1>`, for
+/// Klein and Ideogram) and EVERY given label must survive intact without omission.
 fn read_qwen4_plan(
     bundle: &PromptBundle,
     form: PromptForm,
     answer: &ChildCallResponse,
+    legacy_media_labels: Option<&HashMap<String, String>>,
 ) -> std::result::Result<(InvocationPlan, Vec<SelectedRef>), Unused> {
     let raw = whole(answer)?;
     let stripped = api::think::strip_think_blocks(raw);
@@ -658,7 +675,9 @@ fn read_qwen4_plan(
         Some(_) => return Err(Unused::from("its \"params\" must be an object")),
     };
 
-    // 4. Validate references against allowlist (`bundle.available_assets`) and `ref_limits`.
+    // 4. Validate references against allowlist (`bundle.available_assets`) and `ref_limits`,
+    //    including when Qwen-4 itself inferred an edit mode requiring a reference (e.g.
+    //    `character_swap` / `head_swap` / `motion_transfer` on `minimax-h3/edit`).
     let resolved = resolve_plan_references(bundle, parsed_refs.as_deref(), &prompt_body);
     if !resolved.unknown_ids.is_empty() {
         let valid = bundle.selectable_asset_ids();
@@ -679,21 +698,62 @@ fn read_qwen4_plan(
     if let Some(limit_err) = resolved.exceeded_limits {
         return Err(ValidationError::RefLimitExceeded(limit_err).into());
     }
+    if let Some(min) = effective_min_references(bundle, &params) {
+        let inferred_requires = params
+            .get("edit")
+            .and_then(Value::as_str)
+            .is_some_and(|m| edit_mode_requires_reference(Some(m)));
+        let available_selectable = bundle.selectable_asset_ids().len();
+        if (available_selectable >= min || inferred_requires) && resolved.selected.len() < min {
+            return Err(ValidationError::RefLimitExceeded(format!(
+                "selected {} reference{}, below required minimum of {min}",
+                resolved.selected.len(),
+                if resolved.selected.len() == 1 { "" } else { "s" }
+            ))
+            .into());
+        }
+    }
 
     // 5. Validate `prompt` body against `form` and protective invariants.
     let has_selected_refs = !resolved.selected.is_empty();
-    let validated_body =
+    let mut validated_body =
         validate_prompt_body(prompt_body, form, has_selected_refs, &bundle.human_prompt)?;
 
-    // 6. Verify every reference Qwen-4 chose in `references` actually has its semantic `<id>` or
-    //    `<group>` tag present in `prompt` — otherwise retry once with the exact missing tag(s).
+    // 6. Enforce reference grounding & tag hygiene:
+    //    - Legacy `media` callers cannot observe `references[]` or run Stage 3 expansion, so
+    //      restore exact given native labels (e.g. `image 1`, NOT `<image 1>`) and require every
+    //      given label to survive intact.
+    //    - Modern semantic `PromptBundle` callers require every chosen asset to be cited, ZERO
+    //      hallucinated/unknown `<...>` tags (`<Bob>`, `<mara.back>`, `<plate>`), and ZERO stray
+    //      native slot labels (`image 3`, `Picture 1`, `<image1>`, `<Picture 1>`).
     let selected_assets: Vec<&AvailableAsset> = resolved.selected.iter().map(|(a, _)| *a).collect();
-    let missing_tags = missing_selected_tags(&selected_assets, &validated_body);
-    if !missing_tags.is_empty() {
-        return Err(Unused::from(format!(
-            "it selected reference(s) {} without citing them in `prompt` (cite each chosen semantic tag or omit unused optional references)",
-            missing_tags.join(", ")
-        )));
+    if let Some(label_map) = legacy_media_labels {
+        expand_semantic_tags(&mut validated_body, bundle, &selected_assets, label_map);
+        let rendered = validated_body.to_rendered_string();
+        for asset in &selected_assets {
+            if let Some(expected_label) = label_map.get(&asset.id)
+                && !expected_label.is_empty()
+                && !contains_media_label(&rendered, expected_label)
+            {
+                return Err(ValidationError::MissingMediaLabel(expected_label.clone()).into());
+            }
+        }
+    } else {
+        let missing_tags = missing_selected_tags(&selected_assets, &validated_body);
+        if !missing_tags.is_empty() {
+            return Err(Unused::from(format!(
+                "it selected reference(s) {} without citing them in `prompt` (cite each chosen semantic tag or omit unused optional references)",
+                missing_tags.join(", ")
+            )));
+        }
+        validate_semantic_tags_and_slots(
+            &validated_body,
+            &selected_assets,
+            &bundle.target_model,
+            form,
+            &bundle.human_prompt,
+            !bundle.selectable_asset_ids().is_empty(),
+        )?;
     }
 
     let final_refs: Vec<SelectedRef> = resolved
@@ -987,9 +1047,13 @@ pub mod ops {
             // `<__media__>` vision markers, constrain output with `Grammar::JsonSchema` for
             // `{ "references", "params", "prompt" }`, and validate cleanly without prose-scraping.
             let mut available_assets = parse_available_assets(&input.available_assets);
-            if available_assets.is_empty() && !media.is_empty() {
-                available_assets = media_to_available_assets(&media);
-            }
+            let legacy_media_labels = if available_assets.is_empty() && !media.is_empty() {
+                let (assets, labels) = media_to_available_assets(&media, true);
+                available_assets = assets;
+                Some(labels)
+            } else {
+                None
+            };
             let input_image_digests = raw_image_digests_from_input(&input);
             if available_assets.is_empty() && !input_image_digests.is_empty() {
                 available_assets = input_image_digests
@@ -1012,6 +1076,7 @@ pub mod ops {
                         slot_only: false,
                         asset_type: None,
                         metadata: Map::new(),
+                        raw_ref: None,
                     })
                     .collect();
             }
@@ -1068,6 +1133,21 @@ pub mod ops {
                 let limits = ref_limits.get_or_insert_with(RefLimits::default);
                 limits.min_total = Some(limits.min_total.unwrap_or(1).max(1));
             }
+            if legacy_media_labels.is_some() {
+                let selectable_count = available_assets
+                    .iter()
+                    .filter(|a| a.is_selectable_reference())
+                    .count();
+                if selectable_count > 0 {
+                    let limits = ref_limits.get_or_insert_with(RefLimits::default);
+                    limits.min_total = Some(
+                        limits
+                            .min_total
+                            .unwrap_or(selectable_count)
+                            .max(selectable_count),
+                    );
+                }
+            }
             let mut bundle = PromptBundle {
                 human_prompt: prompt_trimmed.to_owned(),
                 available_assets,
@@ -1082,7 +1162,6 @@ pub mod ops {
                 duration_s: canonical.duration_s,
                 generate_audio: canonical.generate_audio,
                 hear_source_audio: canonical.hear_source_audio,
-                preserve_blank_edit: false,
             };
             bundle.lock_required_single_reference();
 
@@ -1143,7 +1222,7 @@ pub mod ops {
                     }
                     Err(err) => return Err(err),
                 };
-                match read_qwen4_plan(&bundle, form, &reply) {
+                match read_qwen4_plan(&bundle, form, &reply, legacy_media_labels.as_ref()) {
                     Ok((plan, selected_refs)) => {
                         return Ok(EnhanceOutput {
                             prompt: plan.prompt.into_rendered_string(),
@@ -1911,6 +1990,7 @@ mod tests {
                             slot_only: false,
                             asset_type: None,
                             metadata: Map::new(),
+                            raw_ref: None,
                         }
                     })
                     .collect();
@@ -1920,6 +2000,17 @@ mod tests {
                     missing.is_empty(),
                     "{name} example #{found} missing semantic tag(s) {missing:?} in prompt:\n{block}"
                 );
+                validate_semantic_tags_and_slots(
+                    &validated,
+                    &asset_refs,
+                    name,
+                    form,
+                    "example draft",
+                    !asset_refs.is_empty(),
+                )
+                .unwrap_or_else(|e| {
+                    panic!("{name} example #{found} failed validate_semantic_tags_and_slots: {e}\n{block}")
+                });
                 rest = &after[end + "\n```".len()..];
             }
             assert!(
@@ -1927,5 +2018,311 @@ mod tests {
                 "{name}: PROMPT_GUIDE.md must include at least one validated ```json InvocationPlan example"
             );
         }
+    }
+
+    #[test]
+    fn unknown_tags_stray_slots_and_valid_h3_structural_tags_enforced_in_read_qwen4_plan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool = dir.path().to_path_buf();
+
+        let mara_req = json!({
+            "prompt": "<mara> standing on a lantern-lit bridge",
+            "target_model": "flux.3-klein/image",
+            "available_assets": [
+                {
+                    "id": "mara.face",
+                    "group": "mara",
+                    "kind": "image",
+                    "role": "character_face",
+                    "asset": "sha256:aaaa"
+                },
+                {
+                    "id": "mara.body",
+                    "group": "mara",
+                    "kind": "image",
+                    "role": "character_body",
+                    "asset": "sha256:bbbb"
+                }
+            ]
+        });
+
+        // 1. Unknown name `<Bob>` -> retries once with exact reason naming `<Bob>`, then refuses.
+        let bob_reply = json!({
+            "references": ["mara.face", "mara.body"],
+            "params": {},
+            "prompt": "<mara> chats with <Bob> on a lantern-lit stone bridge at dusk."
+        });
+        let (bob_err, bob_calls) = run_enhance_with_mock(
+            mara_req.clone(),
+            StagedInputs::new(),
+            spool.clone(),
+            json!({ "texts": [bob_reply.to_string()], "finish_reason": "stop" }),
+        );
+        assert_eq!(bob_calls.len(), 2);
+        let bob_retry_sys = bob_calls[1].payload["payload"]["system"].as_str().unwrap();
+        assert!(bob_retry_sys.contains("<Bob>"), "retry must cite <Bob>: {bob_retry_sys}");
+        let bob_msg = bob_err.expect_err("<Bob> must refuse").to_string();
+        assert!(bob_msg.contains("<Bob>"), "refusal must cite <Bob>: {bob_msg}");
+
+        // 2. Unknown sheet `<mara.back>` -> retries once naming `<mara.back>`, then refuses.
+        let back_reply = json!({
+            "references": ["mara.body"],
+            "params": {},
+            "prompt": "Rear view of <mara.body> matching the collar in <mara.back> on a bridge."
+        });
+        let (back_err, back_calls) = run_enhance_with_mock(
+            mara_req.clone(),
+            StagedInputs::new(),
+            spool.clone(),
+            json!({ "texts": [back_reply.to_string()], "finish_reason": "stop" }),
+        );
+        assert_eq!(back_calls.len(), 2);
+        let back_retry_sys = back_calls[1].payload["payload"]["system"].as_str().unwrap();
+        assert!(back_retry_sys.contains("<mara.back>"), "retry must cite <mara.back>: {back_retry_sys}");
+        assert!(back_err.expect_err("<mara.back> must refuse").to_string().contains("<mara.back>"));
+
+        // 3. Stray native slot label `image 3` -> retries once naming `image 3`, then refuses.
+        let stray_reply = json!({
+            "references": ["mara.face", "mara.body"],
+            "params": {},
+            "prompt": "<mara> standing beside image 3 on a lantern-lit stone bridge at dusk."
+        });
+        let (stray_err, stray_calls) = run_enhance_with_mock(
+            mara_req,
+            StagedInputs::new(),
+            spool.clone(),
+            json!({ "texts": [stray_reply.to_string()], "finish_reason": "stop" }),
+        );
+        assert_eq!(stray_calls.len(), 2);
+        let stray_retry_sys = stray_calls[1].payload["payload"]["system"].as_str().unwrap();
+        assert!(stray_retry_sys.contains("image 3"), "retry must cite image 3: {stray_retry_sys}");
+        assert!(stray_err.expect_err("stray image 3 must refuse").to_string().contains("image 3"));
+
+        // 4. Valid H3 prompt with `<Subject 1>` and `<d>...</d>` passes cleanly!
+        let h3_req = json!({
+            "prompt": "<mara> says 'Welcome aboard.' on a pier",
+            "target_model": "minimax-h3/generate",
+            "prompt_form": "h3_sections",
+            "available_assets": [
+                {
+                    "id": "mara.face",
+                    "group": "mara",
+                    "kind": "image",
+                    "role": "character_face",
+                    "asset": "sha256:aaaa"
+                },
+                {
+                    "id": "mara.body",
+                    "group": "mara",
+                    "kind": "image",
+                    "role": "character_body",
+                    "asset": "sha256:bbbb"
+                }
+            ]
+        });
+        let h3_valid_reply = json!({
+            "references": ["mara.face", "mara.body"],
+            "params": {},
+            "prompt": "subject_definitions:\n<Subject 1> is the woman shown in <mara>.\n\nsummary:\n[reference generation] <Subject 1> greets the camera on a pier.\n\nretention_analysis:\n<Subject 1>: partially_preserved - natural outdoor lighting.\n\ndetailed_description:\nWarm dusk 35mm film. [Shot 1] Medium shot of <Subject 1> (S1) smiling as she says: <d>[English] Welcome aboard.</d> As the line finishes, her lips close calmly.\n\noverall_soundscape:\nSoft water lapping against wooden pilings.\n\nnon_diegetic_music:\nN/A"
+        });
+        let (h3_ok, h3_calls) = run_enhance_with_mock(
+            h3_req,
+            StagedInputs::new(),
+            spool,
+            json!({ "texts": [h3_valid_reply.to_string()], "finish_reason": "stop" }),
+        );
+        assert_eq!(h3_calls.len(), 1);
+        let out: EnhanceOutput =
+            serde_json::from_value(h3_ok.expect("valid H3 <Subject 1> + <d> must pass")).unwrap();
+        assert!(out.prompt.contains("<Subject 1>"));
+        assert!(out.prompt.contains("<d>[English] Welcome aboard.</d>"));
+    }
+
+    #[test]
+    fn legacy_media_form_returns_native_labels_and_forbids_omission_for_klein_and_ideogram() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool = dir.path().to_path_buf();
+
+        let media = json!([
+            { "slot": 1, "role": "reference", "kind": "image", "label": "image 1", "asset": "sha256:1111" },
+            { "slot": 2, "role": "reference", "kind": "image", "label": "image 2", "asset": "sha256:2222" }
+        ]);
+
+        // 1. FLUX.3 Klein legacy `media` form: `<image 1>` / `<image 2>` emitted by Qwen-4 are
+        //    returned as bare `image 1` and `image 2` (NEVER `<image 1>`!), and dropping `image 2`
+        //    is retried and refused.
+        let klein_req = json!({
+            "prompt": "Put image 1 beside image 2 on a sunlit boardwalk",
+            "target_model": "flux.3-klein/image",
+            "media": media
+        });
+        let klein_bracketed = json!({
+            "references": ["image 1", "image 2"],
+            "params": {},
+            "prompt": "A warm afternoon photograph of <image 1> walking beside <image 2> along a weathered cedar boardwalk."
+        });
+        let (klein_ok, klein_calls) = run_enhance_with_mock(
+            klein_req.clone(),
+            StagedInputs::new(),
+            spool.clone(),
+            json!({ "texts": [klein_bracketed.to_string()], "finish_reason": "stop" }),
+        );
+        assert_eq!(klein_calls.len(), 1);
+        assert_eq!(
+            klein_calls[0].payload["payload"]["schema"]["properties"]["references"]["minItems"],
+            json!(2),
+            "legacy media mode must lock all selectable media items"
+        );
+        let klein_out: EnhanceOutput =
+            serde_json::from_value(klein_ok.expect("klein legacy media succeeds")).unwrap();
+        assert_eq!(
+            klein_out.prompt,
+            "A warm afternoon photograph of image 1 walking beside image 2 along a weathered cedar boardwalk."
+        );
+        assert!(!klein_out.prompt.contains("<image 1>"));
+
+        let klein_dropped = json!({
+            "references": ["image 1"],
+            "params": {},
+            "prompt": "A warm afternoon photograph of <image 1> walking alone on a cedar boardwalk."
+        });
+        let (klein_err, klein_drop_calls) = run_enhance_with_mock(
+            klein_req,
+            StagedInputs::new(),
+            spool.clone(),
+            json!({ "texts": [klein_dropped.to_string()], "finish_reason": "stop" }),
+        );
+        assert_eq!(klein_drop_calls.len(), 2);
+        assert!(
+            klein_err
+                .expect_err("legacy Klein dropping image 2 must refuse")
+                .to_string()
+                .contains("image 2")
+        );
+
+        // 2. Ideogram 4.6 legacy `media` form: native labels inside JSON leaf strings stay bare
+        //    `image 1` / `image 2` (NOT `<image 1>`), and dropping a label refuses.
+        let ideo_req = json!({
+            "prompt": "Place image 1 and image 2 in a ceramic studio",
+            "target_model": "ideogram-4-6/generate",
+            "media": media
+        });
+        let ideo_bracketed = json!({
+            "references": ["image 1", "image 2"],
+            "params": {},
+            "prompt": {
+                "instruction_caption": {
+                    "high_level_instruction": "Compose <image 1> beside <image 2> inside a sunlit pottery studio.",
+                    "content_change_instructions": [],
+                    "content_that_stay_the_same": [],
+                    "style_change_instructions": [],
+                    "style_that_stay_the_same": []
+                }
+            }
+        });
+        let (ideo_ok, ideo_calls) = run_enhance_with_mock(
+            ideo_req.clone(),
+            StagedInputs::new(),
+            spool.clone(),
+            json!({ "texts": [ideo_bracketed.to_string()], "finish_reason": "stop" }),
+        );
+        assert_eq!(ideo_calls.len(), 1);
+        let ideo_out: EnhanceOutput =
+            serde_json::from_value(ideo_ok.expect("ideogram legacy media succeeds")).unwrap();
+        let parsed: Value = serde_json::from_str(&ideo_out.prompt).unwrap();
+        assert_eq!(
+            parsed["instruction_caption"]["high_level_instruction"],
+            json!("Compose image 1 beside image 2 inside a sunlit pottery studio.")
+        );
+        assert!(!ideo_out.prompt.contains("<image 1>"));
+
+        let ideo_dropped = json!({
+            "references": ["image 1"],
+            "params": {},
+            "prompt": {
+                "instruction_caption": {
+                    "high_level_instruction": "Place <image 1> inside a sunlit pottery studio.",
+                    "content_change_instructions": [],
+                    "content_that_stay_the_same": [],
+                    "style_change_instructions": [],
+                    "style_that_stay_the_same": []
+                }
+            }
+        });
+        let (ideo_err, ideo_drop_calls) = run_enhance_with_mock(
+            ideo_req,
+            StagedInputs::new(),
+            spool,
+            json!({ "texts": [ideo_dropped.to_string()], "finish_reason": "stop" }),
+        );
+        assert_eq!(ideo_drop_calls.len(), 2);
+        assert!(
+            ideo_err
+                .expect_err("legacy Ideogram dropping image 2 must refuse")
+                .to_string()
+                .contains("image 2")
+        );
+    }
+
+    #[test]
+    fn inferred_character_swap_edit_mode_with_empty_references_retries_and_refuses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "Swap the dancer in the guide plate with <ashlyn>",
+            "target_model": "minimax-h3/edit",
+            "prompt_form": "h3_sections",
+            "inferable_params": [{
+                "name": "edit",
+                "type": "choice",
+                "choices": ["character_swap", "head_swap", "motion_transfer", "style_transfer"]
+            }],
+            "available_assets": [
+                {
+                    "id": "plate",
+                    "kind": "video",
+                    "role": "edit",
+                    "asset": "sha256:vid1",
+                    "locked_edit": true,
+                    "locked_include": true,
+                    "slot_only": true
+                },
+                {
+                    "id": "ashlyn.face",
+                    "group": "ashlyn",
+                    "kind": "image",
+                    "role": "character_face",
+                    "asset": "sha256:aaaa"
+                },
+                {
+                    "id": "ashlyn.body",
+                    "group": "ashlyn",
+                    "kind": "image",
+                    "role": "character_body",
+                    "asset": "sha256:bbbb"
+                }
+            ]
+        });
+        let bad_swap = json!({
+            "references": [],
+            "params": { "edit": "character_swap" },
+            "prompt": "integrated_multimodal_description:\n[Shot 1] A dancer moves across a studio."
+        });
+        let (err, calls) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({ "texts": [bad_swap.to_string()], "finish_reason": "stop" }),
+        );
+        assert_eq!(calls.len(), 2);
+        let retry_sys = calls[1].payload["payload"]["system"].as_str().unwrap();
+        assert!(
+            retry_sys.contains("below required minimum of 1"),
+            "retry must cite required min ref for inferred character_swap: {retry_sys}"
+        );
+        assert!(
+            err.expect_err("inferred character_swap with references: [] must refuse")
+                .to_string()
+                .contains("below required minimum of 1")
+        );
     }
 }

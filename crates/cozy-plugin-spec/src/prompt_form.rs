@@ -1,5 +1,4 @@
-//! The form a model reads its prompt in (`cl-1819`) and the universal runtime-wide Stage 2B
-//! direct-send template compiler (`cl-1851`).
+//! The form a model reads its prompt in (`cl-1819`) and structured [`PromptBody`] helpers (`cl-1851`).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -152,15 +151,6 @@ fn visit_json_object_strings<F: FnMut(&str)>(map: &Map<String, Value>, f: &mut F
     }
 }
 
-/// Lightweight asset descriptor passed to [`PromptForm::render_direct`] for Stage 2B direct send.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DirectRef<'a> {
-    pub id: &'a str,
-    pub kind: &'a str,
-    pub role: &'a str,
-    pub description: Option<&'a str>,
-}
-
 /// A rewrite that isn't in its model's form is asked for once more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptForm {
@@ -194,19 +184,6 @@ impl PromptForm {
     /// Its model reads nothing else: words that aren't in it are only sent once their person says so.
     pub const fn is_all_it_reads(self) -> bool {
         matches!(self, Self::Json { .. })
-    }
-
-    /// Universal Stage 2B direct-send compiler (`cl-1851`): passes the user's raw prompt words
-    /// through verbatim with zero LLM calls and zero synthetic JSON or H3-section wrapping
-    /// (reference names are expanded strictly to the model's labels by Stage 3, matching RC).
-    pub fn render_direct(
-        self,
-        human_prompt: &str,
-        _selected: &[DirectRef<'_>],
-        _preserve_blank_edit: bool,
-    ) -> PromptBody {
-        let _ = self;
-        PromptBody::Text(human_prompt.to_owned())
     }
 
     /// `prompt` with the brackets at its end put right: Qwen4 now and then closes one too few or one too many there, after a text that's
@@ -286,64 +263,5 @@ impl PromptForm {
                 (!prompt.lines().any(described)).then(|| "it has no part under integrated_multimodal_description: or detailed_description:".into())
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const IDEOGRAM: PromptForm = PromptForm::Json {
-        keys: &["high_level_description", "compositional_deconstruction"],
-        with_media: &["instruction_caption"],
-    };
-
-    #[test]
-    fn render_direct_preserves_verbatim_user_words_across_all_three_prompt_forms() {
-        // 1. Words passes through verbatim.
-        assert_eq!(
-            PromptForm::Words.render_direct("a red fox in snow", &[], false),
-            PromptBody::Text("a red fox in snow".into())
-        );
-
-        // 2. Json T2I & I2I preserve user words verbatim (no synthetic JSON wrapper when rewriter is off).
-        assert_eq!(
-            IDEOGRAM.render_direct("a red fox in snow", &[], false),
-            PromptBody::Text("a red fox in snow".into())
-        );
-        let refs = [DirectRef {
-            id: "ashlyn.body",
-            kind: "image",
-            role: "character_body",
-            description: Some("Full body sheet"),
-        }];
-        assert_eq!(
-            IDEOGRAM.render_direct("put <ashlyn> on a beach", &refs, false),
-            PromptBody::Text("put <ashlyn> on a beach".into())
-        );
-        assert_eq!(
-            IDEOGRAM.render_direct("<edit:hold>", &refs, true),
-            PromptBody::Text("<edit:hold>".into())
-        );
-        let pre_json = r#"{"high_level_description":"A poster","compositional_deconstruction":{"background":"Red","elements":[]}}"#;
-        assert_eq!(
-            IDEOGRAM.render_direct(pre_json, &[], false),
-            PromptBody::Text(pre_json.into())
-        );
-
-        // 3. H3Sections T2V & Ref2V preserve user words verbatim (no synthetic subject_definitions/[Shot 1] wrapper).
-        assert_eq!(
-            PromptForm::H3Sections.render_direct("a train crosses a bridge", &[], false),
-            PromptBody::Text("a train crosses a bridge".into())
-        );
-        assert_eq!(
-            PromptForm::H3Sections.render_direct("<ashlyn> walks on sand", &refs, false),
-            PromptBody::Text("<ashlyn> walks on sand".into())
-        );
-        let pre_h3 = "subject_definitions:\n<Subject 1>\n\ndetailed_description:\n[Shot 1] Walk.";
-        assert_eq!(
-            PromptForm::H3Sections.render_direct(pre_h3, &refs, false),
-            PromptBody::Text(pre_h3.into())
-        );
     }
 }

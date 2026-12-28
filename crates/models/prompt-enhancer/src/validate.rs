@@ -8,11 +8,14 @@
 //! - Official native rewriters (`read_rewrite` / `validate_enhanced_output`): cannot omit
 //!   references, so requested media-label preservation (`MissingMediaLabel`) stays enforced.
 
-use std::{collections::HashSet, fmt};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fmt,
+};
 
 use api::{
     canonical_prompt::{CanonicalPrompt, contains_media_label},
-    invocation_plan::PromptBody,
+    invocation_plan::{AvailableAsset, PromptBody, asset_key},
     think::{has_unclosed_think_block, strip_think_blocks},
 };
 use cozy_plugin_spec::PromptForm;
@@ -29,6 +32,8 @@ pub enum ValidationError {
     OnlyTheRequest,
     NotInForm(String),
     UnknownReference(Vec<String>),
+    UnknownTag(Vec<String>),
+    StraySlotLabel(Vec<String>),
     RefLimitExceeded(String),
 }
 
@@ -51,6 +56,20 @@ impl fmt::Display for ValidationError {
             Self::NotInForm(why) => f.write_str(why),
             Self::UnknownReference(ids) => {
                 write!(f, "it names unknown reference(s): {}", ids.join(", "))
+            }
+            Self::UnknownTag(tags) => {
+                write!(
+                    f,
+                    "it cites unknown tag(s) not in chosen available assets: {}",
+                    tags.join(", ")
+                )
+            }
+            Self::StraySlotLabel(labels) => {
+                write!(
+                    f,
+                    "it uses stray native slot label(s) {} instead of semantic asset tags",
+                    labels.join(", ")
+                )
             }
             Self::RefLimitExceeded(why) => f.write_str(why),
         }
@@ -301,6 +320,235 @@ pub fn validate_prompt_body(
             Ok(body)
         }
     }
+}
+
+fn strip_semantic_tag_prefix(inner: &str) -> &str {
+    if let Some((prefix, rest)) = inner.split_once(':')
+        && matches!(
+            prefix.trim().to_ascii_lowercase().as_str(),
+            "edit" | "face" | "ref"
+        )
+    {
+        return rest.trim();
+    }
+    inner.trim()
+}
+
+fn is_tag_like(raw_inner: &str) -> bool {
+    if raw_inner.is_empty() || raw_inner.len() > 80 {
+        return false;
+    }
+    if raw_inner.starts_with(char::is_whitespace) || raw_inner.ends_with(char::is_whitespace) {
+        return false;
+    }
+    let Some(first) = raw_inner.chars().next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() && first != '/' {
+        return false;
+    }
+    !raw_inner.contains([';', ',', '?', '!', '"', '\''])
+}
+
+fn is_h3_subject_tag(inner: &str) -> bool {
+    let mut parts = inner.split_ascii_whitespace();
+    let Some(head) = parts.next() else {
+        return false;
+    };
+    let Some(num) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && head.eq_ignore_ascii_case("subject")
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && num.parse::<usize>().is_ok_and(|n| n >= 1)
+}
+
+fn is_h3_dialogue_tag(inner: &str) -> bool {
+    inner.eq_ignore_ascii_case("d") || inner.eq_ignore_ascii_case("/d")
+}
+
+fn is_bracketed_native_slot_tag(inner: &str) -> bool {
+    let lower = inner.to_ascii_lowercase();
+    for prefix in ["image", "picture", "video", "audio"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let digits = rest.trim_start_matches([' ', '_']);
+            if !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && digits.parse::<usize>().is_ok_and(|n| n >= 1)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Find bare native slot labels (`image N`, `Picture N`, `image_N`) outside `<...>` spans.
+fn collect_bare_native_slots(text: &str, out: &mut Vec<String>) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'<' {
+            if let Some(rel) = text[i + 1..].find(['<', '>', '\n'])
+                && bytes[i + 1 + rel] == b'>'
+            {
+                i += rel + 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if !bytes[i].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !left_ok {
+            i += 1;
+            continue;
+        }
+        let rest_bytes = &bytes[i..];
+        let matched_prefix = ["image", "picture"].into_iter().find(|p| {
+            rest_bytes.len() > p.len() && rest_bytes[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+        });
+        let Some(prefix) = matched_prefix else {
+            i += 1;
+            continue;
+        };
+        let mut cursor = i + prefix.len();
+        if cursor >= len {
+            i += 1;
+            continue;
+        }
+        if bytes[cursor] == b'_' {
+            cursor += 1;
+        } else if bytes[cursor] == b' ' {
+            while cursor < len && bytes[cursor] == b' ' {
+                cursor += 1;
+            }
+        } else {
+            i += 1;
+            continue;
+        }
+        let digits_start = cursor;
+        while cursor < len && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        let digits = &text[digits_start..cursor];
+        let right_ok =
+            cursor == len || !(bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_');
+        if !digits.is_empty()
+            && digits.len() <= 2
+            && digits.parse::<usize>().is_ok_and(|n| n >= 1)
+            && right_ok
+        {
+            let matched = text[i..cursor].to_owned();
+            if !out.contains(&matched) {
+                out.push(matched);
+            }
+            i = cursor;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Validates that a Stage 2A semantic `InvocationPlan` prompt contains ONLY chosen semantic
+/// `<id>` / `<group>` tags plus valid target-model structural tags (H3's `<Subject N>` and
+/// `<d>` / `</d>`), and ZERO hallucinated `<...>` tags (`<Bob>`, `<mara.back>`, `<plate>`) or
+/// stray native slot labels (`image 3`, `Picture 1`, `<image1>`, `<Picture 1>`).
+pub fn validate_semantic_tags_and_slots(
+    body: &PromptBody,
+    selected: &[&AvailableAsset],
+    target_model: &str,
+    form: PromptForm,
+    human_prompt: &str,
+    has_selectable_assets: bool,
+) -> Result<(), ValidationError> {
+    let short_pkg = target_model
+        .trim()
+        .strip_prefix("_/")
+        .unwrap_or(target_model.trim())
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let allow_subject_tag = form == PromptForm::H3Sections
+        || matches!(short_pkg, "minimax-h3" | "minimax-h3-image");
+    let allow_dialogue_tag = form == PromptForm::H3Sections || short_pkg == "minimax-h3";
+
+    let mut allowed_keys: BTreeSet<String> = BTreeSet::new();
+    for asset in selected {
+        if !asset.is_selectable_reference() {
+            continue;
+        }
+        allowed_keys.insert(asset_key(&asset.id));
+        if let Some(group) = &asset.group {
+            allowed_keys.insert(asset_key(group));
+        }
+    }
+
+    let mut unknown_tags: Vec<String> = Vec::new();
+    let mut stray_slots: Vec<String> = Vec::new();
+
+    body.visit_strings(&mut |text| {
+        let mut at = 0usize;
+        while let Some(rel_open) = text[at..].find('<') {
+            let open = at + rel_open;
+            let after_open = open + 1;
+            let Some(rel_end) = text[after_open..].find(['<', '>', '\n']) else {
+                break;
+            };
+            let end = after_open + rel_end;
+            if text.as_bytes()[end] != b'>' {
+                at = after_open;
+                continue;
+            }
+            let raw_inner = &text[after_open..end];
+            at = end + 1;
+            if !is_tag_like(raw_inner) {
+                continue;
+            }
+            if (allow_dialogue_tag && is_h3_dialogue_tag(raw_inner))
+                || (allow_subject_tag && is_h3_subject_tag(raw_inner))
+            {
+                continue;
+            }
+            let key = asset_key(strip_semantic_tag_prefix(raw_inner));
+            if allowed_keys.contains(&key) {
+                continue;
+            }
+            let tag = format!("<{raw_inner}>");
+            if is_bracketed_native_slot_tag(raw_inner) {
+                if !stray_slots.contains(&tag) {
+                    stray_slots.push(tag);
+                }
+            } else if !unknown_tags.contains(&tag) {
+                unknown_tags.push(tag);
+            }
+        }
+
+        let mut bare_slots = Vec::new();
+        collect_bare_native_slots(text, &mut bare_slots);
+        for slot in bare_slots {
+            if !has_selectable_assets && contains_media_label(human_prompt, &slot) {
+                continue;
+            }
+            if !stray_slots.contains(&slot) {
+                stray_slots.push(slot);
+            }
+        }
+    });
+
+    if !stray_slots.is_empty() {
+        return Err(ValidationError::StraySlotLabel(stray_slots));
+    }
+    if !unknown_tags.is_empty() {
+        return Err(ValidationError::UnknownTag(unknown_tags));
+    }
+    Ok(())
 }
 
 /// The prompt before a closing "Negative prompt" section, which no guide asks for (cl-1836). That is the label and one line, beside or

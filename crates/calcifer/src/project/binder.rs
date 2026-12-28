@@ -556,102 +556,204 @@ pub(crate) fn foreseen(call: &Call) -> Map<String, Value> {
     payload
 }
 
+/// Infer the media kind (`"image"`, `"video"`, `"audio"`, or `"file"` when unknown on a
+/// multi-kind tool) for a reference JSON object WITHOUT mutating the caller's object (`cl-1851`).
+pub(crate) fn infer_reference_kind(
+    obj: &Map<String, Value>,
+    media_kinds: &HashMap<&str, &str>,
+    prompt_spec: Option<&PromptSpec>,
+) -> String {
+    if let Some(explicit) = obj
+        .get("type")
+        .or_else(|| obj.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_ascii_lowercase();
+    }
+    let file = obj
+        .get("file")
+        .or_else(|| obj.get("media"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if let Some(&kind) = media_kinds.get(file) {
+        return kind.to_owned();
+    }
+    let raw_role = obj.get("role").and_then(Value::as_str).unwrap_or_default();
+    if obj.get("voice_owner").is_some_and(|v| !v.is_null())
+        || obj.get("began_s").is_some_and(|v| !v.is_null())
+        || raw_role.eq_ignore_ascii_case("audio")
+    {
+        return "audio".to_owned();
+    }
+    if obj.get("use_audio").is_some_and(|v| !v.is_null()) {
+        return "video".to_owned();
+    }
+    if let Some(ext) = file.rsplit('.').next().filter(|_| file.contains('.')) {
+        match ext.to_ascii_lowercase().as_str() {
+            "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v" => return "video".to_owned(),
+            "wav" | "mp3" | "flac" | "ogg" | "m4a" | "aac" | "opus" => return "audio".to_owned(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif" => return "image".to_owned(),
+            _ => {}
+        }
+    }
+    if let Some(kinds) = prompt_spec.map(PromptSpec::kinds)
+        && kinds.len() == 1
+    {
+        return kinds[0].to_ascii_lowercase();
+    }
+    "file".to_owned()
+}
+
 /// Convert bound `prompt.references` wire objects into semantic [`AvailableAsset`] descriptors
-/// (`cl-1851`), preserving character sheet `group`/`semantic_id`, `locked_edit`, and `locked_include`.
+/// (`cl-1851`), preserving character sheet `group`/`semantic_id`, `locked_edit`, `locked_include`,
+/// unnamed references, and every caller-supplied wire field (`raw_ref`) verbatim.
 pub(crate) fn available_assets_from_references(
     references: &[Value],
     pinned_references: &[String],
+) -> Vec<AvailableAsset> {
+    available_assets_from_references_with_kinds(references, pinned_references, &HashMap::new(), None)
+}
+
+/// Like [`available_assets_from_references`], additionally inferring media kind from staged input
+/// `media_kinds` (`digest -> "image" | "video" | "audio"`) and the target tool's `prompt_spec`
+/// so references omitting `"type"` (e.g. a video reference) are never coerced into `"image"`.
+pub(crate) fn available_assets_from_references_with_kinds(
+    references: &[Value],
+    pinned_references: &[String],
+    media_kinds: &HashMap<&str, &str>,
+    prompt_spec: Option<&PromptSpec>,
 ) -> Vec<AvailableAsset> {
     let pinned_keys: BTreeSet<String> = pinned_references
         .iter()
         .map(|id| asset_key(id))
         .filter(|k| !k.is_empty())
         .collect();
-    references
-        .iter()
-        .filter_map(|r| {
-            let obj = r.as_object()?;
-            let key = obj.get("key").and_then(Value::as_str).unwrap_or_default().trim();
-            let meta = obj.get("metadata").and_then(Value::as_object);
-            let semantic_id = meta
+    // Collect explicit normalized IDs upfront so synthetic IDs for unnamed references never collide.
+    let mut used_keys: BTreeSet<String> = BTreeSet::new();
+    for r in references {
+        if let Some(obj) = r.as_object() {
+            let meta_id = obj
+                .get("metadata")
+                .and_then(Value::as_object)
                 .and_then(|m| m.get("semantic_id"))
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(key);
-            if semantic_id.is_empty() {
-                return None;
+                .filter(|s| !s.is_empty());
+            let key = obj
+                .get("key")
+                .or_else(|| obj.get("name"))
+                .or_else(|| obj.get("id"))
+                .or_else(|| obj.get("label"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(id) = meta_id.or(key) {
+                used_keys.insert(asset_key(id));
             }
-            let group = meta
-                .and_then(|m| m.get("group"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let kind = obj
-                .get("type")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("image")
-                .to_owned();
-            let raw_role = obj.get("role").and_then(Value::as_str).unwrap_or("reference");
-            let sheet = meta.and_then(|m| m.get("sheet")).and_then(Value::as_str);
-            let role = match (raw_role, sheet, kind.as_str()) {
-                ("edit", _, _) => AssetRole::Edit,
-                (_, Some("body"), _) => AssetRole::CharacterBody,
-                (_, Some("face"), _) => AssetRole::CharacterFace,
-                (_, _, "audio") => AssetRole::Audio,
-                (other, _, _) => AssetRole::from_str_lenient(other),
-            };
-            let locked_edit = role == AssetRole::Edit;
-            let meta_locked_include = meta
-                .and_then(|m| m.get("locked_include"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let is_pinned = pinned_keys.contains(&asset_key(semantic_id))
-                || group
-                    .as_deref()
-                    .is_some_and(|g| pinned_keys.contains(&asset_key(g)));
-            let description = obj
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let asset_type = obj
-                .get("asset_type")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let metadata = meta.cloned().unwrap_or_default();
-            Some(AvailableAsset {
-                id: semantic_id.to_owned(),
-                group,
-                kind,
-                role,
-                asset: obj
-                    .get("file")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                description,
-                mentioned: true,
-                locked_edit,
-                locked_include: locked_edit || meta_locked_include || is_pinned,
-                slot_only: false,
-                asset_type,
-                metadata,
-            })
-        })
-        .collect()
-}
-
-/// Bind `call` preserving full project-box `call.own` semantics without synthetic wrapping
-/// (direct `bind` itself now preserves verbatim user words across all forms, matching RC).
-pub(crate) fn bind_raw(call: &Call) -> Result<Bound, Error> {
-    bind(call)
+        }
+    }
+    let mut out = Vec::with_capacity(references.len());
+    for (idx, r) in references.iter().enumerate() {
+        let obj: Map<String, Value> = match r {
+            Value::Object(map) => map.clone(),
+            Value::String(s) if !s.trim().is_empty() => {
+                let mut map = Map::new();
+                map.insert("file".into(), json!(s.trim()));
+                map
+            }
+            _ => continue,
+        };
+        let key = obj
+            .get("key")
+            .or_else(|| obj.get("name"))
+            .or_else(|| obj.get("id"))
+            .or_else(|| obj.get("label"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let meta = obj.get("metadata").and_then(Value::as_object);
+        let explicit_id = meta
+            .and_then(|m| m.get("semantic_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key);
+        let semantic_id = if !explicit_id.is_empty() {
+            explicit_id.to_owned()
+        } else {
+            let mut n = idx + 1;
+            loop {
+                let candidate = format!("ref_{n}");
+                if used_keys.insert(asset_key(&candidate)) {
+                    break candidate;
+                }
+                n += 1;
+            }
+        };
+        let group = meta
+            .and_then(|m| m.get("group"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let kind = infer_reference_kind(&obj, media_kinds, prompt_spec);
+        let raw_role = obj.get("role").and_then(Value::as_str).unwrap_or("reference");
+        let sheet = meta.and_then(|m| m.get("sheet")).and_then(Value::as_str);
+        let role = match (raw_role, sheet, kind.as_str()) {
+            ("edit", _, _) => AssetRole::Edit,
+            (_, Some("body"), _) => AssetRole::CharacterBody,
+            (_, Some("face"), _) => AssetRole::CharacterFace,
+            (_, _, "audio") => AssetRole::Audio,
+            (other, _, _) => AssetRole::from_str_lenient(other),
+        };
+        let locked_edit = role == AssetRole::Edit;
+        let meta_locked_include = meta
+            .and_then(|m| m.get("locked_include"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_pinned = pinned_keys.contains(&asset_key(&semantic_id))
+            || group
+                .as_deref()
+                .is_some_and(|g| pinned_keys.contains(&asset_key(g)));
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let asset_type = obj
+            .get("asset_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let metadata = meta.cloned().unwrap_or_default();
+        let asset = obj
+            .get("file")
+            .or_else(|| obj.get("media"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        out.push(AvailableAsset {
+            id: semantic_id,
+            group,
+            kind,
+            role,
+            asset,
+            description,
+            mentioned: true,
+            locked_edit,
+            locked_include: locked_edit || meta_locked_include || is_pinned,
+            slot_only: false,
+            asset_type,
+            metadata,
+            raw_ref: Some(obj),
+        });
+    }
+    out
 }
 
 /// Target model's declared [`PromptForm`] (defaults to [`PromptForm::Words`]).
@@ -667,9 +769,32 @@ pub(crate) fn prompt_form_for_package(package: &str) -> PromptForm {
 /// `<Edit:Photo>`, `<Face:ashlyn>`, `<Photo>` verbatim (zero premature slot-label baking, `cl-1851`).
 pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
     let primary = primary_prompt_field(call.callable)?;
-    let raw = call.fields.get(primary)?.as_str()?;
+    let raw_val = call.fields.get(primary)?;
+    let raw = match raw_val {
+        Value::String(s) => s.as_str(),
+        Value::Object(obj) => {
+            // Structured prompt object (`{ "text": "...", "references": [...] }`): text-box
+            // expansion already ran via `Doc::worded` (and we re-run cycle-safely here), while
+            // inline `<key>` references belong to `obj["references"]` rather than project lookup.
+            let text = obj.get("text").and_then(Value::as_str)?;
+            let expanded = call.doc.expand_text_mentions(text, call.reserved);
+            let trimmed = expanded.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        _ => return None,
+    };
     let expanded = call.doc.expand_text_mentions(raw, call.reserved);
     let binder = Binder::new(call, true);
+    let prompt_spec = call
+        .callable
+        .request
+        .fields
+        .iter()
+        .find(|f| f.name == primary)
+        .and_then(|f| match f.ty.plain() {
+            Type::Prompt(spec) => Some(spec),
+            _ => None,
+        });
     let tokens = tokenize_prompt_mentions(&expanded, &mut |inner| {
         if binder.tag(inner) {
             return PromptAction::Keep;
@@ -677,10 +802,30 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
         let Some(mention) = binder.mention_of(inner) else {
             return PromptAction::Keep;
         };
+        if !call.inline.is_empty()
+            && binder.box_of(&mention).is_none()
+            && binder.inline(&mention).is_none()
+            && prompt_spec.is_some_and(|spec| {
+                spec.labels.iter().any(|rule| {
+                    rule.template.starts_with('<')
+                        && (rule.template.contains("{n}") || rule.template.contains("{i}"))
+                        && (0..call.inline.len())
+                            .any(|idx| spec.render_rule(rule, idx, "", "") == format!("<{inner}>"))
+                })
+            })
+        {
+            return PromptAction::Keep;
+        }
         if let Some(j) = binder.box_of(&mention)
             && call.doc.assets[j].character().is_some()
         {
             return PromptAction::Keep;
+        }
+        if mention.is_edit()
+            && binder.video_plate().is_some()
+            && binder.kind_of(&mention).as_deref() == Some("video")
+        {
+            return PromptAction::Strip;
         }
         if let MentionRole::Slot(raw_prefix) = mention.role {
             let slot_key = graph::slot_field_key(raw_prefix);
@@ -689,7 +834,7 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
             }
         }
         if binder.kind_of(&mention).is_none() {
-            if is_bare_self(inner) || call.own.is_none() {
+            if is_bare_self(inner) {
                 return PromptAction::Keep;
             }
             return PromptAction::Strip;
@@ -1719,11 +1864,12 @@ impl<'a> Binder<'a> {
                 render_tokenized_prompt(toks, &HashMap::new())
             };
 
-            let edit_mode = self
-                .call
-                .fields
-                .get("edit")
-                .and_then(Value::as_str)
+            let explicit_edit_mode = self.call.fields.get("edit").and_then(Value::as_str);
+            let edit_mode = explicit_edit_mode
+                .or_else(|| {
+                    ep.and_then(|e| e.inferred_params.get("edit"))
+                        .and_then(Value::as_str)
+                })
                 .map(str::to_owned);
             let mut bundle = PromptBundle {
                 human_prompt: original.to_owned(),
@@ -1748,7 +1894,6 @@ impl<'a> Binder<'a> {
                 duration_s: None,
                 generate_audio: None,
                 hear_source_audio: None,
-                preserve_blank_edit: false,
             };
             bundle.lock_required_single_reference();
             let plan = InvocationPlan {
@@ -1767,9 +1912,12 @@ impl<'a> Binder<'a> {
             );
 
             // Guard tools/edit modes that cannot run without their required reference(s)
-            // (e.g. `minimax-h3/edit` character_swap/head_swap/motion_transfer or `orbit`).
+            // (e.g. `minimax-h3/edit` character_swap/head_swap/motion_transfer — whether
+            // explicit or inferred by Qwen-4 — or `orbit`).
+            let inferred_requires_ref = explicit_edit_mode.is_none()
+                && api::invocation_plan::edit_mode_requires_reference(bundle.edit_mode.as_deref());
             if let Some(min) = bundle.ref_limits.as_ref().and_then(|l| l.min_total)
-                && bundle.selectable_asset_ids().len() >= min
+                && (bundle.selectable_asset_ids().len() >= min || inferred_requires_ref)
                 && bound_plan.references.len() < min
             {
                 self.reference_error.get_or_insert_with(|| format!(
@@ -1836,6 +1984,52 @@ impl<'a> Binder<'a> {
                         bound_plan.selected_ids.clear();
                         bound_plan.omitted_ids.clear();
                     }
+                }
+            } else if !state.characters.is_empty() && !has_selection {
+                // Non-selecting rewriters (custom `.wasm` packages, official native rewriters, and
+                // saved pre-PR rewrites) cannot prune references; keep RC's exact Character
+                // binding check so dropping a Character's sheet labels falls back to the original
+                // prompt with the RC warning note (`cl-1629`, `cl-1851`).
+                let label_by_key = labels::labels(
+                    spec,
+                    &self.call.callable.request,
+                    &self.request(),
+                    &bound_plan.references,
+                    &state.names,
+                    false,
+                );
+                if !state.keeps_non_six_section_rewrite(
+                    &bound_plan.prompt_text,
+                    &label_by_key,
+                    spec.renders_description(),
+                    self.video_plate().is_some(),
+                ) {
+                    state.said.push(
+                        "The rewrite lost a Character grouping. Using the original prompt.".into(),
+                    );
+                    labels::promote_edit(spec, &mut state.references);
+                    let fallback_labels = labels::labels(
+                        spec,
+                        &self.call.callable.request,
+                        &self.request(),
+                        &state.references,
+                        &state.names,
+                        false,
+                    );
+                    bound_plan.prompt_text = state.character_text(
+                        orig_tokens,
+                        fallback_labels,
+                        false,
+                        spec.renders_description(),
+                        self.video_plate().is_some(),
+                    );
+                    if spec.renders_description() && !state.references.is_empty() {
+                        bound_plan.prompt_text =
+                            labels::collapse_inline_spaces(&bound_plan.prompt_text);
+                    }
+                    bound_plan.references = std::mem::take(&mut state.references);
+                    bound_plan.selected_ids.clear();
+                    bound_plan.omitted_ids.clear();
                 }
             }
 
@@ -3287,9 +3481,67 @@ mod tests {
         // Edit plate (`a`), then Character `face` (`b`) before `body` (`c`), then `sophia` (`d`) (exact RC order).
         assert_eq!(h3_refs, ['a', 'b', 'c', 'd'].map(|c| json!(hash(c))));
 
-        // 2. Omitting Character's face sheet (`cl-1851` Qwen-4 reference judgement): Stage 3 prunes
-        //    `Character.face` cleanly from downstream references and expands `<Character>` to ONLY
-        //    the kept body sheet (`<image2>`) with ZERO fallback rejection!
+        // Dropping Character's body sheet (`<Picture 3>`) from a non-selecting rewrite (saved
+        // pre-PR or custom rewriter without `selected_references`) MUST still warn & fall back!
+        let h3_dropped = bind_tool(
+            "minimax-h3-image",
+            "generate",
+            "minimax-h3-image/generate",
+            &fields,
+            Some("<Picture 1> replaced with <Picture 2> and <Picture 4> in a stone dungeon."),
+        );
+        assert!(
+            h3_dropped
+                .warnings
+                .iter()
+                .any(|w| w.contains("The rewrite lost a Character grouping")),
+            "dropping <Picture 3> must warn and fall back, got: {:?}",
+            h3_dropped.warnings
+        );
+        let h3_fallback = h3_dropped.payload["prompt"]["text"].as_str().unwrap();
+        assert!(
+            h3_fallback.contains("<Picture 2>") && h3_fallback.contains("<Picture 3>"),
+            "fallback must restore both Character sheets: {h3_fallback}"
+        );
+        assert!(
+            !h3_fallback.starts_with("subject_definitions:"),
+            "minimax-h3-image fallback must not emit H3 Video six-section headers: {h3_fallback}"
+        );
+
+        // 2. Qwen-Image 2.1: valid non-selecting prose rewrite survives with ZERO warnings, while
+        //    dropping `<image2>` falls back with the RC note; meanwhile a selecting Qwen-4 rewrite
+        //    deliberately omitting `Character.face` prunes it cleanly with ZERO warnings!
+        let qwen_rewrite = "Edit <image1> to replace the seated woman with the dark-haired warrior using facial features from <image2> and build and black leather armor from <image3>, and replace the standing woman with the woman from <image4>. Replace the grey studio background with a dimly lit stone dungeon and remove all watermarks.";
+        let qwen_ok = bind_tool(
+            "qwen-image-2",
+            "image",
+            "qwen-image-2/image",
+            &fields,
+            Some(qwen_rewrite),
+        );
+        assert!(
+            qwen_ok.warnings.is_empty(),
+            "qwen-image-2 valid prose rewrite must emit zero warnings, got: {:?}",
+            qwen_ok.warnings
+        );
+        assert_eq!(qwen_ok.payload["prompt"]["text"], json!(qwen_rewrite));
+
+        let qwen_dropped = bind_tool(
+            "qwen-image-2",
+            "image",
+            "qwen-image-2/image",
+            &fields,
+            Some("Edit <image1> using <image3> and <image4> in a stone dungeon."),
+        );
+        assert!(
+            qwen_dropped
+                .warnings
+                .iter()
+                .any(|w| w.contains("The rewrite lost a Character grouping")),
+            "dropping <image2> in non-selecting rewrite must warn and fall back, got: {:?}",
+            qwen_dropped.warnings
+        );
+
         let qwen_builtin = api::builtins::find("qwen-image-2").unwrap();
         let qwen_iface = qwen_builtin.interface();
         let qwen_callable = qwen_iface.callables.iter().find(|c| c.name == "image").unwrap();
@@ -3358,7 +3610,57 @@ mod tests {
             .collect();
         assert_eq!(face_refs, vec![json!(hash('a')), json!(hash('b'))]);
 
-        // 4. Ideogram 4.6 direct-send preserves user words verbatim with only reference labels
+        // 4. FLUX.3 Klein: natural ordinal aliases (`second image`, `third image`) survive cleanly
+        //    while word-boundary check rejects `"image 20"` spoofing `"image 2"`, and a bare
+        //    `"A woman on a beach"` without labels falls back with the RC warning note.
+        let klein_rewrite = "In the first image, replace the seated woman with the warrior from the second image and third image, and replace the standing woman with the woman from image 4 in a stone dungeon.";
+        let klein_ok = bind_tool(
+            "flux-3-klein",
+            "image",
+            "flux.3-klein/image",
+            &fields,
+            Some(klein_rewrite),
+        );
+        assert!(
+            klein_ok.warnings.is_empty(),
+            "flux.3-klein valid prose rewrite with ordinal labels must emit zero warnings, got: {:?}",
+            klein_ok.warnings
+        );
+        assert_eq!(klein_ok.payload["prompt"]["text"], json!(klein_rewrite));
+
+        let klein_spoof = bind_tool(
+            "flux-3-klein",
+            "image",
+            "flux.3-klein/image",
+            &fields,
+            Some("Edit image 1 using image 20 and image 3 with image 4."),
+        );
+        assert!(
+            klein_spoof
+                .warnings
+                .iter()
+                .any(|w| w.contains("The rewrite lost a Character grouping")),
+            "image 20 must not satisfy image 2 label check: {:?}",
+            klein_spoof.warnings
+        );
+
+        let bare_beach = bind_tool(
+            "flux-3-klein",
+            "image",
+            "flux.3-klein/image",
+            &fields,
+            Some("A woman on a beach."),
+        );
+        assert!(
+            bare_beach
+                .warnings
+                .iter()
+                .any(|w| w.contains("The rewrite lost a Character grouping")),
+            "label-less non-selecting rewrite must fall back: {:?}",
+            bare_beach.warnings
+        );
+
+        // 5. Ideogram 4.6 direct-send preserves user words verbatim with only reference labels
         //    expanded (no synthetic JSON wrapper when rewriter is off, matching RC).
         let ideo_builtin = api::builtins::find("ideogram-4-6").unwrap();
         let ideo_iface = ideo_builtin.interface();
@@ -6320,7 +6622,7 @@ mod tests {
     }
 
     #[test]
-    fn bind_raw_preserves_project_box_own_semantics_without_stage_2b_wrapping() {
+    fn direct_bind_preserves_project_box_own_semantics_without_synthetic_wrapping() {
         let dir = tempfile::tempdir().unwrap();
         let folder = Folder::at(dir.path());
         let sha_self = format!("sha256:{}", "a".repeat(64));
@@ -6364,10 +6666,10 @@ mod tests {
         let stand = doc.stand(&lock);
         let gone = BTreeSet::new();
 
-        // 1. MiniMax-H3 (`PromptForm::H3Sections`): `compile_project_bundle` and `bind_raw`
+        // 1. MiniMax-H3 (`PromptForm::H3Sections`): `compile_project_bundle` and direct `bind`
         //    must preserve `own: Some(0)` semantics (leftover field ignored with warning, legacy
         //    toggle stripped silently, `<Edit:self.1>` resolved to `Shot.1`, deleted `<Fog>`
-        //    stripped from both prompt and negative_prompt) WITHOUT Stage 2B H3Sections wrapping.
+        //    stripped from both prompt and negative_prompt) WITHOUT synthetic H3Sections wrapping.
         let h3 = api::builtins::find("minimax-h3").unwrap();
         let h3_iface = h3.interface();
         let h3_gen = h3_iface.callables.iter().find(|c| c.name == "generate").unwrap();
@@ -6403,12 +6705,6 @@ mod tests {
         assert_eq!(canon.media[0].asset, sha_self);
         assert_eq!(canon.media[0].role, "edit");
 
-        let h3_raw = bind_raw(&h3_call).expect("bind_raw must succeed on project box");
-        let h3_raw_text = h3_raw.payload["prompt"]["text"].as_str().unwrap();
-        assert_eq!(h3_raw_text, "Continue from <self> walking past at dusk.");
-        assert!(!h3_raw_text.contains("subject_definitions:"));
-        assert!(h3_raw.warnings.iter().any(|w| w.contains("leftover_field")));
-
         // Direct send (`--no-enhance` / rewriter off) preserves verbatim user words with only
         // reference labels expanded — zero H3Sections wrapping, matching RC.
         let h3_direct = bind(&h3_call).expect("direct bind must preserve verbatim user words");
@@ -6418,17 +6714,18 @@ mod tests {
             "Continue from <self> walking past at dusk.",
             "direct H3 send must not fabricate subject_definitions/[Shot 1]: {h3_direct_text}"
         );
+        assert!(h3_direct.warnings.iter().any(|w| w.contains("leftover_field")));
 
         let h3_enhanced = EnhancedPrompt {
             prompt: Some("subject_definitions:\n- <Shot.1>: hero\n\ndetailed_description:\n[Shot 1] Rewritten dusk walk.".into()),
             ..Default::default()
         };
         let h3_sent = bind(&Call { enhanced: Some(&h3_enhanced), ..h3_call }).unwrap();
-        let asked_typed = crate::enhance::typed_words(&h3_raw.payload, &h3_sent.payload);
+        let asked_typed = crate::enhance::typed_words(&h3_direct.payload, &h3_sent.payload);
         assert_eq!(
             asked_typed.get("prompt").map(String::as_str),
             Some("Continue from <self> walking past at dusk."),
-            "AskedPrompt.typed must stay unwrapped, not Stage 2B H3Sections"
+            "AskedPrompt.typed must stay unwrapped"
         );
 
         // 2. FLUX.3 Klein (`generate` declares `negative_prompt`): verify deleted-box mention
@@ -6466,9 +6763,9 @@ mod tests {
             json!("Continue from image 1 walking past at dusk.")
         );
 
-        // 3. Ideogram 4.6 (`PromptForm::Json`): BOTH `bind_raw` and direct `bind` leave raw user
-        //    words unwrapped (zero `instruction_caption` JSON fabrication), while an enhanced JSON
-        //    prompt still binds cleanly and keeps `AskedPrompt.typed` unwrapped.
+        // 3. Ideogram 4.6 (`PromptForm::Json`): direct `bind` leaves raw user words unwrapped
+        //    (zero `instruction_caption` JSON fabrication), while an enhanced JSON prompt still
+        //    binds cleanly and keeps `AskedPrompt.typed` unwrapped.
         let ideo = api::builtins::find("ideogram-4-6").unwrap();
         let ideo_iface = ideo.interface();
         let ideo_gen = ideo_iface.callables.iter().find(|c| c.name == "generate").unwrap();
@@ -6489,19 +6786,13 @@ mod tests {
             inline: &[],
             enhanced: None,
         };
-        let ideo_raw = bind_raw(&ideo_call).expect("bind_raw must succeed on Ideogram project box");
-        let ideo_raw_text = ideo_raw.payload["prompt"]["text"].as_str().unwrap();
-        assert!(
-            !ideo_raw_text.trim_start().starts_with('{'),
-            "bind_raw must not Stage-2B wrap into Ideogram JSON: {ideo_raw_text}"
-        );
-        assert_eq!(ideo_raw_text, "Continue from image 1 walking past at dusk.");
-
         let ideo_direct = bind(&ideo_call).expect("direct Ideogram bind must preserve verbatim words");
-        assert_eq!(
-            ideo_direct.payload["prompt"]["text"],
-            json!("Continue from image 1 walking past at dusk.")
+        let ideo_direct_text = ideo_direct.payload["prompt"]["text"].as_str().unwrap();
+        assert!(
+            !ideo_direct_text.trim_start().starts_with('{'),
+            "direct Ideogram bind must not fabricate Ideogram JSON: {ideo_direct_text}"
         );
+        assert_eq!(ideo_direct_text, "Continue from image 1 walking past at dusk.");
 
         let ideo_enhanced = EnhancedPrompt {
             prompt: Some(
@@ -6515,12 +6806,124 @@ mod tests {
             ..Default::default()
         };
         let ideo_sent = bind(&Call { enhanced: Some(&ideo_enhanced), ..ideo_call }).unwrap();
-        let ideo_asked_typed = crate::enhance::typed_words(&ideo_raw.payload, &ideo_sent.payload);
+        let ideo_asked_typed = crate::enhance::typed_words(&ideo_direct.payload, &ideo_sent.payload);
         assert_eq!(
             ideo_asked_typed.get("prompt").map(String::as_str),
             Some("Continue from image 1 walking past at dusk."),
             "AskedPrompt.typed on Ideogram must stay unwrapped"
         );
+    }
+
+    #[test]
+    fn saved_look_named_face_or_body_stays_readable_while_new_or_renamed_look_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for c in ['a', 'b', 'c'] {
+            lock.files.insert(
+                hash(c),
+                folder::File {
+                    sha256: hash(c),
+                    path: format!("files/{c}.png"),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let existing_character = json!({
+            "raws": [],
+            "looks": [
+                {
+                    "id": "default",
+                    "name": "Default",
+                    "approved": "t1",
+                    "description": "Default studio look",
+                    "takes": [{ "id": "t1", "face": hash('a'), "body": hash('b'), "description": "Default studio look" }]
+                },
+                {
+                    "id": "legacy-face-look",
+                    "name": "Face",
+                    "approved": "t2",
+                    "description": "Legacy look literally named Face",
+                    "takes": [{ "id": "t2", "face": hash('a'), "body": hash('c'), "description": "Legacy look literally named Face" }]
+                }
+            ]
+        });
+        let held_box = Boxed {
+            id: "mara-id".into(),
+            name: "Mara".into(),
+            at: None,
+            fields: vec![
+                ("node_kind".into(), json!("image")),
+                ("character".into(), existing_character.clone()),
+            ],
+        };
+        let written = Written { head: vec![], boxes: vec![held_box.clone()] };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = doc.stand(&lock);
+        let gone = BTreeSet::new();
+
+        // 1. Existing saved project containing a Look named "Face" reads AND renders cleanly!
+        let klein = api::builtins::find("flux.3-klein").unwrap();
+        let klein_iface = klein.interface();
+        let klein_call = klein_iface.callables.iter().find(|c| c.name == "image").unwrap();
+        for prompt in ["<Mara> on a sunny pier", "<Mara.Face> in evening light"] {
+            let fields = Map::from_iter([("prompt".into(), json!(prompt))]);
+            let bound = bind(&Call {
+                name: "shot",
+                tool: "flux.3-klein/image",
+                package: klein.package,
+                title: klein.spec.title,
+                callable: klein_call,
+                fields: &fields,
+                reserved: &[],
+                doc: &doc,
+                own: None,
+                lock: &lock,
+                stand: &stand,
+                gone: &gone,
+                pickup: None,
+                inline: &[],
+                enhanced: None,
+            })
+            .unwrap_or_else(|e| panic!("existing saved Look 'Face' must render for {prompt}: {e}"));
+            assert_eq!(bound.payload["prompt"]["references"].as_array().unwrap().len(), 2);
+        }
+
+        // 2. Editing an unrelated Look on the existing Character leaves legacy "Face" Look untouched.
+        let mut keep_legacy = existing_character.clone();
+        keep_legacy["looks"].as_array_mut().unwrap().push(json!({
+            "id": "winter",
+            "name": "Winter",
+            "prompt": "wool coat",
+            "takes": []
+        }));
+        let mut ok_patch = Map::from_iter([("character".into(), keep_legacy)]);
+        super::super::character::guard(&held_box, &mut ok_patch)
+            .expect("adding unrelated Look while keeping existing legacy 'Face' Look must succeed");
+
+        // 3. Creating a NEW Look named "Face" or "Body" is refused!
+        for bad_name in ["Face", "Body", "face", "BODY"] {
+            let mut add_bad = existing_character.clone();
+            add_bad["looks"].as_array_mut().unwrap().push(json!({
+                "id": format!("new-{bad_name}"),
+                "name": bad_name,
+                "prompt": "new outfit",
+                "takes": []
+            }));
+            let mut patch = Map::from_iter([("character".into(), add_bad)]);
+            let err = super::super::character::guard(&held_box, &mut patch)
+                .expect_err(&format!("creating Look named {bad_name:?} must be refused"));
+            assert_eq!(err.code, "character_look");
+        }
+
+        // 4. Renaming an existing Look to "Body" or "Face" is refused!
+        let mut rename_bad = existing_character;
+        rename_bad["looks"][1]["name"] = json!("Body");
+        let mut rename_patch = Map::from_iter([("character".into(), rename_bad)]);
+        let err = super::super::character::guard(&held_box, &mut rename_patch)
+            .expect_err("renaming an existing Look to 'Body' must be refused");
+        assert_eq!(err.code, "character_look");
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Stage 3 shared deterministic model binder (`cl-1851`).
 //!
-//! Takes any `(PromptBundle, InvocationPlan)` — whether emitted by Stage 2A (Qwen-4 / Official /
-//! custom `.wasm` enhancer) or Stage 2B (universal runtime direct-send `compile_direct_plan`) —
-//! and deterministically produces the model-ready prompt text, pruned & edit-promoted `references`,
-//! native model labels (`image 1`, `<image1>`, `<Picture 1>`), and user-locked sanitized `params`.
+//! Takes any `(PromptBundle, InvocationPlan)` emitted by Stage 2 (Qwen-4 / Official /
+//! custom `.wasm` enhancer) and deterministically produces the model-ready prompt text,
+//! pruned & edit-promoted `references`, native model labels (`image 1`, `<image1>`,
+//! `<Picture 1>`), and user-locked sanitized `params`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -65,29 +65,38 @@ pub fn bind_invocation_plan(
 
     // Build ordered (AvailableAsset, wire reference JSON) pairs so edit promotion keeps both
     // the wire reference array and the semantic asset order strictly aligned.
+    // When `asset.raw_ref` is present, preserve every caller-supplied field verbatim (e.g.
+    // `voice_owner`, `use_audio`, `began_s`, `box`, absent `key`/`type`) and only update `role`
+    // when explicitly locked/overridden (`cl-1851`).
     let mut paired: Vec<(&AvailableAsset, Value)> = resolved
         .selected
         .into_iter()
         .map(|(asset, role_override)| {
-            let role = if asset.locked_edit {
-                "edit".to_owned()
+            let mut obj = if let Some(orig) = &asset.raw_ref {
+                orig.clone()
             } else {
-                role_override.unwrap_or_else(|| asset.role.wire_role().to_owned())
+                let mut m = Map::new();
+                m.insert("key".into(), json!(asset.id));
+                m.insert("type".into(), json!(asset.kind));
+                m.insert("file".into(), json!(asset.asset));
+                m.insert(
+                    "description".into(),
+                    json!(asset.description.as_deref().unwrap_or_default()),
+                );
+                if let Some(asset_type) = &asset.asset_type {
+                    m.insert("asset_type".into(), json!(asset_type));
+                }
+                if !asset.metadata.is_empty() {
+                    m.insert("metadata".into(), Value::Object(asset.metadata.clone()));
+                }
+                m
             };
-            let mut obj = Map::new();
-            obj.insert("key".into(), json!(asset.id));
-            obj.insert("type".into(), json!(asset.kind));
-            obj.insert("file".into(), json!(asset.asset));
-            obj.insert("role".into(), json!(role));
-            obj.insert(
-                "description".into(),
-                json!(asset.description.as_deref().unwrap_or_default()),
-            );
-            if let Some(asset_type) = &asset.asset_type {
-                obj.insert("asset_type".into(), json!(asset_type));
-            }
-            if !asset.metadata.is_empty() {
-                obj.insert("metadata".into(), Value::Object(asset.metadata.clone()));
+            if asset.locked_edit {
+                obj.insert("role".into(), json!("edit"));
+            } else if let Some(role_override) = role_override {
+                obj.insert("role".into(), json!(role_override));
+            } else if !obj.contains_key("role") && asset.raw_ref.is_none() {
+                obj.insert("role".into(), json!(asset.role.wire_role()));
             }
             (asset, Value::Object(obj))
         })
@@ -188,10 +197,7 @@ pub fn bind_invocation_plan(
 mod tests {
     use api::{
         interface::Type,
-        invocation_plan::{
-            AssetRole, AvailableAsset, PromptBody, PromptForm, PromptFormKind, SelectedRef,
-            compile_direct_plan,
-        },
+        invocation_plan::{AssetRole, AvailableAsset, PromptBody, PromptFormKind, SelectedRef},
         param_inference::InferableParamSpec,
     };
 
@@ -235,6 +241,7 @@ mod tests {
                     slot_only: false,
                     asset_type: Some("character".into()),
                     metadata: Map::new(),
+                    raw_ref: None,
                 },
                 AvailableAsset {
                     id: "ashlyn.face".into(),
@@ -249,6 +256,7 @@ mod tests {
                     slot_only: false,
                     asset_type: Some("character".into()),
                     metadata: Map::new(),
+                    raw_ref: None,
                 },
             ],
             target_model: "ideogram-4-6/generate".into(),
@@ -274,7 +282,6 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
-            preserve_blank_edit: false,
         }
     }
 
@@ -325,25 +332,137 @@ mod tests {
     }
 
     #[test]
-    fn stage2b_direct_send_flows_through_exact_same_stage3_binder() {
-        let (callable, spec) = ideogram_callable_and_spec();
-        let bundle = ashlyn_bundle(PromptFormKind::Json);
-        let form = PromptForm::Json {
-            keys: &["high_level_description", "compositional_deconstruction"],
-            with_media: &["instruction_caption"],
+    fn stage3_preserves_caller_raw_ref_fields_verbatim_including_unnamed_and_typeless() {
+        let h3_iface = api::builtins::find("minimax-h3")
+            .expect("minimax-h3 builtin")
+            .interface();
+        let h3_call = h3_iface
+            .callables
+            .into_iter()
+            .find(|c| c.name == "generate")
+            .expect("generate callable");
+        let h3_spec = h3_call
+            .request
+            .fields
+            .iter()
+            .find_map(|f| match f.ty.plain() {
+                Type::Prompt(spec) => Some(spec.clone()),
+                _ => None,
+            })
+            .expect("prompt spec");
+
+        let voice_raw = json!({
+            "key": "Voice",
+            "type": "audio",
+            "file": "sha256:aud1",
+            "voice_owner": "<Subject 1>",
+            "began_s": 2.5
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let video_raw = json!({
+            "key": "Clip",
+            "file": "sha256:vid1",
+            "use_audio": true,
+            "box": [0.1, 0.2, 0.8, 0.9]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let unnamed_pic_raw = json!({
+            "file": "sha256:img1",
+            "role": "reference"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let bundle = PromptBundle {
+            human_prompt: "Speak with <Voice> matching <Clip>".into(),
+            available_assets: vec![
+                AvailableAsset {
+                    id: "Voice".into(),
+                    group: None,
+                    kind: "audio".into(),
+                    role: AssetRole::Audio,
+                    asset: "sha256:aud1".into(),
+                    description: None,
+                    mentioned: true,
+                    locked_edit: false,
+                    locked_include: false,
+                    slot_only: false,
+                    asset_type: None,
+                    metadata: Map::new(),
+                    raw_ref: Some(voice_raw.clone()),
+                },
+                AvailableAsset {
+                    id: "Clip".into(),
+                    group: None,
+                    kind: "video".into(),
+                    role: AssetRole::Reference,
+                    asset: "sha256:vid1".into(),
+                    description: None,
+                    mentioned: true,
+                    locked_edit: false,
+                    locked_include: false,
+                    slot_only: false,
+                    asset_type: None,
+                    metadata: Map::new(),
+                    raw_ref: Some(video_raw.clone()),
+                },
+                AvailableAsset {
+                    id: "ref_3".into(),
+                    group: None,
+                    kind: "image".into(),
+                    role: AssetRole::Reference,
+                    asset: "sha256:img1".into(),
+                    description: None,
+                    mentioned: true,
+                    locked_edit: false,
+                    locked_include: false,
+                    slot_only: false,
+                    asset_type: None,
+                    metadata: Map::new(),
+                    raw_ref: Some(unnamed_pic_raw.clone()),
+                },
+            ],
+            target_model: "minimax-h3/generate".into(),
+            prompt_form: PromptFormKind::H3Sections,
+            locked_params: BTreeMap::new(),
+            inferable_params: vec![],
+            ref_limits: None,
+            edit_mode: None,
+            negative_prompt: None,
+            aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         };
-        let direct_plan = compile_direct_plan(&bundle, form);
-        let bound =
-            bind_invocation_plan(&bundle, direct_plan, &callable, Some(&spec), &Map::new(), false);
-        assert_eq!(bound.selected_ids, vec!["ashlyn.body", "ashlyn.face"]);
-        assert!(bound.omitted_ids.is_empty());
-        assert_eq!(bound.references.len(), 2);
-        // Direct-send (`--no-enhance`) preserves user words verbatim with only reference labels
-        // expanded — never wrapping into synthetic Ideogram JSON.
-        assert_eq!(
-            bound.prompt_text,
-            "image 1 and image 2 walking on a beach at sunset"
-        );
+        let plan = InvocationPlan {
+            references: Some(vec![
+                SelectedRef::new("Clip"),
+                SelectedRef::new("Voice"),
+                SelectedRef::new("ref_3"),
+            ]),
+            params: BTreeMap::new(),
+            prompt: PromptBody::Text(
+                "subject_definitions:\n<Voice> is voice for <Subject 1>.\n<Clip> is motion.\n<ref_3> is portrait."
+                    .into(),
+            ),
+        };
+        let bound = bind_invocation_plan(&bundle, plan, &h3_call, Some(&h3_spec), &Map::new(), true);
+        assert_eq!(bound.references.len(), 3);
+        // Reordered according to plan, with EVERY caller field preserved verbatim and ZERO fabricated fields!
+        assert_eq!(bound.references[0], Value::Object(video_raw));
+        assert!(bound.references[0].get("type").is_none());
+        assert_eq!(bound.references[0]["use_audio"], json!(true));
+        assert_eq!(bound.references[0]["box"], json!([0.1, 0.2, 0.8, 0.9]));
+        assert_eq!(bound.references[1], Value::Object(voice_raw));
+        assert_eq!(bound.references[1]["voice_owner"], json!("<Subject 1>"));
+        assert_eq!(bound.references[1]["began_s"], json!(2.5));
+        assert_eq!(bound.references[2], Value::Object(unnamed_pic_raw));
+        assert!(bound.references[2].get("key").is_none());
     }
 
     #[test]
@@ -364,6 +483,7 @@ mod tests {
             slot_only: false,
             asset_type: None,
             metadata: Map::new(),
+            raw_ref: None,
         });
         // All 3 assets selected (`beach_plate` promoted to slot 0, `ashlyn.body` slot 1,
         // `ashlyn.face` overflows `spec.max == 2` and must be truncated BEFORE labeling).

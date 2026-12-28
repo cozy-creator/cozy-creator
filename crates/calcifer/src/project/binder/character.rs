@@ -5,7 +5,7 @@ use super::{
     Binder, HashMap, PromptBindState, PromptToken, graph, json, name_key, render_tokenized_prompt,
 };
 
-use api::canonical_prompt::six_section;
+use api::canonical_prompt::{contains_media_label, six_section};
 use serde_json::Value;
 
 pub(super) struct Subject {
@@ -142,6 +142,77 @@ impl PromptBindState {
             }
         }
         Ok(())
+    }
+
+    /// Natural-prose rewrites from non-selecting rewriters (custom `.wasm` packages, official
+    /// native rewriters, and saved pre-PR rewrites) do not repeat the verbatim
+    /// `Character N is one person...` boilerplate; accept them when every bound Character's
+    /// required face (and full-look body) media label survives cleanly (`cl-1629`, `cl-1851`).
+    pub(super) fn keeps_prose_bindings(
+        &self,
+        text: &str,
+        labels: &HashMap<String, String>,
+    ) -> bool {
+        self.characters.iter().all(|subject| {
+            let Some(face) = labels.get(&subject.face).map(String::as_str) else {
+                return false;
+            };
+            contains_media_label(text, face)
+                && subject.body.as_ref().is_none_or(|body| {
+                    labels
+                        .get(body)
+                        .map(String::as_str)
+                        .is_some_and(|label| contains_media_label(text, label))
+                })
+        })
+    }
+
+    /// Checks whether a non-selecting rewrite on a non-H3-video model preserved its Character
+    /// bindings (either verbatim `Character N` definitions or, for models that do not render
+    /// `{description}` labels, every required Character media label via [`Self::keeps_prose_bindings`]).
+    pub(super) fn keeps_non_six_section_rewrite(
+        &self,
+        text: &str,
+        labels: &HashMap<String, String>,
+        renders_description: bool,
+        editing: bool,
+    ) -> bool {
+        if !renders_description && self.keeps_prose_bindings(text, labels) {
+            return true;
+        }
+        self.characters.iter().enumerate().all(|(i, subject)| {
+            let name = format!("Character {}", i + 1);
+            let mut line = if let Some(body) = &subject.body {
+                if renders_description {
+                    format!("{name}:")
+                } else {
+                    let (Some(face_lbl), Some(body_lbl)) =
+                        (labels.get(&subject.face), labels.get(body))
+                    else {
+                        return false;
+                    };
+                    format!(
+                        "{name} is one person. Use the facial features from {face_lbl} and the build and clothing from {body_lbl}. Show the person once, without the sheet layout."
+                    )
+                }
+            } else {
+                let Some(face_lbl) = labels.get(&subject.face) else {
+                    return false;
+                };
+                let mut def = format!(
+                    "{name} is one person. Use {face_lbl} for facial identity only. Show the person once, without the sheet layout."
+                );
+                if editing {
+                    def.push_str(" Keep this performer's original hair, body, clothing, expression and performance from the source video, except for changes requested by the editor.");
+                }
+                def
+            };
+            if !subject.description.is_empty() {
+                line.push(' ');
+                line.push_str(&subject.description);
+            }
+            text.contains(&line)
+        })
     }
 
     /// An H3 six-section rewrite in which each chosen character's `<Subject N>` line is Cozy's own and names that character's chosen sheets

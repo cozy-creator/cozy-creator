@@ -310,7 +310,7 @@ pub(crate) async fn bind(
     binder.fidelities()?;
     let tree_files = binder.trees(&mut files)?;
     let explicit_fields = api::param_inference::collect_explicit_fields(&binder.document);
-    let raw_prompt_text = crate::project::binder::primary_prompt_field(callable).and_then(|field| {
+    let mut raw_prompt_text = crate::project::binder::primary_prompt_field(callable).and_then(|field| {
         let val = binder.document.get(field)?;
         val.as_str()
             .or_else(|| val.get("text").and_then(Value::as_str))
@@ -322,8 +322,9 @@ pub(crate) async fn bind(
         let package = target.rsplit_once('/').map_or(target, |(package, _)| package);
         let inline = binder.inline_references().await?;
         let title = api::calcifer::tool::title(package, summary);
-        let (payload, named, said, left) = project.bound(target, package, &title, callable, std::mem::take(&mut binder.document), &terms.clips, &inline, &files).await?;
+        let (payload, named, said, left, semantic_prompt) = project.bound(target, package, &title, callable, std::mem::take(&mut binder.document), &terms.clips, &inline, &files).await?;
         binder.document = payload;
+        raw_prompt_text = semantic_prompt;
         // Each file goes by where the call reads it, as a box's would: a first use of a file is bound as any later one (cl-1183).
         files = named;
         said.into_iter().for_each(|message| binder.warn(message));

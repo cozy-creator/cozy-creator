@@ -46,6 +46,35 @@ export function mergePinnedReferences(existing: readonly string[] | null | undef
   return out
 }
 
+/** Removes a previously pinned semantic reference ID (case-insensitive) so Include pins can be toggled back off. */
+export function removePinnedReference(existing: readonly string[] | null | undefined, removeId: string): string[] {
+  const removeKey = removeId.trim().toLowerCase()
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of existing ?? []) {
+    const trimmed = typeof raw === "string" ? raw.trim() : ""
+    const key = trimmed.toLowerCase()
+    if (trimmed && key !== removeKey && !seen.has(key)) {
+      seen.add(key)
+      out.push(trimmed)
+    }
+  }
+  return out
+}
+
+/** Builds the `POST /enhance` request body, preserving explicit `pinned_references: []` when unpinning the last pin. */
+export function buildEnhanceRequestBody(opts: {
+  speculative: boolean
+  force: boolean
+  pinnedReferences?: string[]
+}): { speculative: boolean; force: boolean; pinned_references?: string[] } {
+  return {
+    speculative: opts.speculative,
+    force: opts.force,
+    ...(opts.pinnedReferences !== undefined ? { pinned_references: opts.pinnedReferences } : {}),
+  }
+}
+
 function stripKeyPrefix(raw: string): string {
   const trimmed = raw.trim()
   if (trimmed.startsWith("_/")) return trimmed.slice(2).trim()
@@ -142,11 +171,7 @@ export function EnhancedPromptDrawer({
         const res = await client.enhanceAsset(
           projectId,
           name,
-          {
-            speculative: opts.speculative,
-            force: opts.force,
-            ...(opts.pinnedReferences?.length ? { pinned_references: opts.pinnedReferences } : {}),
-          },
+          buildEnhanceRequestBody(opts),
           controller.signal,
         )
         if (controller.signal.aborted) return
@@ -217,6 +242,9 @@ export function EnhancedPromptDrawer({
   const omittedRefs = !off && Array.isArray(entry?.omitted_references)
     ? entry.omitted_references.filter((id) => typeof id === "string" && id.trim().length > 0)
     : []
+  const pinnedRefs = !off && Array.isArray(entry?.pinned_references)
+    ? entry.pinned_references.filter((id) => typeof id === "string" && id.trim().length > 0)
+    : []
   const skippedPill = !off ? skippedRefsPillText(omittedRefs) : null
 
   return (
@@ -267,6 +295,8 @@ export function EnhancedPromptDrawer({
                     <button
                       type="button"
                       className="tb enhanced-drawer-include canvas-control"
+                      aria-pressed="false"
+                      data-pin-ref={refId}
                       disabled={busy || waits || serverTool !== tool || !prompt.trim()}
                       onClick={() =>
                         void triggerEnhance({
@@ -277,6 +307,35 @@ export function EnhancedPromptDrawer({
                       }
                     >
                       Include
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {pinnedRefs.length > 0 && (
+            <div className="enhanced-drawer-pinned" data-pinned-refs="true">
+              <span className="enhanced-drawer-omitted-label">Included references:</span>
+              <ul className="enhanced-drawer-omitted-list">
+                {pinnedRefs.map((refId) => (
+                  <li key={refId} className="enhanced-drawer-pinned-item">
+                    <code className="enhanced-drawer-omitted-id">{refId}</code>
+                    <button
+                      type="button"
+                      className="tb enhanced-drawer-unpin canvas-control"
+                      aria-pressed="true"
+                      data-unpin-ref={refId}
+                      title="Unpin and let the rewriter decide"
+                      disabled={busy || waits || serverTool !== tool || !prompt.trim()}
+                      onClick={() =>
+                        void triggerEnhance({
+                          speculative: false,
+                          force: true,
+                          pinnedReferences: removePinnedReference(entry?.pinned_references, refId),
+                        })
+                      }
+                    >
+                      Included ×
                     </button>
                   </li>
                 ))}

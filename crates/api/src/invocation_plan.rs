@@ -1,10 +1,10 @@
-//! Unified 3-stage model-call IR (`cl-1851`):
+//! Unified 3-stage enhanced model-call IR (`cl-1851`):
 //!
 //! - **Stage 1 ([`PromptBundle`]):** Model-agnostic human prompt + semantic [`AvailableAsset`]
 //!   identities (`ashlyn.body`, `ashlyn.face`, `beach_photo`) + locked & inferable parameters +
 //!   reference modality limits.
 //! - **Stage 2 ([`InvocationPlan`]):** Single uniform IR (`{ references, params, prompt }`) emitted
-//!   by BOTH Qwen-4 (Stage 2A) AND universal runtime direct-send (`compile_direct_plan`, Stage 2B).
+//!   by Qwen-4 / Official / custom enhancers.
 //! - **Stage 3 helpers ([`resolve_plan_references`], [`expand_semantic_tags`]):** Allowlist
 //!   validation, Qwen-4 reference-judgement freedom (zero forced inclusion of optional assets),
 //!   `locked_edit`/`locked_include` enforcement, implicit-citation safety net, and deterministic
@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cozy_model_catalog::models::minimax_h3::subjects as six_section;
-pub use cozy_plugin_spec::{DirectRef, PromptBody, PromptForm, PromptFormKind};
+pub use cozy_plugin_spec::{PromptBody, PromptForm, PromptFormKind};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -132,6 +132,30 @@ pub fn edit_mode_requires_reference(edit_mode: Option<&str>) -> bool {
             "character_swap" | "body_swap" | "head_swap" | "motion_transfer"
         )
     })
+}
+
+/// Effective required reference minimum for `bundle`, also honoring an inferred `edit` mode
+/// chosen inside `inferred_params` (e.g. when Qwen-4 picks `character_swap`, `head_swap`, or
+/// `motion_transfer` on `minimax-h3/edit` while the caller left `edit` unset).
+pub fn effective_min_references(
+    bundle: &PromptBundle,
+    inferred_params: &BTreeMap<String, Value>,
+) -> Option<usize> {
+    let mut min = bundle
+        .ref_limits
+        .as_ref()
+        .and_then(|l| l.min_total)
+        .filter(|&m| m > 0);
+    let target = bundle
+        .target_model
+        .trim()
+        .strip_prefix("_/")
+        .unwrap_or(bundle.target_model.trim());
+    let inferred_edit = inferred_params.get("edit").and_then(Value::as_str);
+    if target == "minimax-h3/edit" && edit_mode_requires_reference(inferred_edit) {
+        min = Some(min.unwrap_or(1).max(1));
+    }
+    min
 }
 
 impl RefLimits {
@@ -288,6 +312,11 @@ pub struct AvailableAsset {
     /// Optional downstream metadata forwarded onto the bound reference object (never shown to Qwen-4).
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub metadata: Map<String, Value>,
+    /// Optional caller-supplied raw reference JSON object preserved verbatim across Stage 3 binding
+    /// (`cl-1851`), so model-specific fields (`voice_owner`, `use_audio`, `began_s`, `box`, etc.)
+    /// and absent `key` / `type` fields survive prompt rewriting intact. Never sent to Qwen-4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_ref: Option<Map<String, Value>>,
 }
 
 impl AvailableAsset {
@@ -339,16 +368,15 @@ pub struct PromptBundle {
     /// Optional source-audio conditioning flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hear_source_audio: Option<bool>,
-    /// True for Workflow (1) single-image pure outpaint (`cr-584`) where the prompt must stay
-    /// blank/unwrapped.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub preserve_blank_edit: bool,
 }
 
 impl PromptBundle {
     /// Deterministic memoization cache key covering the full semantic bundle, mode, and guide.
     pub fn cache_key(&self, mode: &EnhancerMode, guide_sha256: &str) -> String {
         let mut normalized = self.clone();
+        for asset in &mut normalized.available_assets {
+            asset.raw_ref = None;
+        }
         normalized.duration_s = normalized
             .duration_s
             .filter(|d| d.is_finite() && *d > 0.0)
@@ -488,7 +516,7 @@ impl<'de> Deserialize<'de> for SelectedRef {
     }
 }
 
-/// Stage 2 unified IR emitted by BOTH Qwen-4 (Stage 2A) and Direct Send (Stage 2B).
+/// Stage 2 unified IR emitted by prompt enhancers (`cl-1851`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InvocationPlan {
     /// Ordered subset of `available_assets` chosen for this model invocation.
@@ -502,48 +530,6 @@ pub struct InvocationPlan {
     /// Model-ready prompt body in the model's `PromptForm` (`Words`, `Json`, or `H3Sections`),
     /// referencing selected assets via clean semantic `<id>` or `<group>` tags.
     pub prompt: PromptBody,
-}
-
-/// Stage 2B: Universal deterministic direct-send compiler (`--no-enhance` / `rewriter = "off"`).
-///
-/// Turns any [`PromptBundle`] into the exact same [`InvocationPlan`] IR as Qwen-4 with zero LLM calls.
-pub fn compile_direct_plan(bundle: &PromptBundle, form: PromptForm) -> InvocationPlan {
-    // 1. Select all selectable assets explicitly mentioned or locked (locked_edit first, preserving order).
-    let mut chosen: Vec<&AvailableAsset> = bundle
-        .available_assets
-        .iter()
-        .filter(|a| a.is_selectable_reference() && (a.mentioned || a.locked_edit || a.locked_include))
-        .collect();
-    if let Some(edit_pos) = chosen.iter().position(|a| a.locked_edit || a.role == AssetRole::Edit)
-        && edit_pos > 0
-    {
-        chosen[..=edit_pos].rotate_right(1);
-    }
-
-    let selected_refs: Vec<SelectedRef> = chosen
-        .iter()
-        .map(|a| SelectedRef {
-            id: a.id.clone(),
-            role: None,
-        })
-        .collect();
-    let direct_refs: Vec<DirectRef<'_>> = chosen
-        .iter()
-        .map(|a| DirectRef {
-            id: a.id.as_str(),
-            kind: a.kind.as_str(),
-            role: a.role.as_str(),
-            description: a.description.as_deref(),
-        })
-        .collect();
-
-    let prompt = form.render_direct(&bundle.human_prompt, &direct_refs, bundle.preserve_blank_edit);
-
-    InvocationPlan {
-        references: Some(selected_refs),
-        params: BTreeMap::new(),
-        prompt,
-    }
 }
 
 /// Outcome of validating and resolving `plan.references` against `bundle.available_assets`.
@@ -945,6 +931,7 @@ mod tests {
                     slot_only: false,
                     asset_type: Some("character".into()),
                     metadata: Map::new(),
+                    raw_ref: None,
                 },
                 AvailableAsset {
                     id: "ashlyn.face".into(),
@@ -959,6 +946,7 @@ mod tests {
                     slot_only: false,
                     asset_type: Some("character".into()),
                     metadata: Map::new(),
+                    raw_ref: None,
                 },
             ],
             target_model: "ideogram-4-6/generate".into(),
@@ -978,7 +966,6 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
-            preserve_blank_edit: false,
         }
     }
 
@@ -1039,6 +1026,7 @@ mod tests {
             slot_only: false,
             asset_type: None,
             metadata: Map::new(),
+            raw_ref: None,
         });
         bundle.available_assets[1].locked_include = true;
         let locked = resolve_plan_references(
@@ -1123,6 +1111,7 @@ mod tests {
                     slot_only: false,
                     asset_type: Some("character".into()),
                     metadata: Map::new(),
+                    raw_ref: None,
                 },
                 AvailableAsset {
                     id: "ashlyn.winter.face".into(),
@@ -1137,6 +1126,7 @@ mod tests {
                     slot_only: false,
                     asset_type: Some("character".into()),
                     metadata: Map::new(),
+                    raw_ref: None,
                 },
             ],
             target_model: "qwen-image-2/image".into(),
@@ -1150,7 +1140,6 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
-            preserve_blank_edit: false,
         };
 
         let mut body = PromptBody::Text("<ashlyn.winter> stands in snowfall.".into());
@@ -1186,6 +1175,7 @@ mod tests {
                     slot_only: true,
                     asset_type: None,
                     metadata: Map::new(),
+                    raw_ref: None,
                 },
                 AvailableAsset {
                     id: "plate".into(),
@@ -1200,6 +1190,7 @@ mod tests {
                     slot_only: false,
                     asset_type: None,
                     metadata: Map::new(),
+                    raw_ref: None,
                 },
                 AvailableAsset {
                     id: "first_frame".into(),
@@ -1214,6 +1205,7 @@ mod tests {
                     slot_only: true,
                     asset_type: None,
                     metadata: Map::new(),
+                    raw_ref: None,
                 },
             ],
             target_model: "minimax-h3/edit".into(),
@@ -1227,7 +1219,6 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
-            preserve_blank_edit: false,
         };
 
         // `find_asset` skips `slot_only` entries and returns the selectable user asset.
