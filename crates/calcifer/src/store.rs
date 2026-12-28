@@ -4175,7 +4175,8 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
     })
 }
 
-fn outcome_gpu_width(outcome: &v1::Outcome) -> Option<u32> {
+/// How many GPUs the run that ended so had; none: none, or unknown.
+pub(crate) fn outcome_gpu_width(outcome: &v1::Outcome) -> Option<u32> {
     outcome.gpu_width.filter(|&w| w > 0).or_else(|| {
         let measured: serde_json::Value =
             serde_json::from_str(outcome.measurements.as_ref()?.get()).ok()?;

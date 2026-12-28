@@ -2800,7 +2800,7 @@ impl Calcifer {
                 let outcome = row.outcome.as_ref()?;
                 let result: Option<serde_json::Map<String, serde_json::Value>> = outcome.result.as_ref().and_then(|r| serde_json::from_str(r.get()).ok());
                 let made = result.as_ref().and_then(|result| Some(result.get("width")?.as_f64()? * result.get("height")?.as_f64()? / 1e6));
-                let took = eta::Took::of(row.machine.as_deref()?, &outcome.gpu, row.started_at_ms?, outcome.execution_ms, outcome.measurements.as_ref()?.get(), made)?;
+                let took = eta::Took::of(row.machine.as_deref()?, row.started_at_ms?, outcome, made)?;
                 // Its size as its machine kept it, its function's own variables (cl-1286); else as its input is guessed.
                 let asked = eta::Asked::of(&row.spec);
                 let size = if took.size.values.is_empty() { v1::JobSize::of(&serde_json::Value::Object(asked.input.clone())) } else { took.size.clone() };
