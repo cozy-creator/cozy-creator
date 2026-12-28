@@ -203,10 +203,21 @@ pub fn cant_load<'a>(archs: &Archs, parts: impl Iterator<Item = (&'a str, &'a st
     }
 }
 
+/// Why the language model `part` can't run by its tensors' names (`keys`), if its experts aren't a bank a layer for each of gate, up
+/// and down: Cozy's own imports before 0.1.0 stored every expert by itself.
+pub fn cant_read_experts<'a>(part: &str, arch: &str, mut keys: impl Iterator<Item = &'a str>) -> Option<String> {
+    let ours = arch.starts_with("cozy.") && arch.ends_with(".lm/1");
+    (ours && keys.any(|key| key.contains(".experts."))).then(|| {
+        format!("its {part}'s experts are stored in a way that this version of Cozy doesn't read. Install it again from its original files.")
+    })
+}
+
 /// Refuses a model of an architecture that `archs` rule out, or some of whose parts are in encodings no kernel computes with.
 pub(crate) fn runnable(held: &[Held], archs: &Archs) -> crate::err::Result<()> {
-    let parts = held.iter().filter(|h| !h.comp.tensors.is_empty()).map(|h| (h.comp.name.as_str(), h.arch.as_str()));
-    if let Some(why) = cant_load(archs, parts) {
+    let parts = || held.iter().filter(|h| !h.comp.tensors.is_empty());
+    let experts = |h: &Held| cant_read_experts(&h.comp.name, &h.arch, h.plan.tensors.iter().map(|out| out.key.as_str()));
+    let why = cant_load(archs, parts().map(|h| (h.comp.name.as_str(), h.arch.as_str())));
+    if let Some(why) = why.or_else(|| parts().find_map(experts)) {
         return crate::err::refuse(crate::err::Code::ARCH_CANT_RUN, why);
     }
     let foreign = held.iter().map(|h| (h.comp.name.clone(), h.foreign().map(ExecLayout::shown).collect::<BTreeSet<_>>()));
