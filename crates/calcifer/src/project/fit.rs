@@ -185,6 +185,10 @@ async fn estimate(api: &Arc<Api>, dir: &FsPath, hub: &str, asked: Boxed, on: Vec
         (Some(start), Some(finish)) if chosen.basis != Basis::None => Some((finish - start).max(0) as u64),
         _ => None,
     };
+    // A run on no GPU isn't timed, so a function that needs none has no time to wait for (cl-1822).
+    if run_ms.is_none() && !job.gpu {
+        return None;
+    }
     let faster = faster(api, hub, &job, &chosen.machine, &gpu, run_ms).await;
     Some(BoxEstimate { name, machine: chosen.machine.to_string(), card: card(&gpu), run_ms, basis: chosen.basis, faster })
 }
@@ -697,6 +701,46 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Two boxes that nothing has timed: the one that runs a model says so, the one of a package that needs no GPU says nothing (cl-1822).
+    #[test]
+    fn only_a_box_that_needs_a_gpu_says_its_time_is_unknown() {
+        crate::project::plain_tests::deep(async {
+            let root = tempfile::tempdir().unwrap();
+            let api = crate::project::migrate_tests::build_test_api(root.path());
+            let film = root.path().join("film");
+            std::fs::create_dir_all(&film).unwrap();
+            crate::project::made_new(&api, &film, "Film", false).unwrap();
+            let film = api.projects.open(&api, &film).unwrap().id.clone();
+            let hub = api.machines.hubs.default_origin();
+            weighs(&hub, "ideogram-ai/ideogram-4-6-dev@0.1.0", 1);
+            weighs(&hub, "qwen/qwen3-vl-8b-instruct@0.1.1", 1);
+            crate::project::files_room_tests::rental(&api, "card", 1, Some(1 << 40));
+            let words = json!([{"name": "words", "type": "str", "wire": "required"}]);
+            let tell = json!({"name": "tell", "accelerator": false, "tool": {"label": "Tell"}, "request": {"fields": words}, "result": {"fields": [{"name": "words", "type": "str"}]}, "models": []});
+            api.packages.install(crate::packages_store::InstallInput {
+                package: "journeys/ends".into(),
+                version: "0.1.0".into(),
+                summary: "Answers its request".into(),
+                wasm_bytes: wat::parse_str(include_str!("../../../cozy-journeys/src/journeys/echo.wat")).unwrap(),
+                expected_sha256: None,
+                interface_doc: json!({"format": "cozy.package/1", "package": "journeys/ends", "release": "0.1.0", "functions": [tell]}),
+                wit_version: None,
+                signature: None,
+                origin: None,
+            }).unwrap();
+            let nodes = json!({"nodes": {
+                "line": {"kind": "text", "journeys/ends/tell": {"words": "A lighthouse at dusk"}},
+                "picture": {"kind": "image", "ideogram-4-6/image": {"prompt": "A lighthouse at dusk"}},
+            }});
+            let applied = crate::project::apply::apply(State(api.clone()), Path(film.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap().0;
+            assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+            let fit = judged(&api, &film, &FitAsk { names: vec!["line".into(), "picture".into()] }).await.map_err(|refused| refused.0.into_message()).unwrap();
+            let said: Vec<_> = fit.estimates.iter().map(|one| (one.name.as_str(), one.machine.as_str(), one.run_ms)).collect();
+            assert_eq!(said, [("picture", "card", None)]);
+            api.down().await.unwrap();
+        });
+    }
 
     /// MiniMax-H3 has a formula beside its seconds and steps, so a benchmark that names only seconds says what a rented card takes:
     /// whoever waits 745 s for a shot hears of one that needs 230 (cl-1808).
