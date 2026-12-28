@@ -557,22 +557,6 @@ fn run_machine(
             }));
         }
     }
-    if gpu_arbiter_socket.is_none()
-        && (idle_vram_release_secs.is_some() || idle_exit_secs.is_some())
-    {
-        let idle_service = service.clone();
-        let idle_engine = service.engine.clone();
-        std::thread::Builder::new()
-            .name("idle-policy".into())
-            .spawn(move || {
-                run_standalone_idle_policy(
-                    idle_service,
-                    idle_engine,
-                    idle_vram_release_secs.map(std::time::Duration::from_secs),
-                    idle_exit_secs.map(std::time::Duration::from_secs),
-                );
-            })?;
-    }
     if !gpus.is_empty() && gpu_samples.is_none() {
         let monitored: Vec<(u32, String)> = gpus
             .iter()
@@ -581,7 +565,7 @@ fn run_machine(
         platform::gpu::start_monitor(&monitored);
     }
     let pairing = Arc::new(crate::machine::pair::PairingStore::new());
-    if !rental && gpu_arbiter_socket.is_none() {
+    if !rental {
         let (lifecycle, engine, home) = (lifecycle.clone(), service.engine.clone(), grant.home.clone());
         let (released, stopped, warm, kill_service) = (service.clone(), service.clone(), service.clone(), service.clone());
         let pairing_for_idle = pairing.clone();
@@ -599,6 +583,7 @@ fn run_machine(
                 engine,
                 move || released.release_idle(),
                 move || stopped.stop(),
+                gpu_arbiter_socket.is_none(),
                 // Kept up for its admitted peers and for a warm set member it holds, unless
                 // `cozy update` replaced its binary: it exits idle and Calcifer starts the new one.
                 move || {
@@ -991,74 +976,6 @@ fn contain(engine: &std::path::Path) {
         Err(why) => tracing::warn!(
             "memory: the kernel does not contain this machine ({why}); a run that outgrows the computer is stopped only by the machine's own limits"
         ),
-    }
-}
-
-/// Standalone idle-VRAM release and idle-exit policy loop when `--idle-vram-release-secs` or
-/// `--idle-exit-secs` is explicitly configured without `--gpu-arbiter-socket` (`cr-721`).
-fn run_standalone_idle_policy(
-    service: Arc<crate::service::Service>,
-    engine: Arc<crate::execution::Engine>,
-    idle_vram_release: Option<std::time::Duration>,
-    idle_exit: Option<std::time::Duration>,
-) {
-    let mut idle_since: Option<std::time::Instant> = None;
-    let mut released_for_episode = false;
-    loop {
-        let seen = engine.activity_epoch();
-        if service.stopping() {
-            return;
-        }
-        let is_idle = service.idle().unwrap_or(false);
-        if !is_idle {
-            idle_since = None;
-            released_for_episode = false;
-            engine.wait_activity(seen, Some(std::time::Duration::from_secs(5)));
-            continue;
-        }
-        let since = *idle_since.get_or_insert_with(std::time::Instant::now);
-        let elapsed = since.elapsed();
-        if let Some(limit) = idle_vram_release {
-            if !released_for_episode && elapsed >= limit {
-                tracing::info!(
-                    target: crate::config::MACHINE,
-                    idle_secs = elapsed.as_secs(),
-                    "idle VRAM release threshold reached; dropping resident GPU weights"
-                );
-                service.release_idle();
-                released_for_episode = true;
-            }
-        }
-        if let Some(limit) = idle_exit {
-            if elapsed >= limit {
-                match service.stop() {
-                    Ok(true) => {
-                        tracing::info!(
-                            target: crate::config::MACHINE,
-                            idle_secs = elapsed.as_secs(),
-                            "idle exit threshold reached; exiting cleanly with code 0"
-                        );
-                        crate::machine::supervise::leave(0);
-                    }
-                    Ok(false) => {
-                        idle_since = None;
-                        released_for_episode = false;
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::warn!("idle exit stop failed: {error}");
-                    }
-                }
-            }
-        }
-        let mut wait = std::time::Duration::from_secs(5);
-        if let Some(limit) = idle_vram_release.filter(|_| !released_for_episode) {
-            wait = wait.min(limit.saturating_sub(elapsed));
-        }
-        if let Some(limit) = idle_exit {
-            wait = wait.min(limit.saturating_sub(elapsed));
-        }
-        engine.wait_activity(seen, Some(wait.max(std::time::Duration::from_millis(50))));
     }
 }
 

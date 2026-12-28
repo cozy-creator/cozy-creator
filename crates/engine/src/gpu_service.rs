@@ -3114,7 +3114,6 @@ impl Pool {
             !worker.loaded.keys().any(|construction| members.contains(construction))
         });
         let _ = self.scheduler.evict_idle_workers_confirmed("the machine exits idle");
-        self.scheduler.release_idle_with_arbiter();
     }
 
     /// Connect this pool's [`NodeScheduler`] to an external `cozy-arbiter/1` GPU lease arbiter
@@ -5632,7 +5631,7 @@ impl Pool {
                 *times = std::mem::take(&mut seen.times);
                 let (level, why) = match self.host.as_ref().is_some_and(|host| host.has_stopped()) {
                     true => ("warning", "other programs need this computer's RAM, and it goes on from there once some is free"),
-                    false => ("info", "waiting for scheduler resume"),
+                    false => ("info", self.scheduler.waits_for_lease().unwrap_or("waiting for scheduler resume")),
                 };
                 let _ = engine.append_log(id, level, &format!("paused at step {next_step}/{total_steps}; {why}"));
                 return Ok(PermanentGangStep::Paused(resume_rx));
@@ -5970,12 +5969,6 @@ impl Pool {
         }
         if let Some(ref g) = grant {
             self.record_gpu_grant(engine, id, g);
-            if let Some(cancel) = cancellation.lock().unwrap().clone() {
-                let req_cancel = request.clone();
-                g.set_cancel_hook(Some(Arc::new(move || {
-                    let _ = cancel.cancel(&req_cancel);
-                })));
-            }
         }
 
         let external_vram_cap = grant.as_ref().and_then(|g| g.external_vram_cap_bytes);
@@ -5994,9 +5987,6 @@ impl Pool {
             Some(files),
             calls,
         );
-        if let Some(ref g) = grant {
-            g.set_cancel_hook(None);
-        }
         if let Some(cancel) = cancellation.lock().unwrap().as_ref() {
             cancel.disable();
         }

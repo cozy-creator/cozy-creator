@@ -225,9 +225,6 @@ pub struct ArbiterClientConfig {
     pub max_backoff: Duration,
     pub idle_vram_release: Option<Duration>,
     pub idle_exit: Option<Duration>,
-    /// Optional hard limit on consecutive `Denied { retry_after_ms: Some(_) }` retries.
-    /// `None` retries with bounded backoff until granted, canceled, parked, or hard-denied.
-    pub max_denied_retries: Option<u32>,
 }
 
 impl ArbiterClientConfig {
@@ -240,7 +237,6 @@ impl ArbiterClientConfig {
             max_backoff: DEFAULT_MAX_BACKOFF,
             idle_vram_release: None,
             idle_exit: None,
-            max_denied_retries: None,
         }
     }
 }
@@ -288,8 +284,6 @@ pub enum ArbiterError {
     Denied { reason: String },
     Canceled,
     Parked { reason: String },
-    ServerError { message: String },
-    Protocol(String),
     Io(io::Error),
 }
 
@@ -299,8 +293,6 @@ impl fmt::Display for ArbiterError {
             Self::Denied { reason } => write!(f, "external GPU arbiter denied lease: {reason}"),
             Self::Canceled => write!(f, "external GPU lease request canceled"),
             Self::Parked { reason } => write!(f, "external GPU arbiter requested park: {reason}"),
-            Self::ServerError { message } => write!(f, "external GPU arbiter error: {message}"),
-            Self::Protocol(msg) => write!(f, "external GPU arbiter protocol error: {msg}"),
             Self::Io(err) => write!(f, "external GPU arbiter I/O error: {err}"),
         }
     }
@@ -461,8 +453,6 @@ mod imp {
             reason: String,
             retry_after_ms: Option<u64>,
         },
-        ServerError(String),
-        ProtocolError(String),
     }
 
     /// Bounded exponential backoff schedule (`200ms -> 500ms -> 1s -> 2s -> 5s` cap) used to
@@ -495,8 +485,10 @@ mod imp {
         Ok(peer.uid)
     }
 
+    /// `opened` gets the socket before anything is waited for, so that it can be closed meanwhile.
     fn connect_and_handshake(
         config: &ArbiterClientConfig,
+        opened: impl FnOnce(&UnixStream) -> io::Result<()>,
     ) -> io::Result<(UnixStream, WelcomeInfo)> {
         let mut stream = UnixStream::connect(&config.socket_path).map_err(|e| {
             io::Error::new(
@@ -509,6 +501,7 @@ mod imp {
         })?;
         // Verify peer UID via SO_PEERCRED / getpeereid BEFORE sending Hello or trusting ParkNow.
         verify_peer_uid(&stream)?;
+        opened(&stream)?;
         stream.set_read_timeout(Some(config.handshake_timeout))?;
         stream.set_write_timeout(Some(config.handshake_timeout))?;
 
@@ -888,7 +881,7 @@ mod imp {
             config: ArbiterClientConfig,
             hooks: Arc<dyn ArbiterHooks>,
         ) -> io::Result<Arc<Self>> {
-            let (stream, welcome) = connect_and_handshake(&config)?;
+            let (stream, welcome) = connect_and_handshake(&config, |_| Ok(()))?;
             let write_stream = stream.try_clone()?;
             let shutdown_handle = stream.try_clone()?;
             let initial_hb_ms = welcome.heartbeat_interval_ms;
@@ -957,14 +950,6 @@ mod imp {
             &self.shared.welcome
         }
 
-        pub fn idle_vram_release(&self) -> Option<Duration> {
-            self.shared.config.idle_vram_release
-        }
-
-        pub fn idle_exit(&self) -> Option<Duration> {
-            self.shared.config.idle_exit
-        }
-
         pub fn is_parked(&self) -> bool {
             self.shared
                 .state
@@ -972,14 +957,6 @@ mod imp {
                 .unwrap_or_else(|e| e.into_inner())
                 .parked
                 .is_some()
-        }
-
-        pub fn is_stopped(&self) -> bool {
-            self.shared
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .stopped
         }
 
         pub fn is_disconnected(&self) -> bool {
@@ -1180,14 +1157,6 @@ mod imp {
                         let Some(retry_ms) = retry_after_ms else {
                             return Err(ArbiterError::Denied { reason });
                         };
-                        if self
-                            .shared
-                            .config
-                            .max_denied_retries
-                            .is_some_and(|max| denied_attempts >= max)
-                        {
-                            return Err(ArbiterError::Denied { reason });
-                        }
                         denied_attempts = denied_attempts.saturating_add(1);
                         let delay = if retry_ms == 0 {
                             let d = exp_backoff;
@@ -1202,7 +1171,7 @@ mod imp {
                             attempt = denied_attempts,
                             delay_ms = delay.as_millis() as u64,
                             reason = %reason,
-                            "waiting for external GPU arbiter lease grant (denied; retrying)"
+                            "waiting for external GPU arbiter lease grant (not now; asking again)"
                         );
                         let deadline = Instant::now() + delay;
                         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1233,40 +1202,8 @@ mod imp {
                             }
                         }
                     }
-                    AcquireReply::ServerError(message) => {
-                        return Err(ArbiterError::ServerError { message });
-                    }
-                    AcquireReply::ProtocolError(message) => {
-                        return Err(ArbiterError::Protocol(message));
-                    }
                 }
             }
-        }
-
-        /// Send a voluntary `ClientMsg::Release` message for `lease_id`.
-        pub fn send_release(
-            &self,
-            lease_id: String,
-            vram_bytes_remaining: u64,
-        ) -> io::Result<()> {
-            self.shared.send_msg(&ClientMsg::Release {
-                lease_id,
-                vram_bytes_remaining,
-            })
-        }
-
-        /// Send a cooperative yield completion `ClientMsg::Released` message for `lease_id`.
-        pub fn send_released(
-            &self,
-            lease_id: String,
-            resumable: bool,
-            vram_bytes_remaining: u64,
-        ) -> io::Result<()> {
-            self.shared.send_msg(&ClientMsg::Released {
-                lease_id,
-                resumable,
-                vram_bytes_remaining,
-            })
         }
 
         /// Signal background threads to stop and close the socket WITHOUT joining yet.
@@ -1340,7 +1277,7 @@ mod imp {
                                         let mut st =
                                             shared.state.lock().unwrap_or_else(|e| e.into_inner());
                                         if let Some(entry) = st.pending.get_mut(&request_id) {
-                                            entry.reply = Some(AcquireReply::ProtocolError(detail));
+                                            entry.reply = Some(AcquireReply::Denied { reason: detail, retry_after_ms: Some(0) });
                                         }
                                     }
                                     if !lease_id.is_empty() {
@@ -1445,11 +1382,10 @@ mod imp {
                                 {
                                     let mut st =
                                         shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    for entry in st.pending.values_mut() {
-                                        if entry.reply.is_none() {
-                                            entry.reply =
-                                                Some(AcquireReply::ServerError(message.clone()));
-                                        }
+                                    // It names no request, so it may be about something else. Only a denial ends a run: ask again, less
+                                    // and less often.
+                                    for entry in st.pending.values_mut().filter(|entry| entry.reply.is_none() && !entry.delivering) {
+                                        entry.reply = Some(AcquireReply::Denied { reason: message.clone(), retry_after_ms: Some(0) });
                                     }
                                 }
                                 shared.state_cv.notify_all();
@@ -1499,12 +1435,17 @@ mod imp {
                 if !shared.sleep_interruptible_for_reconnect(backoff) {
                     return;
                 }
-                match connect_and_handshake(&shared.config) {
+                let opened = |stream: &UnixStream| {
+                    *shared.shutdown_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream.try_clone()?);
+                    // Stop closes what stands there after it has said so.
+                    if shared.is_stopped_or_final_parked() { Err(io::ErrorKind::Interrupted.into()) } else { Ok(()) }
+                };
+                match connect_and_handshake(&shared.config, opened) {
                     Ok((new_stream, new_welcome)) => {
-                        let (write_stream, shutdown_handle) =
-                            match (new_stream.try_clone(), new_stream.try_clone()) {
-                                (Ok(w), Ok(sh)) => (w, sh),
-                                (Err(err), _) | (_, Err(err)) => {
+                        let write_stream =
+                            match new_stream.try_clone() {
+                                Ok(stream) => stream,
+                                Err(err) => {
                                     tracing::warn!(
                                         target: crate::config::MACHINE,
                                         error = %err,
@@ -1519,10 +1460,6 @@ mod imp {
                             .store(new_welcome.heartbeat_interval_ms, Ordering::Release);
                         *shared.writer.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some((next_gen, write_stream));
-                        *shared
-                            .shutdown_handle
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(shutdown_handle);
                         cur_gen = {
                             let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                             if st.stopped
@@ -1626,7 +1563,7 @@ mod imp {
                 }
                 OpsMsg::UpgradeRelease { conn_gen, lease_id } => {
                     if shared.is_stopped_or_parked() {
-                        break;
+                        continue;
                     }
                     if !shared.is_gen_connected(conn_gen) {
                         continue;
@@ -1923,20 +1860,8 @@ mod imp {
             &self.welcome
         }
 
-        pub fn idle_vram_release(&self) -> Option<Duration> {
-            None
-        }
-
-        pub fn idle_exit(&self) -> Option<Duration> {
-            None
-        }
-
         pub fn is_parked(&self) -> bool {
             false
-        }
-
-        pub fn is_stopped(&self) -> bool {
-            true
         }
 
         pub fn is_disconnected(&self) -> bool {
@@ -1956,29 +1881,6 @@ mod imp {
                 io::ErrorKind::Unsupported,
                 "--gpu-arbiter-socket is only supported on Unix platforms",
             )))
-        }
-
-        pub fn send_release(
-            &self,
-            _lease_id: String,
-            _vram_bytes_remaining: u64,
-        ) -> io::Result<()> {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "--gpu-arbiter-socket is only supported on Unix platforms",
-            ))
-        }
-
-        pub fn send_released(
-            &self,
-            _lease_id: String,
-            _resumable: bool,
-            _vram_bytes_remaining: u64,
-        ) -> io::Result<()> {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "--gpu-arbiter-socket is only supported on Unix platforms",
-            ))
         }
 
         pub fn signal_stop(&self) {}
@@ -2544,6 +2446,7 @@ mod tests {
 
             let (cancel_before_grant_tx, cancel_before_grant_rx) = mpsc::channel::<()>();
             let (stale_rel_tx, stale_rel_rx) = mpsc::channel::<String>();
+            let (asked_third_tx, asked_third_rx) = mpsc::channel::<()>();
             let srv = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 let _hello: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
@@ -2578,8 +2481,9 @@ mod tests {
                                     )
                                     .unwrap();
                                 }
-                                // 2. Malformed Grant with vram_cap_bytes == 0 -> rejected fail-closed.
+                                // 2. An error that names no request, then a malformed Grant with vram_cap_bytes == 0.
                                 2 => {
+                                    write_frame(&mut stream, &ServerMsg::Error { message: "unknown lease".into() }).unwrap();
                                     write_frame(
                                         &mut stream,
                                         &ServerMsg::Grant {
@@ -2594,6 +2498,7 @@ mod tests {
                                 }
                                 // 3. Cancel beats Grant -> reader discards Grant and sends ReleaseStaleGrant once.
                                 3 => {
+                                    let _ = asked_third_tx.send(());
                                     let _ = cancel_before_grant_rx.recv_timeout(Duration::from_secs(2));
                                     write_frame(
                                         &mut stream,
@@ -2675,22 +2580,12 @@ mod tests {
                 priority: LeasePriority::Regular,
             };
 
-            // 1 & 2: Malformed grants rejected fail-closed (`P2-12`).
-            assert!(matches!(
-                client.acquire_lease(req.clone(), &CancelHandle::new()),
-                Err(ArbiterError::Protocol(_))
-            ));
-            assert!(matches!(
-                client.acquire_lease(req.clone(), &CancelHandle::new()),
-                Err(ArbiterError::Protocol(_))
-            ));
-            assert!(hooks.granted.lock().unwrap().is_empty());
-
-            // 3: Cancel beats Grant -> returns Canceled, never calls on_lease_granted, releases stale grant once.
+            // 1 to 3: a malformed grant and an error end no request, it's asked for again. Then a cancel beats the grant: `Canceled`,
+            // `on_lease_granted` is never called, and the grant that comes too late is given back.
             let c3 = CancelHandle::new();
             let c3_bg = c3.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(25));
+                asked_third_rx.recv_timeout(Duration::from_secs(5)).expect("it asks a third time");
                 c3_bg.cancel();
                 std::thread::sleep(Duration::from_millis(25));
                 let _ = cancel_before_grant_tx.send(());

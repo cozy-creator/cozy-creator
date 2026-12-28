@@ -923,12 +923,14 @@ pub(crate) async fn release_when_idle(
 /// executors outside the warm sets exit (`release`), after the whole window the machine stops
 /// (`stop`, false when work came meanwhile) and this process exits. While `kept` (another
 /// computer's controller is authorized to use it, or a warm set member is held here) it stays up,
-/// It sleeps until activity or the next deadline.
+/// It sleeps until activity or the next deadline. Without `ends_idle` nothing is released and it never exits for being idle: another
+/// program decides that (`--gpu-arbiter-socket`).
 pub(crate) fn exit_when_idle(
     lifecycle: Arc<Lifecycle>,
     engine: Arc<crate::execution::Engine>,
     release: impl Fn(),
     stop: impl Fn() -> io::Result<bool>,
+    ends_idle: bool,
     kept: impl Fn() -> bool,
     rebind: impl Fn() -> bool,
     kill_runtimes: impl Fn(&str) -> usize,
@@ -980,8 +982,10 @@ pub(crate) fn exit_when_idle(
             }
         }
         if now >= since + grace / EXECUTORS_PART && released != Some(since) {
-            tracing::info!("idle {} s: its executors end and give back what they hold", (now - since) / 1000);
-            release();
+            if ends_idle {
+                tracing::info!("idle {} s: its executors end and give back what they hold", (now - since) / 1000);
+                release();
+            }
             released = Some(since);
         }
         // A broken machine serves no controller: it stops, and its next start checks again.
@@ -989,7 +993,7 @@ pub(crate) fn exit_when_idle(
         if lifecycle.kept.swap(held, Ordering::AcqRel) != held {
             crate::activity::status_changed();
         }
-        if now >= since + grace && !held {
+        if ends_idle && now >= since + grace && !held {
             match lifecycle.claim().and_then(|claimed| Ok(claimed && stop()?)) {
                 Ok(true) => {
                     tracing::info!("idle {} s: this machine exits until it is used", (now - since) / 1000);

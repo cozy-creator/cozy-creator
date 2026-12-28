@@ -141,6 +141,9 @@ pub(crate) fn resolve_arbiter_flags(
             "--gpu-arbiter-socket / COZY_GPU_ARBITER_SOCKET is only supported on Unix platforms",
         ));
     }
+    if socket.is_none() && (idle_vram_release_secs.is_some() || idle_exit_secs.is_some()) {
+        return Err(invalid("--idle-vram-release-secs and --idle-exit-secs need --gpu-arbiter-socket"));
+    }
     Ok((socket, idle_vram_release_secs, idle_exit_secs))
 }
 
@@ -556,6 +559,9 @@ mod tests {
             let err = super::resolve_arbiter_flags(&default.flags, &env).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
         }
+
+        let alone = BTreeMap::from([("COZY_IDLE_EXIT_SECS".into(), "180".into())]);
+        assert!(super::resolve_arbiter_flags(&default.flags, &alone).unwrap_err().to_string().contains("need --gpu-arbiter-socket"));
 
         let bad_env = BTreeMap::from([("COZY_IDLE_VRAM_RELEASE_SECS".into(), "not-a-num".into())]);
         let err = super::resolve_arbiter_flags(&default.flags, &bad_env).unwrap_err();

@@ -1304,6 +1304,7 @@ impl Service {
                         let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|entry| entry.sent.job);
                         match sent {
                             Some(job) if self.engine.files_in_memory() && short_jobs.contains_key(&job) => WAITS_FOR_ROOM.to_owned(),
+                            _ if pool.scheduler().waits_for_lease().is_some() => pool.scheduler().waits_for_lease().unwrap_or_default().to_owned(),
                             Some(job) if pool.scheduler().waits_for_ram(job) => "waiting for free RAM".to_owned(),
                             _ => sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| {
                                 others.extend(on_gpus.iter().map(|(scope, holder, _)| (scope, holder)));
