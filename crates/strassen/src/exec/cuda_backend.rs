@@ -1620,11 +1620,11 @@ fn idle_to_host(
     let (earlier, latest): (Vec<_>, Vec<_>) = saved.into_iter().partition(|handle| store.is_earlier_point(handle.id()));
     for (saved, only_earlier) in [(latest, false), (earlier, true)] {
         let leaving: u64 = saved.iter().map(DeviceTensorId::byte_len).sum();
-        let takes_places = !saved.is_empty() && leaving <= store.room_in_ram().saturating_add(store.saved_bytes_in_ram(only_earlier));
+        let takes_places = !saved.is_empty() && leaving <= store.room_in_ram(false).saturating_add(store.saved_bytes_in_ram(only_earlier));
         for handle in saved.iter().rev() {
             let mut moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
             if takes_places && lacks_ram(&moved) {
-                let lacking = handle.byte_len().saturating_sub(store.room_in_ram()).max(1);
+                let lacking = handle.byte_len().saturating_sub(store.room_in_ram(false)).max(1);
                 if store.forget_saved(lacking, if only_earlier { 0 } else { lacking }) > 0 {
                     // Else the machine doesn't show it as free yet.
                     platform::heap::give_back();

@@ -63,7 +63,7 @@ Every pass returns a structured `ReclaimReport` (`requested_bytes`, `reclaimed_b
   `DoubleBuffered`, `SingleBlock`, `TiledFallback`) with physical-fit verification
   (`check_physical_fit_against`) and lookahead residency classes (`PinClass`).
 - **`PinnedHostBudget` (`src/host_cache.rs`):** Bounds pinned host-RAM reservations by
-  `min(70% RAM, RAM - os_floor)` and live OS/cgroup availability (`live_host_admission_allows`). That's for page-locked RAM; what isn't locked, such as a saved chat, is counted beside it (`try_reserve_unlocked`).
+  `min(70% RAM, RAM - os_floor)` and live OS/cgroup availability (`live_host_admission_allows`). That's for page-locked RAM; tensors that leave the GPU, such as a saved chat's, are ordinary RAM and counted beside it (`try_reserve_unlocked`).
 
 ## Sharing a GPU (`varena::ledger`)
 

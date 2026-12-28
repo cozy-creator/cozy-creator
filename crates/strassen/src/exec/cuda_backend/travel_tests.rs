@@ -155,9 +155,17 @@ fn without_ram_for_what_leaves_the_card_a_run_ends_and_loses_nothing() {
     let refused = run(&mut be, &graph, &plan, &inputs).unwrap_err();
     assert!(refused.lacks_ram(), "{refused:?}");
     assert_eq!(be.stats().host_ram_tier_bytes, 0, "nothing moves for a run that can't be");
-    be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(2 * BLOCKS * ROW as usize));
+    // Chats take nothing from what may be page-locked, but beside them there's room only if the machine has it.
+    let ram = varena::PinnedHostBudget::with_limit(2 * BLOCKS * ROW as usize);
+    be.set_host_ram_tier_budget(Arc::clone(&ram));
+    let chats = ram.try_reserve_unlocked((BLOCKS + 1) * ROW as usize, || 0).unwrap();
+    let refused = run(&mut be, &graph, &plan, &inputs).unwrap_err();
+    assert!(matches!(&refused, ExecError::OutOfMemory { location, .. } if location == crate::exec::tensor_store::TRAVELLING), "{refused:?}");
+    assert_eq!(be.stats().host_ram_tier_bytes, 0, "nor beside chats");
+    be.tensor_store.free_ram = Some((2 * BLOCKS * ROW as usize) as i64);
     let made = run(&mut be, &graph, &plan, &inputs).unwrap();
     assert_eq!(be.readback_device_tensor(&made[BLOCKS]).unwrap(), want);
+    drop(chats);
 }
 
 /// On a card of `card_mib` with a limit of `limit` bytes, and RAM for so many rows.

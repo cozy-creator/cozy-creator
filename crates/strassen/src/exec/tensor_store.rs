@@ -658,9 +658,10 @@ impl DeviceTensorStore {
         if self.use_live_host_admission { Some(free()).filter(|&free| free != i64::MAX).unwrap_or(0) } else { 0 }
     }
 
-    /// Room for tensors that leave the device: ordinary RAM, which takes nothing from what may be page-locked.
-    pub(crate) fn room_in_ram(&self) -> u64 {
-        self.host_ram_budget.unlocked_room(self.free_ram()) as u64
+    /// Room for tensors that leave the device: what the limit leaves beside all that is held, or what the machine has free, if that's
+    /// more. They're ordinary RAM and take nothing from what may be page-locked. Which is `locked` has to keep to that as well.
+    pub(crate) fn room_in_ram(&self, locked: bool) -> u64 {
+        self.host_ram_budget.unlocked_room(self.free_ram()).min(if locked { self.host_ram_budget.remaining_bytes() } else { usize::MAX }) as u64
     }
 
     fn try_reserve_host_ram_tier(
@@ -671,8 +672,11 @@ impl DeviceTensorStore {
         location: &'static str,
     ) -> Result<varena::PinnedHostReservation, ExecError> {
         let budget = &self.host_ram_budget;
-        let reserve = || if locked { budget.try_reserve(len) } else { budget.try_reserve_unlocked(len, || self.free_ram()) };
-        let room = || if locked { budget.remaining_bytes() } else { budget.unlocked_room(0) };
+        let there_is = || len <= budget.unlocked_room(0) || len as u64 <= self.room_in_ram(locked);
+        let reserve = || match locked {
+            true => there_is().then(|| budget.try_reserve(len)).flatten(),
+            false => budget.try_reserve_unlocked(len, || self.free_ram()),
+        };
         if let Some(res) = reserve() {
             return Ok(res);
         }
@@ -682,7 +686,7 @@ impl DeviceTensorStore {
                 if len > limit {
                     break;
                 }
-                let deficit = len.saturating_sub(room());
+                let deficit = (len as u64).saturating_sub(self.room_in_ram(locked)) as usize;
                 if deficit == 0 {
                     if let Some(res) = reserve() {
                         return Ok(res);
@@ -690,6 +694,8 @@ impl DeviceTensorStore {
                     break;
                 }
                 let freed = reclaim(deficit);
+                // Else the machine doesn't show it as free yet.
+                platform::heap::give_back();
                 if let Some(res) = reserve() {
                     return Ok(res);
                 }
@@ -700,7 +706,7 @@ impl DeviceTensorStore {
         }
         let mut refused = ExecError::out_of_ram(at, location, len, budget);
         if let ExecError::OutOfMemory { available_bytes, short, .. } = &mut refused {
-            *available_bytes = room() as u64;
+            *available_bytes = self.room_in_ram(locked);
             short.free = Some(*available_bytes);
         }
         Err(refused)
@@ -1002,6 +1008,8 @@ impl DeviceTensorStore {
         lens: &[usize],
         lock: &(dyn Fn(usize) -> Option<HostBytes> + Sync),
     ) -> Result<Vec<RamForTensor>, ExecError> {
+        // Each by itself could find the same RAM free.
+        self.has_ram_for(lens.iter().map(|&len| len as u64).sum())?;
         let of = |&len: &usize| {
             let reserved = self.try_reserve_host_ram_tier(len, true, ShortAt::HostRamTier, TRAVELLING)?;
             Ok(RamForTensor { bytes: Vec::new().into(), reserved })
