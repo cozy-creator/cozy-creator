@@ -601,7 +601,11 @@ impl Machines {
         // mode 0600 under `~/.cozy/keys/volumes/` and record ONLY the non-secret `volume_id` +
         // `volume_region` in `state.db` (`RentBody`). Never attach `user_volume_key_hex` on quotes
         // or persist it in SQLite; `ask_once` loads the key transiently right before POST /v1/rentals!
-        let volume_region = if should_attach_user_volume_key(&request, &quote) {
+        let volume_region = if should_attach_user_volume_key(
+            &request,
+            &quote,
+            requested_volume_region.as_deref(),
+        ) {
             let region = requested_volume_region
                 .unwrap_or_else(|| ::api::hub::DEFAULT_VOLUME_REGION.to_owned());
             let vol_key = ::api::hub::VolumeKey::load_or_create(&self.home, &origin, Some(&region))
@@ -1059,7 +1063,7 @@ impl Machines {
         if let Some(vol_id) = request.volume_id.as_deref() {
             let origin = config::Origin::parse(&ask.hub)?;
             let vol_key = self
-                .resolve_volume_key(&origin, Some(vol_id), body.volume_region.as_deref())?
+                .resolve_volume_key(&origin, vol_id, body.volume_region.as_deref())?
                 .ok_or_else(|| {
                     Error::new(
                         Kind::Credential,
@@ -1075,7 +1079,7 @@ impl Machines {
     }
 
     /// Wakes a parked Cozy-hosted rental at its Hub, attaching its persisted per-(Hub, region)
-    /// 512-bit volume key transiently when present and zeroizing it immediately on drop.
+    /// 512-bit volume key transiently when the rental is volume-backed and zeroizing it on drop.
     pub(crate) async fn wake_rental(
         self: &Arc<Self>,
         text: &str,
@@ -1096,8 +1100,9 @@ impl Machines {
                 format!("{} has no rental ID yet.", row.name),
             )
         })?;
+        let client = self.hubs.client(&row.hub)?;
         let origin = config::Origin::parse(&row.hub)?;
-        let known_volume_id = self
+        let mut known_volume_id = self
             .hubs
             .rental(&row.hub, rental_id)
             .and_then(|r| r.volume_id)
@@ -1109,7 +1114,19 @@ impl Machines {
                     .flatten()
                     .and_then(|ask| RentBody::of(&ask).ok())
                     .and_then(|body| body.request.volume_id)
+                    .filter(|v| !v.is_empty())
             });
+        // Cold restarts and cross-device wakes may have no cached rental or local rent_ask;
+        // always consult the Hub authoritatively when volume_id is not yet known so we neither
+        // omit a required key nor attach a spurious "default" key to an ephemeral rental.
+        if known_volume_id.is_none() {
+            let current = client
+                .get_rental(rental_id)
+                .await
+                .map_err(|e| hub_refusal(&row.hub, e))?;
+            known_volume_id = current.volume_id.clone().filter(|v| !v.is_empty());
+            self.hubs.seen(&row.hub, current);
+        }
         let known_region = volume_region
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1122,21 +1139,32 @@ impl Machines {
                     .and_then(|ask| RentBody::of(&ask).ok())
                     .and_then(|body| body.volume_region)
             });
-        let wake_req = match self.resolve_volume_key(
-            &origin,
-            known_volume_id.as_deref(),
-            known_region.as_deref(),
-        )? {
-            Some(vol_key) => types::WakeRentalRequest {
-                volume_id: Some(vol_key.volume_id().to_owned()),
-                user_volume_key_hex: Some(vol_key.key_hex()),
-            },
-            None => types::WakeRentalRequest {
-                volume_id: known_volume_id,
-                user_volume_key_hex: None,
-            },
+        let wake_req = match known_volume_id {
+            Some(vol_id) => {
+                let vol_key = self
+                    .resolve_volume_key(&origin, &vol_id, known_region.as_deref())?
+                    .ok_or_else(|| {
+                        Error::new(
+                            Kind::Credential,
+                            "volume_key_missing",
+                            format!(
+                                "This rental uses regional volume {vol_id}, but its 512-bit volume key is not present in ~/.cozy/keys/volumes on this device."
+                            ),
+                        )
+                        .remedy(format!(
+                            "Copy the key file for {vol_id} into ~/.cozy/keys/volumes (mode 0600) from the device that created this rental, then retry `cozy machine wake {}`.",
+                            row.name
+                        ))
+                    })?;
+                types::WakeRentalRequest {
+                    volume_id: Some(vol_id),
+                    user_volume_key_hex: Some(vol_key.key_hex()),
+                }
+            }
+            // Ephemeral rental (`volume_id == None` on Hub): send an empty wake request, never
+            // falling back to a "default" regional volume key on disk.
+            None => types::WakeRentalRequest::default(),
         };
-        let client = self.hubs.client(&row.hub)?;
         let rental = client
             .wake_rental(rental_id, &wake_req)
             .await
@@ -1150,26 +1178,34 @@ impl Machines {
     fn resolve_volume_key(
         &self,
         origin: &config::Origin,
-        volume_id: Option<&str>,
+        volume_id: &str,
         volume_region: Option<&str>,
     ) -> Result<Option<::api::hub::VolumeKey>, Error> {
-        if let Some(vol_id) = volume_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(found) = ::api::hub::VolumeKey::find_by_volume_id(&self.home, origin, vol_id)
-                .map_err(|e| hub_refusal(origin.as_str(), e))?
-            {
-                return Ok(Some(found));
-            }
-            if let Some(loaded) =
-                ::api::hub::VolumeKey::load_for_hub_region(&self.home, origin, volume_region)
-                    .map_err(|e| hub_refusal(origin.as_str(), e))?
-                && loaded.volume_id() == vol_id
-            {
-                return Ok(Some(loaded));
-            }
+        let vol_id = volume_id.trim();
+        if vol_id.is_empty() {
             return Ok(None);
         }
-        ::api::hub::VolumeKey::load_for_hub_region(&self.home, origin, volume_region)
-            .map_err(|e| hub_refusal(origin.as_str(), e))
+        if let Some(region) = volume_region.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(loaded) =
+                ::api::hub::VolumeKey::load_for_hub_region(&self.home, origin, Some(region))
+                    .map_err(|e| hub_refusal(origin.as_str(), e))?
+            && loaded.volume_id() == vol_id
+        {
+            return Ok(Some(loaded));
+        }
+        if let Some(found) = ::api::hub::VolumeKey::find_by_volume_id(&self.home, origin, vol_id)
+            .map_err(|e| hub_refusal(origin.as_str(), e))?
+        {
+            return Ok(Some(found));
+        }
+        if let Some(loaded) =
+            ::api::hub::VolumeKey::load_for_hub_region(&self.home, origin, volume_region)
+                .map_err(|e| hub_refusal(origin.as_str(), e))?
+            && loaded.volume_id() == vol_id
+        {
+            return Ok(Some(loaded));
+        }
+        Ok(None)
     }
 
     /// Rents `sku`, at the run's GPU count, for an unplaced run (`--on new:<sku>`) under a key the run names, so a Calcifer that stops
@@ -2490,15 +2526,27 @@ fn is_external_provider(provider: Option<&str>) -> bool {
     })
 }
 
-/// Option #1 regional volume keys are attached strictly on non-SSH rentals that are eligible for
-/// `cozy_pool` (omitted for SSH dev rentals and rentals explicitly pinned to RunPod/Vast).
+/// Option #1 regional volume keys are attached strictly on non-SSH rentals when the Hub quote
+/// advertises `portable_volume_supported: true` (or the caller explicitly opted in via
+/// `--provider cozy_pool` or `--volume-region`), never for SSH dev rentals, RunPod/Vast quotes,
+/// or older Hubs that do not advertise portable volume support.
 fn should_attach_user_volume_key(
     request: &types::RentalRequest,
     quote: &types::RentalQuote,
+    requested_volume_region: Option<&str>,
 ) -> bool {
-    request.development.is_none()
-        && !is_external_provider(request.provider.as_deref())
-        && !is_external_provider(quote.provider.as_deref())
+    if request.development.is_some()
+        || is_external_provider(request.provider.as_deref())
+        || is_external_provider(quote.provider.as_deref())
+    {
+        return false;
+    }
+    quote.portable_volume_supported
+        || request
+            .provider
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("cozy_pool"))
+        || requested_volume_region.is_some_and(|r| !r.trim().is_empty())
 }
 
 /// The machine a rent asks for, beyond its SKU, and the most its renter agreed to pay.
@@ -3050,6 +3098,7 @@ pub(crate) mod tests {
                     expected_price: Default::default(),
                     provider: None,
                     datacenter: None,
+                    portable_volume_supported: false,
                     warnings: vec![],
                 },
                 stopped: false,
@@ -3615,16 +3664,21 @@ pub(crate) mod tests {
     /// - `POST /v1/rental-quotes` NEVER carries `user_volume_key_hex`.
     /// - Calcifer's persisted `state.db` (`RentBody`) holds ONLY non-secret `volume_id` +
     ///   `volume_region`, NEVER `user_volume_key_hex`.
+    /// - Automatic key attachment is gated on `quote.portable_volume_supported == true` (so RunPod,
+    ///   Vast, and older `rc/0.55.0` Hubs never receive user volume keys).
     /// - `ask_once` (`POST /v1/rentals`) and `wake_rental` (`POST /v1/rentals/{id}/wake`) load the
     ///   `0o600` per-(Hub, region) key transiently from `~/.cozy/keys/volumes/` and forward it.
-    /// - SSH and RunPod/Vast rentals omit `volume_id` and `user_volume_key_hex` completely.
+    /// - Cold-restart / cross-device `wake_rental` consults `GET /v1/rentals/{id}` authoritatively:
+    ///   ephemeral rentals send `{}` (never falling back to `"default"`), and missing local keys
+    ///   refuse cleanly with `volume_key_missing`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn user_volume_key_flows_transiently_on_create_and_wake_never_in_quote_or_state_db() {
-        use axum::{Json, Router, routing::post};
+        use axum::{Json, Router, extract::Path as AxumPath, routing::{get, post}};
 
         let quote_bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let create_bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let wake_bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let hub_rentals = Arc::new(Mutex::new(std::collections::HashMap::<String, Option<String>>::new()));
 
         let app = Router::new()
             .route(
@@ -3634,13 +3688,17 @@ pub(crate) mod tests {
                     move |Json(body): Json<serde_json::Value>| {
                         let quote_bodies = quote_bodies.clone();
                         async move {
+                            let sku = body.get("sku").and_then(|v| v.as_str()).unwrap_or("");
                             let provider = body.get("provider").and_then(|v| v.as_str()).map(str::to_owned);
+                            let portable = sku.contains("rtx-pro-6000")
+                                && provider.as_deref() != Some("runpod");
                             lock(&quote_bodies).push(body);
                             Json(serde_json::json!({
                                 "price_usd_micros_per_hour": 1_800_000,
                                 "container_disk_gb": 50,
                                 "expected_price": { "hours": 1.0, "download_gb": 0, "total_usd_micros": 1_800_000 },
                                 "provider": provider,
+                                "portable_volume_supported": portable,
                             }))
                         }
                     }
@@ -3650,16 +3708,50 @@ pub(crate) mod tests {
                 "/v1/rentals",
                 post({
                     let create_bodies = create_bodies.clone();
+                    let hub_rentals = hub_rentals.clone();
                     move |Json(body): Json<serde_json::Value>| {
                         let create_bodies = create_bodies.clone();
+                        let hub_rentals = hub_rentals.clone();
                         async move {
                             let name = body["name"].as_str().unwrap_or("rent-1").to_owned();
                             let vol_id = body.get("volume_id").and_then(|v| v.as_str()).map(str::to_owned);
-                            lock(&create_bodies).push(body);
+                            let idx = {
+                                let mut list = lock(&create_bodies);
+                                list.push(body);
+                                list.len()
+                            };
+                            let rental_id = format!("pr-vol-{idx}");
+                            lock(&hub_rentals).insert(rental_id.clone(), vol_id.clone());
                             Json(serde_json::json!({
-                                "rental_id": "pr-vol-1",
+                                "rental_id": rental_id,
                                 "name": name,
                                 "state": "pending_acquisition",
+                                "requested_accelerator_model": "RTX PRO 6000",
+                                "accelerator_count": 1,
+                                "base_worker_image_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                                "hourly_rate_usd_micros": 1_800_000,
+                                "spend_usd_micros": 0,
+                                "spend_basis": "charged",
+                                "container_disk_gb": 50,
+                                "volume_id": vol_id,
+                                "created_at": "2026-12-28T08:00:00Z",
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/rentals/{id}",
+                get({
+                    let hub_rentals = hub_rentals.clone();
+                    move |AxumPath(id): AxumPath<String>| {
+                        let hub_rentals = hub_rentals.clone();
+                        async move {
+                            let vol_id = lock(&hub_rentals).get(&id).cloned().flatten();
+                            Json(serde_json::json!({
+                                "rental_id": id,
+                                "name": "neb-1",
+                                "state": "parked",
                                 "requested_accelerator_model": "RTX PRO 6000",
                                 "accelerator_count": 1,
                                 "base_worker_image_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
@@ -3678,13 +3770,13 @@ pub(crate) mod tests {
                 "/v1/rentals/{id}/wake",
                 post({
                     let wake_bodies = wake_bodies.clone();
-                    move |Json(body): Json<serde_json::Value>| {
+                    move |AxumPath(id): AxumPath<String>, Json(body): Json<serde_json::Value>| {
                         let wake_bodies = wake_bodies.clone();
                         async move {
                             let vol_id = body.get("volume_id").and_then(|v| v.as_str()).map(str::to_owned);
                             lock(&wake_bodies).push(body);
                             Json(serde_json::json!({
-                                "rental_id": "pr-vol-1",
+                                "rental_id": id,
                                 "name": "neb-1",
                                 "state": "ready",
                                 "requested_accelerator_model": "RTX PRO 6000",
@@ -3714,7 +3806,11 @@ pub(crate) mod tests {
         let cfg = config::Config { hub_url: hub.clone(), ..Default::default() };
         let machines = Machines::start_with_resume(calcifer.clone(), home.clone(), dir.path(), &cfg, false);
 
-        // 1. Cozy Pool rental with explicit regional volume scope.
+        // Pre-seed a "default" regional volume key on disk so we can prove ephemeral wakes NEVER
+        // accidentally fall back to it.
+        let _default_key = ::api::hub::VolumeKey::load_or_create(&home, &hub, None).unwrap();
+
+        // 1. Cozy Pool rental with explicit regional volume scope (`portable_volume_supported: true`).
         let (ask, fresh) = machines
             .ask_rent(
                 "idem-vol-1",
@@ -3764,24 +3860,25 @@ pub(crate) mod tests {
         assert_eq!(creates[0]["user_volume_key_hex"], expected_hex.as_str());
         drop(creates);
 
-        // Seed machine row & verify wake_rental forwards the exact same volume_id + key hex!
-        machines.hubs.seen(hub.as_str(), placed);
+        // 2. Cold-restart wake (WITHOUT calling `machines.hubs.seen` and with a different machine
+        //    name so `rent_ask` isn't hit): wake_rental MUST fetch GET /v1/rentals/{id}, discover
+        //    the authoritative volume_id, find the matching local key, and forward it!
         calcifer
             .put_machine(&MachineRow {
-                name: "neb-1".into(),
+                name: "neb-cold".into(),
                 kind: MachineKind::Rental,
                 trust: crate::store::Trust::Own,
                 hub: hub.to_string(),
-                rental_id: Some("pr-vol-1".into()),
+                rental_id: Some(placed.rental_id.clone()),
                 endpoint: None,
-                key: home.rental_key("neb-1"),
+                key: home.rental_key("neb-cold"),
                 state: MachineState::Ready,
                 served: true,
                 reason: None,
                 tier: None,
             })
             .unwrap();
-        let woken = machines.wake_rental("neb-1", None).await.unwrap();
+        let woken = machines.wake_rental("neb-cold", None).await.unwrap();
         assert_eq!(
             woken.rental.as_ref().and_then(|r| r.volume_id.as_deref()),
             Some(disk_key.volume_id())
@@ -3792,14 +3889,88 @@ pub(crate) mod tests {
         assert_eq!(wakes[0]["user_volume_key_hex"], expected_hex.as_str());
         drop(wakes);
 
-        // 2. RunPod-pinned & SSH rentals MUST omit volume_id and user_volume_key_hex completely.
+        // 3. Ephemeral rental (`volume_id: null` on Hub): wake_rental MUST send `{}` (ZERO
+        //    volume_id, ZERO user_volume_key_hex) even though a "default" key exists on disk!
+        lock(&hub_rentals).insert("pr-ephemeral".into(), None);
+        calcifer
+            .put_machine(&MachineRow {
+                name: "neb-ephem".into(),
+                kind: MachineKind::Rental,
+                trust: crate::store::Trust::Own,
+                hub: hub.to_string(),
+                rental_id: Some("pr-ephemeral".into()),
+                endpoint: None,
+                key: home.rental_key("neb-ephem"),
+                state: MachineState::Ready,
+                served: true,
+                reason: None,
+                tier: None,
+            })
+            .unwrap();
+        let _ = machines.wake_rental("neb-ephem", None).await.unwrap();
+        let wakes = lock(&wake_bodies);
+        assert_eq!(wakes.len(), 2);
+        assert_eq!(
+            wakes[1],
+            serde_json::json!({}),
+            "ephemeral wake must NOT attach default key: {}",
+            wakes[1]
+        );
+        drop(wakes);
+
+        // 4. Cross-device user-keyed rental whose volume_id is NOT in local ~/.cozy/keys/volumes:
+        //    wake_rental MUST fail loudly with `volume_key_missing` and send ZERO wake request!
+        lock(&hub_rentals).insert("pr-other-device".into(), Some("vol-deadbeefcafebabe".into()));
+        calcifer
+            .put_machine(&MachineRow {
+                name: "neb-other".into(),
+                kind: MachineKind::Rental,
+                trust: crate::store::Trust::Own,
+                hub: hub.to_string(),
+                rental_id: Some("pr-other-device".into()),
+                endpoint: None,
+                key: home.rental_key("neb-other"),
+                state: MachineState::Ready,
+                served: true,
+                reason: None,
+                tier: None,
+            })
+            .unwrap();
+        let missing_err = machines
+            .wake_rental("neb-other", None)
+            .await
+            .expect_err("missing local volume key must fail loudly");
+        assert_eq!(missing_err.code, "volume_key_missing", "{missing_err:?}");
+        assert_eq!(missing_err.kind, Kind::Credential, "{missing_err:?}");
+        assert_eq!(
+            lock(&wake_bodies).len(),
+            2,
+            "missing local volume key must not send POST /v1/rentals/{{id}}/wake"
+        );
+
+        // 5. Quote with `portable_volume_supported: false` (e.g. RunPod/Vast without provider
+        //    echoed, or older rc/0.55.0 Hub), RunPod-pinned, and SSH rentals MUST ALL omit
+        //    volume_id and user_volume_key_hex completely!
+        let (unpinned_non_portable_ask, _) = machines
+            .ask_rent(
+                "idem-non-portable-1",
+                hub.as_str(),
+                "rtx-4090",
+                Shape::default(),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let _ = machines.ask_once(&unpinned_non_portable_ask).await.unwrap();
         let (rp_ask, _) = machines
             .ask_rent(
                 "idem-rp-1",
                 hub.as_str(),
-                "rtx-4090",
+                "rtx-pro-6000-frac-std",
                 Shape {
                     provider: Some("runpod".into()),
+                    volume_region: Some("us-central1".into()),
                     ..Shape::default()
                 },
                 None,
@@ -3812,9 +3983,10 @@ pub(crate) mod tests {
             .ask_rent(
                 "idem-ssh-1",
                 hub.as_str(),
-                "rtx-4090",
+                "rtx-pro-6000-frac-std",
                 Shape {
                     ssh_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest dev@host".into()),
+                    volume_region: Some("us-central1".into()),
                     ..Shape::default()
                 },
                 None,
@@ -3824,10 +3996,16 @@ pub(crate) mod tests {
             .unwrap();
         let _ = machines.ask_once(&ssh_ask).await.unwrap();
         let creates = lock(&create_bodies);
-        assert_eq!(creates.len(), 3);
-        for external in [&creates[1], &creates[2]] {
-            assert!(external.get("volume_id").is_none(), "external/SSH rental must omit volume_id: {external}");
-            assert!(external.get("user_volume_key_hex").is_none(), "external/SSH rental must omit user_volume_key_hex: {external}");
+        assert_eq!(creates.len(), 4);
+        for external in [&creates[1], &creates[2], &creates[3]] {
+            assert!(
+                external.get("volume_id").is_none(),
+                "non-portable/external/SSH rental must omit volume_id: {external}"
+            );
+            assert!(
+                external.get("user_volume_key_hex").is_none(),
+                "non-portable/external/SSH rental must omit user_volume_key_hex: {external}"
+            );
         }
 
         server.abort();

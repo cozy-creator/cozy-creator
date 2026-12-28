@@ -942,6 +942,10 @@ pub struct RentalQuote {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datacenter: Option<String>,
+    /// True when the quoted offer supports Option #1 portable user-keyed regional volumes
+    /// (absent / false on RunPod, Vast, and older Hubs).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub portable_volume_supported: bool,
     /// What reading the quoted request changed: a disk clamped, a name fixed.
     #[serde(default, deserialize_with = "null_is_empty", skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -1407,6 +1411,24 @@ mod model_representation_tests {
         let wake_wire = serde_json::to_value(&wake).unwrap();
         assert_eq!(wake_wire["volume_id"], "vol-0123456789abcdef");
         assert_eq!(wake_wire["user_volume_key_hex"], secret);
+
+        // Older Hubs omit `portable_volume_supported`, which defaults to false.
+        let old_quote: RentalQuote = serde_json::from_value(serde_json::json!({
+            "price_usd_micros_per_hour": 1_000_000,
+            "container_disk_gb": 50,
+            "expected_price": {}
+        }))
+        .unwrap();
+        assert!(!old_quote.portable_volume_supported);
+
+        let portable_quote: RentalQuote = serde_json::from_value(serde_json::json!({
+            "price_usd_micros_per_hour": 1_000_000,
+            "container_disk_gb": 50,
+            "expected_price": {},
+            "portable_volume_supported": true
+        }))
+        .unwrap();
+        assert!(portable_quote.portable_volume_supported);
     }
 
     #[test]

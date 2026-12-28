@@ -4721,6 +4721,15 @@ export type VideoSegmentProgress = { from_frame: number, to_frame: number, statu
 export type VideoSegmentStatus = "pending" | "in_progress" | "completed" | "unknown";
 
 /**
+ * Optional body for `POST /v1/machines/{name}/wake`.
+ */
+export type WakeMachineRequest = {
+/**
+ * Optional regional volume scope override when looking up the user's persisted volume key.
+ */
+volume_region?: string | null, };
+
+/**
  * One member of this controller's warm set on the machine.
  */
 export type WarmItem = {
