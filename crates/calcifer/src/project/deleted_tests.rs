@@ -264,11 +264,12 @@ async fn a_box_that_came_back_without_its_files_is_listed_as_it_goes_again() {
     let root = tempfile::tempdir().unwrap();
     let (page, face) = Page::open(root.path()).await;
     let file = page.file(&face);
+    // An older edit keeps the row of what's over.
+    page.ask("PATCH", "canvas", json!({"cards": {"Slogan": {"x": 40.0, "y": 60.0}}})).await;
     page.ask("DELETE", "assets/Performer", Value::Null).await;
     let folder = &page.project.folder;
-    let id = folder.lock().unwrap().deleted_box("Performer", "").unwrap().id.clone();
-    folder.update_lock(|lock| lock.end("Performer", &id, now_ms() - purge::window_ms() - 1)).unwrap();
-    assert!(page.purged(&file));
+    purge::purge(folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
+    assert!(!file.exists());
     page.ask("POST", "history/undo", json!({})).await;
     page.ask("DELETE", "assets/Performer", Value::Null).await;
     let listed = page.deleted().await.items;

@@ -218,7 +218,9 @@ async fn a_box_that_came_back_after_its_time_keeps_its_photo() {
         let with = json!({"character": {"raws": ["<Gone.1>"], "rawPins": [{"sha256": sha256}], "looks": looks}});
         let without = json!({"fields": {"character": {"raws": [], "rawPins": [], "looks": looks}}});
         let ends = || drop(purge::purge(folder, now_ms() + purge::window_ms() + 1, &[]).unwrap());
-        asked(&api, id, vec![("DELETE", "assets/Performer".to_owned(), Value::Null)]).await;
+        // An older edit keeps the row of what's over.
+        let moved = json!({"cards": {"Slogan": {"x": 40.0, "y": 60.0}}});
+        asked(&api, id, vec![("PATCH", "canvas".to_owned(), moved), ("DELETE", "assets/Performer".to_owned(), Value::Null)]).await;
         ends();
         let mut steps = vec![("POST", "history/undo".to_owned(), json!({}))];
         match by {
