@@ -1623,7 +1623,7 @@ pub fn compress_spatial_ref_tokens_with_rgb_guide(
 ///   image border with near-pure-white RGB and low intra-patch texture — leaving normal outdoor,
 ///   room, and colored-wall scenes (`PR #6025`) 100% untouched.
 /// - Never touches interior white clothing/teeth/eyes (isolated from the outer border by the
-///   subject outline).
+///   subject outline), nor white clothing that runs out of the picture in its lower half.
 /// - Preserves a full 8-connected safety halo ([`Self::halo_radius`], default `1` = `3×3`) around
 ///   every foreground patch at exact 1×1 integer `(y, x)` RoPE coordinates (no 2×2 pooling).
 /// - Defaults to `border_anchor_stride = 0` so no blank pure-white border ring survives to bias
@@ -1873,9 +1873,10 @@ pub fn prune_white_margin_tokens_guide(
 
     // 2. 4-connected BFS flood-fill strictly from outer image border patches so white clothing,
     //    teeth, hats, or eyes enclosed inside a subject are 100% unreachable and NEVER pruned.
+    //    It starts in the upper half only: a person runs out of the picture at the bottom, and white clothes there aren't margin.
     let mut border_white = vec![false; total_tokens];
     let mut queue = VecDeque::new();
-    for y in 0..height {
+    for y in 0..height.div_ceil(2) {
         for x in 0..width {
             if !is_border_cell(y, x, height, width) {
                 continue;
@@ -2996,6 +2997,51 @@ mod tests {
             let got = &filtered[out_i * dim..(out_i + 1) * dim];
             assert_eq!(got, orig);
         }
+    }
+
+    #[test]
+    fn white_clothes_that_run_out_at_the_bottom_are_kept_and_the_margin_goes_as_before() {
+        // Two portraits side by side, as on a face sheet: a dark head, and a white coat with a dark outline that runs out at the bottom.
+        let (gh, gw, p) = (24usize, 48usize, 16usize);
+        let head = |y: usize, x: usize| (3..11).contains(&y) && (9..15).contains(&(x % 24));
+        let coat = |y: usize, x: usize| y >= 11 && (3..21).contains(&(x % 24));
+        let outline = |y: usize, x: usize| coat(y, x) && (y == 11 || matches!(x % 24, 3 | 20));
+        let mut rgb = vec![252u8; gh * gw * p * p * 3];
+        for (i, pixel) in rgb.chunks_exact_mut(3).enumerate() {
+            let (y, x) = (i / (gw * p) / p, i % (gw * p) / p);
+            if head(y, x) || outline(y, x) {
+                pixel.fill(60);
+            }
+        }
+        let res = prune_white_margin_tokens_rgb(&rgb, gw * p, gh * p, gh, gw, &WhiteMarginPruneConfig::default()).unwrap();
+        assert!(res.activated);
+        for y in 0..gh {
+            for x in 0..gw {
+                let near = (y.saturating_sub(1)..=y + 1).any(|y| (x.saturating_sub(1)..=x + 1).any(|x| x < gw && y < gh && (head(y, x) || coat(y, x))));
+                assert_eq!(res.kept_mask[y * gw + x], near, "({y},{x})");
+            }
+        }
+    }
+
+    #[test]
+    fn a_margin_white_only_lower_down_still_goes() {
+        // A backdrop that's grey above and white from a third of the height down, a person standing in it, and the floor white to both corners.
+        let (gh, gw, p) = (24usize, 24usize, 16usize);
+        let person = |y: usize, x: usize| (4..21).contains(&y) && (9..15).contains(&x);
+        let mut rgb = vec![252u8; gh * gw * p * p * 3];
+        for (i, pixel) in rgb.chunks_exact_mut(3).enumerate() {
+            let (y, x) = (i / (gw * p) / p, i % (gw * p) / p);
+            if y < 8 {
+                pixel.fill(230);
+            }
+            if person(y, x) {
+                pixel.fill(60);
+            }
+        }
+        let res = prune_white_margin_tokens_rgb(&rgb, gw * p, gh * p, gh, gw, &WhiteMarginPruneConfig::default()).unwrap();
+        assert!(res.activated);
+        assert!(!res.kept_mask[(gh - 1) * gw] && !res.kept_mask[gh * gw - 1] && !res.kept_mask[(gh - 1) * gw + gw / 2]);
+        assert!((0..gh).all(|y| (0..gw).all(|x| !person(y, x) || res.kept_mask[y * gw + x])));
     }
 
     #[test]
