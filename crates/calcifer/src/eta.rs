@@ -712,8 +712,9 @@ impl Clock {
             (Some(before), Some(own)) if seen >= 1.0 => (weight * before.steady_ms + seen * own) / (weight + seen),
             (Some(before), _) => before.steady_ms,
             (None, Some(own)) if seen >= 1.0 => own,
-            // Nothing like it before and one step of its own: that step's pace, warm-up and all, until another says more.
-            (None, _) if steps.first_ms > 0.0 => steps.first_ms,
+            // Nothing like it before and one step of its own: that step's pace, warm-up and all, until another says more. A sampler
+            // that computes its first step before its stage begins counts it there at once: that says no pace (cl-1823).
+            (None, _) if steps.first_ms >= 1.0 => steps.first_ms,
             _ => return None,
         };
         let (current, fit) = match steps.completed {
@@ -769,6 +770,25 @@ fn left_of(expected: f64, ran: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ideogram's first run on a machine, as an RTX 4090 reported it: "sampling" begins with its first step done (cl-1823).
+    #[test]
+    fn a_first_step_done_as_its_stage_begins_says_no_time_left() {
+        let mut clock = Clock::new(None);
+        clock.started(0.0);
+        let mut left = |stage: &str, completed, total, step_ms, at| {
+            let step_steady_ms = if completed > 1 { step_ms } else { 0.0 };
+            clock.observe(&Progress { stage: stage.into(), completed, total, step_ms, step_steady_ms, ..Default::default() }, at, at);
+            clock.shown(at).map(|(seconds, ..)| seconds)
+        };
+        assert_eq!(left("denoising", 0, 0, 0.0, 3_145.0), None);
+        assert_eq!(left("sampling", 0, 0, 0.0, 6_500.0), None);
+        assert_eq!(left("sampling", 1, 12, 0.02364, 6_500.0), None);
+        // It took 25 s from here, 2 of them after its steps.
+        assert_eq!(left("sampling", 2, 12, 2_221.4, 8_721.0), Some(22));
+        assert_eq!(left("sampling", 3, 12, 2_221.1, 10_942.0), Some(20));
+        assert_eq!(left("sampling", 12, 12, 2_228.3, 30_969.0), Some(0));
+    }
 
     #[test]
     fn a_paused_run_keeps_the_pace_of_its_steps() {
