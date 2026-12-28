@@ -4259,6 +4259,11 @@ pub(crate) mod tests {
             let with_a_card = api.machines.live_frame("bare").unwrap();
             let node = v1::NodeStatus { gpu_problems: vec![platform::gpu::below_floor("535.54").unwrap()], ..with_a_card.node.clone() };
             let old = v1::StatusFrame { node, gpus: vec![], serving_gpus: 0, ..with_a_card };
+            // It starts for the run anyway, and would then say what's really here: that comes first.
+            api.machines.local_up().await.unwrap();
+            while api.machines.live_frame("local").is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
             // Named, and as the only machine of a run that names none.
             for (machine, on) in [("bare", vec![super::On::Machine("bare".into())]), ("local", vec![])] {
                 api.machines.stream_test_frame(machine, old.clone());

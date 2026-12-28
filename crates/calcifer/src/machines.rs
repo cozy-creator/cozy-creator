@@ -414,9 +414,12 @@ impl Machines {
         entry.heard = Some(crate::store::now_ms());
     }
 
-    /// `record_test_frame` of a machine whose Status stream is open.
+    /// `record_test_frame` of a machine whose Status stream is open. What this computer says itself is no longer followed.
     #[cfg(test)]
     pub(crate) fn stream_test_frame(&self, name: &str, frame: v1::StatusFrame) {
+        if name == "local" && let Some((_, _, task)) = lock(&self.watching).remove(name) {
+            task.abort();
+        }
         self.record_test_frame(name, frame);
         lock(&self.seen).get_mut(name).expect("just recorded").streaming = true;
     }
