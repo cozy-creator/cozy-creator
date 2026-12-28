@@ -27,9 +27,15 @@ impl Away {
     async fn at(temp: tempfile::TempDir, api: Arc<Api>, root: PathBuf, media_type: &str, bytes: Vec<u8>) -> Self {
         let told = vault::locking_tests::silent_machine(&api, "away", temp.path().join("away.key")).await;
         let open = api.projects.open(&api, &root).unwrap();
-        let digest = ::api::ids::Digest::of(&bytes).to_string();
-        let run = asked_of(&api, &root, Some("away"));
-        let store = RunOwner::of(&open, &api.calcifer).store().unwrap();
+        let (digest, sent) = Self::kept_there(&api, &open, media_type, &bytes);
+        Self { api, open, told, bytes, digest, sent, _temp: temp }
+    }
+
+    /// A run of the project left `bytes` on `away`: their digest, and the run's id there.
+    fn kept_there(api: &Arc<Api>, open: &Arc<Project>, media_type: &str, bytes: &[u8]) -> (String, String) {
+        let digest = ::api::ids::Digest::of(bytes).to_string();
+        let run = asked_of(api, &open.root, Some("away"));
+        let store = RunOwner::of(open, &api.calcifer).store().unwrap();
         store.journal_write(|tx| { tx.execute("UPDATE runs SET stays = '[\"kept\"]' WHERE id = ?1", [run.as_str()])?; Ok(()) }).unwrap();
         store.mark_sent(run.as_str(), "away").unwrap();
         store.accept(run.as_str(), "away", &::api::machine::RunState { id: run.to_string(), number: 1, state: "running".into(), ..Default::default() }).unwrap();
@@ -38,7 +44,7 @@ impl Away {
         let sent = store.run(run.as_str()).unwrap().unwrap().sent_id().as_str().to_owned();
         drop(store);
         api.calcifer.note_stays(&run).unwrap();
-        Self { api, open, told, bytes, digest, sent, _temp: temp }
+        (digest, sent)
     }
 
     /// Four MiB without a zero byte, so that a hole shows.
@@ -460,6 +466,50 @@ fn a_box_that_waits_for_a_picture_holds_up_no_others() {
             until(|| away.part().is_some()).await;
             until(|| away.open.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "other" && pending.run > 0)).await;
             assert!(away.open.jobs.board().jobs.iter().any(|job| job.why.as_deref() == Some("downloading Source from away")), "{tool}");
+            off(&away.api).await;
+        }
+    });
+}
+
+/// The rental that a box goes to stays while the box's picture comes, and isn't kept, and paid for, while nothing of it does.
+#[test]
+fn a_rental_is_kept_only_while_something_comes() {
+    plain_tests::deep(async {
+        let away = read_by("a-rental-stays", ("image", "image/png", vec![7; FOUR]), "minimax-h3/generate", serde_json::json!({"prompt": "<Source> turns to the camera."})).await;
+        let target = vault::locking_tests::silent_machine(&away.api, "target", away.open.root.join("target.key")).await;
+        let kept = || target.kept.load(std::sync::atomic::Ordering::Relaxed);
+        // The first two reads only ask whether it's still there.
+        let (_first, _second, comes) = (away.sends(), away.sends(), away.sends());
+        let ask = serde_json::json!({"names": ["made"], "on": ["target"], "no_enhance": true});
+        render(&away.api, &away.open.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{}", refused.0.message));
+        until(|| kept() == 1).await;
+        for (mib, times) in [(1, 2), (2, 3)] {
+            comes.send(away.bytes((mib - 1) << 20..mib << 20)).unwrap();
+            until(|| kept() == times).await;
+        }
+        tokio::time::sleep(KEEPS * 6).await;
+        assert_eq!(kept(), 3, "nothing came any more");
+        off(&away.api).await;
+    });
+}
+
+/// It hears so for each file the box waits for, however short, and also if Auto chooses the tool.
+#[test]
+fn a_rental_is_kept_for_each_file_that_comes() {
+    plain_tests::deep(async {
+        for tool in ["minimax-h3/generate", "cozy/auto"] {
+            let away = read_by(&tool.replace('/', "-"), ("image", "image/png", vec![7; 4096]), tool, serde_json::json!({"prompt": "<Source> meets <Another>."})).await;
+            let target = vault::locking_tests::silent_machine(&away.api, "target", away.open.root.join("target.key")).await;
+            let (digest, sent) = Away::kept_there(&away.api, &away.open, "image/png", &[8; 4096]);
+            away.told.made.lock().unwrap().insert((sent, "kept".to_owned()), Bytes::from_static(&[8; 4096]));
+            chat_tests::make(&away.api, &away.open, serde_json::json!({"name": "Another", "exact": true, "kind": "image"})).await;
+            let files = Files::from([("image".to_owned(), digest.clone())]);
+            away.open.folder.update_lock(|lock| lock.asset_mut("Another", "image").versions.push(Version { number: 1, files, ..Default::default() })).unwrap();
+            let ask = serde_json::json!({"names": ["made"], "on": ["target"], "no_enhance": true});
+            render(&away.api, &away.open.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{}", refused.0.message));
+            let here = |digest: &str| { let lock = away.open.folder.lock().unwrap(); away.open.folder.file_exists(&lock.files[digest].path) };
+            until(|| here(&away.digest) && here(&digest)).await;
+            assert_eq!(target.kept.load(std::sync::atomic::Ordering::Relaxed), 2, "{tool}");
             off(&away.api).await;
         }
     });
