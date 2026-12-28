@@ -1,4 +1,4 @@
-"""cl-1808 in the page: a function nobody has timed says so beside Render, and no more once it has run: a package of its own on this runner's own machine, nothing played. Then the server's answer is played for a card, which a runner doesn't have: no time, a time, and a rented card that's far faster."""
+"""cl-1822 in the page: beside Render, a box that runs a model says its time is unknown (or Slow here), and one of a package that needs no GPU says nothing, before it has run and after: this runner's own machine, nothing played. Then the server's answer is played for a card, which a runner doesn't have: no time, a time, and a rented card that's far faster."""
 from lib import *
 import re
 import wasmtime
@@ -33,15 +33,15 @@ with sync_playwright() as pw:
     page.goto(p.cozy("open", "--json").json()["url"]); ready()
     ask = {"package": "journeys/ends", "version": "0.1.0", "path": str(d / "module.wasm"), "interface_path": str(d / "interface.json")}
     o = page.evaluate("async (ask) => { const r = await fetch('/v1/packages/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ask) }); return [r.status, await r.text()] }", ask); check("the package installs", o[0] < 300, o)
-    o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input='line_1:\n  kind: text\n  journeys/ends/tell:\n    words: "A lighthouse at dusk"\n', text=True, capture_output=True); check("its box", o.returncode == 0, o)
+    o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input='line_1:\n  kind: text\n  journeys/ends/tell:\n    words: "A lighthouse at dusk"\npicture_1:\n  kind: image\n  ideogram-4-6/generate:\n    prompt: "A lighthouse at dusk"\n', text=True, capture_output=True); check("its box", o.returncode == 0, o)
     if o.returncode: finish()
     # The machine says what it has once it has started: another function wakes it.
     o = p.cozy("run", "journeys/ends/wake", "words=up"); check("another function wakes the machine", o.code == 0, o)
     page.reload(); ready(); url = page.url.split("?")[0].rstrip("/")
-    def focus(again=False):
+    def focus(again=False, box="line_1"):
         # `again`: it has a take already, so Render stands only beside a new one.
         with page.expect_response(lambda r: r.url.endswith("/fit")) as got:
-            page.goto(f"{url}/nodes/line_1"); f = page.locator("section.focus-viewport"); f.wait_for()
+            page.goto(f"{url}/nodes/{box}"); f = page.locator("section.focus-viewport"); f.wait_for()
             if again: page.get_by_role("button", name="New Take").first.click(); f.get_by_role("button", name="Render", exact=True).first.wait_for()
         try: fits.append(got.value.json())
         except Exception as e: fits.append(str(e)[:200])
@@ -51,14 +51,15 @@ with sync_playwright() as pw:
     slow = lambda f: f.locator(".slow-here").count()
     try:
         f = focus(); page.screenshot(path=str(SHOTS / "1-never-run.png")); say("  the server says:", said(), "the page:", note(f))
-        check("a function nobody has timed says so", [t for t, _ in note(f)] == [WORDS], note(f)); check("its title names the machine", bool(note(f)) and note(f)[0][1] == "Nothing has timed it on this computer yet", note(f)); check("and no Slow here", slow(f) == 0)
+        check("a box that needs no GPU says nothing beside Render", note(f) == [] and slow(f) == 0, (note(f), slow(f))); check("and the server gives it no estimate", not (said() or {}).get("estimates"), said())
+        f = focus(box="picture_1"); page.screenshot(path=str(SHOTS / "1b-a-model.png")); say("  a model's box, the server says:", said(), "the page:", note(f), "slow here:", slow(f)); check("a model's box still says something", WORDS in [t for t, _ in note(f)] or slow(f) == 1, (note(f), slow(f))); f = focus()
         f.get_by_role("button", name="Render", exact=True).first.click(); done = time.time(); r = []
         while time.time() - done < 120:
             r = p.runs()
             if r and r[0].get("status") in ("completed", "failed", "canceled"): break
             time.sleep(1)
         say("  its run:", {k: r[0].get(k) for k in ("status", "execution_ms", "reason", "target")} if r else None); check("it ran", bool(r) and r[0].get("status") == "completed", r)
-        f = focus(again=True); page.screenshot(path=str(SHOTS / "2-after-a-run.png")); check("Render stands there again", f.get_by_role("button", name="Render", exact=True).count() == 1); say("  the server says:", said(), "the page:", note(f)); timed = ((said() or {}).get("estimates") or [{}])[0].get("run_ms") is not None; check("the words stand there exactly while the server knows no time (a run on no device isn't timed)", (WORDS in [t for t, _ in note(f)]) != timed, note(f))
+        f = focus(again=True); page.screenshot(path=str(SHOTS / "2-after-a-run.png")); check("Render stands there again", f.get_by_role("button", name="Render", exact=True).count() == 1); say("  the server says:", said(), "the page:", note(f)); check("and still says nothing after it has run", note(f) == [] and slow(f) == 0, (note(f), slow(f)))
     except Exception as e: page.screenshot(path=str(SHOTS / "broke.png")); check("got to the end", False, f"{type(e).__name__}: {e}\n{page.inner_text('body')[:2500]}")
     played = {}; page.route(re.compile(r"/fit$"), lambda route: route.fulfill(json={"tools": [], "estimates": [played]}))
     faster = dict(run_ms=230000, line="On kunitoshi's RTX 4090 this takes about 12 min; on a rented RTX 5090, about 230 s and about $0.10 a render.")
