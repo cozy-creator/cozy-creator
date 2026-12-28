@@ -29,6 +29,7 @@
 #![deny(unreachable_pub)]
 
 use std::collections::VecDeque;
+use std::ops::Range;
 #[cfg(feature = "ffmpeg")]
 use std::path::Path;
 use std::sync::OnceLock;
@@ -121,6 +122,105 @@ pub fn recommended_source_alignment(
         VideoSourceAlignment::Stretch
     } else {
         VideoSourceAlignment::CoverCrop
+    }
+}
+
+/// Coarse per-pixel-frame active-edit spacetime mask derived from in-pipeline DiT `RegionE`
+/// (`M_dit(t, y, x)`, `cr-768`), clamping post-VAE Video Snapback `alpha == 0` strictly outside
+/// the DiT-active spacetime region while eliminating background grain/silhouette flicker and
+/// skipping wasted Lanczos/Lab CPU work on untouched rows and frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DitActiveSpacetimeMask {
+    /// Number of pixel frames (`active.len() == num_frames * grid_h * grid_w`).
+    pub num_frames: usize,
+    /// Coarse DiT token grid height (`ph`).
+    pub grid_h: usize,
+    /// Coarse DiT token grid width (`pw`).
+    pub grid_w: usize,
+    /// Row-major `[num_frames, grid_h, grid_w]` boolean active flags (`true` = DiT-active).
+    pub active: Vec<bool>,
+}
+
+impl DitActiveSpacetimeMask {
+    /// Expand a coarse latent-frame boolean grid `[f_lat, grid_h, grid_w]` into a per-pixel-frame
+    /// [`DitActiveSpacetimeMask`] using the VAE's exact latent-to-pixel frame ranges (`latent_pixel_ranges`).
+    pub fn from_latent_grid(
+        latent_active: &[bool],
+        f_lat: usize,
+        grid_h: usize,
+        grid_w: usize,
+        latent_pixel_ranges: &[Range<usize>],
+        num_pixel_frames: usize,
+    ) -> Result<Self> {
+        let cells_per_frame = grid_h
+            .checked_mul(grid_w)
+            .ok_or_else(|| MediaError::Geometry("DiT active grid spatial dims overflow".into()))?;
+        let expected_latent = f_lat
+            .checked_mul(cells_per_frame)
+            .ok_or_else(|| MediaError::Geometry("DiT active grid latent dims overflow".into()))?;
+        if cells_per_frame == 0 || f_lat == 0 || num_pixel_frames == 0 {
+            return Err(MediaError::Geometry(format!(
+                "DitActiveSpacetimeMask requires non-empty dims: f_lat={f_lat}, grid={grid_h}x{grid_w}, frames={num_pixel_frames}"
+            )));
+        }
+        if latent_active.len() != expected_latent {
+            return Err(MediaError::Geometry(format!(
+                "latent_active len {} != f_lat*grid_h*grid_w ({expected_latent})",
+                latent_active.len()
+            )));
+        }
+        if latent_pixel_ranges.len() != f_lat {
+            return Err(MediaError::Geometry(format!(
+                "latent_pixel_ranges len {} != f_lat ({f_lat})",
+                latent_pixel_ranges.len()
+            )));
+        }
+
+        let mut active = vec![false; num_pixel_frames * cells_per_frame];
+        let mut frame_covered = vec![false; num_pixel_frames];
+        for (t_l, range) in latent_pixel_ranges.iter().enumerate() {
+            let src = &latent_active[t_l * cells_per_frame..(t_l + 1) * cells_per_frame];
+            let lo = range.start.min(num_pixel_frames);
+            let hi = range.end.min(num_pixel_frames);
+            for f in lo..hi {
+                frame_covered[f] = true;
+                let dst = &mut active[f * cells_per_frame..(f + 1) * cells_per_frame];
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d |= s;
+                }
+            }
+        }
+        // Any uncovered trailing pixel frame inherits the last latent frame conservatively.
+        let last_src = &latent_active[(f_lat - 1) * cells_per_frame..];
+        for (f, &covered) in frame_covered.iter().enumerate() {
+            if !covered {
+                active[f * cells_per_frame..(f + 1) * cells_per_frame].copy_from_slice(last_src);
+            }
+        }
+
+        Ok(Self {
+            num_frames: num_pixel_frames,
+            grid_h,
+            grid_w,
+            active,
+        })
+    }
+
+    fn expand_frame_to_measurement(&self, frame_idx: usize, mw: usize, mh: usize) -> Vec<bool> {
+        let f = frame_idx.min(self.num_frames.saturating_sub(1));
+        let cells = self.grid_h * self.grid_w;
+        let src = &self.active[f * cells..(f + 1) * cells];
+        let mut out = vec![false; mw * mh];
+        for my in 0..mh {
+            let gy = ((my * self.grid_h) / mh).min(self.grid_h - 1);
+            let src_row = gy * self.grid_w;
+            let dst_row = my * mw;
+            for mx in 0..mw {
+                let gx = ((mx * self.grid_w) / mw).min(self.grid_w - 1);
+                out[dst_row + mx] = src[src_row + gx];
+            }
+        }
+        out
     }
 }
 
@@ -513,6 +613,7 @@ struct PerFrameRaw {
     raw_soft: Vec<f32>,
     cleaned_core: Vec<bool>,
     de_corr: Vec<f32>,
+    dit_active: Option<Vec<bool>>,
     stats: FrameStats,
 }
 
@@ -764,6 +865,7 @@ fn analyze_measurement_frame(
     mw: usize,
     mh: usize,
     cfg: &VideoCompositeConfig,
+    dit_active: Option<Vec<bool>>,
 ) -> Result<PerFrameRaw> {
     let hw = mw * mh;
     let orig_chw = rgb8_to_chw_f32(&orig_rgb, mw, mh);
@@ -835,10 +937,11 @@ fn analyze_measurement_frame(
         let db = corr_lab[2 * hw + i] - orig_lab[2 * hw + i];
         let de = (dl * dl + da * da + db * db).sqrt();
         de_corr[i] = de;
-        if de > cfg.changed_delta_e {
+        let in_dit = dit_active.as_ref().is_none_or(|m| m[i]);
+        if in_dit && de > cfg.changed_delta_e {
             changed_count += 1;
         }
-        if de < cfg.still_delta_e {
+        if !in_dit || de < cfg.still_delta_e {
             still_count += 1;
             sum_still_dl += f64::from(dl_vec[i]);
             sum_still_da += f64::from(da_vec[i]);
@@ -900,6 +1003,9 @@ fn analyze_measurement_frame(
     let mut raw_soft = vec![0.0_f32; hw];
     let mut raw_core = vec![false; hw];
     for i in 0..hw {
+        if dit_active.as_ref().is_some_and(|m| !m[i]) {
+            continue;
+        }
         let d = de_corr[i];
         raw_soft[i] = smoothstep01((d - low_de) * inv_span);
         raw_core[i] = d > cfg.changed_delta_e;
@@ -917,6 +1023,7 @@ fn analyze_measurement_frame(
         raw_soft,
         cleaned_core,
         de_corr,
+        dit_active,
         stats: FrameStats {
             changed_fraction: changed_count as f64 / hw as f64,
             still_fraction: still_count as f64 / hw as f64,
@@ -998,6 +1105,9 @@ fn finalize_window_frame(
     let mut core = vec![false; hw];
     let mut core_count = 0usize;
     for i in 0..hw {
+        if cur.dit_active.as_ref().is_some_and(|m| !m[i]) {
+            continue;
+        }
         if cur.cleaned_core[i] {
             core[i] = true;
             core_count += 1;
@@ -1079,6 +1189,9 @@ fn finalize_window_frame(
     if total_reach > 0.0 && feather > 0.0 {
         let inv_feather = 1.0 / feather;
         for i in 0..hw {
+            if cur.dit_active.as_ref().is_some_and(|m| !m[i]) {
+                continue;
+            }
             let a = if core[i] || dist_sq[i] <= core_pad_sq {
                 1.0_f32
             } else if dist_sq[i] < total_reach_sq {
@@ -1093,7 +1206,7 @@ fn finalize_window_frame(
         }
     } else {
         for i in 0..hw {
-            if core[i] {
+            if core[i] && cur.dit_active.as_ref().is_none_or(|m| m[i]) {
                 alpha_u8[i] = 255;
                 alpha_sum += 1.0;
             }
@@ -1231,10 +1344,12 @@ struct Pass1Result {
     mean_edited_fraction: f64,
 }
 
-struct Pass1Runner {
+struct Pass1Runner<'a> {
     mw: usize,
     mh: usize,
     cfg: VideoCompositeConfig,
+    dit_mask: Option<&'a DitActiveSpacetimeMask>,
+    pushed_frames: usize,
     win_radius: usize,
     window: VecDeque<PerFrameRaw>,
     /// Index inside `window` of the next frame waiting to be finalized.
@@ -1246,8 +1361,13 @@ struct Pass1Runner {
     edited_frac_sum: f64,
 }
 
-impl Pass1Runner {
-    fn new(mw: usize, mh: usize, cfg: VideoCompositeConfig) -> Self {
+impl<'a> Pass1Runner<'a> {
+    fn new(
+        mw: usize,
+        mh: usize,
+        cfg: VideoCompositeConfig,
+        dit_mask: Option<&'a DitActiveSpacetimeMask>,
+    ) -> Self {
         let win_radius = cfg.temporal_mask_radius.max(cfg.color_ema_radius);
         let cap = PASS1_BATCH_FRAMES
             .saturating_add(win_radius.saturating_mul(2))
@@ -1257,6 +1377,8 @@ impl Pass1Runner {
             mw,
             mh,
             cfg,
+            dit_mask,
+            pushed_frames: 0,
             win_radius,
             window: VecDeque::with_capacity(cap),
             next_to_finalize: 0,
@@ -1275,9 +1397,17 @@ impl Pass1Runner {
         let mw = self.mw;
         let mh = self.mh;
         let cfg = self.cfg;
+        let dit_mask = self.dit_mask;
+        let base_idx = self.pushed_frames;
+        self.pushed_frames += pairs.len();
         let analyzed: Result<Vec<PerFrameRaw>> = pairs
             .into_par_iter()
-            .map(|(orig_rgb, gen_rgb)| analyze_measurement_frame(orig_rgb, gen_rgb, mw, mh, &cfg))
+            .enumerate()
+            .map(|(offset, (orig_rgb, gen_rgb))| {
+                let dit_frame =
+                    dit_mask.map(|m| m.expand_frame_to_measurement(base_idx + offset, mw, mh));
+                analyze_measurement_frame(orig_rgb, gen_rgb, mw, mh, &cfg, dit_frame)
+            })
             .collect();
         for item in analyzed? {
             self.stats.push(item.stats);
@@ -1503,8 +1633,9 @@ fn composite_single_frame_native(
         let a_row0 = &alpha_small[my0 * mw..(my0 + 1) * mw];
         let a_row1 = &alpha_small[my1 * mw..(my1 + 1) * mw];
 
-        // Fast path: untouched top/bottom CoverCrop strip copies native row verbatim.
-        if !in_y && a_row0.iter().all(|&v| v == 0) && a_row1.iter().all(|&v| v == 0) {
+        // Fast path: any untouched scanline (both interior and outer CoverCrop strips) copies
+        // the native source row verbatim with zero per-pixel Lab/alpha work (`cr-768`).
+        if a_row0.iter().all(|&v| v == 0) && a_row1.iter().all(|&v| v == 0) {
             out_row.copy_from_slice(orig_row);
             continue;
         }
@@ -1648,6 +1779,20 @@ pub fn composite_video_rgb8_frames(
     gen_dims: (u32, u32),
     cfg: &VideoCompositeConfig,
 ) -> Result<(Option<Vec<Vec<u8>>>, VideoCompositeReport)> {
+    composite_video_rgb8_frames_with_dit_mask(orig_frames, orig_dims, gen_frames, gen_dims, cfg, None)
+}
+
+/// Variant of [`composite_video_rgb8_frames`] accepting an optional in-pipeline DiT `RegionE`
+/// active spacetime mask (`M_dit(t, y, x)`, `cr-768`) that strictly guarantees `alpha == 0`
+/// outside DiT-active regions and skips Lanczos upscale on completely untouched frames.
+pub fn composite_video_rgb8_frames_with_dit_mask(
+    orig_frames: &[&[u8]],
+    orig_dims: (u32, u32),
+    gen_frames: &[&[u8]],
+    gen_dims: (u32, u32),
+    cfg: &VideoCompositeConfig,
+    dit_mask: Option<&DitActiveSpacetimeMask>,
+) -> Result<(Option<Vec<Vec<u8>>>, VideoCompositeReport)> {
     let started = Instant::now();
     if orig_frames.len() != gen_frames.len() {
         return Err(MediaError::Geometry(format!(
@@ -1742,7 +1887,7 @@ pub fn composite_video_rgb8_frames(
     }
 
     // Pass 1: sliding-window measurement analysis in bounded batches.
-    let mut pass1 = Pass1Runner::new(geom.mw, geom.mh, *cfg);
+    let mut pass1 = Pass1Runner::new(geom.mw, geom.mh, *cfg, dit_mask);
     for chunk_start in (0..num_frames).step_by(PASS1_BATCH_FRAMES) {
         let chunk_end = (chunk_start + PASS1_BATCH_FRAMES).min(num_frames);
         let batch: Result<Vec<(Vec<u8>, Vec<u8>)>> = (chunk_start..chunk_end)
@@ -1809,6 +1954,10 @@ pub fn composite_video_rgb8_frames(
         let chunk_out: Result<Vec<Vec<u8>>> = (chunk_start..chunk_end)
             .into_par_iter()
             .map(|t| {
+                // Skip Lanczos upscale & pixel blend completely on 100% untouched frames (`cr-768`).
+                if p1.alpha_maps[t].iter().all(|&a| a == 0) {
+                    return Ok(orig_frames[t].to_vec());
+                }
                 let upscaled = if needs_upscale {
                     Some(resize_lanczos3_rgb8(
                         gen_frames[t],
@@ -1933,6 +2082,29 @@ pub fn composite_video_files(
     writer_template: Option<&Mp4StreamWriterConfig>,
     audio: Option<(&[f32], &[f32])>,
 ) -> Result<VideoCompositeReport> {
+    composite_video_files_with_dit_mask(
+        orig_video_path,
+        gen_video_path,
+        out_video_path,
+        cfg,
+        writer_template,
+        audio,
+        None,
+    )
+}
+
+/// Variant of [`composite_video_files`] accepting an optional in-pipeline DiT `RegionE` active
+/// spacetime mask (`M_dit(t, y, x)`, `cr-768`) clamping untouched background regions to `alpha == 0`.
+#[cfg(feature = "ffmpeg")]
+pub fn composite_video_files_with_dit_mask(
+    orig_video_path: &Path,
+    gen_video_path: &Path,
+    out_video_path: &Path,
+    cfg: &VideoCompositeConfig,
+    writer_template: Option<&Mp4StreamWriterConfig>,
+    audio: Option<(&[f32], &[f32])>,
+    dit_mask: Option<&DitActiveSpacetimeMask>,
+) -> Result<VideoCompositeReport> {
     let started = Instant::now();
     validate_local_path_no_nul(orig_video_path)?;
     validate_local_path_no_nul(gen_video_path)?;
@@ -2051,7 +2223,7 @@ pub fn composite_video_files(
             Some("area+accurate_rnd+full_chroma_int"),
         )?;
         let mut orig_stream = ResampledSourceStream::new(orig_reader, shown.clone());
-        let mut pass1 = Pass1Runner::new(geom.mw, geom.mh, *cfg);
+        let mut pass1 = Pass1Runner::new(geom.mw, geom.mh, *cfg, dit_mask);
         let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(PASS1_BATCH_FRAMES);
         let mut gen_buf = Vec::new();
         let mut tick = 0usize;
@@ -3455,7 +3627,7 @@ mod tests {
         );
         // 3. Stationary dropout site at frame t=3 (bridged by t=1,2 and t=4,5 on stable source)
         //    is covered by core (`alpha = 255`) in Pass 1 even when t=3 missed detection!
-        let mut p1 = Pass1Runner::new(w, h, cfg);
+        let mut p1 = Pass1Runner::new(w, h, cfg, None);
         p1.push_measurement_batch(
             orig_owned.iter().cloned().zip(gen_owned.iter().cloned()).collect(),
         )
@@ -3501,7 +3673,7 @@ mod tests {
             }
         }
         let cfg = VideoCompositeConfig::forced();
-        let mut p1 = Pass1Runner::new(w, h, cfg);
+        let mut p1 = Pass1Runner::new(w, h, cfg, None);
         p1.push_measurement_batch(vec![(orig.clone(), gen_halo)]).unwrap();
         let res = p1.finish();
         if let Some([dl, da, db]) = res.ring_labs[0] {
@@ -3624,5 +3796,85 @@ mod tests {
             Some("tv"),
             "composited MP4 must inherit Limited (tv) color range from source plate"
         );
+    }
+
+    #[test]
+    fn dit_active_spacetime_mask_forces_zero_alpha_outside_roi_and_preserves_inside() {
+        let (w, h) = (128usize, 64usize);
+        let num_frames = 5usize;
+        let orig_owned: Vec<Vec<u8>> = (0..num_frames)
+            .map(|t| make_textured_scene_frame(w, h, t))
+            .collect();
+        // Paint BOTH a true edit on the right half (x in 72..108) AND spurious grain/flicker on
+        // the far left (x in 4..28) which lies strictly outside M_dit(t, y, x).
+        let mut gen_owned: Vec<Vec<u8>> = Vec::with_capacity(num_frames);
+        for orig in &orig_owned {
+            let mut g = orig.clone();
+            for y in 16..48 {
+                for x in 72..108 {
+                    let p = (y * w + x) * 3;
+                    g[p] = 235;
+                    g[p + 1] = 45;
+                    g[p + 2] = 40;
+                }
+                for x in 4..28 {
+                    let p = (y * w + x) * 3;
+                    g[p] = g[p].saturating_add(55);
+                    g[p + 1] = g[p + 1].saturating_sub(45);
+                }
+            }
+            gen_owned.push(g);
+        }
+
+        // Coarse DiT grid 2×4 (32×32 px per cell): ONLY right columns gx in {2, 3} are active!
+        let (f_lat, gh, gw) = (2usize, 2usize, 4usize);
+        let mut latent_active = vec![false; f_lat * gh * gw];
+        for fl in 0..f_lat {
+            for gy in 0..gh {
+                for gx in 2..gw {
+                    latent_active[(fl * gh + gy) * gw + gx] = true;
+                }
+            }
+        }
+        let ranges = vec![0..1, 1..5];
+        let dit_mask =
+            DitActiveSpacetimeMask::from_latent_grid(&latent_active, f_lat, gh, gw, &ranges, num_frames)
+                .unwrap();
+
+        let orig_refs: Vec<&[u8]> = orig_owned.iter().map(Vec::as_slice).collect();
+        let gen_refs: Vec<&[u8]> = gen_owned.iter().map(Vec::as_slice).collect();
+        let (out_opt, rep) = composite_video_rgb8_frames_with_dit_mask(
+            &orig_refs,
+            (w as u32, h as u32),
+            &gen_refs,
+            (w as u32, h as u32),
+            &VideoCompositeConfig::auto(),
+            Some(&dit_mask),
+        )
+        .unwrap();
+        assert!(!rep.bypassed);
+        let out_frames = out_opt.expect("composited frames");
+
+        for f in 0..num_frames {
+            // Far left spurious flicker region (x in 4..28, strictly outside M_dit) MUST be
+            // 100% bit-exact to untouched native source (alpha == 0 guaranteed)!
+            for y in 16..48 {
+                for x in 4..28 {
+                    let p = (y * w + x) * 3;
+                    assert_eq!(
+                        &out_frames[f][p..p + 3],
+                        &orig_owned[f][p..p + 3],
+                        "frame {f} ({x},{y}) outside M_dit must stay bit-exact to native source"
+                    );
+                }
+            }
+            // Right-half edited center (x=90, y=32, inside M_dit) must carry the crimson edit!
+            let p_ed = (32 * w + 90) * 3;
+            assert!(
+                out_frames[f][p_ed] > 200 && out_frames[f][p_ed + 1] < 80,
+                "frame {f} inside M_dit must preserve edited pixels, got {:?}",
+                &out_frames[f][p_ed..p_ed + 3]
+            );
+        }
     }
 }

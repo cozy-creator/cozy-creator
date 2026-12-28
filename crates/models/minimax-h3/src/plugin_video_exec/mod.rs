@@ -98,10 +98,14 @@ use crate::ref2va::{
     clip_canvas_size, cuts_white_margins, pack_ref2va_noised_latents, thins_clips,
 };
 use crate::runner::{
-    H3AdalnSource, H3DenoiseOutcome, H3DenoiseOutput, H3TextCondInput, PrecomputedAdalnTables,
-    canonical_f32_bits, denoise_h3_ref2va_resumable_on_request,
+    H3AdalnSource, H3DenoiseOutcome, H3DenoiseOutput, H3TextCondInput, H3VideoRegioneRunInput,
+    PrecomputedAdalnTables, canonical_f32_bits, denoise_h3_ref2va_with_regione_on_request,
 };
 use crate::upscale::UpscaleResolution;
+use crate::video_regione::{
+    H3VideoRegioneBypassReason, H3VideoRegioneConfig, H3VideoRegioneSchedule,
+    H3VideoRegioneTelemetry,
+};
 use crate::video_vae::decoder::{
     H3DecoderMode, H3VaeTileContext, Rgb8FrameChunk, denormalize_h3_video_latents_f32,
     prepare_h3_video_tiled_plan,
@@ -114,7 +118,7 @@ use crate::{
     H3_AUDIO_SAMPLING_RATE, H3_AUDIO_TAG, H3_FPS, H3_TEXT_TAG, H3_VAE_SPATIAL_COMPRESSION,
     H3_VIDEO_TAG, H3DualSchedule, KeyframeAnchor, MinimaxH3Config, MinimaxH3Modulation,
     MinimaxH3Variant, audio_latent_num_frames, h3_token_tags_from_token_kinds,
-    unpatchify_video_latents, video_latent_num_frames,
+    patchify_video_latents, unpatchify_video_latents, video_latent_num_frames,
 };
 
 pub use self::adapters::{
@@ -935,6 +939,7 @@ pub struct MinimaxH3ExecOutput {
     pub generate_audio: bool,
     pub composite: VideoCompositeMode,
     pub composite_report: Option<VideoCompositeReport>,
+    pub video_regione: Option<H3VideoRegioneTelemetry>,
     pub steps: usize,
     pub seed: u64,
     pub adapter_names: Vec<String>,
@@ -1014,6 +1019,7 @@ struct H3PreparedDenoiseState<'r> {
     start_step: usize,
     encoded_hidden: Option<Tensor<'r>>,
     resumed_hs_bf16: Option<HostTensor>,
+    z_src_packed_f32: Option<Vec<f32>>,
     post_meta: H3PostDenoiseMeta,
 }
 
@@ -1026,6 +1032,7 @@ struct H3LeaderLocal<'a, 'r> {
     h3_req: Cow<'a, MinimaxH3Request>,
     work_dir: PathBuf,
     encoded_hidden: Option<Tensor<'r>>,
+    z_src_packed_f32: Option<Vec<f32>>,
     post_meta: H3PostDenoiseMeta,
 }
 
@@ -1066,6 +1073,7 @@ fn prepare_or_resume_h3_inputs<'r>(
             start_step: ckpt.next_step,
             encoded_hidden: None,
             resumed_hs_bf16: ckpt.text_hidden,
+            z_src_packed_f32: None,
             post_meta,
         }));
     }
@@ -2124,6 +2132,30 @@ fn assemble_h3_denoise_plan<'r>(
     } else {
         (first, sampled, None)
     };
+    let regione_eligible = eff_req.guide_video.is_some()
+        && eff_req.retake.is_none()
+        && eff_req.continuation.is_none()
+        && eff_req.pickup.is_none()
+        && eff_req.plate != Some(PlateMode::MotionTransfer);
+    let z_src_packed_f32 = if regione_eligible
+        && let Some(ref g) = conds.owned_guide
+        && g.shape
+            == [
+                1,
+                v_channels,
+                plan.num_latent_frames as usize,
+                plan.latent_height as usize,
+                plan.latent_width as usize,
+            ]
+    {
+        Some(
+            patchify_video_latents(&g.video, g.shape[1], g.shape[2], g.shape[3], g.shape[4])
+                .map_err(|e| invalid_op("patchify_video_latents(z_src)", e))?,
+        )
+    } else {
+        None
+    };
+
     let post_meta = H3PostDenoiseMeta {
         effective_num_frames: conds.effective_num_frames,
         deliver_start_frame,
@@ -2135,6 +2167,7 @@ fn assemble_h3_denoise_plan<'r>(
         retake_warnings: retake_delivery
             .map(|retake| retake.plan.warnings.clone())
             .unwrap_or_default(),
+        regione_resume: None,
     };
 
     Ok(H3PreparedDenoiseState {
@@ -2143,6 +2176,7 @@ fn assemble_h3_denoise_plan<'r>(
         start_step: 0,
         encoded_hidden: Some(prompt.hidden),
         resumed_hs_bf16: None,
+        z_src_packed_f32,
         post_meta,
     })
 }
@@ -2301,12 +2335,34 @@ async fn decode_and_mux_h3_video_audio(
     }
 
     // On rank 0, once all cards have decoded and before the source's sound is added (xs-293).
+    // When in-pipeline DiT RegionE pruned this edit (`cr-768`), expand `M_dit(t, y, x)` via
+    // `h3_vae_latent_pixel_ranges` so untouched background regions strictly stay `alpha == 0`.
     let (edited_mp4_path, composite_report, composite_warning) = match (eff_req.composite, &eff_req.guide_video) {
         (VideoCompositeMode::Off, _) => (raw_mp4_path, None, None),
         (mode, Some(MediaSource::Staged(source))) if post_meta.splice.is_none() && deliver_start_frame == 0 => {
             req.progress(1, 1, "decoding");
             req.stage("compositing");
-            let (path, report, warning) = over_its_source(raw_mp4_path, source, mode, &mp4_cfg, audio_slice);
+            let dit_mask = denoise_out.regione_active_mask_3d.as_ref().and_then(|grid| {
+                let n_pix = delivered_video_frames as usize;
+                let ranges = h3_vae_latent_pixel_ranges(n_pix, grid.f_lat);
+                match grid.to_pixel_frame_mask(&ranges, n_pix) {
+                    Ok(mask) => Some(mask),
+                    Err(err) => {
+                        tracing::warn!(
+                            "failed to expand M_dit(t, y, x) for Video Snapback ({err}); falling back to unmasked composite"
+                        );
+                        None
+                    }
+                }
+            });
+            let (path, report, warning) = over_its_source(
+                raw_mp4_path,
+                source,
+                mode,
+                &mp4_cfg,
+                audio_slice,
+                dit_mask.as_ref(),
+            );
             // `raw_mp4_path` was written at CRF 8 (`for_splicing()`) so Pass 2 avoids double-lossy
             // encoding. When `Auto` bypasses (or compositing falls back), re-encode video to
             // `mp4_cfg` (`for_keeping()`, copying AAC) so bypassed deliveries are neither bloated
@@ -2514,7 +2570,75 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     &h3_req,
                     attn_policy.profile,
                 )? {
-                    H3InputPreparation::Resumed(state) => state,
+                    H3InputPreparation::Resumed(mut state) => {
+                        // On single-GPU resumed `edit` runs that still need `z_src` (either before
+                        // probe or continuing a saved RegionE active mask), restore clean `z_src`
+                        // via memoized VAE encode (0 ms hit when warm) so resume stays deterministic.
+                        let want_z_src = !req.distributed().rank().is_distributed()
+                            && h3_req.retake.is_none()
+                            && h3_req.continuation.is_none()
+                            && h3_req.pickup.is_none()
+                            && h3_req.plate != Some(PlateMode::MotionTransfer)
+                            && H3VideoRegioneConfig::from_env(attn_policy.profile).is_some_and(
+                                |reg_cfg| match state.post_meta.regione_resume.as_ref() {
+                                    Some(saved) => !saved.bypassed,
+                                    None => H3VideoRegioneSchedule::plan(&state.schedule, &reg_cfg)
+                                        .is_some_and(|s| state.start_step <= s.probe_step),
+                                },
+                            );
+                        if want_z_src && let Some(ref guide_src) = h3_req.guide_video {
+                            let frame_cap =
+                                H3GuideWindow::resolve(h3_req.num_frames, None, false).target_frames;
+                            let g = decode_video_source(
+                                guide_src,
+                                VideoFor::Guide(h3_req.width, h3_req.height),
+                                false,
+                                0.0,
+                                frame_cap as usize,
+                            )?;
+                            let gw = H3GuideWindow::resolve(
+                                h3_req.num_frames,
+                                Some(g.num_frames),
+                                false,
+                            );
+                            let guide_frames = (gw.guide_frames as usize).min(g.num_frames);
+                            let fb = (g.width as usize) * (g.height as usize) * 3;
+                            let rgb_slice = &g.rgb_frames[..g.rgb_frames.len().min(guide_frames * fb)];
+                            let (g_shape, g_lat) = encode_visual_condition_memoized(
+                                req,
+                                &meta,
+                                rgb_slice,
+                                guide_frames,
+                                g.height,
+                                g.width,
+                            )
+                            .await?;
+                            drop(g);
+                            if g_shape
+                                == [
+                                    1,
+                                    cfg.in_channels as usize,
+                                    state.plan.num_latent_frames as usize,
+                                    state.plan.latent_height as usize,
+                                    state.plan.latent_width as usize,
+                                ]
+                            {
+                                state.z_src_packed_f32 = Some(
+                                    patchify_video_latents(
+                                        &g_lat,
+                                        g_shape[1],
+                                        g_shape[2],
+                                        g_shape[3],
+                                        g_shape[4],
+                                    )
+                                    .map_err(|e| {
+                                        invalid_op("patchify_video_latents(z_src_resume)", e)
+                                    })?,
+                                );
+                            }
+                        }
+                        state
+                    }
                     H3InputPreparation::Fresh(fresh) => {
                         let prompt = encode_h3_prompt_conditioning(
                             req,
@@ -2564,6 +2688,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                         h3_req,
                         work_dir,
                         encoded_hidden: prepared.encoded_hidden,
+                        z_src_packed_f32: prepared.z_src_packed_f32,
                         post_meta: prepared.post_meta,
                     },
                 })
@@ -2612,7 +2737,20 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                         ));
                     }
                 };
-                let denoise_out = match denoise_h3_ref2va_resumable_on_request(
+                let regione_cfg = H3VideoRegioneConfig::from_env(attn_policy.profile);
+                let regione_input = if !req.distributed().rank().is_distributed()
+                    && let (Some(reg_cfg), Some(local_ref)) = (regione_cfg, leader_local.as_ref())
+                    && let Some(z_src) = local_ref.z_src_packed_f32.as_deref()
+                {
+                    Some(H3VideoRegioneRunInput {
+                        z_src_packed_f32: z_src,
+                        config: reg_cfg,
+                        resume: local_ref.post_meta.regione_resume.as_ref(),
+                    })
+                } else {
+                    None
+                };
+                let denoise_out = match denoise_h3_ref2va_with_regione_on_request(
                     req,
                     cfg,
                     &plan,
@@ -2626,6 +2764,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     is_leader,
                     start_step,
                     true,
+                    regione_input,
                 )
                 .await?
                 {
@@ -2656,10 +2795,12 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                         total_steps,
                         target_video_f32,
                         target_audio_f32,
+                        regione_resume,
                     } => {
-                        let local = leader_local.ok_or_else(|| {
+                        let mut local = leader_local.ok_or_else(|| {
                             invalid_op("pack_h3_step_checkpoint", "missing rank-0 local state")
                         })?;
+                        local.post_meta.regione_resume = regione_resume;
                         plan.set_target_latents(&target_video_f32, &target_audio_f32)
                             .map_err(|e| invalid_op("set_target_latents", e))?;
                         let text_hidden = match hs_dev.as_ref() {
@@ -2687,6 +2828,32 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                         )? {}
                     }
                 };
+
+                if let Some(ref telem) = denoise_out.regione_telemetry {
+                    tracing::info!(
+                        pruned = telem.pruned,
+                        probe_step = telem.probe_step,
+                        probe_steps = telem.probe_steps,
+                        probe_sigma = format_args!("{:.4}", telem.probe_sigma),
+                        raw_active_tokens = telem.raw_active_tokens,
+                        dilated_tokens = telem.dilated_tokens,
+                        bucket_tokens = telem.bucket_tokens,
+                        total_tokens = telem.total_tokens,
+                        pruned_steps = telem.pruned_steps,
+                        refresh_performed = telem.refresh_performed,
+                        refresh_unfrozen = telem.refresh_unfrozen,
+                        bypass_reason = telem
+                            .bypass_reason
+                            .map(H3VideoRegioneBypassReason::as_str)
+                            .unwrap_or("none"),
+                        global_mean_shift = format_args!("{:.4}", telem.global_mean_shift),
+                        max_channel_mean_shift = format_args!("{:.4}", telem.max_channel_mean_shift),
+                        max_quadrant_mean_shift =
+                            format_args!("{:.4}", telem.max_quadrant_mean_shift),
+                        p50_energy = format_args!("{:.4}", telem.p50_energy),
+                        "h3_video_regione"
+                    );
+                }
 
                 let local = leader_local.ok_or_else(|| {
                     invalid_op("execute_minimax_h3", "missing rank-0 local state after denoise")
@@ -2794,6 +2961,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                             generate_audio: local.h3_req.generate_audio,
                             composite: local.h3_req.composite,
                             composite_report: decoded.composite_report,
+                            video_regione: denoise_out.regione_telemetry,
                             steps: schedule.num_evaluations(),
                             seed: local.h3_req.seed,
                             adapter_names: adapters.applied_names.clone(),
@@ -2900,6 +3068,9 @@ pub fn emit_minimax_h3_video_on_request(
         }
         if let Some(ref rep) = out.composite_report {
             output_meta.insert("composite_report".into(), json!(rep));
+        }
+        if let Some(ref reg) = out.video_regione {
+            output_meta.insert("h3_video_regione".into(), json!(reg));
         }
     }
 

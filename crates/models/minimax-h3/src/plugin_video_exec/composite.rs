@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use cozy_model_catalog::models::minimax_h3::VideoCompositeMode;
 use strassen_media::mux::{Mp4Reader, Mp4StreamWriterConfig, transcode_mp4_video_copy_audio};
 use strassen_media::video_composite::{
-    VideoCompositeConfig, VideoCompositeReport, VideoSourceAlignment, composite_video_files,
-    recommended_source_alignment,
+    DitActiveSpacetimeMask, VideoCompositeConfig, VideoCompositeReport, VideoSourceAlignment,
+    composite_video_files_with_dit_mask, recommended_source_alignment,
 };
 
 /// Below this share of the edit, the result says how much of the picture is the source again.
@@ -24,6 +24,7 @@ pub(super) fn over_its_source(
     mode: VideoCompositeMode,
     writer: &Mp4StreamWriterConfig,
     audio: Option<(&[f32], &[f32])>,
+    dit_mask: Option<&DitActiveSpacetimeMask>,
 ) -> (PathBuf, VideoCompositeReport, Option<String>) {
     let how = match mode {
         VideoCompositeMode::Auto => VideoCompositeConfig::auto(),
@@ -37,7 +38,7 @@ pub(super) fn over_its_source(
         });
     let how = VideoCompositeConfig { source_alignment, ..how };
     let out = edit.with_file_name("minimax-h3-composited.mp4");
-    match composite_video_files(source, &edit, &out, &how, Some(writer), audio) {
+    match composite_video_files_with_dit_mask(source, &edit, &out, &how, Some(writer), audio, dit_mask) {
         Ok(report) if report.bypassed => {
             tracing::info!("an edit isn't laid over its source, as it doesn't suit it");
             let said = left_out(report.bypass_reason.as_deref().unwrap_or("it doesn't suit it"));

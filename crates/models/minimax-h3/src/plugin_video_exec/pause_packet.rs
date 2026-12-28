@@ -13,6 +13,7 @@ use super::invalid_op;
 use crate::continuation::Rational;
 use crate::plugin_video_req::MinimaxH3Request;
 use crate::ref2va::Ref2VaPackedPlan;
+use crate::video_regione::H3VideoRegioneCheckpointMeta;
 use crate::{
     H3_AUDIO_CHANNELS, H3_MODALITY_NUM, H3_VAE_SPATIAL_COMPRESSION, H3DualSchedule,
     MinimaxH3Config, audio_latent_num_frames, video_latent_num_frames,
@@ -41,6 +42,9 @@ pub(super) struct H3PostDenoiseMeta {
     pub(super) splice: Option<SpliceAt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) retake_warnings: Vec<String>,
+    /// Compact bit-packed `cr-768` Video RegionE decision persisted across step-boundary pause/resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) regione_resume: Option<H3VideoRegioneCheckpointMeta>,
 }
 
 /// Live multi-GPU Ulysses rank-0 -> follower broadcast header (`DistributedPlan<H3DenoiseHeader>`).
@@ -708,6 +712,7 @@ mod tests {
                 overlap_s: 1.0 / 24.0,
             }),
             retake_warnings: vec!["retake_snap".into()],
+            regione_resume: None,
         };
         let hs_ht = make_text_hidden(plan.text_indices.len(), cfg.text_dim as usize);
 

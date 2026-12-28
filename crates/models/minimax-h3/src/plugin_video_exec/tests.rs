@@ -241,7 +241,14 @@ fn an_edit_laid_over_its_source_leaves_no_latents_to_go_on_from() {
         mp4_bytes: vec![], video, num_frames: 124, seams: vec![], sound_warning: None, composite_warning: None, composite_report: None,
         video_ncthw_f32: vec![0.5; 24 * 37 * 8 * 8], f_lat: 37, h_lat: 8, w_lat: 8,
     };
-    let sample = H3DenoiseOutput { target_video_f32: vec![], target_audio_f32: vec![], target_audio_rows: 0, target_audio_cols: 32 };
+    let sample = H3DenoiseOutput {
+        target_video_f32: vec![],
+        target_audio_f32: vec![],
+        target_audio_rows: 0,
+        target_audio_cols: 32,
+        regione_telemetry: None,
+        regione_active_mask_3d: None,
+    };
     let meta = H3PostDenoiseMeta { effective_num_frames: 124, deliver_end_frame: 124, ..Default::default() };
     for (report, there) in [(None, true), (Some(left_as_it_is), true), (Some(laid_over), false)] {
         decoded.composite_report = report;
@@ -295,7 +302,7 @@ fn an_edit_is_kept_and_says_what_became_of_it_over_its_source() {
     };
     let source = made("source.mp4", "320x192", "null");
     let writer = Mp4StreamWriterConfig::new(dir.path().join("any.mp4"), 320, 192).with_fps(24).with_preset("ultrafast");
-    let over = |edit: &Path, source: &Path, mode| over_its_source(edit.to_path_buf(), source, mode, &writer, None);
+    let over = |edit: &Path, source: &Path, mode| over_its_source(edit.to_path_buf(), source, mode, &writer, None, None);
 
     let darker = made("darker.mp4", "320x192", "lutrgb=r=val*0.8:g=val*0.8:b=val*0.8");
     let (path, report, said) = over(&darker, &source, VideoCompositeMode::Auto);
@@ -1437,6 +1444,7 @@ fn slice_h3_delivered_audio_separates_joined_splice_and_unjoined_continuation_co
         entry_audio_offset: Rational::ZERO,
         splice: None,
         retake_warnings: Vec::new(),
+        regione_resume: None,
     };
     let (standalone_l, standalone_r) =
         slice_h3_delivered_audio(&l362, &r362, &meta362, false, 0, false);
@@ -1465,6 +1473,7 @@ fn slice_h3_delivered_audio_separates_joined_splice_and_unjoined_continuation_co
         entry_audio_offset: Rational::from_ratio_const(-1, 3),
         splice: None,
         retake_warnings: Vec::new(),
+        regione_resume: None,
     };
     let (u2_l, _) = slice_h3_delivered_audio(&l311, &r311, &meta311_unjoined, true, 22, true);
     assert_eq!(u2_l.len(), 385_333);
@@ -1494,6 +1503,7 @@ fn slice_h3_delivered_audio_separates_joined_splice_and_unjoined_continuation_co
             overlap_s: 1.0 / 24.0,
         }),
         retake_warnings: Vec::new(),
+        regione_resume: None,
     };
     for entry in [
         Rational::ZERO,
@@ -1525,6 +1535,7 @@ fn slice_h3_delivered_audio_separates_joined_splice_and_unjoined_continuation_co
             overlap_s: 1.0 / 24.0,
         }),
         retake_warnings: Vec::new(),
+        regione_resume: None,
     };
     let (rt_l, _) = slice_h3_delivered_audio(&l311, &r311, &meta_retake, false, 0, false);
     assert_eq!(rt_l.len(), 212_000);

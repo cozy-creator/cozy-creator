@@ -22,6 +22,13 @@ pub use strassen_model::canonical_f32_bits;
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeads};
 use crate::plates::H3AdalnCurveStack;
 use crate::ref2va::Ref2VaPackedPlan;
+use crate::video_regione::{
+    H3VideoRegioneBypassReason, H3VideoRegioneCheckpointMeta, H3VideoRegioneConfig,
+    H3VideoRegioneDecision, H3VideoRegioneMaskGrid, H3VideoRegionePartition,
+    H3VideoRegioneSchedule, H3VideoRegioneStats, H3VideoRegioneTelemetry, analytical_h3_bg_weights,
+    estimate_h3_x0_from_euler_step_f32, i32_vec_to_host_tensor, select_video_regione_partition,
+    verify_frozen_background_at_refresh, video_regione_author_err,
+};
 use crate::{
     H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error,
     MinimaxH3Modulation, Result, build_h3_rope_tables, timestep_sinusoidal_f32,
@@ -256,8 +263,29 @@ impl H3DitBlockSpec {
     }
 }
 
+enum H3BlockKvMode<'g> {
+    /// Standard full-sequence self-attention (unchanged monolithic path).
+    Standard,
+    /// Full-sequence self-attention that also extracts post-RoPE target-video `(K, V)`
+    /// (`[tv_start .. tv_start + tv_len)`), optionally pre-gathered by `frozen_idx`.
+    CaptureTargetVideo {
+        tv_start: usize,
+        tv_len: usize,
+        frozen_idx: Option<Value<'g>>,
+    },
+    /// Pruned-sequence asymmetric self-attention: `Q = [P | U | TV_act]` (`s_r = P + U + K`)
+    /// attending over `K/V = [P | TV_bg | U | TV_act]` (`seq_k = S_full`) with exact asymmetric
+    /// Sol block-sparse sink & diagonal locality alignment (`Approx::sol_block_sparse_asymmetric`).
+    PrunedWithBgKv {
+        protected_prefix: usize,
+        k_bg: Value<'g>,
+        v_bg: Value<'g>,
+        frozen_idx: Option<Value<'g>>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
-fn forward_h3_block_attention<'g>(
+fn forward_h3_block_attention_ext<'g>(
     blk: &Ops<'g>,
     cfg: &MinimaxH3Config,
     spec: &H3DitBlockSpec,
@@ -266,7 +294,8 @@ fn forward_h3_block_attention<'g>(
     rope_cos: Value<'g>,
     rope_sin: Value<'g>,
     approx: Approx,
-) -> AuthorResult<Value<'g>> {
+    kv_mode: H3BlockKvMode<'g>,
+) -> AuthorResult<(Value<'g>, Option<(Value<'g>, Value<'g>)>)> {
     let h = cfg.hidden_size as usize;
     let inner = cfg.attn_inner_dim() as usize;
     let heads = cfg.num_attention_heads as usize;
@@ -287,12 +316,87 @@ fn forward_h3_block_attention<'g>(
         false,
     )?;
 
-    let mut attn_spec = Attn::new(heads, heads, hd).with_approx(approx);
-    if spec.sequence_parallel {
-        attn_spec = attn_spec.with_sequence_parallel(spec.global_seq_len);
+    match kv_mode {
+        H3BlockKvMode::Standard => {
+            let mut attn_spec = Attn::new(heads, heads, hd).with_approx(approx);
+            if spec.sequence_parallel {
+                attn_spec = attn_spec.with_sequence_parallel(spec.global_seq_len);
+            }
+            let sdpa = attn.attention(q, &[(k, v)], &attn_spec)?;
+            let o = attn.linear("to_out.0", blk.reshape(sdpa, [s_r, inner])?, h)?;
+            Ok((o, None))
+        }
+        H3BlockKvMode::CaptureTargetVideo {
+            tv_start,
+            tv_len,
+            frozen_idx,
+        } => {
+            let mut attn_spec = Attn::new(heads, heads, hd).with_approx(approx);
+            if spec.sequence_parallel {
+                attn_spec = attn_spec.with_sequence_parallel(spec.global_seq_len);
+            }
+            let sdpa = attn.attention(q, &[(k, v)], &attn_spec)?;
+            let o = attn.linear("to_out.0", blk.reshape(sdpa, [s_r, inner])?, h)?;
+            let k_vid = blk.slice(k, 1, tv_start, tv_len)?;
+            let v_vid = blk.slice(v, 1, tv_start, tv_len)?;
+            let captured = match frozen_idx {
+                Some(idx) => (
+                    blk.gather_rows(k_vid, idx, 1)?,
+                    blk.gather_rows(v_vid, idx, 1)?,
+                ),
+                None => (k_vid, v_vid),
+            };
+            Ok((o, Some(captured)))
+        }
+        H3BlockKvMode::PrunedWithBgKv {
+            protected_prefix,
+            k_bg,
+            v_bg,
+            frozen_idx,
+        } => {
+            let (k_bg_eff, v_bg_eff) = match frozen_idx {
+                Some(idx) => (
+                    blk.gather_rows(k_bg, idx, 1)?,
+                    blk.gather_rows(v_bg, idx, 1)?,
+                ),
+                None => (k_bg, v_bg),
+            };
+            let mut kv_sources: Vec<(Value<'g>, Value<'g>)> = Vec::with_capacity(3);
+            if protected_prefix > 0 && protected_prefix < s_r {
+                kv_sources.push((
+                    blk.slice(k, 1, 0, protected_prefix)?,
+                    blk.slice(v, 1, 0, protected_prefix)?,
+                ));
+                kv_sources.push((k_bg_eff, v_bg_eff));
+                kv_sources.push((
+                    blk.slice(k, 1, protected_prefix, s_r - protected_prefix)?,
+                    blk.slice(v, 1, protected_prefix, s_r - protected_prefix)?,
+                ));
+            } else if protected_prefix == 0 {
+                kv_sources.push((k_bg_eff, v_bg_eff));
+                kv_sources.push((k, v));
+            } else {
+                kv_sources.push((k, v));
+                kv_sources.push((k_bg_eff, v_bg_eff));
+            }
+            let pruned_approx = match approx {
+                Approx::SolBlockSparse {
+                    sink_tokens,
+                    tau_bits,
+                    ..
+                } => Approx::sol_block_sparse_asymmetric(
+                    protected_prefix,
+                    sink_tokens,
+                    f32::from_bits(tau_bits),
+                ),
+                other => other,
+            };
+            let attn_spec = Attn::new(heads, heads, hd).with_approx(pruned_approx);
+            let sdpa = attn.attention(q, &kv_sources, &attn_spec)?;
+            let o = attn.linear("to_out.0", blk.reshape(sdpa, [s_r, inner])?, h)?;
+            Ok((o, None))
+        }
     }
-    let sdpa = attn.attention(q, &[(k, v)], &attn_spec)?;
-    attn.linear("to_out.0", blk.reshape(sdpa, [s_r, inner])?, h)
 }
 
 fn forward_h3_swiglu_down<'g>(
@@ -323,6 +427,32 @@ fn forward_h3_single_dit_block<'g>(
     rope_cos: Value<'g>,
     rope_sin: Value<'g>,
 ) -> AuthorResult<Value<'g>> {
+    let (h_next, _) = forward_h3_single_dit_block_ext(
+        ops,
+        cfg,
+        spec,
+        blk_idx,
+        packed_hidden,
+        adaln_step,
+        rope_cos,
+        rope_sin,
+        H3BlockKvMode::Standard,
+    )?;
+    Ok(h_next)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_h3_single_dit_block_ext<'g>(
+    ops: &Ops<'g>,
+    cfg: &MinimaxH3Config,
+    spec: &H3DitBlockSpec,
+    blk_idx: usize,
+    packed_hidden: Value<'g>,
+    adaln_step: Value<'g>,
+    rope_cos: Value<'g>,
+    rope_sin: Value<'g>,
+    kv_mode: H3BlockKvMode<'g>,
+) -> AuthorResult<(Value<'g>, Option<(Value<'g>, Value<'g>)>)> {
     let s_r = ops.shape(packed_hidden)?[0];
     let h = cfg.hidden_size as usize;
     let ff = cfg.ffn_dim as usize;
@@ -399,8 +529,8 @@ fn forward_h3_single_dit_block<'g>(
                 };
 
             let n1 = modulate_folded(cur, 0, 1)?;
-            let o = forward_h3_block_attention(
-                blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx,
+            let (o, captured_kv) = forward_h3_block_attention_ext(
+                blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx, kv_mode,
             )?;
             let h_mid = gate_res_folded(cur, o, 2)?;
 
@@ -466,7 +596,8 @@ fn forward_h3_single_dit_block<'g>(
                 }
                 blk.concat(&chunks, 0)?
             };
-            return gate_res_folded(h_mid, ff_out, 5);
+            let out_h = gate_res_folded(h_mid, ff_out, 5)?;
+            return Ok((out_h, captured_kv));
         }
 
         let mut n1_parts = Vec::with_capacity(num_segs);
@@ -491,8 +622,8 @@ fn forward_h3_single_dit_block<'g>(
             blk.concat(&n1_parts, 0)?
         };
 
-        let o = forward_h3_block_attention(
-            blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx,
+        let (o, captured_kv) = forward_h3_block_attention_ext(
+            blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx, kv_mode,
         )?;
 
         // Segment-wise gated attention residual + FFN:
@@ -531,7 +662,8 @@ fn forward_h3_single_dit_block<'g>(
                 Rows::PerBatch,
                 GateMode::Linear,
             )?;
-            blk.reshape(out_3d, [seg.len, h])
+            let out_h = blk.reshape(out_3d, [seg.len, h])?;
+            Ok((out_h, captured_kv))
         } else {
             let mut h_segs = Vec::with_capacity(num_segs);
             let mut n2_parts = Vec::with_capacity(num_segs);
@@ -598,7 +730,8 @@ fn forward_h3_single_dit_block<'g>(
                 )?;
                 out_parts.push(blk.reshape(out_3d, [seg.len, h])?);
             }
-            blk.concat(&out_parts, 0)
+            let out_h = blk.concat(&out_parts, 0)?;
+            Ok((out_h, captured_kv))
         }
     })
 }
@@ -1227,12 +1360,24 @@ pub enum H3TextCondInput<'a, 'r> {
     HostBf16(&'a [u8]),
 }
 
+/// Optional in-pipeline Video `RegionE` configuration & clean source latent (`z_src`) passed into
+/// [`denoise_h3_ref2va_with_regione_on_request`] for `_/minimax-h3` Video `edit` (`cr-768`).
+pub struct H3VideoRegioneRunInput<'a> {
+    /// Clean, un-noised, full-grid patchified source video plate latent `[N_vid * v_dim]` F32.
+    pub z_src_packed_f32: &'a [f32],
+    pub config: H3VideoRegioneConfig,
+    /// Optional saved RegionE decision from a `COZYSC01` pause checkpoint for deterministic resume.
+    pub resume: Option<&'a H3VideoRegioneCheckpointMeta>,
+}
+
 /// Completed Ref2VA/FL2VA denoising outputs on rank 0 (followers return `None`).
 pub struct H3DenoiseOutput {
     pub target_video_f32: Vec<f32>,
     pub target_audio_f32: Vec<f32>,
     pub target_audio_rows: usize,
     pub target_audio_cols: usize,
+    pub regione_telemetry: Option<H3VideoRegioneTelemetry>,
+    pub regione_active_mask_3d: Option<H3VideoRegioneMaskGrid>,
 }
 
 /// Resumable denoising result returned by [`denoise_h3_ref2va_resumable_on_request`] (`cr-497`).
@@ -1248,6 +1393,7 @@ pub enum H3DenoiseOutcome {
         total_steps: usize,
         target_video_f32: Vec<f32>,
         target_audio_f32: Vec<f32>,
+        regione_resume: Option<H3VideoRegioneCheckpointMeta>,
     },
     /// Cooperatively paused at the exact same lockstep `next_step` on a follower rank (`rank > 0`).
     FollowerPaused {
@@ -1358,6 +1504,785 @@ fn h3_ref2va_step_predict<'g>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_h3_monolithic_subrange<'r>(
+    req: &mut Request<'r>,
+    cfg: &MinimaxH3Config,
+    plan: &Ref2VaPackedPlan,
+    schedule: &H3DualSchedule,
+    stage: &LocalRef2VaStage,
+    pdd8_heads: Option<&PddOutputHeads>,
+    adaln_source: &H3AdalnSource,
+    attn_policy: &AttentionPolicy,
+    outlier_key_blocks: &[bool],
+    block_norm_weights: Option<&[(Vec<f32>, Vec<f32>)]>,
+    static_dev: Option<&Tensor<'r>>,
+    pad_dev: Option<&Tensor<'r>>,
+    cos_dev: &Tensor<'r>,
+    sin_dev: &Tensor<'r>,
+    cur_v: Tensor<'r>,
+    cur_a: Option<Tensor<'r>>,
+    ff_stripes: usize,
+    report_steps: bool,
+    resumable: bool,
+    sub_lo: usize,
+    sub_hi: usize,
+) -> AuthorResult<SampleOutcome<'r, (Tensor<'r>, Option<Tensor<'r>>)>> {
+    let num_steps = schedule.num_evaluations();
+    let h = cfg.hidden_size as usize;
+    let v_dim = cfg.video_patch_dim() as usize;
+    let a_dim = cfg.audio_in_channels as usize;
+    let is_sp = req.distributed().rank().is_distributed();
+    let fold_norm_weights = block_norm_weights.is_some();
+    let target_v_len = stage.video_shard.local_row_count;
+    let target_a_len = stage.audio_shard.local_row_count;
+    let has_audio_stream = cur_a.is_some();
+
+    let (r_start, r_end) = stage.local_packed_range;
+    let (phase_segments, per_step_segments) =
+        build_phase_local_segments(plan, sub_lo, sub_hi, r_start, r_end, stage.pad_len)
+            .map_err(|e| invalid_op("build_phase_local_segments", e))?;
+
+    let run_steps = sub_hi - sub_lo;
+    let mut adaln_rows = Vec::with_capacity(run_steps);
+    let mut norm_rows = Vec::with_capacity(run_steps);
+    let mut regimes = Vec::with_capacity(run_steps);
+    let mut regime_rep_step = [sub_lo, sub_lo];
+    let mut seen_regime = [false, false];
+
+    for (rel, s_idx) in (sub_lo..sub_hi).enumerate() {
+        let slot_ts = &plan.row_timestep_plan[s_idx].unique_timesteps;
+        let tv = schedule.video.timesteps[s_idx];
+        let ta = schedule.audio.timesteps[s_idx];
+        let (adaln_h, norm_h) = adaln_source
+            .pack_step_tensors_with_norms(
+                cfg.num_layers,
+                h,
+                &per_step_segments[rel],
+                slot_ts,
+                &[tv, ta],
+                DType::Bf16,
+                block_norm_weights,
+            )
+            .map_err(|e| invalid_op("pack_step_tensors_with_norms", e))?;
+        adaln_rows.push(adaln_h);
+        norm_rows.push(norm_h);
+
+        let in_sparse = attn_policy.backend.is_sparse()
+            && s_idx >= attn_policy.dense_first_steps
+            && s_idx + attn_policy.dense_last_steps < num_steps;
+        let regime = usize::from(in_sparse);
+        if !seen_regime[regime] {
+            seen_regime[regime] = true;
+            regime_rep_step[regime] = s_idx;
+        }
+        regimes.push(regime as u32);
+    }
+
+    let video_sched = StreamUpdateSchedule::from_dataward_euler(
+        &schedule.video.sigmas[sub_lo..=sub_hi],
+        &schedule.video.timesteps[sub_lo..sub_hi],
+    )?;
+    let streams = if has_audio_stream {
+        let audio_sched = StreamUpdateSchedule::from_dataward_euler(
+            &schedule.audio.sigmas[sub_lo..=sub_hi],
+            &schedule.audio.timesteps[sub_lo..sub_hi],
+        )?;
+        vec![video_sched, audio_sched]
+    } else {
+        vec![video_sched]
+    };
+    let mut sampler = MultiStreamSampler::new(streams)?
+        .with_step_regimes(regimes)?
+        .with_step_window(sub_lo, num_steps)?
+        .with_progress_stage(report_steps.then_some("denoising"))
+        .with_tensor_table("adaln", adaln_rows)?
+        .with_tensor_table("norm_out", norm_rows)?;
+
+    let has_pdd_heads = pdd8_heads.is_some();
+    if let Some(heads) = pdd8_heads {
+        let mut vws = Vec::with_capacity(run_steps);
+        let mut vbs = Vec::with_capacity(run_steps);
+        let mut aws = Vec::with_capacity(if has_audio_stream { run_steps } else { 0 });
+        let mut abs = Vec::with_capacity(if has_audio_stream { run_steps } else { 0 });
+        for s_idx in sub_lo..sub_hi {
+            let (vw, vb) = heads
+                .video
+                .head_params(s_idx)
+                .map_err(|e| invalid_op("h3_pdd_heads", e))?;
+            vws.push(HostTensor::from_f32(vw, vec![v_dim, h])?);
+            vbs.push(HostTensor::from_f32(vb, vec![v_dim])?);
+            if has_audio_stream {
+                let (aw, ab) = heads
+                    .audio
+                    .head_params(s_idx)
+                    .map_err(|e| invalid_op("h3_pdd_heads", e))?;
+                aws.push(HostTensor::from_f32(aw, vec![a_dim, h])?);
+                abs.push(HostTensor::from_f32(ab, vec![a_dim])?);
+            }
+        }
+        sampler = sampler
+            .with_tensor_table("pdd_vw", vws)?
+            .with_tensor_table("pdd_vb", vbs)?;
+        if has_audio_stream {
+            sampler = sampler
+                .with_tensor_table("pdd_aw", aws)?
+                .with_tensor_table("pdd_ab", abs)?;
+        }
+    }
+
+    let protected_prefix = plan.protected_prefix();
+    let cond = (static_dev, pad_dev, cos_dev, sin_dev);
+    let init_streams = match cur_a {
+        Some(a) => vec![cur_v, a],
+        None => vec![cur_v],
+    };
+    let unpack = |mut ts: Vec<Tensor<'r>>| -> (Tensor<'r>, Option<Tensor<'r>>) {
+        let a_out = if has_audio_stream { ts.pop() } else { None };
+        let v_out = ts.remove(0);
+        (v_out, a_out)
+    };
+    if resumable {
+        match req
+            .sample_streams_resumable(init_streams, &sampler, &cond, |ops, xs, st, c| {
+                h3_ref2va_step_predict(
+                    ops,
+                    cfg,
+                    &phase_segments,
+                    &stage.pack_runs,
+                    regime_rep_step,
+                    num_steps,
+                    stage.global_seq,
+                    protected_prefix,
+                    attn_policy,
+                    outlier_key_blocks,
+                    is_sp,
+                    ff_stripes,
+                    fold_norm_weights,
+                    has_pdd_heads,
+                    target_v_len,
+                    target_a_len,
+                    xs,
+                    st,
+                    c,
+                )
+            })
+            .await?
+        {
+            SampleOutcome::Completed(ts) => Ok(SampleOutcome::Completed(unpack(ts))),
+            SampleOutcome::Paused {
+                state_tensors,
+                next_step,
+                total_steps,
+            } => Ok(SampleOutcome::Paused {
+                state_tensors,
+                next_step,
+                total_steps,
+            }),
+        }
+    } else {
+        let ts = req
+            .sample_streams(init_streams, &sampler, &cond, |ops, xs, st, c| {
+                h3_ref2va_step_predict(
+                    ops,
+                    cfg,
+                    &phase_segments,
+                    &stage.pack_runs,
+                    regime_rep_step,
+                    num_steps,
+                    stage.global_seq,
+                    protected_prefix,
+                    attn_policy,
+                    outlier_key_blocks,
+                    is_sp,
+                    ff_stripes,
+                    fold_norm_weights,
+                    has_pdd_heads,
+                    target_v_len,
+                    target_a_len,
+                    xs,
+                    st,
+                    c,
+                )
+            })
+            .await?;
+        Ok(SampleOutcome::Completed(unpack(ts)))
+    }
+}
+
+/// Verify single-GPU contiguous trailing target video `[tv_start .. global_seq)` and return `tv_start`.
+fn contiguous_trailing_target_video(
+    plan: &Ref2VaPackedPlan,
+    stage: &LocalRef2VaStage,
+) -> Option<usize> {
+    let total_v = plan.target_video_rows();
+    if total_v == 0
+        || stage.pad_len != 0
+        || stage.local_packed_range != (0, stage.global_seq)
+        || total_v > stage.global_seq
+    {
+        return None;
+    }
+    let tv_start = stage.global_seq - total_v;
+    let tv_indices = &plan.video_indices[plan.num_condition_video_rows..];
+    if tv_indices.len() != total_v {
+        return None;
+    }
+    if !tv_indices
+        .iter()
+        .enumerate()
+        .all(|(i, &pos)| pos == tv_start + i)
+    {
+        return None;
+    }
+    if stage.pack_runs.last()
+        != Some(&H3PackRun::TargetVideo {
+            offset: 0,
+            len: total_v,
+        })
+    {
+        return None;
+    }
+    if stage.pack_runs[..stage.pack_runs.len() - 1]
+        .iter()
+        .any(|r| matches!(r, H3PackRun::TargetVideo { .. }))
+    {
+        return None;
+    }
+    Some(tv_start)
+}
+
+fn create_h3_bg_kv_cache<'r>(
+    req: &mut Request<'r>,
+    cfg: &MinimaxH3Config,
+    effective_vram: u64,
+) -> AuthorResult<KvCache<'r>> {
+    let mut kv_cfg = KvCacheConfig::for_diffusion_prefix(
+        cfg.num_layers,
+        KvStorageDType::Fp8E4m3,
+        KvResidencyPolicy::Auto,
+    );
+    if effective_vram > 0 {
+        let one_block_bytes: u64 = [
+            "transformer_blocks.0.attn.to_q.weight",
+            "transformer_blocks.0.attn.to_k.weight",
+            "transformer_blocks.0.attn.to_v.weight",
+            "transformer_blocks.0.attn.to_out.0.weight",
+            "transformer_blocks.0.ff.net.0.proj.weight",
+            "transformer_blocks.0.ff.net.2.weight",
+        ]
+        .iter()
+        .filter_map(|k| req.weight_bytes(Some("model"), k))
+        .sum();
+        let all_dit_bytes = one_block_bytes.saturating_mul(cfg.num_layers as u64);
+        let tier0_reserve = all_dit_bytes.saturating_add(3 * (1u64 << 30));
+        let single_slot_reserve = one_block_bytes.saturating_add(2 * (1u64 << 30));
+        kv_cfg = kv_cfg
+            .with_vram_budget(effective_vram.saturating_sub(tier0_reserve))
+            .with_vram_budget_without_ram(effective_vram.saturating_sub(single_slot_reserve));
+    }
+    req.create_kv_cache(kv_cfg)
+}
+
+/// Scatter active `[K, v_dim]` and analytically interpolated frozen background `[N_bg, v_dim]`
+/// video tokens back into full `[N_vid, v_dim]` order on device.
+async fn scatter_h3_video_at_sigma<'r>(
+    req: &mut Request<'r>,
+    x_active: &Tensor<'r>,
+    z_src_frozen: &Tensor<'r>,
+    x_bg_anchor: &Tensor<'r>,
+    scatter_inv_perm: &Tensor<'r>,
+    sigma: f32,
+    sigma_anchor: f32,
+) -> AuthorResult<Tensor<'r>> {
+    let (w_src, w_anchor) = analytical_h3_bg_weights(sigma, sigma_anchor)
+        .map_err(|e| video_regione_author_err("h3_video_regione::bg_weights", e))?;
+    if w_anchor == 0.0 && w_src == 1.0 {
+        return req
+            .compute(
+                &(x_active, z_src_frozen, scatter_inv_perm),
+                |ops, (act, frz, perm)| {
+                    let merged = ops.concat(&[act, frz], 0)?;
+                    ops.gather_rows(merged, perm, 0)
+                },
+            )
+            .await;
+    }
+    if w_src == 0.0 && w_anchor == 1.0 {
+        return req
+            .compute(
+                &(x_active, x_bg_anchor, scatter_inv_perm),
+                |ops, (act, anc, perm)| {
+                    let merged = ops.concat(&[act, anc], 0)?;
+                    ops.gather_rows(merged, perm, 0)
+                },
+            )
+            .await;
+    }
+    req.compute(
+        &(x_active, z_src_frozen, x_bg_anchor, scatter_inv_perm),
+        |ops, (act, z_frz, anc, perm)| {
+            let a = ops.scale(z_frz, w_src)?;
+            let b = ops.scale(anc, w_anchor)?;
+            let bg = ops.add(a, b)?;
+            let merged = ops.concat(&[act, bg], 0)?;
+            ops.gather_rows(merged, perm, 0)
+        },
+    )
+    .await
+}
+
+enum H3BlockwiseStepMode<'a, 'r> {
+    /// Full-sequence step writing post-RoPE target-video `(K, V)` (optionally pre-gathered by
+    /// `frozen_idx`) into `bg_kv_cache`. Returns `kv_capture_oom = true` if memory pressure hits.
+    Capture {
+        bg_kv_cache: &'a mut KvCache<'r>,
+        tv_start: usize,
+        tv_len: usize,
+        frozen_idx: Option<&'a Tensor<'r>>,
+    },
+    /// Pruned-sequence step reading `(K_bg, V_bg)` from `bg_kv_cache` with overlapped
+    /// `prefetch_layer(blk + 1)` and attending `[P | U | TV_act]` over `[P | TV_bg | U | TV_act]`.
+    Pruned {
+        bg_kv_cache: &'a mut KvCache<'r>,
+        protected_prefix: usize,
+        frozen_idx: Option<&'a Tensor<'r>>,
+    },
+}
+
+/// Execute ONE MiniMax-H3 denoising step block-by-block (`Capture` or `Pruned`) with exact FP32
+/// data-ward Euler updates on `(video_state, audio_state)` and zero extra host round-trips.
+/// Returns `(next_video, next_audio, kv_capture_oom)`.
+#[allow(clippy::too_many_arguments)]
+async fn run_h3_blockwise_step<'r>(
+    req: &mut Request<'r>,
+    cfg: &MinimaxH3Config,
+    plan: &Ref2VaPackedPlan,
+    schedule: &H3DualSchedule,
+    s_idx: usize,
+    pack_runs: &[H3PackRun],
+    step_segments: &[H3PackedSegment],
+    global_seq: usize,
+    protected_prefix: usize,
+    attn_policy: &AttentionPolicy,
+    outlier_key_blocks: &[bool],
+    block_norm_weights: Option<&[(Vec<f32>, Vec<f32>)]>,
+    adaln_source: &H3AdalnSource,
+    pdd8_heads: Option<&PddOutputHeads>,
+    ff_stripes: usize,
+    video_len: usize,
+    target_a_len: usize,
+    video_state: &Tensor<'r>,
+    audio_state: Option<&Tensor<'r>>,
+    static_dev: Option<&Tensor<'r>>,
+    cos_dev: &Tensor<'r>,
+    sin_dev: &Tensor<'r>,
+    mut mode: H3BlockwiseStepMode<'_, 'r>,
+) -> AuthorResult<(Tensor<'r>, Option<Tensor<'r>>, bool)> {
+    req.check_cancelled()?;
+    let num_steps = schedule.num_evaluations();
+    let h = cfg.hidden_size as usize;
+    let v_dim = cfg.video_patch_dim() as usize;
+    let a_dim = cfg.audio_in_channels as usize;
+    let fold_norm_weights = block_norm_weights.is_some();
+    let has_audio_stream = audio_state.is_some();
+
+    let slot_ts = &plan.row_timestep_plan[s_idx].unique_timesteps;
+    let tv = schedule.video.timesteps[s_idx];
+    let ta = schedule.audio.timesteps[s_idx];
+    let (adaln_h, norm_h) = adaln_source
+        .pack_step_tensors_with_norms(
+            cfg.num_layers,
+            h,
+            step_segments,
+            slot_ts,
+            &[tv, ta],
+            DType::Bf16,
+            block_norm_weights,
+        )
+        .map_err(|e| invalid_op("pack_step_tensors_with_norms", e))?;
+    let adaln_dev = req.import(adaln_h).await?;
+    let norm_out_dev = req.import(norm_h).await?;
+
+    let dt_v = euler_dt(
+        schedule.video.sigmas[s_idx],
+        schedule.video.sigmas[s_idx + 1],
+        tv,
+    );
+    let dt_a = euler_dt(
+        schedule.audio.sigmas[s_idx],
+        schedule.audio.sigmas[s_idx + 1],
+        ta,
+    );
+    let update_video = video_len > 0 && dt_v != 0.0;
+    let update_audio = has_audio_stream && target_a_len > 0 && dt_a != 0.0;
+
+    let dt_v_dev = req.import(HostTensor::from_f32(&[dt_v], [1])?).await?;
+    let dt_a_dev = if has_audio_stream {
+        Some(req.import(HostTensor::from_f32(&[dt_a], [1])?).await?)
+    } else {
+        None
+    };
+
+    let pdd_v_dev = if let (Some(heads), true) = (pdd8_heads, update_video) {
+        let (vw, vb) = heads
+            .video
+            .head_params(s_idx)
+            .map_err(|e| invalid_op("h3_pdd_heads", e))?;
+        Some((
+            req.import(HostTensor::from_f32(vw, vec![v_dim, h])?).await?,
+            req.import(HostTensor::from_f32(vb, vec![v_dim])?).await?,
+        ))
+    } else {
+        None
+    };
+    let pdd_a_dev = if let (Some(heads), true) = (pdd8_heads, update_audio) {
+        let (aw, ab) = heads
+            .audio
+            .head_params(s_idx)
+            .map_err(|e| invalid_op("h3_pdd_heads", e))?;
+        Some((
+            req.import(HostTensor::from_f32(aw, vec![a_dim, h])?).await?,
+            req.import(HostTensor::from_f32(ab, vec![a_dim])?).await?,
+        ))
+    } else {
+        None
+    };
+
+    // Derive output hidden spans directly from `pack_runs` (mirrors `pack_h3_ref2va_step_inputs`).
+    let mut tv_out_spans: Vec<(usize, usize)> = Vec::new();
+    let mut ta_out_spans: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for &run in pack_runs {
+        match run {
+            H3PackRun::Static { len, .. } | H3PackRun::Pad { len } => cursor += len,
+            H3PackRun::TargetAudio { len, .. } => {
+                ta_out_spans.push((cursor, len));
+                cursor += len;
+            }
+            H3PackRun::TargetVideo { len, .. } => {
+                tv_out_spans.push((cursor, len));
+                cursor += len;
+            }
+        }
+    }
+
+    // 1. Step prologue: embed video + audio states and pack with static conditioning rows.
+    let mut cur_hidden = req
+        .compute(
+            &(video_state, audio_state, static_dev),
+            |ops, (v_in, a_in, st_in)| {
+                let (packed, _, _) = pack_h3_ref2va_step_inputs(
+                    ops,
+                    cfg,
+                    pack_runs,
+                    video_len,
+                    target_a_len,
+                    DType::Bf16,
+                    v_in,
+                    a_in,
+                    st_in,
+                    None,
+                )?;
+                Ok(packed)
+            },
+        )
+        .await?;
+
+    // 2. Execute all 50 DiT blocks with per-block KV capture or overlapped KV prefetch.
+    let blk_spec = H3DitBlockSpec {
+        segments: step_segments.to_vec(),
+        step_idx: s_idx,
+        total_steps: num_steps,
+        global_seq_len: global_seq,
+        protected_prefix,
+        attn_policy: attn_policy.clone(),
+        outlier_key_blocks: outlier_key_blocks.to_vec(),
+        sequence_parallel: false,
+        ff_stripes,
+        fold_norm_weights,
+    };
+
+    let mut kv_capture_oom = false;
+    match &mut mode {
+        H3BlockwiseStepMode::Capture {
+            bg_kv_cache,
+            tv_start,
+            tv_len,
+            frozen_idx,
+        } => {
+            let (tv_start, tv_len, frozen_idx) = (*tv_start, *tv_len, *frozen_idx);
+            for blk_idx in 0..cfg.num_layers {
+                req.check_cancelled()?;
+                if !kv_capture_oom {
+                    let mut outs = req
+                        .compute_many(
+                            &(&cur_hidden, &adaln_dev, cos_dev, sin_dev, frozen_idx),
+                            |ops, (x, ad, c, s, fi)| {
+                                let (h_next, cap) = forward_h3_single_dit_block_ext(
+                                    ops,
+                                    cfg,
+                                    &blk_spec,
+                                    blk_idx,
+                                    x,
+                                    ad,
+                                    c,
+                                    s,
+                                    H3BlockKvMode::CaptureTargetVideo {
+                                        tv_start,
+                                        tv_len,
+                                        frozen_idx: fi,
+                                    },
+                                )?;
+                                let (k_cap, v_cap) = cap.expect("CaptureTargetVideo emits KV");
+                                Ok(vec![h_next, k_cap, v_cap])
+                            },
+                        )
+                        .await?;
+                    let v_cap = outs.pop().expect("v_cap");
+                    let k_cap = outs.pop().expect("k_cap");
+                    let h_next = outs.pop().expect("h_next");
+                    // Replace `cur_hidden` BEFORE writing KV so prior block activation frees immediately.
+                    cur_hidden = h_next;
+                    if let Err(err) = bg_kv_cache.write_layer(blk_idx, &k_cap, &v_cap) {
+                        if err.is_oom() || err.lacks_room_on_card() {
+                            tracing::info!(
+                                blk_idx,
+                                "MiniMax-H3 Video RegionE KV capture bypassed due to memory budget: {err}"
+                            );
+                            let _ = bg_kv_cache.clear();
+                            kv_capture_oom = true;
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    drop((k_cap, v_cap));
+                } else {
+                    cur_hidden = req
+                        .compute(
+                            &(&cur_hidden, &adaln_dev, cos_dev, sin_dev),
+                            |ops, (x, ad, c, s)| {
+                                forward_h3_single_dit_block(
+                                    ops, cfg, &blk_spec, blk_idx, x, ad, c, s,
+                                )
+                            },
+                        )
+                        .await?;
+                }
+            }
+        }
+        H3BlockwiseStepMode::Pruned {
+            bg_kv_cache,
+            protected_prefix: pp,
+            frozen_idx,
+        } => {
+            let (pp, frozen_idx) = (*pp, *frozen_idx);
+            if cfg.num_layers > 0 {
+                bg_kv_cache.prefetch_layer(0)?;
+            }
+            for blk_idx in 0..cfg.num_layers {
+                req.check_cancelled()?;
+                if blk_idx + 1 < cfg.num_layers {
+                    bg_kv_cache.prefetch_layer(blk_idx + 1)?;
+                }
+                let (k_bg, v_bg) = bg_kv_cache.read_layer(blk_idx)?;
+                let next_h = req
+                    .compute(
+                        &(
+                            (&cur_hidden, &adaln_dev, cos_dev, sin_dev),
+                            (&k_bg, &v_bg),
+                            frozen_idx,
+                        ),
+                        |ops, ((x, ad, c, s), (kb, vb), fi)| {
+                            let (h_next, _) = forward_h3_single_dit_block_ext(
+                                ops,
+                                cfg,
+                                &blk_spec,
+                                blk_idx,
+                                x,
+                                ad,
+                                c,
+                                s,
+                                H3BlockKvMode::PrunedWithBgKv {
+                                    protected_prefix: pp,
+                                    k_bg: kb,
+                                    v_bg: vb,
+                                    frozen_idx: fi,
+                                },
+                            )?;
+                            Ok(h_next)
+                        },
+                    )
+                    .await?;
+                drop((k_bg, v_bg));
+                cur_hidden = next_h;
+            }
+        }
+    }
+
+    // 3. Step epilogue: output velocity projection + exact FP32 data-ward Euler update.
+    let pdd_v_refs = pdd_v_dev.as_ref().map(|(w, b)| (w, b));
+    let pdd_a_refs = pdd_a_dev.as_ref().map(|(w, b)| (w, b));
+    let mut step_outs = req
+        .compute_many(
+            &(
+                (&cur_hidden, video_state, audio_state, &norm_out_dev),
+                (&dt_v_dev, dt_a_dev.as_ref()),
+                pdd_v_refs,
+                pdd_a_refs,
+            ),
+            |ops, ((hid, v_in, a_in_opt, norm_out), (dt_vv, dt_av_opt), pdd_v, pdd_a)| {
+                let next_v = if update_video {
+                    let v_h = concat_hidden_spans(ops, hid, &tv_out_spans)?;
+                    let v_pred = project_h3_modality_velocity_f32(
+                        ops, cfg, v_h, video_len, norm_out, 0, "proj_out", v_dim, pdd_v,
+                    )?;
+                    ops.add(v_in, ops.scale_by(v_pred, dt_vv)?)?
+                } else {
+                    v_in
+                };
+                if let Some(a_in) = a_in_opt {
+                    let next_a = if update_audio {
+                        let dt_av = dt_av_opt.expect("dt_a_dev present when audio stream active");
+                        let a_h = concat_hidden_spans(ops, hid, &ta_out_spans)?;
+                        let a_pred = project_h3_modality_velocity_f32(
+                            ops,
+                            cfg,
+                            a_h,
+                            target_a_len,
+                            norm_out,
+                            1,
+                            "audio_proj_out",
+                            a_dim,
+                            pdd_a,
+                        )?;
+                        ops.add(a_in, ops.scale_by(a_pred, dt_av)?)?
+                    } else {
+                        a_in
+                    };
+                    Ok(vec![next_v, next_a])
+                } else {
+                    Ok(vec![next_v])
+                }
+            },
+        )
+        .await?;
+    drop((cur_hidden, adaln_dev, norm_out_dev, dt_v_dev, dt_a_dev, pdd_v_dev, pdd_a_dev));
+    req.sync_compute()?;
+
+    let next_a = if has_audio_stream {
+        step_outs.pop()
+    } else {
+        None
+    };
+    let next_v = step_outs.remove(0);
+    Ok((next_v, next_a, kv_capture_oom))
+}
+
+struct PrunedH3DeviceState<'r> {
+    partition: H3VideoRegionePartition,
+    active_idx: Tensor<'r>,
+    frozen_idx: Tensor<'r>,
+    scatter_inv_perm: Tensor<'r>,
+    z_src_frozen: Tensor<'r>,
+    x_bg_anchor: Tensor<'r>,
+    sigma_anchor: f32,
+    cos_pruned: Tensor<'r>,
+    sin_pruned: Tensor<'r>,
+    pruned_pack_runs: Vec<H3PackRun>,
+    pruned_global_indices: Vec<usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_pruned_h3_device_state<'r>(
+    req: &mut Request<'r>,
+    stage: &LocalRef2VaStage,
+    partition: H3VideoRegionePartition,
+    tv_start: usize,
+    v_dim: usize,
+    half: usize,
+    z_src_packed_f32: &[f32],
+    cur_full_video: &Tensor<'r>,
+    sigma_anchor: f32,
+) -> AuthorResult<(PrunedH3DeviceState<'r>, Tensor<'r>)> {
+    let k = partition.active_indices.len();
+    let total_v = partition.active_mask_3d.len();
+    let active_idx = req
+        .import(i32_vec_to_host_tensor(&partition.active_indices)?)
+        .await?;
+    let frozen_idx = req
+        .import(i32_vec_to_host_tensor(&partition.frozen_indices)?)
+        .await?;
+    let scatter_inv_perm = req
+        .import(i32_vec_to_host_tensor(&partition.scatter_inv_perm)?)
+        .await?;
+
+    let z_src_dev = req
+        .import(HostTensor::from_f32(z_src_packed_f32, vec![total_v, v_dim])?)
+        .await?;
+    let z_src_frozen = req
+        .compute(&(&z_src_dev, &frozen_idx), |ops, (z, idx)| {
+            ops.gather_rows(z, idx, 0)
+        })
+        .await?;
+    drop(z_src_dev);
+
+    let x_active = req
+        .compute(&(cur_full_video, &active_idx), |ops, (x, idx)| {
+            ops.gather_rows(x, idx, 0)
+        })
+        .await?;
+    let x_bg_anchor = req
+        .compute(&(cur_full_video, &frozen_idx), |ops, (x, idx)| {
+            ops.gather_rows(x, idx, 0)
+        })
+        .await?;
+
+    // Build pruned RoPE tables `[tv_start + K, half]` preserving 100% of text/ref/guide/audio
+    // RoPE rows verbatim and gathering active target-video RoPE rows.
+    let s_live = tv_start + k;
+    let mut cos_p = Vec::with_capacity(s_live * half);
+    let mut sin_p = Vec::with_capacity(s_live * half);
+    cos_p.extend_from_slice(&stage.rope_cos[..tv_start * half]);
+    sin_p.extend_from_slice(&stage.rope_sin[..tv_start * half]);
+    let mut pruned_global_indices = Vec::with_capacity(s_live);
+    pruned_global_indices.extend(0..tv_start);
+    for &a_i32 in &partition.active_indices {
+        let g = tv_start + (a_i32 as usize);
+        pruned_global_indices.push(g);
+        cos_p.extend_from_slice(&stage.rope_cos[g * half..(g + 1) * half]);
+        sin_p.extend_from_slice(&stage.rope_sin[g * half..(g + 1) * half]);
+    }
+    let cos_pruned = req
+        .import(HostTensor::from_f32(&cos_p, vec![s_live, half])?)
+        .await?;
+    let sin_pruned = req
+        .import(HostTensor::from_f32(&sin_p, vec![s_live, half])?)
+        .await?;
+
+    let mut pruned_pack_runs = stage.pack_runs.clone();
+    if let Some(H3PackRun::TargetVideo { len, .. }) = pruned_pack_runs.last_mut() {
+        *len = k;
+    }
+
+    Ok((
+        PrunedH3DeviceState {
+            partition,
+            active_idx,
+            frozen_idx,
+            scatter_inv_perm,
+            z_src_frozen,
+            x_bg_anchor,
+            sigma_anchor,
+            cos_pruned,
+            sin_pruned,
+            pruned_pack_runs,
+            pruned_global_indices,
+        },
+        x_active,
+    ))
+}
+
 /// Execute complete MiniMax-H3 audio+video denoising (`FL2VA`, `Ref2VA`, `PDD-8 Turbo`,
 /// `Regenerate-2K`, `Orbit`, and multi-GPU Ulysses SP) strictly through canonical
 /// [`Request::sample_streams`] — keeping `token_refiner`, static
@@ -1425,6 +2350,45 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     start_step: usize,
     resumable: bool,
 ) -> AuthorResult<H3DenoiseOutcome> {
+    denoise_h3_ref2va_with_regione_on_request(
+        req,
+        cfg,
+        plan,
+        schedule,
+        text_cond,
+        pdd8_heads,
+        adaln_source,
+        attn_policy,
+        outlier_key_blocks,
+        block_norm_weights,
+        report_steps,
+        start_step,
+        resumable,
+        None,
+    )
+    .await
+}
+
+/// Resumable MiniMax-H3 audio+video denoising with optional `cr-768` in-pipeline Video `RegionE`
+/// asymmetric Q-pruning + frozen background KV (`strassen::KvCache`, FP8 E4M3FN) + `M_dit(t, y, x)`
+/// spacetime mask output for Video Snapback.
+#[allow(clippy::too_many_arguments)]
+pub async fn denoise_h3_ref2va_with_regione_on_request<'r>(
+    req: &mut Request<'r>,
+    cfg: &MinimaxH3Config,
+    plan: &Ref2VaPackedPlan,
+    schedule: &H3DualSchedule,
+    text_cond: H3TextCondInput<'_, 'r>,
+    pdd8_heads: Option<&PddOutputHeads>,
+    adaln_source: &H3AdalnSource,
+    attn_policy: &AttentionPolicy,
+    outlier_key_blocks: &[bool],
+    block_norm_weights: Option<&[(Vec<f32>, Vec<f32>)]>,
+    report_steps: bool,
+    start_step: usize,
+    resumable: bool,
+    regione: Option<H3VideoRegioneRunInput<'_>>,
+) -> AuthorResult<H3DenoiseOutcome> {
     let num_steps = schedule.num_evaluations();
     let h = cfg.hidden_size as usize;
     let v_dim = cfg.video_patch_dim() as usize;
@@ -1449,6 +2413,8 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
             target_audio_f32: plan.target_audio_slice().to_vec(),
             target_audio_rows: plan.target_audio_rows(),
             target_audio_cols: a_dim,
+            regione_telemetry: None,
+            regione_active_mask_3d: None,
         }));
     }
 
@@ -1541,8 +2507,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     };
     drop(text_dev_opt);
 
-    // 2. Pack rank-local initial `(video, audio)` state slices, RoPE, and step-invariant
-    //    AdaLN + optional PDD-8 head tensor tables onto `MultiStreamSampler`.
+    // 2. Import initial `(video, audio)` states and RoPE tables.
     let mem = req.memory_phase(MemoryPhase::PreDenoise {
         rows: stage.s_r,
         ffn_dim: cfg.ffn_dim as usize,
@@ -1551,6 +2516,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     let effective_vram = mem.vram_budget_bytes;
     let target_v_len = stage.video_shard.local_row_count;
     let target_a_len = stage.audio_shard.local_row_count;
+    let has_audio_stream = total_a_rows > 0;
 
     let local_v_init = stage
         .video_shard
@@ -1564,12 +2530,17 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
             vec![target_v_len.max(1), v_dim],
         )?)
         .await?;
-    let init_a = req
-        .import(HostTensor::from_f32(
-            &local_a_init,
-            vec![target_a_len.max(1), a_dim],
-        )?)
-        .await?;
+    let init_a = if has_audio_stream {
+        Some(
+            req.import(HostTensor::from_f32(
+                &local_a_init,
+                vec![target_a_len.max(1), a_dim],
+            )?)
+            .await?,
+        )
+    } else {
+        None
+    };
     let pad_dev = if stage.pad_len > 0 {
         Some(
             req.import(HostTensor::zeros(TensorDesc::contiguous(
@@ -1588,102 +2559,6 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         .import(HostTensor::from_f32(&stage.rope_sin, vec![stage.s_r, half])?)
         .await?;
 
-    let (r_start, r_end) = stage.local_packed_range;
-    let (phase_segments, per_step_segments) =
-        build_phase_local_segments(plan, step_lo, step_hi, r_start, r_end, stage.pad_len)
-            .map_err(|e| invalid_op("build_phase_local_segments", e))?;
-
-    let run_steps = step_hi - step_lo;
-    let mut adaln_rows = Vec::with_capacity(run_steps);
-    let mut norm_rows = Vec::with_capacity(run_steps);
-    let mut regimes = Vec::with_capacity(run_steps);
-    let mut regime_rep_step = [step_lo, step_lo];
-    let mut seen_regime = [false, false];
-
-    for (rel, s_idx) in (step_lo..step_hi).enumerate() {
-        let slot_ts = &plan.row_timestep_plan[s_idx].unique_timesteps;
-        let tv = schedule.video.timesteps[s_idx];
-        let ta = schedule.audio.timesteps[s_idx];
-        let (adaln_h, norm_h) = adaln_source
-            .pack_step_tensors_with_norms(
-                cfg.num_layers,
-                h,
-                &per_step_segments[rel],
-                slot_ts,
-                &[tv, ta],
-                DType::Bf16,
-                block_norm_weights,
-            )
-            .map_err(|e| invalid_op("pack_step_tensors_with_norms", e))?;
-        adaln_rows.push(adaln_h);
-        norm_rows.push(norm_h);
-
-        let in_sparse = attn_policy.backend.is_sparse()
-            && s_idx >= attn_policy.dense_first_steps
-            && s_idx + attn_policy.dense_last_steps < num_steps;
-        let regime = usize::from(in_sparse);
-        if !seen_regime[regime] {
-            seen_regime[regime] = true;
-            regime_rep_step[regime] = s_idx;
-        }
-        regimes.push(regime as u32);
-    }
-
-    let has_audio_stream = total_a_rows > 0;
-    let video_sched = StreamUpdateSchedule::from_dataward_euler(
-        &schedule.video.sigmas[step_lo..=step_hi],
-        &schedule.video.timesteps[step_lo..step_hi],
-    )?;
-    let streams = if has_audio_stream {
-        let audio_sched = StreamUpdateSchedule::from_dataward_euler(
-            &schedule.audio.sigmas[step_lo..=step_hi],
-            &schedule.audio.timesteps[step_lo..step_hi],
-        )?;
-        vec![video_sched, audio_sched]
-    } else {
-        vec![video_sched]
-    };
-    let mut sampler = MultiStreamSampler::new(streams)?
-        .with_step_regimes(regimes)?
-        .with_step_window(step_lo, num_steps)?
-        .with_progress_stage(report_steps.then_some("denoising"))
-        .with_tensor_table("adaln", adaln_rows)?
-        .with_tensor_table("norm_out", norm_rows)?;
-
-    let has_pdd_heads = pdd8_heads.is_some();
-    if let Some(heads) = pdd8_heads {
-        let mut vws = Vec::with_capacity(run_steps);
-        let mut vbs = Vec::with_capacity(run_steps);
-        let mut aws = Vec::with_capacity(if has_audio_stream { run_steps } else { 0 });
-        let mut abs = Vec::with_capacity(if has_audio_stream { run_steps } else { 0 });
-        for s_idx in step_lo..step_hi {
-            let (vw, vb) = heads
-                .video
-                .head_params(s_idx)
-                .map_err(|e| invalid_op("h3_pdd_heads", e))?;
-            vws.push(HostTensor::from_f32(vw, vec![v_dim, h])?);
-            vbs.push(HostTensor::from_f32(vb, vec![v_dim])?);
-            if has_audio_stream {
-                let (aw, ab) = heads
-                    .audio
-                    .head_params(s_idx)
-                    .map_err(|e| invalid_op("h3_pdd_heads", e))?;
-                aws.push(HostTensor::from_f32(aw, vec![a_dim, h])?);
-                abs.push(HostTensor::from_f32(ab, vec![a_dim])?);
-            }
-        }
-        sampler = sampler
-            .with_tensor_table("pdd_vw", vws)?
-            .with_tensor_table("pdd_vb", vbs)?;
-        if has_audio_stream {
-            sampler = sampler
-                .with_tensor_table("pdd_aw", aws)?
-                .with_tensor_table("pdd_ab", abs)?;
-        }
-    }
-
-    // 3. Execute on-device denoising strictly via `Request::sample_streams`
-    //    (at most 2 recorded graphs -> 51/51 distributed CUDA Graphlets!).
     let protected_prefix = plan.protected_prefix();
     tracing::info!(
         start_step = step_lo,
@@ -1693,145 +2568,1087 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         effective_vram_mib = effective_vram >> 20,
         ff_stripes,
         fold_norm_weights,
+        regione_enabled = regione.is_some() && !is_sp,
         "MiniMax-H3 DiT execution geometry"
     );
 
     let t_run = Instant::now();
-    let cond = (static_dev.as_ref(), pad_dev.as_ref(), &cos_dev, &sin_dev);
-    let init_streams = if has_audio_stream {
-        vec![init_v, init_a]
+
+    // Check Video RegionE schedule & single-GPU trailing-target eligibility.
+    let active_regione = if !is_sp {
+        regione.and_then(|reg_in| {
+            let sched = H3VideoRegioneSchedule::plan(schedule, &reg_in.config)?;
+            let expected_z_len = total_v_rows.checked_mul(v_dim)?;
+            if reg_in.z_src_packed_f32.len() != expected_z_len {
+                return None;
+            }
+            Some((reg_in, sched))
+        })
     } else {
-        vec![init_v]
+        None
     };
-    let (finals, paused_info) = if resumable {
-        match req
-            .sample_streams_resumable(
-                init_streams,
-                &sampler,
-                &cond,
-                |ops, xs, st, c| {
-                    h3_ref2va_step_predict(
-                        ops,
-                        cfg,
-                        &phase_segments,
-                        &stage.pack_runs,
-                        regime_rep_step,
-                        num_steps,
-                        stage.global_seq,
-                        protected_prefix,
-                        attn_policy,
-                        outlier_key_blocks,
-                        is_sp,
-                        ff_stripes,
-                        fold_norm_weights,
-                        has_pdd_heads,
-                        target_v_len,
-                        target_a_len,
-                        xs,
-                        st,
-                        c,
-                    )
-                },
-            )
-            .await?
-        {
-            SampleOutcome::Completed(ts) => (ts, None),
+
+    // Fast unchanged monolithic path when Video RegionE is disabled / inapplicable (generate,
+    // retake, upscale, orbit, Exact profile, Ulysses SP, or COZY_H3_VIDEO_REGIONE=0).
+    let Some((reg_in, reg_sched)) = active_regione else {
+        let outcome = run_h3_monolithic_subrange(
+            req,
+            cfg,
+            plan,
+            schedule,
+            &stage,
+            pdd8_heads,
+            adaln_source,
+            attn_policy,
+            outlier_key_blocks,
+            block_norm_weights,
+            static_dev.as_ref(),
+            pad_dev.as_ref(),
+            &cos_dev,
+            &sin_dev,
+            init_v,
+            init_a,
+            ff_stripes,
+            report_steps,
+            resumable,
+            step_lo,
+            step_hi,
+        )
+        .await?;
+        let (final_v, final_a, paused_info) = match outcome {
+            SampleOutcome::Completed((v, a)) => (v, a, None),
             SampleOutcome::Paused {
-                state_tensors,
+                mut state_tensors,
                 next_step,
                 total_steps,
-            } => (state_tensors, Some((next_step, total_steps))),
+            } => {
+                let a = if has_audio_stream {
+                    state_tensors.pop()
+                } else {
+                    None
+                };
+                let v = state_tensors.remove(0);
+                (v, a, Some((next_step, total_steps)))
+            }
+        };
+        let local_v_out = if target_v_len > 0 {
+            req.readback(&final_v).await?.to_f32()?
+        } else {
+            Vec::new()
+        };
+        let local_a_out = if let Some(a_t) = final_a.as_ref().filter(|_| target_a_len > 0) {
+            req.readback(a_t).await?.to_f32()?
+        } else {
+            Vec::new()
+        };
+        tracing::info!(
+            steps = step_hi - step_lo,
+            paused = paused_info.is_some(),
+            elapsed_ms = format_args!("{:.1}", t_run.elapsed().as_secs_f64() * 1000.0),
+            "MiniMax-H3 pure #[entrypoint] sample_streams complete"
+        );
+        if let Some(gathered_v) = req.distributed().gather_row_shards_f32(
+            &stage.video_shard,
+            &local_v_out,
+            total_v_rows,
+            v_dim,
+        )? {
+            cur_target_video = gathered_v;
         }
-    } else {
-        let ts = req
-            .sample_streams(init_streams, &sampler, &cond, |ops, xs, st, c| {
-                h3_ref2va_step_predict(
-                    ops,
-                    cfg,
-                    &phase_segments,
-                    &stage.pack_runs,
-                    regime_rep_step,
-                    num_steps,
-                    stage.global_seq,
-                    protected_prefix,
-                    attn_policy,
-                    outlier_key_blocks,
-                    is_sp,
-                    ff_stripes,
-                    fold_norm_weights,
-                    has_pdd_heads,
-                    target_v_len,
-                    target_a_len,
-                    xs,
-                    st,
-                    c,
-                )
-            })
-            .await?;
-        (ts, None)
-    };
-
-    let local_v_out = if target_v_len > 0 {
-        req.readback(&finals[0]).await?.to_f32()?
-    } else {
-        Vec::new()
-    };
-    let local_a_out = if has_audio_stream && target_a_len > 0 {
-        req.readback(&finals[1]).await?.to_f32()?
-    } else {
-        Vec::new()
-    };
-
-    tracing::info!(
-        steps = run_steps,
-        paused = paused_info.is_some(),
-        elapsed_ms = format_args!("{:.1}", t_run.elapsed().as_secs_f64() * 1000.0),
-        "MiniMax-H3 pure #[entrypoint] sample_streams complete"
-    );
-
-    // Gather target outputs across Ulysses ranks (or take directly on 1 GPU).
-    if let Some(gathered_v) = req.distributed().gather_row_shards_f32(
-        &stage.video_shard,
-        &local_v_out,
-        total_v_rows,
-        v_dim,
-    )? {
-        cur_target_video = gathered_v;
-    }
-    if has_audio_stream
-        && let Some(gathered_a) = req.distributed().gather_row_shards_f32(
-            &stage.audio_shard,
-            &local_a_out,
-            total_a_rows,
-            a_dim,
-        )?
-    {
-        cur_target_audio = gathered_a;
-    }
-
-    if let Some((next_step, total_steps)) = paused_info {
-        if is_sp && rank_cfg.rank != 0 {
-            return Ok(H3DenoiseOutcome::FollowerPaused {
+        if has_audio_stream
+            && let Some(gathered_a) = req.distributed().gather_row_shards_f32(
+                &stage.audio_shard,
+                &local_a_out,
+                total_a_rows,
+                a_dim,
+            )?
+        {
+            cur_target_audio = gathered_a;
+        }
+        if let Some((next_step, total_steps)) = paused_info {
+            if is_sp && rank_cfg.rank != 0 {
+                return Ok(H3DenoiseOutcome::FollowerPaused {
+                    next_step,
+                    total_steps,
+                });
+            }
+            return Ok(H3DenoiseOutcome::Paused {
                 next_step,
                 total_steps,
+                target_video_f32: cur_target_video,
+                target_audio_f32: cur_target_audio,
+                regione_resume: None,
             });
         }
-        return Ok(H3DenoiseOutcome::Paused {
-            next_step,
-            total_steps,
+        if is_sp && rank_cfg.rank != 0 {
+            return Ok(H3DenoiseOutcome::FollowerCompleted);
+        }
+        return Ok(H3DenoiseOutcome::Completed(H3DenoiseOutput {
             target_video_f32: cur_target_video,
             target_audio_f32: cur_target_audio,
-        });
+            target_audio_rows: total_a_rows,
+            target_audio_cols: a_dim,
+            regione_telemetry: None,
+            regione_active_mask_3d: None,
+        }));
+    };
+
+    // ------------------------------------------------------------------------
+    // In-Pipeline Video RegionE Path (single-GPU Video `edit`, 8-step Turbo & Full)
+    // ------------------------------------------------------------------------
+    let f_lat = plan.num_latent_frames as usize;
+    let ph = (plan.latent_height / plan.patch_size[1]) as usize;
+    let pw = (plan.latent_width / plan.patch_size[2]) as usize;
+
+    // Helper closure-style finish on bypass / VRAM fallback / refresh unfreeze.
+    macro_rules! finish_full_canvas_from {
+        ($v_cur:expr, $a_cur:expr, $from_step:expr, $telem:expr, $pause_meta:expr) => {{
+            let (out_v, out_a, paused_info) = if $from_step < num_steps {
+                match run_h3_monolithic_subrange(
+                    req,
+                    cfg,
+                    plan,
+                    schedule,
+                    &stage,
+                    pdd8_heads,
+                    adaln_source,
+                    attn_policy,
+                    outlier_key_blocks,
+                    block_norm_weights,
+                    static_dev.as_ref(),
+                    pad_dev.as_ref(),
+                    &cos_dev,
+                    &sin_dev,
+                    $v_cur,
+                    $a_cur,
+                    ff_stripes,
+                    report_steps,
+                    resumable,
+                    $from_step,
+                    num_steps,
+                )
+                .await?
+                {
+                    SampleOutcome::Completed((v, a)) => (v, a, None),
+                    SampleOutcome::Paused {
+                        mut state_tensors,
+                        next_step,
+                        total_steps,
+                    } => {
+                        let a = if has_audio_stream {
+                            state_tensors.pop()
+                        } else {
+                            None
+                        };
+                        let v = state_tensors.remove(0);
+                        (v, a, Some((next_step, total_steps)))
+                    }
+                }
+            } else {
+                ($v_cur, $a_cur, None)
+            };
+            let v_host = req.readback(&out_v).await?.to_f32()?;
+            let a_host = match out_a.as_ref() {
+                Some(at) => req.readback(at).await?.to_f32()?,
+                None => Vec::new(),
+            };
+            if let Some((next_step, total_steps)) = paused_info {
+                return Ok(H3DenoiseOutcome::Paused {
+                    next_step,
+                    total_steps,
+                    target_video_f32: v_host,
+                    target_audio_f32: a_host,
+                    regione_resume: $pause_meta,
+                });
+            }
+            return Ok(H3DenoiseOutcome::Completed(H3DenoiseOutput {
+                target_video_f32: v_host,
+                target_audio_f32: a_host,
+                target_audio_rows: total_a_rows,
+                target_audio_cols: a_dim,
+                regione_telemetry: Some($telem),
+                regione_active_mask_3d: None,
+            }));
+        }};
     }
 
-    if is_sp && rank_cfg.rank != 0 {
-        return Ok(H3DenoiseOutcome::FollowerCompleted);
+    let Some(tv_start) = contiguous_trailing_target_video(plan, &stage) else {
+        let stats = H3VideoRegioneStats {
+            total_tokens: total_v_rows,
+            probe_sigma: reg_sched.probe_sigma,
+            ..Default::default()
+        };
+        let telem = H3VideoRegioneTelemetry::bypassed(
+            total_v_rows,
+            reg_sched.probe_steps,
+            H3VideoRegioneBypassReason::NonContiguousLayout,
+            &stats,
+            0,
+            false,
+            false,
+        );
+        let ckpt = Some(H3VideoRegioneCheckpointMeta::bypassed(
+            H3VideoRegioneBypassReason::NonContiguousLayout,
+            reg_sched.probe_steps,
+            f_lat,
+            ph,
+            pw,
+            stats,
+        ));
+        finish_full_canvas_from!(init_v, init_a, step_lo, telem, ckpt);
+    };
+
+    let mut cur_v = init_v;
+    let mut cur_a = init_a;
+    let mut cur_step = step_lo;
+    let mut bg_kv_cache = create_h3_bg_kv_cache(req, cfg, effective_vram)?;
+    let mut kv_is_pregathered = false;
+    let mut pruned_steps_done = 0usize;
+    let mut refresh_performed = false;
+
+    // Acquire partition + populate `bg_kv_cache` either by fresh probe (`step_lo <= probe_step`)
+    // or deterministically from a `COZYSC01` pause checkpoint (`step_lo >= probe_steps`).
+    let (mut pr_state, mut x_active) = if cur_step > reg_sched.probe_step {
+        // Resumed past probe boundary: honor saved `H3VideoRegioneCheckpointMeta` if present,
+        // otherwise gracefully bypass as `ResumedPastProbe`.
+        let restored = match reg_in.resume {
+            Some(saved) if !saved.bypassed && saved.f_lat == f_lat && saved.ph == ph && saved.pw == pw => {
+                saved
+                    .restore_partition()
+                    .map_err(|e| video_regione_author_err("h3_video_regione::restore_partition", e))?
+            }
+            Some(saved) if saved.bypassed => {
+                let reason = saved
+                    .bypass_reason
+                    .unwrap_or(H3VideoRegioneBypassReason::ResumedPastProbe);
+                let telem = H3VideoRegioneTelemetry::bypassed(
+                    total_v_rows,
+                    saved.probe_steps,
+                    reason,
+                    &saved.stats,
+                    0,
+                    false,
+                    false,
+                );
+                drop(bg_kv_cache);
+                finish_full_canvas_from!(cur_v, cur_a, cur_step, telem, Some(saved.clone()));
+            }
+            _ => None,
+        };
+        let Some(partition) = restored else {
+            let stats = H3VideoRegioneStats {
+                total_tokens: total_v_rows,
+                probe_sigma: reg_sched.probe_sigma,
+                ..Default::default()
+            };
+            let telem = H3VideoRegioneTelemetry::bypassed(
+                total_v_rows,
+                reg_sched.probe_steps,
+                H3VideoRegioneBypassReason::ResumedPastProbe,
+                &stats,
+                0,
+                false,
+                false,
+            );
+            drop(bg_kv_cache);
+            finish_full_canvas_from!(cur_v, cur_a, cur_step, telem, None);
+        };
+
+        // Re-populate `bg_kv_cache` on `cur_step` (with pre-gathered `frozen_idx`) if >= 2 steps remain.
+        let (mut state, _init_x_act) = build_pruned_h3_device_state(
+            req,
+            &stage,
+            partition,
+            tv_start,
+            v_dim,
+            half,
+            reg_in.z_src_packed_f32,
+            &cur_v,
+            schedule.video.sigmas[cur_step],
+        )
+        .await?;
+
+        let x_act = if cur_step + 1 < num_steps {
+            let (step_segs, _) =
+                build_phase_local_segments(plan, cur_step, cur_step + 1, 0, stage.global_seq, 0)
+                    .map_err(|e| invalid_op("build_phase_local_segments", e))?;
+            let (next_v, next_a, kv_oom) = run_h3_blockwise_step(
+                req,
+                cfg,
+                plan,
+                schedule,
+                cur_step,
+                &stage.pack_runs,
+                &step_segs,
+                stage.global_seq,
+                protected_prefix,
+                attn_policy,
+                outlier_key_blocks,
+                block_norm_weights,
+                adaln_source,
+                pdd8_heads,
+                ff_stripes,
+                total_v_rows,
+                target_a_len,
+                &cur_v,
+                cur_a.as_ref(),
+                static_dev.as_ref(),
+                &cos_dev,
+                &sin_dev,
+                H3BlockwiseStepMode::Capture {
+                    bg_kv_cache: &mut bg_kv_cache,
+                    tv_start,
+                    tv_len: total_v_rows,
+                    frozen_idx: Some(&state.frozen_idx),
+                },
+            )
+            .await?;
+            cur_v = next_v;
+            cur_a = next_a;
+            kv_is_pregathered = true;
+            if report_steps {
+                req.sampled(cur_step + 1, num_steps, "denoising", resumable);
+            }
+            let finished_step = cur_step;
+            cur_step += 1;
+            if kv_oom {
+                drop(bg_kv_cache);
+                let telem = H3VideoRegioneTelemetry::bypassed(
+                    total_v_rows,
+                    reg_sched.probe_steps,
+                    H3VideoRegioneBypassReason::VramBudget,
+                    &state.partition.stats,
+                    0,
+                    false,
+                    false,
+                );
+                finish_full_canvas_from!(cur_v, cur_a, cur_step, telem, None);
+            }
+            let x_act = req
+                .compute(&(&cur_v, &state.active_idx), |ops, (x, idx)| {
+                    ops.gather_rows(x, idx, 0)
+                })
+                .await?;
+            state.x_bg_anchor = req
+                .compute(&(&cur_v, &state.frozen_idx), |ops, (x, idx)| {
+                    ops.gather_rows(x, idx, 0)
+                })
+                .await?;
+            state.sigma_anchor = schedule.video.sigmas[cur_step];
+            if resumable
+                && matches!(
+                    req.check_yield_at_step(finished_step, num_steps)?,
+                    YieldCheck::YieldNow
+                )
+            {
+                let v_host = req.readback(&cur_v).await?.to_f32()?;
+                let a_host = match cur_a.as_ref() {
+                    Some(at) => req.readback(at).await?.to_f32()?,
+                    None => Vec::new(),
+                };
+                let ckpt =
+                    H3VideoRegioneCheckpointMeta::from_partition(&state.partition, reg_sched.probe_steps);
+                return Ok(H3DenoiseOutcome::Paused {
+                    next_step: cur_step,
+                    total_steps: num_steps,
+                    target_video_f32: v_host,
+                    target_audio_f32: a_host,
+                    regione_resume: Some(ckpt),
+                });
+            }
+            let _ = req.maybe_yield(finished_step, num_steps)?;
+            x_act
+        } else {
+            // Only the final step remains: finish full-canvas and snap frozen background to z_src.
+            drop(bg_kv_cache);
+            let outcome = run_h3_monolithic_subrange(
+                req,
+                cfg,
+                plan,
+                schedule,
+                &stage,
+                pdd8_heads,
+                adaln_source,
+                attn_policy,
+                outlier_key_blocks,
+                block_norm_weights,
+                static_dev.as_ref(),
+                pad_dev.as_ref(),
+                &cos_dev,
+                &sin_dev,
+                cur_v,
+                cur_a,
+                ff_stripes,
+                report_steps,
+                resumable,
+                cur_step,
+                num_steps,
+            )
+            .await?;
+            match outcome {
+                SampleOutcome::Completed((final_v_full, final_a)) => {
+                    let act_final = req
+                        .compute(&(&final_v_full, &state.active_idx), |ops, (x, idx)| {
+                            ops.gather_rows(x, idx, 0)
+                        })
+                        .await?;
+                    let snapped = scatter_h3_video_at_sigma(
+                        req,
+                        &act_final,
+                        &state.z_src_frozen,
+                        &state.x_bg_anchor,
+                        &state.scatter_inv_perm,
+                        0.0,
+                        state.sigma_anchor,
+                    )
+                    .await?;
+                    let v_host = req.readback(&snapped).await?.to_f32()?;
+                    let a_host = match final_a.as_ref() {
+                        Some(at) => req.readback(at).await?.to_f32()?,
+                        None => Vec::new(),
+                    };
+                    let mask_grid = state.partition.mask_grid();
+                    let telem = H3VideoRegioneTelemetry::pruned(
+                        &state.partition.stats,
+                        reg_sched.probe_steps,
+                        0,
+                        false,
+                    );
+                    return Ok(H3DenoiseOutcome::Completed(H3DenoiseOutput {
+                        target_video_f32: v_host,
+                        target_audio_f32: a_host,
+                        target_audio_rows: total_a_rows,
+                        target_audio_cols: a_dim,
+                        regione_telemetry: Some(telem),
+                        regione_active_mask_3d: Some(mask_grid),
+                    }));
+                }
+                SampleOutcome::Paused {
+                    mut state_tensors,
+                    next_step,
+                    total_steps,
+                } => {
+                    let a = if has_audio_stream {
+                        state_tensors.pop()
+                    } else {
+                        None
+                    };
+                    let v = state_tensors.remove(0);
+                    let v_host = req.readback(&v).await?.to_f32()?;
+                    let a_host = match a.as_ref() {
+                        Some(at) => req.readback(at).await?.to_f32()?,
+                        None => Vec::new(),
+                    };
+                    let ckpt = H3VideoRegioneCheckpointMeta::from_partition(
+                        &state.partition,
+                        reg_sched.probe_steps,
+                    );
+                    return Ok(H3DenoiseOutcome::Paused {
+                        next_step,
+                        total_steps,
+                        target_video_f32: v_host,
+                        target_audio_f32: a_host,
+                        regione_resume: Some(ckpt),
+                    });
+                }
+            }
+        };
+        (state, x_act)
+    } else {
+        // Phase 1: Fast monolithic pre-probe steps `cur_step .. probe_step`.
+        if cur_step < reg_sched.probe_step {
+            match run_h3_monolithic_subrange(
+                req,
+                cfg,
+                plan,
+                schedule,
+                &stage,
+                pdd8_heads,
+                adaln_source,
+                attn_policy,
+                outlier_key_blocks,
+                block_norm_weights,
+                static_dev.as_ref(),
+                pad_dev.as_ref(),
+                &cos_dev,
+                &sin_dev,
+                cur_v,
+                cur_a,
+                ff_stripes,
+                report_steps,
+                resumable,
+                cur_step,
+                reg_sched.probe_step,
+            )
+            .await?
+            {
+                SampleOutcome::Completed((v, a)) => {
+                    cur_v = v;
+                    cur_a = a;
+                }
+                SampleOutcome::Paused {
+                    mut state_tensors,
+                    next_step,
+                    total_steps,
+                } => {
+                    drop(bg_kv_cache);
+                    let a = if has_audio_stream {
+                        state_tensors.pop()
+                    } else {
+                        None
+                    };
+                    let v = state_tensors.remove(0);
+                    let v_host = req.readback(&v).await?.to_f32()?;
+                    let a_host = match a.as_ref() {
+                        Some(at) => req.readback(at).await?.to_f32()?,
+                        None => Vec::new(),
+                    };
+                    return Ok(H3DenoiseOutcome::Paused {
+                        next_step,
+                        total_steps,
+                        target_video_f32: v_host,
+                        target_audio_f32: a_host,
+                        regione_resume: None,
+                    });
+                }
+            }
+        }
+
+        // Phase 2: Probe + KV capture step `probe_step` (`== probe_steps - 1`).
+        let probe_step = reg_sched.probe_step;
+        let x_before_host = req.readback(&cur_v).await?.to_f32()?;
+        let (probe_segs, _) =
+            build_phase_local_segments(plan, probe_step, probe_step + 1, 0, stage.global_seq, 0)
+                .map_err(|e| invalid_op("build_phase_local_segments", e))?;
+        let (v_after_probe, a_after_probe, kv_oom) = run_h3_blockwise_step(
+            req,
+            cfg,
+            plan,
+            schedule,
+            probe_step,
+            &stage.pack_runs,
+            &probe_segs,
+            stage.global_seq,
+            protected_prefix,
+            attn_policy,
+            outlier_key_blocks,
+            block_norm_weights,
+            adaln_source,
+            pdd8_heads,
+            ff_stripes,
+            total_v_rows,
+            target_a_len,
+            &cur_v,
+            cur_a.as_ref(),
+            static_dev.as_ref(),
+            &cos_dev,
+            &sin_dev,
+            H3BlockwiseStepMode::Capture {
+                bg_kv_cache: &mut bg_kv_cache,
+                tv_start,
+                tv_len: total_v_rows,
+                frozen_idx: None,
+            },
+        )
+        .await?;
+        cur_v = v_after_probe;
+        cur_a = a_after_probe;
+        cur_step = probe_step + 1;
+        if report_steps {
+            req.sampled(cur_step, num_steps, "denoising", resumable);
+        }
+
+        let x_after_host = req.readback(&cur_v).await?.to_f32()?;
+        let x0_hat = estimate_h3_x0_from_euler_step_f32(
+            &x_before_host,
+            &x_after_host,
+            schedule.video.sigmas[probe_step],
+            schedule.video.sigmas[probe_step + 1],
+            schedule.video.timesteps[probe_step],
+        )
+        .map_err(|e| video_regione_author_err("h3_video_regione::x0_hat", e))?;
+        drop((x_before_host, x_after_host));
+
+        let mut decision = select_video_regione_partition(
+            &x0_hat,
+            reg_in.z_src_packed_f32,
+            f_lat,
+            ph,
+            pw,
+            v_dim,
+            &reg_in.config,
+        )
+        .map_err(|e| video_regione_author_err("h3_video_regione::select", e))?;
+        decision.stats_mut().probe_sigma = reg_sched.probe_sigma;
+        drop(x0_hat);
+
+        if kv_oom {
+            drop(bg_kv_cache);
+            let stats = *decision.stats();
+            let telem = H3VideoRegioneTelemetry::bypassed(
+                total_v_rows,
+                reg_sched.probe_steps,
+                H3VideoRegioneBypassReason::VramBudget,
+                &stats,
+                0,
+                false,
+                false,
+            );
+            let ckpt = Some(H3VideoRegioneCheckpointMeta::bypassed(
+                H3VideoRegioneBypassReason::VramBudget,
+                reg_sched.probe_steps,
+                f_lat,
+                ph,
+                pw,
+                stats,
+            ));
+            if resumable
+                && matches!(
+                    req.check_yield_at_step(probe_step, num_steps)?,
+                    YieldCheck::YieldNow
+                )
+            {
+                let v_host = req.readback(&cur_v).await?.to_f32()?;
+                let a_host = match cur_a.as_ref() {
+                    Some(at) => req.readback(at).await?.to_f32()?,
+                    None => Vec::new(),
+                };
+                return Ok(H3DenoiseOutcome::Paused {
+                    next_step: cur_step,
+                    total_steps: num_steps,
+                    target_video_f32: v_host,
+                    target_audio_f32: a_host,
+                    regione_resume: ckpt,
+                });
+            }
+            let _ = req.maybe_yield(probe_step, num_steps)?;
+            finish_full_canvas_from!(cur_v, cur_a, cur_step, telem, ckpt);
+        }
+
+        let partition = match decision {
+            H3VideoRegioneDecision::Prune(p) => p,
+            H3VideoRegioneDecision::Bypass { reason, stats } => {
+                drop(bg_kv_cache);
+                let telem = H3VideoRegioneTelemetry::bypassed(
+                    total_v_rows,
+                    reg_sched.probe_steps,
+                    reason,
+                    &stats,
+                    0,
+                    false,
+                    false,
+                );
+                let ckpt = Some(H3VideoRegioneCheckpointMeta::bypassed(
+                    reason,
+                    reg_sched.probe_steps,
+                    f_lat,
+                    ph,
+                    pw,
+                    stats,
+                ));
+                if resumable
+                    && matches!(
+                        req.check_yield_at_step(probe_step, num_steps)?,
+                        YieldCheck::YieldNow
+                    )
+                {
+                    let v_host = req.readback(&cur_v).await?.to_f32()?;
+                    let a_host = match cur_a.as_ref() {
+                        Some(at) => req.readback(at).await?.to_f32()?,
+                        None => Vec::new(),
+                    };
+                    return Ok(H3DenoiseOutcome::Paused {
+                        next_step: cur_step,
+                        total_steps: num_steps,
+                        target_video_f32: v_host,
+                        target_audio_f32: a_host,
+                        regione_resume: ckpt,
+                    });
+                }
+                let _ = req.maybe_yield(probe_step, num_steps)?;
+                finish_full_canvas_from!(cur_v, cur_a, cur_step, telem, ckpt);
+            }
+        };
+
+        if resumable
+            && matches!(
+                req.check_yield_at_step(probe_step, num_steps)?,
+                YieldCheck::YieldNow
+            )
+        {
+            drop(bg_kv_cache);
+            let v_host = req.readback(&cur_v).await?.to_f32()?;
+            let a_host = match cur_a.as_ref() {
+                Some(at) => req.readback(at).await?.to_f32()?,
+                None => Vec::new(),
+            };
+            let ckpt =
+                H3VideoRegioneCheckpointMeta::from_partition(&partition, reg_sched.probe_steps);
+            return Ok(H3DenoiseOutcome::Paused {
+                next_step: cur_step,
+                total_steps: num_steps,
+                target_video_f32: v_host,
+                target_audio_f32: a_host,
+                regione_resume: Some(ckpt),
+            });
+        }
+        let _ = req.maybe_yield(probe_step, num_steps)?;
+
+        build_pruned_h3_device_state(
+            req,
+            &stage,
+            partition,
+            tv_start,
+            v_dim,
+            half,
+            reg_in.z_src_packed_f32,
+            &cur_v,
+            schedule.video.sigmas[cur_step],
+        )
+        .await?
+    };
+
+    // Free full-sequence `cur_v` tensor while running pruned active tokens (`K < N_vid`).
+    drop(cur_v);
+
+    // Phase 3: Pruned active-token denoising (`K = bucket_tokens`) with overlapped `KvCache`
+    // prefetch and optional mid-schedule refresh + background drift re-verification.
+    let k_active = pr_state.partition.active_indices.len();
+    while cur_step < num_steps {
+        let is_refresh =
+            reg_sched.refresh_step == Some(cur_step) && cur_step + 1 < num_steps && !refresh_performed;
+        if is_refresh {
+            let x_full_r = scatter_h3_video_at_sigma(
+                req,
+                &x_active,
+                &pr_state.z_src_frozen,
+                &pr_state.x_bg_anchor,
+                &pr_state.scatter_inv_perm,
+                schedule.video.sigmas[cur_step],
+                pr_state.sigma_anchor,
+            )
+            .await?;
+            // Release stale KV slabs BEFORE running the full-canvas refresh step.
+            bg_kv_cache.clear()?;
+            let x_before_r = req.readback(&x_full_r).await?.to_f32()?;
+            let (refresh_segs, _) =
+                build_phase_local_segments(plan, cur_step, cur_step + 1, 0, stage.global_seq, 0)
+                    .map_err(|e| invalid_op("build_phase_local_segments", e))?;
+            let (v_after_r, a_after_r, kv_oom) = run_h3_blockwise_step(
+                req,
+                cfg,
+                plan,
+                schedule,
+                cur_step,
+                &stage.pack_runs,
+                &refresh_segs,
+                stage.global_seq,
+                protected_prefix,
+                attn_policy,
+                outlier_key_blocks,
+                block_norm_weights,
+                adaln_source,
+                pdd8_heads,
+                ff_stripes,
+                total_v_rows,
+                target_a_len,
+                &x_full_r,
+                cur_a.as_ref(),
+                static_dev.as_ref(),
+                &cos_dev,
+                &sin_dev,
+                H3BlockwiseStepMode::Capture {
+                    bg_kv_cache: &mut bg_kv_cache,
+                    tv_start,
+                    tv_len: total_v_rows,
+                    frozen_idx: Some(&pr_state.frozen_idx),
+                },
+            )
+            .await?;
+            drop(x_full_r);
+            cur_a = a_after_r;
+            refresh_performed = true;
+            kv_is_pregathered = true;
+            if report_steps {
+                req.sampled(cur_step + 1, num_steps, "denoising", resumable);
+            }
+
+            let x_after_r = req.readback(&v_after_r).await?.to_f32()?;
+            let x0_hat_r = estimate_h3_x0_from_euler_step_f32(
+                &x_before_r,
+                &x_after_r,
+                schedule.video.sigmas[cur_step],
+                schedule.video.sigmas[cur_step + 1],
+                schedule.video.timesteps[cur_step],
+            )
+            .map_err(|e| video_regione_author_err("h3_video_regione::refresh_x0_hat", e))?;
+            drop((x_before_r, x_after_r));
+
+            let drift_res = if kv_oom {
+                Err(H3VideoRegioneBypassReason::VramBudget)
+            } else {
+                verify_frozen_background_at_refresh(
+                    &x0_hat_r,
+                    reg_in.z_src_packed_f32,
+                    &pr_state.partition,
+                    v_dim,
+                    &reg_in.config,
+                )
+            };
+            drop(x0_hat_r);
+
+            let finished_r = cur_step;
+            cur_step += 1;
+
+            if let Err(unfreeze_reason) = drift_res {
+                tracing::info!(
+                    refresh_step = finished_r,
+                    reason = unfreeze_reason.as_str(),
+                    "MiniMax-H3 Video RegionE mid-schedule refresh detected drift; unfreezing to 100% full canvas"
+                );
+                drop(bg_kv_cache);
+                let telem = H3VideoRegioneTelemetry::bypassed(
+                    total_v_rows,
+                    reg_sched.probe_steps,
+                    unfreeze_reason,
+                    &pr_state.partition.stats,
+                    pruned_steps_done,
+                    true,
+                    true,
+                );
+                let ckpt = Some(H3VideoRegioneCheckpointMeta::bypassed(
+                    unfreeze_reason,
+                    reg_sched.probe_steps,
+                    f_lat,
+                    ph,
+                    pw,
+                    pr_state.partition.stats,
+                ));
+                if resumable
+                    && matches!(
+                        req.check_yield_at_step(finished_r, num_steps)?,
+                        YieldCheck::YieldNow
+                    )
+                {
+                    let v_host = req.readback(&v_after_r).await?.to_f32()?;
+                    let a_host = match cur_a.as_ref() {
+                        Some(at) => req.readback(at).await?.to_f32()?,
+                        None => Vec::new(),
+                    };
+                    return Ok(H3DenoiseOutcome::Paused {
+                        next_step: cur_step,
+                        total_steps: num_steps,
+                        target_video_f32: v_host,
+                        target_audio_f32: a_host,
+                        regione_resume: ckpt,
+                    });
+                }
+                let _ = req.maybe_yield(finished_r, num_steps)?;
+                finish_full_canvas_from!(v_after_r, cur_a, cur_step, telem, ckpt);
+            }
+
+            // Refresh clean: re-extract active tokens & re-anchor frozen background.
+            x_active = req
+                .compute(&(&v_after_r, &pr_state.active_idx), |ops, (x, idx)| {
+                    ops.gather_rows(x, idx, 0)
+                })
+                .await?;
+            pr_state.x_bg_anchor = req
+                .compute(&(&v_after_r, &pr_state.frozen_idx), |ops, (x, idx)| {
+                    ops.gather_rows(x, idx, 0)
+                })
+                .await?;
+            pr_state.sigma_anchor = schedule.video.sigmas[cur_step];
+
+            if resumable
+                && matches!(
+                    req.check_yield_at_step(finished_r, num_steps)?,
+                    YieldCheck::YieldNow
+                )
+            {
+                drop(bg_kv_cache);
+                let v_host = req.readback(&v_after_r).await?.to_f32()?;
+                let a_host = match cur_a.as_ref() {
+                    Some(at) => req.readback(at).await?.to_f32()?,
+                    None => Vec::new(),
+                };
+                let ckpt = H3VideoRegioneCheckpointMeta::from_partition(
+                    &pr_state.partition,
+                    reg_sched.probe_steps,
+                );
+                return Ok(H3DenoiseOutcome::Paused {
+                    next_step: cur_step,
+                    total_steps: num_steps,
+                    target_video_f32: v_host,
+                    target_audio_f32: a_host,
+                    regione_resume: Some(ckpt),
+                });
+            }
+            drop(v_after_r);
+            let _ = req.maybe_yield(finished_r, num_steps)?;
+            continue;
+        }
+
+        // Standard pruned active step (`S_live = P + U + K`, 100% unpruned text/ref/guide/audio!).
+        let (pruned_segs, _) = build_phase_segments_for_indices(
+            plan,
+            cur_step,
+            cur_step + 1,
+            &pr_state.pruned_global_indices,
+            0,
+        )
+        .map_err(|e| invalid_op("build_phase_segments_for_indices", e))?;
+        let gather_idx_opt = (!kv_is_pregathered).then_some(&pr_state.frozen_idx);
+        let step_res = run_h3_blockwise_step(
+            req,
+            cfg,
+            plan,
+            schedule,
+            cur_step,
+            &pr_state.pruned_pack_runs,
+            &pruned_segs,
+            stage.global_seq,
+            protected_prefix,
+            attn_policy,
+            outlier_key_blocks,
+            block_norm_weights,
+            adaln_source,
+            pdd8_heads,
+            ff_stripes,
+            k_active,
+            target_a_len,
+            &x_active,
+            cur_a.as_ref(),
+            static_dev.as_ref(),
+            &pr_state.cos_pruned,
+            &pr_state.sin_pruned,
+            H3BlockwiseStepMode::Pruned {
+                bg_kv_cache: &mut bg_kv_cache,
+                protected_prefix,
+                frozen_idx: gather_idx_opt,
+            },
+        )
+        .await;
+        match step_res {
+            Ok((next_act, next_a, _)) => {
+                x_active = next_act;
+                cur_a = next_a;
+                pruned_steps_done += 1;
+            }
+            Err(err) if err.is_oom() || err.lacks_room_on_card() => {
+                tracing::info!(
+                    step = cur_step,
+                    "MiniMax-H3 Video RegionE pruned step bypassed due to VRAM room: {err}"
+                );
+                drop(bg_kv_cache);
+                let x_full_fb = scatter_h3_video_at_sigma(
+                    req,
+                    &x_active,
+                    &pr_state.z_src_frozen,
+                    &pr_state.x_bg_anchor,
+                    &pr_state.scatter_inv_perm,
+                    schedule.video.sigmas[cur_step],
+                    pr_state.sigma_anchor,
+                )
+                .await?;
+                let telem = H3VideoRegioneTelemetry::bypassed(
+                    total_v_rows,
+                    reg_sched.probe_steps,
+                    H3VideoRegioneBypassReason::VramBudget,
+                    &pr_state.partition.stats,
+                    pruned_steps_done,
+                    refresh_performed,
+                    false,
+                );
+                finish_full_canvas_from!(x_full_fb, cur_a, cur_step, telem, None);
+            }
+            Err(err) => return Err(err),
+        }
+
+        let finished_step = cur_step;
+        cur_step += 1;
+        if report_steps {
+            req.sampled(cur_step, num_steps, "denoising", resumable);
+        }
+        if resumable
+            && cur_step < num_steps
+            && matches!(
+                req.check_yield_at_step(finished_step, num_steps)?,
+                YieldCheck::YieldNow
+            )
+        {
+            drop(bg_kv_cache);
+            let full_paused = scatter_h3_video_at_sigma(
+                req,
+                &x_active,
+                &pr_state.z_src_frozen,
+                &pr_state.x_bg_anchor,
+                &pr_state.scatter_inv_perm,
+                schedule.video.sigmas[cur_step],
+                pr_state.sigma_anchor,
+            )
+            .await?;
+            let v_host = req.readback(&full_paused).await?.to_f32()?;
+            let a_host = match cur_a.as_ref() {
+                Some(at) => req.readback(at).await?.to_f32()?,
+                None => Vec::new(),
+            };
+            let ckpt = H3VideoRegioneCheckpointMeta::from_partition(
+                &pr_state.partition,
+                reg_sched.probe_steps,
+            );
+            return Ok(H3DenoiseOutcome::Paused {
+                next_step: cur_step,
+                total_steps: num_steps,
+                target_video_f32: v_host,
+                target_audio_f32: a_host,
+                regione_resume: Some(ckpt),
+            });
+        }
+        let _ = req.maybe_yield(finished_step, num_steps)?;
     }
+
+    // Phase 4: Final scatter `[x_active, exact z_src_frozen]` back to `[N_vid, v_dim]` at sigma = 0.0.
+    drop(bg_kv_cache);
+    let final_video = scatter_h3_video_at_sigma(
+        req,
+        &x_active,
+        &pr_state.z_src_frozen,
+        &pr_state.x_bg_anchor,
+        &pr_state.scatter_inv_perm,
+        0.0,
+        pr_state.sigma_anchor,
+    )
+    .await?;
+    let v_host = req.readback(&final_video).await?.to_f32()?;
+    let a_host = match cur_a.as_ref() {
+        Some(at) => req.readback(at).await?.to_f32()?,
+        None => Vec::new(),
+    };
+    let mask_grid = pr_state.partition.mask_grid();
+    let telem = H3VideoRegioneTelemetry::pruned(
+        &pr_state.partition.stats,
+        reg_sched.probe_steps,
+        pruned_steps_done,
+        refresh_performed,
+    );
+
+    tracing::info!(
+        steps = step_hi - step_lo,
+        pruned_steps = pruned_steps_done,
+        bucket_tokens = telem.bucket_tokens,
+        total_tokens = telem.total_tokens,
+        elapsed_ms = format_args!("{:.1}", t_run.elapsed().as_secs_f64() * 1000.0),
+        "MiniMax-H3 Video RegionE denoise complete"
+    );
+
     Ok(H3DenoiseOutcome::Completed(H3DenoiseOutput {
-        target_video_f32: cur_target_video,
-        target_audio_f32: cur_target_audio,
+        target_video_f32: v_host,
+        target_audio_f32: a_host,
         target_audio_rows: total_a_rows,
         target_audio_cols: a_dim,
+        regione_telemetry: Some(telem),
+        regione_active_mask_3d: Some(mask_grid),
     }))
 }
 
@@ -3386,5 +5203,346 @@ mod tests {
         assert_eq!(tables.lookup_norm_out_row(0.25).unwrap().len(), 2 * h);
         assert_eq!(tables.lookup_block_row(0, 0.25, H3_VIDEO_TAG).unwrap().len(), 6 * h);
         assert!(tables.lookup_norm_out_row(0.25).unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn video_regione_pruned_block_preserves_audio_text_ref_exactness_and_binds_cuda() {
+        use crate::ref2va::RefLayoutEntry;
+        use strassen::exec::kernels::ExecTarget;
+        use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+        use strassen::exec::bind_cuda_plan;
+
+        let cfg = tiny_dit_cfg();
+        let h = cfg.hidden_size as usize;
+        let v_dim = cfg.video_patch_dim() as usize;
+        let a_dim = cfg.audio_in_channels as usize;
+        let half = cfg.rotary_dim() / 2;
+        let patch = [
+            cfg.patch_size[0] as u32,
+            cfg.patch_size[1] as u32,
+            cfg.patch_size[2] as u32,
+        ];
+        let schedule = H3DualSchedule::pdd8_turbo().unwrap();
+
+        // Joint sequence with text (4) + ref image (1) + target audio (8) + unprotected guide video (8) + target video (8).
+        let text_tags = vec![H3_TEXT_TAG; 4];
+        let refs = vec![
+            RefLayoutEntry::image(2, 2),       // 1 protected ref-image row
+            RefLayoutEntry::video(2, 4, 4, 0), // 8 unprotected guide-video rows
+        ];
+        let mut plan = Ref2VaPackedPlan::build_with_audio(
+            &text_tags, &refs, 64, 64, 5, patch, v_dim, a_dim, true,
+        )
+        .unwrap();
+        let total_v = plan.target_video_rows();
+        let total_a = plan.target_audio_rows();
+        assert_eq!(total_v, 8);
+        assert!(total_a > 0, "audio stream must remain present and 100% unpruned");
+        plan.set_latents(
+            det_vec(plan.video_indices.len() * v_dim, 701, 0.4),
+            det_vec(plan.audio_indices.len() * a_dim, 702, 0.4),
+        )
+        .unwrap();
+        plan.unprotect_reference_videos(&refs, 0).unwrap();
+        plan.build_timestep_plan(&schedule).unwrap();
+
+        let stage = build_local_ref2va_stage(
+            &cfg,
+            &plan,
+            UlyssesRankConfig::new(0, 1).unwrap(),
+        )
+        .unwrap();
+        let tv_start = contiguous_trailing_target_video(&plan, &stage)
+            .expect("target video must form contiguous trailing run");
+        let protected_prefix = plan.protected_prefix();
+        assert!(
+            plan.text_indices.iter().all(|&i| i < protected_prefix),
+            "100% of text tokens stay inside protected_prefix"
+        );
+        assert!(
+            plan.audio_indices.iter().all(|&i| i < protected_prefix),
+            "100% of audio tokens stay inside protected_prefix"
+        );
+
+        // Partition target video into 4 active + 4 frozen; keep 100% of text/ref/audio/guide live.
+        let active_idx_vec = vec![0i32, 2, 5, 7];
+        let frozen_idx_vec = vec![1i32, 3, 4, 6];
+        let s_full = stage.global_seq;
+        let s_live = tv_start + active_idx_vec.len();
+        let mut live_global_indices: Vec<usize> = (0..tv_start).collect();
+        for &a in &active_idx_vec {
+            live_global_indices.push(tv_start + a as usize);
+        }
+
+        let (full_segs, _) = build_phase_local_segments(&plan, 4, 5, 0, s_full, 0).unwrap();
+        let (pruned_segs, _) =
+            build_phase_segments_for_indices(&plan, 4, 5, &live_global_indices, 0).unwrap();
+        let adaln_src = build_synthetic_adaln_source(&cfg, &plan, &schedule);
+        let slot_ts = &plan.row_timestep_plan[4].unique_timesteps;
+        let tv_t = schedule.video.timesteps[4];
+        let ta_t = schedule.audio.timesteps[4];
+        let (adaln_full, _) = adaln_src
+            .pack_step_tensors_with_norms(cfg.num_layers, h, &full_segs, slot_ts, &[tv_t, ta_t], DType::Bf16, None)
+            .unwrap();
+        let (adaln_pruned, _) = adaln_src
+            .pack_step_tensors_with_norms(cfg.num_layers, h, &pruned_segs, slot_ts, &[tv_t, ta_t], DType::Bf16, None)
+            .unwrap();
+
+        let hidden_full_f32 = det_vec(s_full * h, 777, 0.5);
+        let mut hidden_live_f32 = Vec::with_capacity(s_live * h);
+        let mut cos_live_f32 = Vec::with_capacity(s_live * half);
+        let mut sin_live_f32 = Vec::with_capacity(s_live * half);
+        for &g in &live_global_indices {
+            hidden_live_f32.extend_from_slice(&hidden_full_f32[g * h..(g + 1) * h]);
+            cos_live_f32.extend_from_slice(&stage.rope_cos[g * half..(g + 1) * half]);
+            sin_live_f32.extend_from_slice(&stage.rope_sin[g * half..(g + 1) * half]);
+        }
+
+        let mut host = build_tiny_dit_host(&cfg);
+        let mut harness = LocalRunHarness::new();
+        let attn_policy = AttentionPolicy::auto().with_backend(AttentionBackend::Cudnn);
+        let full_spec = H3DitBlockSpec {
+            segments: full_segs,
+            step_idx: 4,
+            total_steps: 8,
+            global_seq_len: s_full,
+            protected_prefix,
+            attn_policy: attn_policy.clone(),
+            outlier_key_blocks: vec![false; cfg.num_layers],
+            sequence_parallel: false,
+            ff_stripes: 1,
+            fold_norm_weights: false,
+        };
+        let pruned_spec = H3DitBlockSpec {
+            segments: pruned_segs,
+            ..full_spec.clone()
+        };
+
+        // Run Block 0 full-sequence with `CaptureTargetVideo`, then run Block 0 pruned with the
+        // exact captured frozen `(K_bg, V_bg)`. On CPU exact attention, softmax is permutation-
+        // invariant so EVERY live row (text, ref, audio, guide, active video) MUST match full
+        // sequence within BF16 rounding (`< 2e-2`)!
+        let mut env = harness.env();
+        let arg = (
+            &cfg,
+            &full_spec,
+            &pruned_spec,
+            &hidden_full_f32,
+            &hidden_live_f32,
+            &stage.rope_cos,
+            &stage.rope_sin,
+            &cos_live_f32,
+            &sin_live_f32,
+            &adaln_full,
+            &adaln_pruned,
+            &frozen_idx_vec,
+        );
+        let (out_full, out_pruned) = host
+            .run_request_with(&mut env, 1, &arg, |req, a| {
+                Box::pin(async move {
+                    let h_full = req
+                        .import(HostTensor::from_f32_as(a.3, vec![s_full, h], DType::Bf16)?)
+                        .await?;
+                    let h_live = req
+                        .import(HostTensor::from_f32_as(a.4, vec![s_live, h], DType::Bf16)?)
+                        .await?;
+                    let c_full = req.import(HostTensor::from_f32(a.5, vec![s_full, half])?).await?;
+                    let s_full_t = req.import(HostTensor::from_f32(a.6, vec![s_full, half])?).await?;
+                    let c_live = req.import(HostTensor::from_f32(a.7, vec![s_live, half])?).await?;
+                    let s_live_t = req.import(HostTensor::from_f32(a.8, vec![s_live, half])?).await?;
+                    let ad_full = req.import(a.9.clone()).await?;
+                    let ad_pr = req.import(a.10.clone()).await?;
+                    let f_idx = req.import(i32_vec_to_host_tensor(a.11)?).await?;
+
+                    let mut cap_outs = req
+                        .compute_many(
+                            &(&h_full, &ad_full, &c_full, &s_full_t, &f_idx),
+                            |ops, (x, ad, c, s, fi)| {
+                                let (h_next, cap) = forward_h3_single_dit_block_ext(
+                                    ops,
+                                    a.0,
+                                    a.1,
+                                    0,
+                                    x,
+                                    ad,
+                                    c,
+                                    s,
+                                    H3BlockKvMode::CaptureTargetVideo {
+                                        tv_start,
+                                        tv_len: total_v,
+                                        frozen_idx: Some(fi),
+                                    },
+                                )?;
+                                let (kb, vb) = cap.expect("captured KV");
+                                Ok(vec![h_next, kb, vb])
+                            },
+                        )
+                        .await?;
+                    let vb = cap_outs.pop().unwrap();
+                    let kb = cap_outs.pop().unwrap();
+                    let h_full_out = cap_outs.pop().unwrap();
+
+                    let h_pruned_out = req
+                        .compute(
+                            &((&h_live, &ad_pr, &c_live, &s_live_t), (&kb, &vb)),
+                            |ops, ((x, ad, c, s), (k_bg, v_bg))| {
+                                let (h_next, _) = forward_h3_single_dit_block_ext(
+                                    ops,
+                                    a.0,
+                                    a.2,
+                                    0,
+                                    x,
+                                    ad,
+                                    c,
+                                    s,
+                                    H3BlockKvMode::PrunedWithBgKv {
+                                        protected_prefix,
+                                        k_bg,
+                                        v_bg,
+                                        frozen_idx: None,
+                                    },
+                                )?;
+                                Ok(h_next)
+                            },
+                        )
+                        .await?;
+                    Ok((
+                        req.readback(&h_full_out).await?.to_f32()?,
+                        req.readback(&h_pruned_out).await?.to_f32()?,
+                    ))
+                })
+            })
+            .unwrap();
+
+        for (live_pos, &g) in live_global_indices.iter().enumerate() {
+            for k in 0..h {
+                let d = (out_full[g * h + k] - out_pruned[live_pos * h + k]).abs();
+                assert!(
+                    d < 2e-2,
+                    "live row {live_pos} (global {g}) dim {k} mismatch: full={} pruned={} diff={d}",
+                    out_full[g * h + k],
+                    out_pruned[live_pos * h + k]
+                );
+            }
+        }
+
+        // Verify CUDA plan binding for asymmetric SolBlockSparse (`sink_q = P`, `sink_k = P`,
+        // `seq_q < seq_k`) on both Sm89 and Sm120 with realistic H3 head_dim = 128!
+        let mut cuda_cfg = MinimaxH3Config::ref2va();
+        cuda_cfg.num_layers = 3;
+        cuda_cfg.hidden_size = 256;
+        cuda_cfg.num_attention_heads = 2;
+        cuda_cfg.attention_head_dim = 128;
+        cuda_cfg.ffn_dim = 512;
+        let ch = cuda_cfg.hidden_size as usize;
+        let cinner = cuda_cfg.attn_inner_dim() as usize;
+        let cff = cuda_cfg.ffn_dim as usize;
+        let chalf = cuda_cfg.rotary_dim() / 2;
+        let cuda_store = Arc::new(CheckpointWeightStore::new());
+        let blk_p = "transformer_blocks.2";
+        cuda_store
+            .insert_bf16("model", format!("{blk_p}.attn.norm_q.weight"), [128], &vec![1.0_f32; 128])
+            .unwrap();
+        cuda_store
+            .insert_bf16("model", format!("{blk_p}.attn.norm_k.weight"), [128], &vec![1.0_f32; 128])
+            .unwrap();
+        cuda_store
+            .insert_bf16("model", format!("{blk_p}.attn.to_q.weight"), [cinner, ch], &vec![0.01_f32; cinner * ch])
+            .unwrap();
+        cuda_store
+            .insert_bf16("model", format!("{blk_p}.attn.to_k.weight"), [cinner, ch], &vec![0.01_f32; cinner * ch])
+            .unwrap();
+        cuda_store
+            .insert_bf16("model", format!("{blk_p}.attn.to_v.weight"), [cinner, ch], &vec![0.01_f32; cinner * ch])
+            .unwrap();
+        cuda_store
+            .insert_bf16("model", format!("{blk_p}.attn.to_out.0.weight"), [ch, cinner], &vec![0.01_f32; ch * cinner])
+            .unwrap();
+        cuda_store
+            .insert_bf16("model", format!("{blk_p}.ff.net.0.proj.weight"), [2 * cff, ch], &vec![0.01_f32; 2 * cff * ch])
+            .unwrap();
+        cuda_store
+            .insert_bf16("model", format!("{blk_p}.ff.net.2.weight"), [ch, cff], &vec![0.01_f32; ch * cff])
+            .unwrap();
+
+        let mut sol_policy = AttentionPolicy::auto().with_backend(AttentionBackend::BlockSparseInt8Mma);
+        sol_policy.dense_first_steps = 4;
+        sol_policy.min_seq_len = 256;
+        let p_len = 128usize;
+        let u_len = 256usize;
+        let k_len = 128usize;
+        let bg_len = 384usize;
+        let sq = p_len + u_len + k_len;
+        let sk = sq + bg_len;
+        let cuda_spec = H3DitBlockSpec {
+            segments: vec![
+                H3PackedSegment { start: 0, len: p_len, t_slot: 0, tag: H3_TEXT_TAG },
+                H3PackedSegment { start: p_len, len: u_len + k_len, t_slot: 0, tag: H3_VIDEO_TAG },
+            ],
+            step_idx: 4,
+            total_steps: 8,
+            global_seq_len: sk,
+            protected_prefix: p_len,
+            attn_policy: sol_policy,
+            outlier_key_blocks: vec![false; cuda_cfg.num_layers],
+            sequence_parallel: false,
+            ff_stripes: 1,
+            fold_norm_weights: true,
+        };
+        let pruned_g = Ops::record(
+            &[
+                ("x", TensorDesc::contiguous(vec![sq, ch], DType::Bf16)),
+                ("ad", TensorDesc::contiguous(vec![cuda_cfg.num_layers, 2, 6, ch], DType::Bf16)),
+                ("c", TensorDesc::contiguous(vec![sq, chalf], DType::F32)),
+                ("s", TensorDesc::contiguous(vec![sq, chalf], DType::F32)),
+                ("kb", TensorDesc::contiguous(vec![1, bg_len, 2, 128], DType::Bf16)),
+                ("vb", TensorDesc::contiguous(vec![1, bg_len, 2, 128], DType::Bf16)),
+            ],
+            cuda_store.as_ref(),
+            |ops, xs| {
+                let sc = ops.slot("model")?;
+                let (h_next, _) = forward_h3_single_dit_block_ext(
+                    &sc,
+                    &cuda_cfg,
+                    &cuda_spec,
+                    2, // sparse layer (>= 2) at step 4 -> SolBlockSparse asymmetric!
+                    xs[0],
+                    xs[1],
+                    xs[2],
+                    xs[3],
+                    H3BlockKvMode::PrunedWithBgKv {
+                        protected_prefix: p_len,
+                        k_bg: xs[4],
+                        v_bg: xs[5],
+                        frozen_idx: None,
+                    },
+                )?;
+                Ok(h_next)
+            },
+        )
+        .unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 24 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let plan = compile_plan_ladder_prepared(&pruned_g, target, &budget, |_, _| Ok(1 << 20))
+                .unwrap_or_else(|e| panic!("pruned SolBlockSparse plan on {target}: {e}"))
+                .primary()
+                .expect("tier 0")
+                .clone();
+            bind_cuda_plan(&pruned_g, &plan)
+                .unwrap_or_else(|e| panic!("pruned SolBlockSparse bind_cuda_plan on {target}: {e}"));
+            assert!(
+                plan.arena
+                    .kernel_choices
+                    .iter()
+                    .any(|k| k.kernel_id == "block_sparse_attention_int8_mma"),
+                "pruned sparse block on {target} must select block_sparse_attention_int8_mma"
+            );
+        }
     }
 }
