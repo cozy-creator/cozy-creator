@@ -148,6 +148,9 @@ jobs:
         run: |
           set -euo pipefail
           gh run download "${BUILD_RUN:-$GITHUB_RUN_ID}" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/bin"
+          # One artifact alone lands with no folder of its own.
+          if [ -f "$RUNNER_TEMP/bin/cozy" ]; then mkdir "$RUNNER_TEMP/one"; mv "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP/one/"; mv "$RUNNER_TEMP/one" "$RUNNER_TEMP/bin/cozy-mine"; fi
+          find "$RUNNER_TEMP/bin" -maxdepth 2 | head -20
           for more in $DAMAGED_RUNS; do gh run download "$more" -R "$GITHUB_REPOSITORY" -p "damaged-*" -p cozy-mine -D "$RUNNER_TEMP/bin/more-$more"; done
           chmod +x "$RUNNER_TEMP"/bin/*/cozy; ls -la "$RUNNER_TEMP"/bin/*
           python3 -m venv "$RUNNER_TEMP/venv"; "$RUNNER_TEMP/venv/bin/pip" -q install wasmtime playwright openai
