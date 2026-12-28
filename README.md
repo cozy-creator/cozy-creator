@@ -219,7 +219,9 @@ Windows (PowerShell):
 ```powershell
 Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run cozy-calcifer -ErrorAction SilentlyContinue
 Get-Process cozy -ErrorAction SilentlyContinue | Stop-Process
-Remove-Item -Recurse -Force ~\.local\bin\cozy.exe, ~\.cozy, $env:LOCALAPPDATA\cozy -ErrorAction SilentlyContinue
+Start-Sleep 3  # Windows frees cozy.exe a moment after Cozy ends
+Remove-Item -Recurse -Force ~\.cozy, $env:LOCALAPPDATA\cozy -ErrorAction SilentlyContinue
+Remove-Item -Force ~\.local\bin\cozy.exe
 $path = ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -ne "$HOME\.local\bin" -ne "$HOME\.cozy\bin"
 [Environment]::SetEnvironmentVariable('Path', $path -join ';', 'User')
 ```
