@@ -3617,6 +3617,7 @@ export class CanvasStore {
     if (!also.videoSpan && !also.take) this.sayLeftOut(key, asset)
     if (!also.videoSpan && !also.pickup && rec.ui.continuing && also.question === undefined) also = { ...also, pickup: rec.ui.continuing }
     const wasEditingDraft = !also.videoSpan && Boolean(rec.ui.hereWords) && !watched(rec)
+    if (wasEditingDraft) this.syncActiveDraftFromLive(id)
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
     const submittingSlotNumber = submittingDraftId ? this.draftTakeById(key, submittingDraftId)?.number : undefined
 
@@ -3642,7 +3643,6 @@ export class CanvasStore {
     // so the rendering take never jumps above higher-numbered takes, and immediately exit editable
     // prompt mode (`words = false`) for every asset kind (image, video, audio, text tool). Its words are kept as the take's (`settleSent`).
     if (submittingDraftId) {
-      this.syncActiveDraftFromLive(id)
       const curDrafts = this.draftTakes.get(id)
       if (curDrafts) {
         const promoted = removeDraftTake(curDrafts, submittingDraftId, { clearActiveOnRemove: true })
