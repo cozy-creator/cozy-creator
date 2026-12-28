@@ -214,8 +214,6 @@ export interface NodeUiState {
   readonly saying?: string
   /** What a chat asks again after a yes, by its call: it would come to something else by now, and nothing was done. */
   readonly asksAgain?: string
-  readonly continuing?: Pickup
-  readonly continuingFps?: number
   readonly waiting?: Also
   readonly slowOpen?: boolean
   readonly newOpen?: boolean
