@@ -63,7 +63,8 @@ Every pass returns a structured `ReclaimReport` (`requested_bytes`, `reclaimed_b
   `DoubleBuffered`, `SingleBlock`, `TiledFallback`) with physical-fit verification
   (`check_physical_fit_against`) and lookahead residency classes (`PinClass`).
 - **`PinnedHostBudget` (`src/host_cache.rs`):** Bounds pinned host-RAM reservations by
-  `min(70% RAM, RAM - os_floor)` and live OS/cgroup availability (`live_host_admission_allows`).
+  what cozy may have of the RAM, less a sixteenth, and live OS/cgroup availability (`live_host_admission_allows`). Weights that are
+  kept only to save a second load stop at `min(70%, all but os_floor)` of it.
 
 ## Sharing a GPU (`varena::ledger`)
 

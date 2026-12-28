@@ -1620,12 +1620,16 @@ fn idle_to_host(
     let (earlier, latest): (Vec<_>, Vec<_>) = saved.into_iter().partition(|handle| store.is_earlier_point(handle.id()));
     for (saved, only_earlier) in [(latest, false), (earlier, true)] {
         let leaving: u64 = saved.iter().map(DeviceTensorId::byte_len).sum();
-        let takes_places = leaving <= store.host_ram_budget().remaining_bytes() as u64 + store.saved_bytes_in_ram(only_earlier);
+        let takes_places = !saved.is_empty() && leaving <= store.room_in_ram().saturating_add(store.saved_bytes_in_ram(only_earlier));
         for handle in saved.iter().rev() {
             let mut moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
-            let lacking = handle.byte_len().saturating_sub(store.host_ram_budget().remaining_bytes() as u64).max(1);
-            if takes_places && lacks_ram(&moved) && store.forget_saved(lacking, if only_earlier { 0 } else { lacking }) > 0 {
-                moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
+            if takes_places && lacks_ram(&moved) {
+                let lacking = handle.byte_len().saturating_sub(store.room_in_ram()).max(1);
+                if store.forget_saved(lacking, if only_earlier { 0 } else { lacking }) > 0 {
+                    // Else the machine doesn't show it as free yet.
+                    platform::heap::give_back();
+                    moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
+                }
             }
             if lacks_ram(&moved) {
                 *total += store.forget_on_device(handle).unwrap_or(0);

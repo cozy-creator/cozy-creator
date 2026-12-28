@@ -1,6 +1,6 @@
 //! Host-RAM pinned-memory budget authority (`PinnedHostBudget`).
 //!
-//! Bounds process-wide pinned host-RAM reservations by `min(70% of RAM, RAM - os_floor)` and
+//! Bounds process-wide pinned host-RAM reservations by what cozy may have ([`compute_lock_limit_bytes`]) and
 //! live `MemAvailable` / cgroup headroom via [`crate::ledger::host`].
 #![forbid(unsafe_code)]
 
@@ -24,7 +24,7 @@ pub const HOST_OS_FLOOR_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 /// Conservative fallback cap when total host RAM cannot be queried from the OS (`12 GiB`).
 pub const FALLBACK_HOST_CACHE_BUDGET_BYTES: usize = 12 * 1024 * 1024 * 1024;
 
-/// Compute the deterministic host-cache byte ceiling:
+/// The most that weights may take which are kept only to save a second load:
 /// `min(70% * total_ram, total_ram - os_floor)` where `os_floor = 8 GiB` on `>= 32 GiB` hosts
 /// and `4 GiB` on `< 32 GiB` hosts.
 pub fn compute_host_cache_limit_bytes(
@@ -49,10 +49,18 @@ pub fn compute_host_cache_limit_bytes(
     usize::try_from(pct_cap.min(floor_cap)).unwrap_or(usize::MAX)
 }
 
+/// What may be page-locked of `total`, all the RAM that cozy may have: that, less the headroom. What other programs need is off it
+/// already ([`host_ledger::reserve`]), so nothing is kept for them twice. What cozy's processes hold besides is looked at before
+/// each lock. Kept weights stop earlier: [`compute_host_cache_limit_bytes`].
+pub fn compute_lock_limit_bytes(total: Option<u64>) -> usize {
+    let Some(total) = total else { return FALLBACK_HOST_CACHE_BUDGET_BYTES };
+    usize::try_from(total.saturating_sub(host_ledger::headroom(total))).unwrap_or(usize::MAX)
+}
+
 /// What a computer with `ram` bytes can page-lock when nothing else runs on it. Unlike the budget, it doesn't follow
 /// what other programs hold.
 pub fn most_pinned_bytes(ram: Option<u64>) -> usize {
-    compute_host_cache_limit_bytes(ram.map(|ram| ram.saturating_sub(host_ledger::idle_reserve(ram))), None)
+    compute_lock_limit_bytes(ram.map(|ram| ram.saturating_sub(host_ledger::idle_reserve(ram))))
 }
 
 /// Detect total host RAM from `varena::ledger::host::budget()` (with `/proc/meminfo` fallback).
@@ -78,11 +86,6 @@ pub fn detect_total_host_ram_bytes() -> Option<u64> {
     {
         None
     }
-}
-
-/// The most that may be pinned on this machine: the same each time, whatever else is in its RAM. [`global_pinned_host_budget`] can be lower.
-pub fn most_pinned_host_bytes() -> u64 {
-    compute_host_cache_limit_bytes(platform::contain::host_memory::computer(), None) as u64
 }
 
 /// Pure check whether `admission_bytes` (live `MemAvailable`/cgroup minus OS reserve) allows
@@ -318,11 +321,11 @@ pub fn runs_slow_down() {
     }
 }
 
-/// Process-wide default [`PinnedHostBudget`] sized to `min(70% RAM, RAM - os_floor)`.
+/// Process-wide default [`PinnedHostBudget`], see [`compute_lock_limit_bytes`].
 pub fn global_pinned_host_budget() -> &'static Arc<PinnedHostBudget> {
     static BUDGET: OnceLock<Arc<PinnedHostBudget>> = OnceLock::new();
     BUDGET.get_or_init(|| {
-        let limit = compute_host_cache_limit_bytes(detect_total_host_ram_bytes(), None);
+        let limit = compute_lock_limit_bytes(detect_total_host_ram_bytes());
         PinnedHostBudget::with_limit(limit)
     })
 }
@@ -334,11 +337,14 @@ mod tests {
     const MIB: usize = 1024 * 1024;
 
     #[test]
-    fn an_idle_computer_can_lock_seventy_percent_of_what_its_reserve_leaves() {
+    fn an_idle_computer_can_lock_what_its_reserve_leaves_less_a_sixteenth() {
         const GIB: u64 = 1 << 30;
         for (ram, reserve) in [(32, 8), (64, 16), (128, 16)] {
-            assert_eq!(most_pinned_bytes(Some(ram * GIB)) as u64, (ram - reserve) * GIB * 70 / 100, "{ram} GiB");
+            assert_eq!(most_pinned_bytes(Some(ram * GIB)) as u64, (ram - reserve) * GIB / 16 * 15, "{ram} GiB");
         }
+        // The experts of 35 of Qwen4's 40 layers, the fewest an 8 GB card does with, while other programs hold 4 of 32 GiB.
+        assert!(most_pinned_bytes(Some(28 * GIB)) > 35 * 466 * MIB);
+        assert_eq!(most_pinned_bytes(Some(4 * GIB)), 0);
     }
 
     #[test]

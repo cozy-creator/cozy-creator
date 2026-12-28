@@ -14632,8 +14632,7 @@ mod tests {
         assert_eq!(session.enforce_host_ram_budget_excluding(Some("incoming")), 0);
 
         let mib = 1024 * 1024;
-        let phys_cap =
-            varena::compute_host_cache_limit_bytes(varena::detect_total_host_ram_bytes(), None);
+        let phys_cap = varena::compute_lock_limit_bytes(varena::detect_total_host_ram_bytes());
         let credit = (16 * mib) as u64;
         let expected_pinned = WorkerState::clamp_host_ram_credit_bytes(credit, phys_cap);
         varena::global_pinned_host_budget().set_limit_bytes(128 * mib);

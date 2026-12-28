@@ -214,6 +214,13 @@ fn others_take(share: f64, holds: f64, how: Model) {
         assert!(available() < 4096, "this shows nothing");
         assert!(goes_on.load(Ordering::Acquire), "stopped runs wait for RAM that a small computer never has free");
     }
+    #[cfg(target_os = "linux")]
+    {
+        // Runs share the computer's RAM, not a share of what this machine is left.
+        let (computer, own) = (host_memory::computer().unwrap(), host_memory::limit().unwrap());
+        assert!(own < computer, "no limit of its own");
+        assert_eq!(crate::scheduler::HostRamBudget::default_node_host_budget_bytes(), computer * 3 / 4);
+    }
     drop(events);
     host.stop();
     let holds = model.lock().unwrap().tell("less", 0).expect("the model's process lives");
@@ -226,6 +233,13 @@ fn others_take(share: f64, holds: f64, how: Model) {
 #[ignore = "takes most of the computer's memory"]
 fn a_running_model_gives_back_and_outlives_other_programs() {
     others_take(0.45, 0.4, Model::Gives);
+}
+
+/// All that may be page-locked is ([`varena::compute_lock_limit_bytes`]).
+#[test]
+#[ignore = "takes most of the computer's memory"]
+fn a_model_that_holds_all_it_may_gives_back_and_outlives_other_programs() {
+    others_take(0.6, 0.7, Model::GetsSlow);
 }
 
 #[test]

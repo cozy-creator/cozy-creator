@@ -155,7 +155,13 @@ fn without_ram_for_what_leaves_the_card_a_run_ends_and_loses_nothing() {
     let refused = run(&mut be, &graph, &plan, &inputs).unwrap_err();
     assert!(refused.lacks_ram(), "{refused:?}");
     assert_eq!(be.stats().host_ram_tier_bytes, 0, "nothing moves for a run that can't be");
+    // The budget has room for all, but the computer hasn't.
     be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(2 * BLOCKS * ROW as usize));
+    be.tensor_store.free_ram = Some(0);
+    let refused = run(&mut be, &graph, &plan, &inputs).unwrap_err();
+    assert!(refused.lacks_ram(), "{refused:?}");
+    assert_eq!(be.stats().host_ram_tier_bytes, 0, "nor without free RAM");
+    be.tensor_store.free_ram = Some(2 * BLOCKS as u64 * ROW);
     let made = run(&mut be, &graph, &plan, &inputs).unwrap();
     assert_eq!(be.readback_device_tensor(&made[BLOCKS]).unwrap(), want);
 }

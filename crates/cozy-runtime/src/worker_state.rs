@@ -443,7 +443,7 @@ impl WorkerState {
     }
 
     /// Clamp an Engine scheduler `host_ram_credit_bytes` grant against the safe physical
-    /// host-RAM ceiling (`min(70% RAM, RAM - os_floor)`).
+    /// host-RAM ceiling ([`varena::compute_lock_limit_bytes`]).
     pub fn clamp_host_ram_credit_bytes(credit_bytes: u64, physical_ceiling_bytes: usize) -> usize {
         usize::try_from(credit_bytes)
             .unwrap_or(usize::MAX)
@@ -451,10 +451,7 @@ impl WorkerState {
     }
 
     pub fn set_host_ram_credit_bytes(&self, bytes: u64) {
-        let physical_ceiling = varena::compute_host_cache_limit_bytes(
-            varena::detect_total_host_ram_bytes(),
-            None,
-        );
+        let physical_ceiling = varena::compute_lock_limit_bytes(varena::detect_total_host_ram_bytes());
         self.set_host_ram_credit_bytes_with_ceiling(bytes, physical_ceiling);
     }
 
@@ -763,7 +760,7 @@ mod tests {
 
         // Live path clamps against live host physical ceiling regardless of container RAM limit.
         let live_cap =
-            varena::compute_host_cache_limit_bytes(varena::detect_total_host_ram_bytes(), None);
+            varena::compute_lock_limit_bytes(varena::detect_total_host_ram_bytes());
         state.set_host_ram_credit_bytes((16 * mib) as u64);
         assert_eq!(
             varena::global_pinned_host_budget().limit_bytes(),

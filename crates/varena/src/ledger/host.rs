@@ -22,6 +22,11 @@ const LEAST_HEADROOM: u64 = 512 << 20;
 /// With less than this left to other programs, runs stop if nothing gives RAM back.
 pub const LAST_ROOM: u64 = GIB;
 
+/// Kept free of `total` past page-locked pages: a sixteenth (varena's GPU rule), at least [`LEAST_HEADROOM`].
+pub(crate) fn headroom(total: u64) -> u64 {
+    (total / 16).max(LEAST_HEADROOM)
+}
+
 /// How much of `reserve` other programs have to have free, even if a run gets many times slower for it. The rest is given back
 /// only where that costs little. Well above [`LAST_ROOM`], so that a run has the time to get slower before it's stopped.
 pub fn needed(reserve: u64) -> u64 {
@@ -298,7 +303,7 @@ fn budget_from_memory(
     let (total, headroom, bound) = if memory.bound < computer {
         (
             memory.bound,
-            (memory.bound / 16).max(LEAST_HEADROOM as i64),
+            headroom(memory.bound as u64) as i64,
             memory.bound,
         )
     } else {

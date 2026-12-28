@@ -504,6 +504,8 @@ pub struct DeviceTensorStore {
     earlier_points: BTreeSet<u64>,
     host_ram_budget: Arc<varena::PinnedHostBudget>,
     use_live_host_admission: bool,
+    #[cfg(test)]
+    pub(crate) free_ram: Option<u64>,
     /// Something of a saved chat was forgotten since this was last asked.
     forgot: bool,
     host_ram_reclaim: Option<Arc<dyn Fn(usize) -> usize + Send + Sync>>,
@@ -557,6 +559,8 @@ impl DeviceTensorStore {
             earlier_points: BTreeSet::new(),
             host_ram_budget,
             use_live_host_admission,
+            #[cfg(test)]
+            free_ram: None,
             forgot: false,
             host_ram_reclaim: None,
             #[cfg(feature = "cuda")]
@@ -648,13 +652,33 @@ impl DeviceTensorStore {
         self.host_ram_reclaim = Some(reclaim);
     }
 
+    /// What the machine has free above its reserve. None: nobody asks, as the budget is one of a test's own.
+    fn free_ram(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.free_ram.is_some() {
+            return self.free_ram;
+        }
+        let free = || varena::ledger::host::admission(&varena::ledger::host::budget());
+        self.use_live_host_admission.then(|| free().max(0) as u64)
+    }
+
+    /// Room for tensors that leave the device. Up to three quarters of the budget the machine isn't asked: what they replace often
+    /// leaves a moment later. Beyond that they get only what is free, or a run could outgrow the computer.
+    pub(crate) fn room_in_ram(&self) -> u64 {
+        let budget = &self.host_ram_budget;
+        let left = budget.remaining_bytes() as u64;
+        let unasked = left.saturating_sub(budget.limit_bytes() as u64 / 4);
+        self.free_ram().map_or(left, |free| left.min(free.max(unasked)))
+    }
+
     fn try_reserve_host_ram_tier(
         &self,
         len: usize,
         at: ShortAt,
         location: &'static str,
     ) -> Result<varena::PinnedHostReservation, ExecError> {
-        if let Some(res) = self.host_ram_budget.try_reserve(len) {
+        let reserve = || (len as u64 <= self.room_in_ram()).then(|| self.host_ram_budget.try_reserve(len)).flatten();
+        if let Some(res) = reserve() {
             return Ok(res);
         }
         if let Some(reclaim) = self.host_ram_reclaim.as_ref() {
@@ -663,19 +687,17 @@ impl DeviceTensorStore {
                 if len > limit {
                     break;
                 }
-                let deficit = self
-                    .host_ram_budget
-                    .used_bytes()
-                    .saturating_add(len)
-                    .saturating_sub(limit);
+                let deficit = (len as u64).saturating_sub(self.room_in_ram()) as usize;
                 if deficit == 0 {
-                    if let Some(res) = self.host_ram_budget.try_reserve(len) {
+                    if let Some(res) = reserve() {
                         return Ok(res);
                     }
                     break;
                 }
                 let freed = reclaim(deficit);
-                if let Some(res) = self.host_ram_budget.try_reserve(len) {
+                // Else the machine doesn't show it as free yet.
+                platform::heap::give_back();
+                if let Some(res) = reserve() {
                     return Ok(res);
                 }
                 if freed == 0 {
@@ -683,7 +705,12 @@ impl DeviceTensorStore {
                 }
             }
         }
-        Err(ExecError::out_of_ram(at, location, len, &self.host_ram_budget))
+        let mut refused = ExecError::out_of_ram(at, location, len, &self.host_ram_budget);
+        if let ExecError::OutOfMemory { available_bytes, short, .. } = &mut refused {
+            *available_bytes = self.room_in_ram();
+            short.free = Some(*available_bytes);
+        }
+        Err(refused)
     }
 
     #[inline]
@@ -982,6 +1009,8 @@ impl DeviceTensorStore {
         lens: &[usize],
         lock: &(dyn Fn(usize) -> Option<HostBytes> + Sync),
     ) -> Result<Vec<RamForTensor>, ExecError> {
+        // Each by itself could find the same RAM free.
+        self.has_ram_for(lens.iter().map(|&len| len as u64).sum())?;
         let of = |&len: &usize| {
             let reserved = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, TRAVELLING)?;
             Ok(RamForTensor { bytes: Vec::new().into(), reserved })
@@ -3256,6 +3285,19 @@ mod tests {
             dst, original,
             "all already-written runs must be restored identically on mid-write error"
         );
+    }
+
+    #[test]
+    fn beyond_three_quarters_of_the_budget_only_free_ram_is_room() {
+        let budget = varena::PinnedHostBudget::with_limit(16);
+        let mut store = DeviceTensorStore::with_host_ram_budget(None, Arc::clone(&budget));
+        let mut room = |free| {
+            store.free_ram = free;
+            store.room_in_ram()
+        };
+        assert_eq!([None, Some(0), Some(14), Some(99)].map(&mut room), [16, 12, 14, 16]);
+        let _held = budget.try_reserve(13).unwrap();
+        assert_eq!([None, Some(0), Some(2), Some(99)].map(&mut room), [3, 0, 2, 3]);
     }
 
     #[test]

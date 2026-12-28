@@ -13,13 +13,13 @@ pub mod ledger;
 /// Content-addressed SHA-256 physical VRAM & host-RAM slab deduplication.
 pub mod chunk_slab;
 
-/// Pinned host-RAM budget authority bounded by `min(70% RAM, RAM - os_floor)` and live
+/// Pinned host-RAM budget authority bounded by what cozy may have and live
 /// `MemAvailable`/cgroup admission.
 pub mod host_cache;
 pub use host_cache::{
-    PinnedHostBudget, PinnedHostReservation, compute_host_cache_limit_bytes,
+    PinnedHostBudget, PinnedHostReservation, compute_host_cache_limit_bytes, compute_lock_limit_bytes,
     detect_total_host_ram_bytes, global_pinned_host_budget, host_admission_allows,
-    live_host_admission_allows, live_host_ram_suffices, live_host_shortage, most_pinned_bytes, most_pinned_host_bytes,
+    live_host_admission_allows, live_host_ram_suffices, live_host_shortage, most_pinned_bytes,
     runs_slow_down, when_runs_slow_down,
 };
 
