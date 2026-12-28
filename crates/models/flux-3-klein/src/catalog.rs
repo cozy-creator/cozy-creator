@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use cozy_plugin_spec::{
     AspectRatio, AssetEntry, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec,
     NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind,
-    PackageAssetBundle, PromptInput, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec,
+    PackageAssetBundle, PromptForm, PromptInput, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec,
     RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec,
 };
 use serde_json::Value;
@@ -224,7 +224,7 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
 ];
 
 const PROMPTING: PromptingSpec = PromptingSpec {
-    dialect: "natural",
+    form: Some(PromptForm::Words),
     edit_first: true,
     capabilities: &["t2i", "edit", "ref", "typography"],
     styles: &["realistic", "cinematic", "illustration", "typography"],

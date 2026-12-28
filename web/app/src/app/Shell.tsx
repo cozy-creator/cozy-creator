@@ -28,6 +28,7 @@ import { shown as lookShown, showAppearance } from "../ui/theme"
 import { useConnection } from "./Connection"
 import { useCoveredTyping } from "./coveredTyping"
 import { reloadWhenSafe, useReloadHold } from "./reload"
+import { useUpdateEnds } from "../panels/library/updating"
 import { order as rentalOrder } from "../panels/machines/order"
 import { projectPath, ProjectReadableProvider, rememberProject, useProjectId, useTo } from "./project"
 import { opened, useByUse } from "./projectUse"
@@ -53,6 +54,7 @@ function Connectivity() {
   const paidOrder = useSignal(rentalOrder)
   // Keep auto-reload held across the whole tab while a rental order is in-flight or uncertain, even if the drawer is closed.
   useReloadHold(paidOrder.state === "quoting" || paidOrder.state === "placing" || paidOrder.state === "uncertain")
+  useUpdateEnds()
   useEffect(() => {
     if (version) reloadWhenSafe(outbox)
   }, [version, outbox])

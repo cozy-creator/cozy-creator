@@ -227,7 +227,20 @@ impl Machines {
         user_home: &Path,
         config: &config::Config,
     ) -> Arc<Self> {
-        Self::start_inner(calcifer, home, user_home, config, false, true)
+        Self::start_inner(calcifer, home, user_home, config, false, true, true)
+    }
+
+    /// The machines as Calcifer's store has them, for a cozy that only shows that it comes up (`serve::once`): nothing goes on, no engine
+    /// starts, and nobody is asked anything, no Hub, no machine and no other computer.
+    pub(crate) fn start_still(calcifer: Arc<Calcifer>, home: Home, user_home: &Path, config: &config::Config) -> Arc<Self> {
+        Self::start_inner(calcifer, home, user_home, config, false, false, false)
+    }
+
+    /// Whether anybody, on this computer or another, has a run on the engine in this process that hasn't ended.
+    pub(crate) async fn engine_runs(&self) -> bool {
+        let Some((_, host)) = self.local.in_process() else { return false };
+        // One that doesn't say may have some.
+        host.machine().status().await.map_or(true, |status| status.queue.is_some_and(|queue| !queue.is_empty()))
     }
 
     /// Watches every machine Calcifer holds, follows booting rentals, asks again what it asked
@@ -241,7 +254,7 @@ impl Machines {
         user_home: &Path,
         config: &config::Config,
     ) -> Arc<Self> {
-        Self::start_inner(calcifer, home, user_home, config, true, false)
+        Self::start_inner(calcifer, home, user_home, config, true, false, true)
     }
 
     pub(crate) fn start_with_resume(
@@ -251,7 +264,7 @@ impl Machines {
         config: &config::Config,
         resume: bool,
     ) -> Arc<Self> {
-        Self::start_inner(calcifer, home, user_home, config, resume, false)
+        Self::start_inner(calcifer, home, user_home, config, resume, false, true)
     }
 
     fn start_inner(
@@ -261,6 +274,7 @@ impl Machines {
         config: &config::Config,
         resume: bool,
         attach_shared_writer: bool,
+        goes: bool,
     ) -> Arc<Self> {
         let token = |secret: &Option<config::Secret>| {
             secret
@@ -313,6 +327,9 @@ impl Machines {
         match (me.store().hub_listings(), me.store().machines()) {
             (Ok(kept), Ok(rows)) => me.hubs.load_listings(kept, &rows),
             (Err(e), _) | (_, Err(e)) => warn!("reading the Hubs' last listing: {e}"),
+        }
+        if !goes {
+            return me;
         }
         match me.store().live_machines() {
             Ok(rows) => {

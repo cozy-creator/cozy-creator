@@ -1,7 +1,7 @@
 import { useState } from "react"
 import type { Asset, ErrorBody, VersionPrefix } from "../api/calcifer"
 import { bodyDiagnostics } from "../ui/CopyError"
-import { formatRenderFailure } from "../ui/errorCopy"
+import { AS_WRITTEN, UNWRITTEN, formatRenderFailure } from "../ui/errorCopy"
 import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
 import { useCanvasStore } from "./context"
@@ -89,6 +89,11 @@ export function FailedTakePanel({
           {Boolean(asset.tool || asset.fields?.character) && formatted.retryable && (
             <button type="button" className="tb primary" onClick={() => store.retry(name)}>
               Retry
+            </button>
+          )}
+          {failure.code === UNWRITTEN && (
+            <button type="button" className="tb" onClick={() => store.retry(name, { asWritten: true })}>
+              {AS_WRITTEN}
             </button>
           )}
           {onEditDraft && (

@@ -59,7 +59,7 @@ fn read_at(from: &LoadedWeightBytes, at: usize, dst: UninitByteSlice<'_>) -> Res
                 now.read_exact_at(file, offset + at as u64).map_err(|e| refused(e.to_string()))?
             }
             WeightSpan::Inline(bytes) => now.copy_from(&bytes[at..][..n]),
-            WeightSpan::ZeroPad(_) => return Err(refused("not one packed tensor".into())),
+            WeightSpan::Nvfp4Scales(_) | WeightSpan::ZeroPad(_) => return Err(refused("not one packed tensor".into())),
         };
         (at, left, done) = (0, rest, done.combine(read));
     }
@@ -109,9 +109,10 @@ fn fill(parts: &[(LoadedWeightBytes, usize)], stride: usize, all: UninitByteSlic
     })
 }
 
-/// Whether `bytes` of experts fit in page-locked RAM, asked before the first is read.
+/// Whether `bytes` of experts fit in page-locked RAM, asked before the first is read. Idle models make way for them.
 pub(super) fn room_in_ram(bytes: usize) -> Result<(), ExecError> {
-    if bytes == 0 || varena::global_pinned_host_budget().try_reserve_live_for_alloc(bytes).is_some() {
+    let ram = varena::global_pinned_host_budget();
+    if bytes == 0 || ram.or_from_idle(bytes, || ram.try_reserve_live_for_alloc(bytes)).is_some() {
         Ok(())
     } else {
         Err(no_ram(bytes))

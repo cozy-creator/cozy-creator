@@ -17,7 +17,7 @@ use strassen::exec::{
     AccumulationMask, ExecError, PlanError, PrecisionReq, WeightEncoding,
 };
 use strassen::prelude::{
-    Approx, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window,
+    Approx, Attn, DType, MemoryPhase, Ops, Region, Request, Tensor, Tile, TilePlan, Window,
 };
 use strassen_media::tiling::tile_spans_1d;
 use tensorfs::format::{Component, Dtype as CozyDtype};
@@ -952,18 +952,26 @@ fn is_oom_or_infeasible(err: &AuthorError) -> bool {
     )
 }
 
+/// `f` over all of `x`, in parts of its rows where it doesn't fit whole. Both make the same picture. Tiles don't, as each one's
+/// norms go by that tile alone, so they're for what doesn't fit so either.
+async fn without_tiles<'r>(
+    req: &mut Request<'r>,
+    x: &Tensor<'r>,
+    f: impl for<'g> FnOnce(&Ops<'g>, Value<'g>) -> AuthorResult<Value<'g>>,
+) -> AuthorResult<Tensor<'r>> {
+    let _ = req.memory_phase(MemoryPhase::MayGoInParts(true));
+    let made = req.compute(x, f).await;
+    let _ = req.memory_phase(MemoryPhase::MayGoInParts(false));
+    made
+}
+
 async fn encode_autoencoder_kl_nchw_on_slot<'r>(
     req: &mut Request<'r>,
     rgb_dev: &Tensor<'r>,
     vae_slot: &str,
     cfg: &AutoencoderKlConfig,
 ) -> AuthorResult<Tensor<'r>> {
-    let mut lacked = match req
-        .compute(rgb_dev, |ops, x| {
-            autoencoder_kl_encode_ops(&ops.slot(vae_slot)?, x, cfg)
-        })
-        .await
-    {
+    let mut lacked = match without_tiles(req, rgb_dev, |ops, x| autoencoder_kl_encode_ops(&ops.slot(vae_slot)?, x, cfg)).await {
         Ok(latent_nchw) => return Ok(latent_nchw),
         Err(err) if is_oom_or_infeasible(&err) => err,
         Err(err) => return Err(err),
@@ -1015,10 +1023,9 @@ async fn encode_autoencoder_kl_nchw_on_slot<'r>(
     Err(lacked)
 }
 
-/// Untiled-first on-device raw NCHW `AutoencoderKL` encode (`[1, in_c, H, W]` ->
-/// `[1, latent_c, H/scale, W/scale]` without Flux2 BN or patchification), stepping down to
-/// on-device feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM, and
-/// retrying automatically in `BF16` via [`vae_bf16_fallback_slot`] if an `FP16` encode ever
+/// On-device raw NCHW `AutoencoderKL` encode (`[1, in_c, H, W]` ->
+/// `[1, latent_c, H/scale, W/scale]` without Flux2 BN or patchification), whole, else in parts of
+/// the rows, else in feathered tiles (`req.tile_map`), retrying automatically in `BF16` via [`vae_bf16_fallback_slot`] if an `FP16` encode ever
 /// produces non-finite values.
 pub async fn encode_autoencoder_kl_nchw_adaptive<'r>(
     req: &mut Request<'r>,
@@ -1103,12 +1110,7 @@ async fn decode_autoencoder_kl_nchw_on_slot<'r>(
     vae_slot: &str,
     cfg: &AutoencoderKlConfig,
 ) -> AuthorResult<HostTensor> {
-    let rgb_dev = match req
-        .compute(latent_nchw, |ops, z| {
-            autoencoder_kl_decode_ops(&ops.slot(vae_slot)?, z, cfg)
-        })
-        .await
-    {
+    let rgb_dev = match without_tiles(req, latent_nchw, |ops, z| autoencoder_kl_decode_ops(&ops.slot(vae_slot)?, z, cfg)).await {
         Ok(rgb_dev) => rgb_dev,
         Err(err) if is_oom_or_infeasible(&err) => {
             decode_autoencoder_kl_nchw_tiled(req, latent_nchw, vae_slot, cfg, err).await?
@@ -1120,10 +1122,9 @@ async fn decode_autoencoder_kl_nchw_on_slot<'r>(
     Ok(host)
 }
 
-/// Untiled-first on-device raw NCHW `AutoencoderKL` decode (`[1, latent_c, h_lat, w_lat]` ->
-/// `[1, out_c, H, W]` [`HostTensor`] without Flux2 BN or unpatchification), stepping down to
-/// on-device feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM, and
-/// automatically retrying in `BF16` via [`vae_bf16_fallback_slot`] if an `FP16` decode ever
+/// On-device raw NCHW `AutoencoderKL` decode (`[1, latent_c, h_lat, w_lat]` ->
+/// `[1, out_c, H, W]` [`HostTensor`] without Flux2 BN or unpatchification), whole, else in parts of
+/// the rows, else in feathered tiles (`req.tile_map`), automatically retrying in `BF16` via [`vae_bf16_fallback_slot`] if an `FP16` decode ever
 /// produces non-finite values.
 pub async fn decode_autoencoder_kl_nchw_adaptive<'r>(
     req: &mut Request<'r>,
@@ -1147,8 +1148,8 @@ pub async fn decode_autoencoder_kl_nchw_adaptive<'r>(
     .await
 }
 
-/// Untiled-first on-device `AutoencoderKLFlux2` encode inside a [`Request<'r>`], stepping down
-/// to on-device feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM,
+/// On-device `AutoencoderKLFlux2` encode inside a [`Request<'r>`], whole, else in parts of the
+/// rows, else in feathered tiles (`req.tile_map`),
 /// retrying in `BF16` on non-finite FP16 activations, and returning `DType::Bf16` DiT tokens.
 pub async fn encode_flux2_rgb_adaptive<'r>(
     req: &mut Request<'r>,
@@ -1172,12 +1173,7 @@ async fn decode_flux2_tokens_on_slot<'r>(
     vae_slot: &str,
     cfg: &AutoencoderKlConfig,
 ) -> AuthorResult<HostTensor> {
-    let rgb_dev = match req
-        .compute(tokens, |ops, z| {
-            flux2_vae_decode_tokens(&ops.slot(vae_slot)?, z, rows, cols, cfg)
-        })
-        .await
-    {
+    let rgb_dev = match without_tiles(req, tokens, |ops, z| flux2_vae_decode_tokens(&ops.slot(vae_slot)?, z, rows, cols, cfg)).await {
         Ok(rgb_dev) => rgb_dev,
         Err(err) if is_oom_or_infeasible(&err) => {
             let unpatched_dev = req
@@ -1194,9 +1190,9 @@ async fn decode_flux2_tokens_on_slot<'r>(
     Ok(host)
 }
 
-/// Untiled-first on-device `AutoencoderKLFlux2` decode inside a [`Request<'r>`] returning a
-/// finite [`HostTensor`], stepping down to on-device feathered tiles (`req.tile_map`) ONLY if an
-/// extreme VRAM cap triggers OOM, and automatically retrying in `BF16` via
+/// On-device `AutoencoderKLFlux2` decode inside a [`Request<'r>`] returning a finite
+/// [`HostTensor`], whole, else in parts of the rows, else in feathered tiles (`req.tile_map`),
+/// automatically retrying in `BF16` via
 /// [`vae_bf16_fallback_slot`] if an `FP16` decode ever produces non-finite pixels.
 pub async fn decode_flux2_tokens_adaptive<'r>(
     req: &mut Request<'r>,
@@ -1252,15 +1248,16 @@ fn resnet_block_ops<'g>(
     out_c: usize,
     cfg: &AutoencoderKlConfig,
 ) -> AuthorResult<Value<'g>> {
-    let h = ops.silu(ops.group_norm("norm1", x, cfg.norm_num_groups, cfg.norm_eps)?)?;
-    let h = ops.conv2d("conv1", h, out_c, [3, 3], [1, 1], [1, 1])?;
-    let h = ops.silu(ops.group_norm("norm2", h, cfg.norm_num_groups, cfg.norm_eps)?)?;
-    let h = ops.conv2d("conv2", h, out_c, [3, 3], [1, 1], [1, 1])?;
+    // First, so that the norm behind it can take the place of `x`.
     let skip = if in_c != out_c {
         ops.conv2d("conv_shortcut", x, out_c, [1, 1], [1, 1], [0, 0])?
     } else {
         x
     };
+    let h = ops.silu(ops.group_norm("norm1", x, cfg.norm_num_groups, cfg.norm_eps)?)?;
+    let h = ops.conv2d("conv1", h, out_c, [3, 3], [1, 1], [1, 1])?;
+    let h = ops.silu(ops.group_norm("norm2", h, cfg.norm_num_groups, cfg.norm_eps)?)?;
+    let h = ops.conv2d("conv2", h, out_c, [3, 3], [1, 1], [1, 1])?;
     ops.add(h, skip)
 }
 
@@ -1459,6 +1456,39 @@ mod tests {
             }
         }
         r
+    }
+
+    /// By the planner, in values of the picture's size and 128 channels. The decoder needs the most where it goes from 256 to 128
+    /// channels: the block's input or its norm (2), the side path (1) and what the block makes (1). cuDNN takes a convolution's
+    /// input and result again, 3 for the whole. On an RTX 4090 the whole took 8,148 MiB for a value of 1,014.
+    #[test]
+    fn the_decoder_holds_little_more_than_four_values_in_parts() {
+        use strassen::exec::graph::{OpGraph, OpKind, OpNode};
+        use strassen::exec::parts::in_parts;
+        use strassen::exec::planner::{PlanSearchPolicy, compile_plan_ladder_prepared_with_policy};
+        let cfg = AutoencoderKlConfig::flux2();
+        let r = populate_tiny_vae(&cfg, WeightEncoding::F16);
+        let budget = HardwareBudget { usable_vram_bytes: 200 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let (h, w) = (1664, 2496);
+        let needs = |graph: &OpGraph, over_operands: bool| {
+            let policy = PlanSearchPolicy { tight: over_operands, over_operands, ..PlanSearchPolicy::default() };
+            let room = |node: &OpNode, _: &_| {
+                let bytes = |v| graph.value_desc(v).unwrap().byte_len().unwrap();
+                Ok(if matches!(node.op, OpKind::Conv2d { .. }) { bytes(node.inputs[0]) + bytes(node.outputs[0]) } else { 1 << 20 })
+            };
+            let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, room).unwrap();
+            bind_cuda_plan(graph, ladder.primary().unwrap()).unwrap();
+            ladder.primary().unwrap().arena.total_arena_bytes as f64 / (2 * 128 * h * w) as f64
+        };
+        for (decode, shape, whole, parts) in [(true, vec![1, 32, h / 8, w / 8], 8.1, 4.4), (false, vec![1, 3, h, w], 6.1, 3.3)] {
+            let graph = Ops::record_multi(&[("x", TensorDesc::contiguous(shape, DType::Fp16))], &r, |ops, xs| {
+                Ok(vec![if decode { autoencoder_kl_decode_ops(ops, xs[0], &cfg)? } else { autoencoder_kl_encode_ops(ops, xs[0], &cfg)? }])
+            })
+            .unwrap();
+            let (all, cut) = (needs(&graph, false), [4, 8, 16].map(|parts| needs(&in_parts(&graph, parts).unwrap(), true)));
+            eprintln!("NEEDS decode={decode}: {all:.2} values whole, {cut:.2?} in 4, 8 and 16 parts");
+            assert!(all <= whole && cut[2] <= parts, "decode={decode}: {all} whole, {cut:?} in parts");
+        }
     }
 
     #[test]
@@ -1776,6 +1806,54 @@ mod tests {
         let toks = TensorDesc::contiguous(vec![4, 16], DType::F32);
         let dec_g = Ops::record(&[("tokens", toks)], &resolver, |ops, xs| flux2_vae_decode_tokens(ops, xs[0], 2, 2, &cfg)).unwrap();
         check_sm120(&dec_g, &[1, 4, 8, 8]);
+    }
+
+    /// Parts make the picture the whole makes, tiles another one (cr-705), so they come last. There's no room for any of it here.
+    #[test]
+    fn what_doesnt_fit_whole_is_tried_in_parts_before_tiles() {
+        let cfg = AutoencoderKlConfig {
+            latent_channels: 2,
+            block_out_channels: vec![4, 8],
+            layers_per_block: 1,
+            norm_num_groups: 2,
+            has_batch_norm: false,
+            patch_size: 1,
+            ..AutoencoderKlConfig::flux2()
+        };
+        let store = Arc::new(CheckpointWeightStore::new());
+        let nchw = |shape: [usize; 4]| TensorDesc::new(shape.to_vec(), DType::F32, Layout::Nchw);
+        for graph in [
+            Ops::record(&[("x", nchw([1, 3, 128, 128]))], &ProbeWeightResolver, |ops, xs| autoencoder_kl_encode_ops(ops, xs[0], &cfg)).unwrap(),
+            Ops::record(&[("z", nchw([1, 2, 64, 64]))], &ProbeWeightResolver, |ops, xs| autoencoder_kl_decode_ops(ops, xs[0], &cfg)).unwrap(),
+        ] {
+            for w in derive_manifest_from_graph(&graph, |_| false).unwrap().weights {
+                store.insert_f32("vae", &w.key, w.shape.to_vec(), &vec![0.0; w.shape.iter().product()]).unwrap();
+            }
+        }
+        for decode in [false, true] {
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let to_log = tracing_subscriber::fmt().with_writer(std::sync::Mutex::new(log.reopen().unwrap())).with_ansi(false).finish();
+            let made = tracing::subscriber::with_default(to_log, || {
+                let budget = HardwareBudget { usable_vram_bytes: 1 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 0.1 };
+                let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), RequestSpec::new(1, OperationId::new("test", "no room"), budget));
+                session.rebind_weights(Arc::clone(&store));
+                let mut host = SessionRequestHost::new(&mut session);
+                with_request(&mut host, |req| {
+                    let shape = if decode { [1, 2, 64, 64] } else { [1, 3, 128, 128] };
+                    let x = HostTensor::from_f32(&vec![0.0; shape.iter().product()], shape)?.with_layout(Layout::Nchw);
+                    if decode {
+                        let z = block_on_ready(req.import(x))?;
+                        block_on_ready(decode_autoencoder_kl_nchw_adaptive(req, &z, "vae", &cfg)).map(drop)
+                    } else {
+                        block_on_ready(encode_autoencoder_kl_nchw_adaptive(req, x, "vae", &cfg)).map(drop)
+                    }
+                })
+            });
+            assert!(made.is_err_and(|err| is_oom_or_infeasible(&err)));
+            let said = std::fs::read_to_string(log.path()).unwrap();
+            let first = |what: &str| said.find(what).unwrap_or_else(|| panic!("no {what:?} in\n{said}"));
+            assert!(first("parts of the picture's rows") < first("tile"), "{said}");
+        }
     }
 
     #[test]

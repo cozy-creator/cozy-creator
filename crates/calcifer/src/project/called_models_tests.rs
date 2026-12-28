@@ -6,7 +6,7 @@ use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Map, Value, json};
 
 use crate::{api::Api, enhance::PromptFor, store::RunJournal as _};
-use super::{Project, assets, files_room_tests::rental, fit, host::Host, migrate_tests::build_test_api, plain_tests::{self, deep}};
+use super::{Project, assets, chat_fit_tests, files_room_tests::rental, fit, host::Host, migrate_tests::build_test_api, plain_tests::{self, deep}};
 
 const QWEN4: &str = "openuncensored/qwen4-35b-a3b-uncensored";
 const GB: u64 = 1_000_000_000;
@@ -324,11 +324,22 @@ fn a_render_whose_rental_never_came_waits_as_before() {
             // A run's own driver can put it back before the machine's end gets to it.
             let taken = if n == 2 { store.requeue_machine(name, "it ended", &|_| None).unwrap() } else { vec![] };
             assert_eq!(taken.is_empty(), n != 2);
+            let back = taken.first().map(|(run, _)| run.clone());
             ends(name, taken).await;
+            // Nobody has noted yet where it was to go, and its machine isn't on it any more.
+            if let Some(back) = back.map(|run| api.calcifer.run_now(&run).unwrap()) {
+                assert!(api.machines.never_came(&back).is_some(), "which rental it was is forgotten");
+                assert_eq!(back.placed, None, "no plan sent it there");
+            }
             drop(unnoted);
             until("it waits as before", &|| missed("Shot").is_some()).await;
             assert_eq!(missed("Shot").unwrap().line, "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider.");
             assert_eq!(held(&project), waits);
+            if n == 3 {
+                let rows = store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+                let sent = rows.iter().find(|row| row.target.contains(target)).unwrap();
+                assert_eq!(api.calcifer.run_now(&sent.id).unwrap().placed.map(|placed| placed.machine).as_deref(), Some(name), "its plan's choice, written after it came back");
+            }
             assert!(project.jobs.board().ended.is_none() && project.folder.lock().unwrap().asset("Shot").is_none_or(|shot| shot.versions.is_empty()), "no take failed");
         }
         // One that was asked on the new machine alone waits as well, for any machine: this computer, which has no GPU, is one now.
@@ -435,10 +446,11 @@ fn a_walk_that_panics_ends_and_its_project_goes_on() {
 /// restarted meanwhile.
 #[test]
 fn a_render_keeps_its_words_as_its_box_takes_a_deleted_ones_name() {
-    deep(async {
-        for restarted in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let (mut api, mut project) = room_for_10(root.path()).await;
+    for restarted in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path().to_owned();
+        deep(async move {
+            let (api, project) = room_for_10(&at).await;
             free(&api, 52);
             for (name, prompt) in [("Boat", "A rowing boat on a lake."), ("Ship", "A steamer at sea.")] {
                 let made = json!({"name": name, "exact": true, "tool": "p-h3-image/generate", "fields": {"prompt": prompt}});
@@ -452,30 +464,59 @@ fn a_render_keeps_its_words_as_its_box_takes_a_deleted_ones_name() {
             if restarted {
                 // It would be waited for: nobody answers there.
                 api.calcifer.machine_ended("rental", "its provider stopped it").unwrap();
-                let dir = project.folder.dir.clone();
-                api.down().await.unwrap();
-                drop((api, project));
-                api = build_test_api(root.path());
-                project = api.projects.open(&api, &dir).unwrap();
-                // One that Cozy didn't know as it started, or it would be asked how it is.
-                rental(&api, "roomy", 6, Some(1 << 40));
-                free_on(&api, "roomy", 60);
-                project.folder.set_machines(&["roomy".into()]).unwrap();
-                let store = super::journal::RunOwner::of(&project, &api.calcifer).store().unwrap();
-                api.calcifer.attach_project(&store).unwrap();
-                super::take_up(&api, &store).unwrap();
             } else {
                 free(&api, 60);
+                is_the_rowing_boat(&api, &project).await;
             }
-            let sent = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project)).await;
-            let (_, payload) = sent.unwrap_or_else(|_| {
-                let walk = project.folder.walk_now().unwrap();
-                panic!("it isn't made, restarted: {restarted}; {:?}; {:?}", super::queue(&project, &walk), walk.walk.asks)
-            });
-            assert!(payload.to_string().contains("rowing boat"), "restarted: {restarted}, {payload}");
+            chat_fit_tests::exits(&api).await;
+        });
+        if !restarted { continue }
+        // A Cozy of its own, as the first one's process has ended.
+        let at = root.path().to_owned();
+        deep(async move {
+            let api = build_test_api(&at);
+            let project = api.projects.open(&api, &at.join("project")).unwrap();
+            // One that Cozy didn't know as it started, or it would be asked how it is.
+            rental(&api, "roomy", 6, Some(1 << 40));
+            free_on(&api, "roomy", 60);
+            project.folder.set_machines(&["roomy".into()]).unwrap();
+            let store = super::journal::RunOwner::of(&project, &api.calcifer).store().unwrap();
+            api.calcifer.attach_project(&store).unwrap();
+            super::take_up(&api, &store).unwrap();
+            is_the_rowing_boat(&api, &project).await;
             api.down().await.unwrap();
-        }
+        });
+    }
+}
+
+/// Cozy exits while a render waits for room (cl-1833): its walk goes no further, though there's room before the process has ended, and the render
+/// is still owed.
+#[test]
+fn a_walk_stops_as_cozy_exits() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        free(&api, 52);
+        makes(&api, &project, "Boat", "p-h3-image/generate").await;
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        renders(&api, &project, json!({"names": ["Boat"], "on": [], "no_enhance": true})).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        chat_fit_tests::exits(&api).await;
+        free(&api, 60);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let walk = project.folder.walk_now().unwrap();
+        assert!(walk.pending.is_empty() && walk.walk.asks.iter().map(|ask| ask.takes.len()).sum::<usize>() == 1, "{:?}, {:?}", walk.pending.keys(), walk.walk.asks);
     });
+}
+
+/// `project`'s render is made, with Boat's words.
+async fn is_the_rowing_boat(api: &Arc<Api>, project: &Project) {
+    let sent = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(api, project)).await;
+    let (_, payload) = sent.unwrap_or_else(|_| {
+        let walk = project.folder.walk_now().unwrap();
+        panic!("it isn't made; {:?}; {:?}", super::queue(project, &walk), walk.walk.asks)
+    });
+    assert!(payload.to_string().contains("rowing boat"), "{payload}");
 }
 
 /// A walk ended with an error, and a box whose render it still owed is renamed before the next Render (cl-1833): it's made all the same. One left
@@ -577,6 +618,69 @@ fn a_rewrite_that_is_lost_each_time_is_not_asked_without_end() {
         let error = failed().unwrap().error;
         assert_eq!((error.message.as_str(), error.remedy.as_deref()), ("The prompt couldn't be rewritten.", Some("No machine can take it.")));
         assert_eq!((runs("prompt-enhancer/enhance").len(), runs("p-h3-image").len()), (2 + super::PLACED_AGAIN as usize, 0));
+        api.down().await.unwrap();
+    });
+}
+
+/// Twice no usable answer (cl-1819): Ideogram reads its prompt in a form of its own, so nothing is sent to it and the box says why, until its
+/// person has the words sent as they are. Klein reads plain words, and goes on with theirs.
+#[test]
+fn a_prompt_that_isnt_in_its_models_form_isnt_sent() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        rental(&api, "stays", 5, Some(1 << 40));
+        project.folder.set_machines(&["stays".into()]).unwrap();
+        for (name, tool) in [("Poster", "ideogram-4-6/generate"), ("Moth", "flux.3-klein/image")] { makes(&api, &project, name, tool).await; }
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let runs = |target: &str| {
+            let (rows, ..) = store.runs(&crate::store::RunFilter { limit: 20, ..Default::default() }).unwrap();
+            rows.into_iter().filter(|run| run.target.contains(target)).collect::<Vec<_>>()
+        };
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async { while !is() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(60), waited).await.unwrap_or_else(|_| panic!("never: {what}; {:?}", project.jobs.board()));
+        };
+        let why = "Qwen-4 gave no usable answer, twice: it only repeats the request.";
+        for (at, name) in ["Poster", "Moth"].into_iter().enumerate() {
+            renders(&api, &project, json!({"names": [name], "on": []})).await;
+            until("its prompt is to be rewritten", &|| runs("prompt-enhancer/enhance").len() == at + 1).await;
+            let asked = runs("prompt-enhancer/enhance").into_iter().find(|run| run.state != crate::store::State::Settled).unwrap();
+            if name == "Poster" {
+                // Its box gets the name of one that's gone while its prompt is rewritten (cl-1833).
+                makes(&api, &project, "Banner", "flux.3-klein/image").await;
+                super::assets::deleted(&api, &project, &project.id, "Banner").map_err(|refused| refused.0).unwrap();
+                let walking = project.walking.lock().unwrap();
+                super::renamed_under(&project, &project.id, super::Rename { from: "Poster".into(), to: "Banner".into() }, *walking).map_err(|refused| refused.0).unwrap();
+            }
+            api.calcifer.fail(&asked.id, v1::Reason { code: "request_refused".into(), message: why.into(), ..Default::default() }).unwrap();
+            match name {
+                "Poster" => until("the render ends", &|| project.folder.lock().unwrap().asset("Banner").is_some_and(|held| held.failed.is_some())).await,
+                _ => until("it goes as it was typed", &|| runs("flux.3-klein").len() == 1).await,
+            }
+        }
+        let error = project.folder.lock().unwrap().asset("Banner").unwrap().failed.clone().unwrap().error;
+        assert_eq!((&*error.code, &*error.message, error.remedy.as_deref()), ("prompt_unwritten", "The prompt couldn't be rewritten for Ideogram 4.6.", Some(why)));
+        assert!(runs("ideogram").is_empty());
+        let boxed = project.folder.node_snapshot().unwrap();
+        assert!(!format!("{:?}", boxed.written.get("Banner")).contains("rewriter_label"), "nothing is kept as its rewrite");
+
+        // Retry: by the same seed it'd get the same answer again.
+        let seed = |run: &crate::store::RunRow| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["seed"].as_u64();
+        assert_eq!(runs("prompt-enhancer/enhance").iter().map(seed).collect::<Vec<_>>(), [None, None]);
+        // The board begins anew with each walk: the first failure may be on it still, or not.
+        let failed = || project.jobs.board().jobs.into_iter().filter(|job| job.asset == "Banner" && job.error.is_some()).map(|job| job.id).collect::<Vec<_>>();
+        let before = failed();
+        renders(&api, &project, json!({"names": ["Banner"], "on": []})).await;
+        until("it's asked again", &|| runs("prompt-enhancer/enhance").len() == 3).await;
+        let again = runs("prompt-enhancer/enhance").into_iter().find(|run| run.state != crate::store::State::Settled).unwrap();
+        assert!(seed(&again).is_some_and(|seed| seed > 1), "{:?}", seed(&again));
+        api.calcifer.fail(&again.id, v1::Reason { code: "request_refused".into(), message: why.into(), ..Default::default() }).unwrap();
+        until("that render ends", &|| failed().iter().any(|id| !before.contains(id))).await;
+
+        renders(&api, &project, json!({"names": ["Banner"], "on": [], "no_enhance": true})).await;
+        until("the typed words are sent", &|| runs("ideogram").len() == 1).await;
+        assert_eq!(runs("prompt-enhancer/enhance").len(), 3);
         api.down().await.unwrap();
     });
 }

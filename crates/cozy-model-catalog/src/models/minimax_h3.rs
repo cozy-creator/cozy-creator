@@ -4,7 +4,7 @@ pub mod subjects;
 
 use cozy_plugin_spec::{
     AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, GoesOnSpec, InputFieldSchema, MediaKind, ModelChoice,
-    ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec,
+    ModelInputs, ModelSpec, OutputKind, PromptForm, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec,
     RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SchemaError, SlotKind, SlotSpec,
     StagedInputs, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec,
 };
@@ -1051,7 +1051,8 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_router_priority(100)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(GENERATE_CALLS)
-        .with_estimate(EstimateSpec { size: &[("seconds", "double(request.duration_s) + (request.pickup != null ? double(request.carried_frames) / 24.0 : 0.0)"), ("steps", "request.turbo ? 8.0 : (request.steps != null ? double(request.steps) : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
+        // Each picture it's pinned to is one latent frame more in a step, of which 17 frames have five.
+        .with_estimate(EstimateSpec { size: &[("seconds", "min(double(request.duration_s) + (request.pickup != null ? double(request.carried_frames) / 24.0 : 0.0), 15.0) + double(size(request.keyframes) + (request.first_frame != null ? 1 : 0) + (request.last_frame != null ? 1 : 0)) * 17.0 / 5.0 / 24.0"), ("steps", "request.turbo ? 8.0 : (request.steps != null ? double(request.steps) : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(size.seconds / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<Ref2vaSegmentInput>(OutputKind::Video)
         .with_slots(REF2VA_SEGMENT_SLOTS)
@@ -1173,7 +1174,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     parallel_degrees: &[1, 2, 4, 7, 8],
     canvas: None,
     prompting: PromptingSpec {
-        dialect: "six_section",
+        form: Some(PromptForm::H3Sections),
         edit_first: true,
         capabilities: &["t2v", "i2v", "ref2v", "edit"],
         styles: &["cinematic", "realistic", "anime", "commercial"],

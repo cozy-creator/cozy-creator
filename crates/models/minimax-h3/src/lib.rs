@@ -1523,6 +1523,23 @@ mod tests {
         }
     }
 
+    /// On a card that has 160 MiB less than it says, where the count leaves the step nothing to spare (cr-741): whole, in 2 or in
+    /// 4 groups of heads. It gets through in finer ones, with Sol and without.
+    #[test]
+    fn a_step_gets_through_on_a_card_with_less_than_it_says() {
+        use strassen::exec::finer::gets_through;
+        for (frames, clip) in [(124, 0), (362, 0), (124, 124)] {
+            for (step, _, kernel) in steps(frames, clip, 8) {
+                for said in [least(&step, kernel, false, 60 << 30), least_in_groups(&step, kernel, 2), least_in_groups(&step, kernel, 4)] {
+                    let there = said - (160 << 20);
+                    let needs = gets_through(&step, said, there, false, room_of_its_own);
+                    eprintln!("{frames} frames by {clip}, {kernel}: {} MiB said, 160 less there: {:?}", said >> 20, needs.map(|needs| needs >> 20));
+                    assert!(needs.is_some_and(|needs| needs <= there));
+                }
+            }
+        }
+    }
+
     /// A clip's rows are used up before the blocks. On the card for the whole step they'd be missing there: at 10 GiB it has 912
     /// MiB to spare with a clip of 15 s, by the log on an RTX 4090 (cr-664). From 512 MiB on, inputs are read in place.
     #[test]

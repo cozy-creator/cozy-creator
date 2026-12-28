@@ -1621,6 +1621,18 @@ mod tests {
         let pickup = json!({"duration_s": 10.0, "pickup": {"take": {}, "out_frame": 90}, "carried_frames": 39});
         assert_eq!(Cost::of(h3_gen, &pickup, &Pictures::new()).size.values.get("seconds"), Some(&11.625));
 
+        // A picture it's pinned to is one latent frame more: of these 10 s, 72 have 41,472 rows, and three more 1,728.
+        let pinned = json!([{"image": "sha256:a", "at_s": 2.0}, {"image": "sha256:b", "at_s": 5.0}, {"image": "sha256:c", "at_s": 8.0}]);
+        let with = |more: Value, seconds: f64| {
+            let mut asked = json!({"duration_s": seconds, "turbo": true});
+            asked.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            Cost::of(h3_gen, &asked, &Pictures::new())
+        };
+        for more in [json!({"keyframes": pinned}), json!({"first_frame": "sha256:a", "last_frame": "sha256:c", "keyframes": [pinned[1]]})] {
+            let share = with(more, 10.0).size.values["seconds"] / 10.0 - 1.0;
+            assert!((share - 1728.0 / 41472.0).abs() < 0.001, "{share}");
+        }
+
         // Its formula reads only a row's seconds, so one from before the function declared its steps times it all the same.
         let mut refs = References::default();
         let request = JobSize { values: [("seconds".to_owned(), 15.0)].into(), ..Default::default() };
@@ -1628,6 +1640,12 @@ mod tests {
         let card = Card { gpu: "NVIDIA GeForce RTX 5090".into(), gpus: 1, memory_bytes: 32 << 30, ..Default::default() };
         let shot = Cost::of(h3_gen, &json!({"duration_s": 15.0, "turbo": true}), &Pictures::new());
         assert_eq!(shot.on("minimax-h3/generate", &card, &refs).ms.map(f64::round), Some(230_000.0));
+        // Also at its longest, and a past run's by its own pictures, not by this one's.
+        let longest = with(json!({"keyframes": pinned}), 15.0);
+        let there = shot.formula_at("minimax-h3/generate", &card, &refs, [&longest.size]);
+        for ms in [longest.on("minimax-h3/generate", &card, &refs).ms.unwrap(), there[0].1] {
+            assert!((1.03..1.06).contains(&(ms / 230_000.0)), "{ms}");
+        }
 
         // Preserve `sum(list.map(...))` estimate comprehension coverage (multi-segment timing curve).
         let shot_seconds = "sum(request.clips.map(c, double(c.duration)))";

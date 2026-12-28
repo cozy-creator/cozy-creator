@@ -236,7 +236,7 @@ mod tests {
         parallel_degrees: &[1],
         canvas: None,
         prompting: PromptingSpec {
-            dialect: "plain",
+            form: Some(cozy_plugin_spec::PromptForm::Words),
             edit_first: false,
             ..PromptingSpec::NONE
         },

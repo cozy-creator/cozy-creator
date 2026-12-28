@@ -13,6 +13,7 @@ fn store() -> Arc<Store> {
         wal: platform::durable::wal::Wal::new("state.db"),
         rewrote: Default::default(),
         checkpoint: Default::default(),
+        trial: Default::default(),
     })
 }
 

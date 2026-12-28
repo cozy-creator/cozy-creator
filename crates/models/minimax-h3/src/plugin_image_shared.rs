@@ -1094,14 +1094,12 @@ pub(crate) async fn decode_and_finish_h3_image(
     spec: &H3ImageDecodeSpec<'_>,
 ) -> AuthorResult<Option<Image>> {
     req.stage("decoding");
-    let mut cur_free = req.memory_phase(MemoryPhase::Inspect).free_vram_bytes;
+    let cur_free = req.memory_phase(MemoryPhase::Inspect).free_vram_bytes;
     if spec.pre_relieve_if_tight && cur_free > 0 && cur_free < spec.relieve_bytes {
-        cur_free = req
-            .memory_phase(MemoryPhase::PreDecode {
-                min_free_bytes: spec.relieve_bytes,
-                aggressive: false,
-            })
-            .free_vram_bytes;
+        req.memory_phase(MemoryPhase::PreDecode {
+            min_free_bytes: spec.relieve_bytes,
+            aggressive: false,
+        });
     }
     let chunk = decode_h3_vit_image_rgb8(
         req,
@@ -1111,7 +1109,6 @@ pub(crate) async fn decode_and_finish_h3_image(
         spec.latent_shape,
         spec.vae_decoder_dtype,
         true,
-        cur_free,
         spec.relieve_bytes,
     )
     .await

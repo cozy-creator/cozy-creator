@@ -454,6 +454,9 @@ pub(crate) struct Pending {
     /// Someone stopped it. Landing all the same, as it had ended by then, it does nothing its answer calls for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// The id of its box. What it makes is that box's, whatever that's called by then, and also if it was deleted. None: an older Cozy sent it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub box_id: String,
 }
 
 /// An asset's versions by number, the last number given (numbers are never given again), and the seed of a run that failed,
@@ -1279,6 +1282,26 @@ impl Lock {
         let free = (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key");
         self.assets.insert(free, held);
         true
+    }
+
+    /// `version`, which landed only after box `id`, `name` until then, was deleted, on that box's row set aside, so that it comes back and goes
+    /// with it.
+    pub(crate) fn list_deleted(&mut self, name: &str, id: &str, kind: &str, version: Version) {
+        let key = name_key(name);
+        // Deleted by something else than its route (a sync), its row may still stand under its name, and is set aside now.
+        let stands = self.assets.get(&key).is_some_and(|held| held.id == id);
+        let at = if stands { Some(key.clone()) } else { self.buried(name, id, |held| held.id == id).cloned() };
+        let at = at.unwrap_or_else(|| (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key"));
+        let held = self.assets.entry(at).or_insert_with(|| Asset { id: id.to_owned(), name: name.to_owned(), kind: kind.to_owned(), deleted_ms: Some(super::now_ms()), ..Default::default() });
+        // Listed already, as Cozy stopped before the walk had noted it: the same take, by the number it got.
+        let listed = held.on_record().find(|other| other.id == version.id).map(|other| other.number);
+        let taken = held.on_record().any(|other| other.number == version.number);
+        let number = listed.unwrap_or_else(|| if version.number == 0 || taken { held.last_number() + 1 } else { version.number });
+        held.numbered = held.numbered.max(number);
+        held.list(Version { number, ..version });
+        if stands {
+            self.bury(&key);
+        }
     }
 
     /// Every sha256 a version or a run has on record here, of any asset, discarded too: all `reclaim` may delete, once nothing uses it.

@@ -1675,13 +1675,14 @@ impl<'a> KvExecContext<'a> {
         false
     }
 
-    /// Query live VRAM headroom from `varena::GpuMemoryManager` (on CUDA) or caller-supplied hint.
+    /// Query live VRAM headroom from `varena::GpuMemoryManager` (on CUDA) or caller-supplied hint. What idle models of other
+    /// runs hold counts as free: they give it.
     fn live_vram_headroom(&self) -> Option<u64> {
         #[cfg(feature = "cuda")]
         if let Some(cuda) = self.cuda
             && let Ok(mgr) = varena::GpuMemoryManager::open(cuda.device())
         {
-            let varena_free = mgr.free_bytes() as u64;
+            let varena_free = mgr.free_bytes().saturating_add(mgr.idle_bytes_beside_run()) as u64;
             return Some(match self.vram_headroom_bytes {
                 Some(hint) => varena_free.min(hint),
                 None => varena_free,
@@ -4408,6 +4409,12 @@ mod tests {
         let ext_clone = Arc::clone(&external_pin);
         let calls_clone = Arc::clone(&reclaim_calls);
 
+        // Idle models aren't asked if that was enough.
+        static IDLE_ASKED: AtomicUsize = AtomicUsize::new(0);
+        budget.asks_idle(|_| {
+            IDLE_ASKED.fetch_add(1, Ordering::Relaxed);
+        });
+
         let mut store = DeviceTensorStore::with_host_ram_budget(None, Arc::clone(&budget));
         store.set_host_ram_reclaim(Arc::new(move |_need| {
             calls_clone.fetch_add(1, Ordering::Relaxed);
@@ -4430,7 +4437,7 @@ mod tests {
             .write_layer(&mut KvExecContext::cpu(&mut store), 0, &k0, &v0)
             .unwrap();
         assert_eq!(tier, KvTier::PinnedHost);
-        assert_eq!(reclaim_calls.load(Ordering::Relaxed), 1);
+        assert_eq!((reclaim_calls.load(Ordering::Relaxed), IDLE_ASKED.load(Ordering::Relaxed)), (1, 0));
 
         // B9: Attempt an oversized overwrite (1024 B > 512 B budget) of layer 0 -> MUST fail with
         // OutOfMemory AND leave layer 0's previous valid data completely intact!

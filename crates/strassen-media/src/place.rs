@@ -28,14 +28,42 @@ pub struct Place {
     pub blocks: usize,
 }
 
-impl Place {
-    /// Below it nothing of the picture is there. Of 256 pairs all with the same framing had 0.46 and more, and four of 72 with nothing in
-    /// common up to 0.43.
-    pub const FITS: f64 = 1.0 / 3.0;
+/// Whether a picture lies in another one where it was expected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lies {
+    /// It does.
+    There,
+    /// Too little has any structure to tell, on a blank wall or a calm sea. Nothing speaks against it either.
+    PerhapsThere,
+    /// It lies about there, but its parts scatter, as in a photo made into a painting: the place is a guess.
+    AboutThere,
+    /// It lies elsewhere, or isn't in the other picture at all.
+    NotThere,
+}
 
-    /// Whether the picture was found at all. It may be anywhere: whoever expects it at a place also asks how far it's [`Self::off`].
-    pub fn found(&self) -> bool {
-        self.fits >= Self::FITS
+impl Place {
+    /// Below it nothing of the picture is there. All pairs with the same framing have 0.39 and more. But so has a third of 72 with nothing in
+    /// common, up to 0.66, and unrelated fences and walls up to 0.81: all of those lie far off, so this alone says nothing (cr-667).
+    const FITS: f64 = 1.0 / 3.0;
+    /// With fewer blocks to compare nothing can be said.
+    const FEWEST: usize = 8;
+    /// How far the parts may scatter around their common place, as a part of the longer side. In two photos made into paintings it was 0.21 and
+    /// 0.33 %, in 150 others at most 0.13 % (cr-667).
+    const SCATTER: f64 = 0.0017;
+
+    /// Whether a picture of `size` lies where its upper left corner was `expected`. `within` is how far its farthest corner may be off, each
+    /// direction as a part of its own side.
+    pub fn lies(&self, size: [usize; 2], expected: [f64; 2], within: f64) -> Lies {
+        let off = self.off(size, expected);
+        if self.blocks < Self::FEWEST {
+            Lies::PerhapsThere
+        } else if self.fits < Self::FITS || (off[0] / size[0] as f64).hypot(off[1] / size[1] as f64) > within {
+            Lies::NotThere
+        } else if self.scatter > Self::SCATTER * size[0].max(size[1]) as f64 {
+            Lies::AboutThere
+        } else {
+            Lies::There
+        }
     }
 
     /// How far a corner of a picture of `size` lies at most from where it would be with no scale and the shift `expected`, to the side and up
@@ -58,6 +86,8 @@ const NARROWEST: f64 = 144.0;
 const GRID: (usize, usize) = (16, 12);
 /// Of a block's possible structure. A clear sky has less.
 const STRUCTURE: f32 = 0.02;
+/// So much alike where it's expected, a picture was found at the same place by looking everywhere, in 131 of 131 pairs. That takes twice as long (cr-667).
+const MOST: f32 = 0.6;
 
 /// Where `picture` lies in `other`. `expected` is where its upper left corner would be if nothing had moved.
 ///
@@ -82,20 +112,23 @@ pub fn place_of(picture: Pixels<'_>, other: Pixels<'_>, expected: [f64; 2]) -> P
     };
     let ((a, small_a), (b, small_b)) = rayon::join(|| ladder(picture), || ladder(other));
 
-    let mut guesses = vec![Fit { scale: [1.0; 2], shift: expected.map(|e| e / shrink / 4.0) }];
-    guesses.extend(whole(&small_a, &small_b).map(|(s, x, y)| Fit { scale: [s; 2], shift: [2.0 * x, 2.0 * y] }));
-    let mut tried = guesses.iter().map(|g| {
-        let seen = look(&a[0], &b[0], g, 32, 12);
+    let expected = Fit { scale: [1.0; 2], shift: expected.map(|e| e / shrink / 4.0) };
+    let tried = |guess: &Fit| {
+        let seen = look(&a[0], &b[0], guess, 32, 12);
         agree(&seen, 1.5, &a[0]).map(|(fit, sure)| (sure / seen.len() as f32, fit))
-    });
-    // Where it's expected comes first: along straight lines alone other places are just as good.
-    let expected_one = tried.next().flatten();
-    let first = tried.flatten().fold(expected_one, |best, one| match best {
-        Some(best) if one.0 <= best.0 * 1.05 => Some(best),
-        _ => Some(one),
-    });
+    };
+    // Where it's expected comes first: along straight lines alone other places are just as good. Nowhere else is looked at all if most of it is there.
+    let mut first = tried(&expected);
+    if first.is_none_or(|(sure, _)| sure < MOST) {
+        for (s, x, y) in whole(&small_a, &small_b) {
+            let one = tried(&Fit { scale: [s; 2], shift: [2.0 * x, 2.0 * y] });
+            if one.is_some_and(|(sure, _)| first.is_none_or(|(best, _)| sure > best * 1.05)) {
+                first = one;
+            }
+        }
+    }
     // Where too little agrees, as along one straight horizon, it's looked whether the picture lies where it's expected.
-    let mut fit = first.map_or(guesses[0], |(_, fit)| fit);
+    let mut fit = first.map_or(expected, |(_, fit)| fit);
     for (level, block, reach, tolerance) in [(1, 48, 6, 2.0), (2, 64, 6, 2.0), (2, 64, 4, 1.2)] {
         if reach == 6 {
             fit.shift = fit.shift.map(|t| t * 2.0);
@@ -247,13 +280,13 @@ impl Field {
 }
 
 /// The sum over any rectangle at once.
-struct Sums {
+pub(crate) struct Sums {
     w: usize,
     v: Vec<f64>,
 }
 
 impl Sums {
-    fn of(w: usize, h: usize, value: impl Fn(usize) -> f64) -> Self {
+    pub(crate) fn of(w: usize, h: usize, value: impl Fn(usize) -> f64) -> Self {
         let mut v = vec![0.0; (w + 1) * (h + 1)];
         for y in 0..h {
             let mut line = 0.0;
@@ -265,7 +298,7 @@ impl Sums {
         Self { w: w + 1, v }
     }
 
-    fn within(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> f64 {
+    pub(crate) fn within(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> f64 {
         self.v[y1 * self.w + x1] - self.v[y0 * self.w + x1] - self.v[y1 * self.w + x0] + self.v[y0 * self.w + x0]
     }
 }
@@ -512,7 +545,7 @@ mod tests {
             *px = if i / 3 % W < W / 2 { edited[i] } else { 200 - *px / 3 };
         }
         let place = place_of(pixels(&picture), pixels(&other), [0.0; 2]);
-        assert!(place.found() && place.scatter < 1.0, "{place:?}");
+        assert!(place.lies([W, H], shift, 0.02) == Lies::There && place.scatter < 1.0, "{place:?}");
         for corner in [[0.0, 0.0], [W as f64, 0.0], [0.0, H as f64], [W as f64, H as f64]] {
             let (is, found) = ([0, 1].map(|c| scale[c] * corner[c] + shift[c]), place.of(corner));
             assert!((is[0] - found[0]).hypot(is[1] - found[1]) < 1.0, "{corner:?} lies at {is:?}, found at {found:?}");
@@ -532,7 +565,7 @@ mod tests {
             other[at..at + W * 3].copy_from_slice(&picture[y * W * 3..][..W * 3]);
         }
         let place = place_of(pixels(&picture), Pixels { data: &other, width: wide, height: high, channels: 3 }, [200.0, 110.0]);
-        assert!(place.found() && place.off([W, H], [215.0, 130.0]).iter().all(|off| *off < 0.5), "{place:?}");
+        assert_eq!(place.lies([W, H], [215.0, 130.0], 0.001), Lies::There, "{place:?}");
         let [x, y] = place.off([W, H], [200.0, 110.0]);
         assert!((x - 15.0).abs() < 0.5 && (y - 20.0).abs() < 0.5, "{place:?}");
     }
@@ -541,22 +574,34 @@ mod tests {
     fn with_nothing_but_a_horizon_it_lies_where_it_was_expected_and_a_blank_one_has_nothing_to_compare() {
         let sea = |line: usize| -> Vec<u8> { (0..W * H * 3).map(|i| if i / 3 / W < line { 200 } else { 60 }).collect() };
         let there = place_of(pixels(&sea(200)), pixels(&sea(200)), [0.0; 2]);
-        assert!(there.found() && there.blocks > 0 && there.off([W, H], [0.0; 2]).iter().all(|off| *off < 0.5), "{there:?}");
+        assert_eq!(there.lies([W, H], [0.0; 2], 0.001), Lies::There, "{there:?}");
         let lower = place_of(pixels(&sea(200)), pixels(&sea(212)), [0.0; 2]);
-        assert!(lower.found() && (lower.of([0.0, 200.0])[1] - 212.0).abs() < 1.0 && lower.of([0.0; 2])[0].abs() < 1.0, "{lower:?}");
+        assert!(lower.fits >= Place::FITS && (lower.of([0.0, 200.0])[1] - 212.0).abs() < 1.0 && lower.of([0.0; 2])[0].abs() < 1.0, "{lower:?}");
         let far = place_of(pixels(&sea(200)), pixels(&sea(330)), [0.0; 2]);
-        assert!(!far.found() || far.off([W, H], [0.0; 2])[1] > 100.0, "{far:?}");
+        assert_eq!(far.lies([W, H], [0.0; 2], 0.02), Lies::NotThere, "{far:?}");
         assert_eq!(place_of(pixels(&sea(0)), pixels(&sea(0)), [0.0; 2]).blocks, 0);
         let strip = vec![0; 128 * 128 * 3];
         let small = Pixels { data: &strip, width: 128, height: 128, channels: 3 };
         assert_eq!(place_of(small, small, [0.0; 2]).blocks, 0);
     }
 
+    /// Two fences have nothing in common but their planks. Block by block most of one lies in the other, only not where it was.
+    #[test]
+    fn a_fence_isnt_found_in_another_fence() {
+        let fence = |mut plank: u32| {
+            let mut wide = 0;
+            let light: Vec<u8> = (0..W).map(|_| { if wide == 0 { plank = plank.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); wide = 24 + (plank >> 9) % 30; } wide -= 1; if wide < 5 { 40 } else { 120 + (plank >> 16) as u8 % 90 } }).collect();
+            (0..W * H).flat_map(|i| [light[i % W].saturating_add(((i * 7919) >> 5) as u8 % 9); 3]).collect::<Vec<u8>>()
+        };
+        let place = place_of(pixels(&fence(3)), pixels(&fence(77)), [0.0; 2]);
+        assert_ne!(place.lies([W, H], [0.0; 2], 0.02), Lies::There, "{place:?}");
+    }
+
     #[test]
     fn another_framing_is_measured_and_another_picture_has_no_place() {
         let picture = scene(1, [1.0; 2], [0.0; 2]);
         let smaller = place_of(pixels(&picture), pixels(&scene(1, [0.7; 2], [90.0, 60.0])), [0.0; 2]);
-        assert!(smaller.found() && (smaller.scale[0] - 0.7).abs() < 0.01 && (smaller.shift[0] - 90.0).abs() < 2.0, "{smaller:?}");
-        assert!(!place_of(pixels(&picture), pixels(&scene(2, [1.0; 2], [0.0; 2])), [0.0; 2]).found());
+        assert!(smaller.lies([W, H], [0.0; 2], 0.02) == Lies::NotThere && smaller.fits >= Place::FITS && (smaller.scale[0] - 0.7).abs() < 0.01 && (smaller.shift[0] - 90.0).abs() < 2.0, "{smaller:?}");
+        assert_eq!(place_of(pixels(&picture), pixels(&scene(2, [1.0; 2], [0.0; 2])), [0.0; 2]).lies([W, H], [0.0; 2], 0.02), Lies::NotThere);
     }
 }

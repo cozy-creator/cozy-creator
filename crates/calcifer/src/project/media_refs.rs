@@ -34,7 +34,12 @@ pub(super) fn of_box(held: &Boxed) -> BTreeSet<String> {
     digests(held.get("character"), held.get(super::format::VIDEO_TIMELINE)).map(str::to_owned).collect()
 }
 
+/// The files that a box as it was asked names itself.
+pub(super) fn of_asset(asset: &super::format::Asset) -> impl Iterator<Item = &str> {
+    digests(asset.inputs.get("character"), asset.video_timeline.as_ref())
+}
+
 pub(super) fn retain(doc: &Doc, lock: &Lock, kept: &mut BTreeSet<String>) {
-    let references = doc.assets.iter().flat_map(|asset| digests(asset.inputs.get("character"), asset.video_timeline.as_ref()));
+    let references = doc.assets.iter().flat_map(of_asset);
     kept.extend(references.filter(|id| lock.files.contains_key(*id)).map(str::to_owned));
 }

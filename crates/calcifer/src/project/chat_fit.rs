@@ -384,7 +384,11 @@ impl Walk {
                         _ => Priority::Interactive,
                     };
                     let job = if model.own { key } else { &under };
-                    let ready = self.ready(&under, job, input.clone(), &model.package, name, &model.made, target, priority, None).await?;
+                    let member = match how {
+                        How::Question { member, .. } => Some(member),
+                        _ => None,
+                    };
+                    let ready = self.ready(&under, job, input.clone(), &model.package, name, &model.made, target, priority, None, member).await?;
                     let submit = self.of_project(ready.submit);
                     let on_the_way = OnTheWay::new(&self.on_the_way, key);
                     (self.again(|| self.host.submit_same(&under, submit.clone())).await?, Some(on_the_way))
