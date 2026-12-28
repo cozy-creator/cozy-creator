@@ -1,5 +1,5 @@
 """cl-1858: a render's machine is off, and a render's picture is gone, both for real: does the box say why, on the canvas and opened, after a reload and a restart, until it's rendered again?"""
-import math, struct, zlib, wasmtime
+import math, re, struct, zlib, wasmtime
 from floor_page import *
 W, H = 480, 270
 def png():
@@ -70,7 +70,8 @@ def canvas(shot):
     p.goto(s.base, timeout=120000); p.locator(".canvas-root").wait_for(timeout=30000); p.wait_for_function("() => document.querySelector('.canvas-root')?.canvasInspection?.resources().graphics?.state === 'ready'", timeout=60000); p.wait_for_timeout(1500); s.shot(shot)
 s.box("photo"); s.render(); until(lambda: any(r[1] == "completed" for r in s.runs()), "the photo is made there"); p.wait_for_timeout(2500); s.shot("why-0-photo")
 s.box("sail"); s.render(); until(lambda: len([r for r in s.runs() if r[1] == "completed"]) >= 2, "the sail is made there"); p.wait_for_timeout(1500)
-o = s.p.cozy("approve", "sail", "--json"); check("the sail is approved", o.code == 0, o); say("runs:", s.runs())
+APPROVED = lambda: next((n.get("approved") for n in (s.p.cozy("get", "--json").json() or {}).get("nodes") or [] if n["name"] == "sail"), None)
+p.locator(".focus-viewport .take").first.dblclick(); until(lambda: APPROVED() == 1, "the sail is approved, with a double click on its take", 15); say("runs:", s.runs())
 def ends(home):
     for q in list(Path("/proc").iterdir()):
         if not q.name.isdigit(): continue
@@ -81,21 +82,29 @@ def ends(home):
             try: os.kill(int(q.name), signal.SIGKILL)
             except ProcessLookupError: pass
 ends(far)
-s.box("boat"); s.render(); until(lambda: "didn't render" in words() or "hasn't answered" in words(), "boat: its box says why", 240); BOAT = words(); say("boat says:", BOAT); s.shot("why-1-boat-just-now")
+s.box("boat"); s.render(); until(lambda: words(), "boat: its box says why", 240); BOAT = words(); say("boat says:", BOAT); check("boat: the sentence", "studio didn't answer." in BOAT and "download" not in BOAT, BOAT); s.shot("why-1-boat-just-now")
+p.goto(f"{s.base}/nodes/hero"); p.locator(".focus-viewport").first.wait_for(timeout=60000)
+try: p.get_by_role("button", name="Prepare Character", exact=True).click(timeout=15000)
+except Exception as e: say("hero:", str(e)[:200])
+until(lambda: words(), "hero: its box says why", 150); s.shot("why-2-hero-just-now"); say("hero says:", words())
+o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=s.p.dir, env=h.env(), input=json.dumps({"sail": {"kind": "image", TOOL: {"prompt": "a red sail"}}}), text=True, capture_output=True); say("other words for the sail:", o.returncode, o.stderr[-200:])
+p.goto(f"{s.base}/nodes/sail"); p.locator(".focus-viewport").first.wait_for(timeout=60000); p.wait_for_timeout(1500)
+if not p.get_by_role("button", name="Render", exact=True).count(): p.get_by_role("button", name="New Take").first.click()
+s.render(); until(lambda: words(), "sail: rendered again, its box says why", 150)
 held = {f: f.read_bytes() for f in s.p.dir.rglob("*") if f.is_file() and f.stat().st_size >= len(PNG) and f.read_bytes()[:8] == PNG[:8]}
 say("files of the photo:", [str(f.relative_to(s.p.dir)) for f in held]); check("the photo's file is found", held)
 for f in held: f.unlink()
-s.box("poster"); s.render(); until(lambda: words(), "poster: its box says why", 60); POSTER = words(); say("poster says:", POSTER); s.shot("why-2-poster-just-now")
+s.box("poster"); s.render(); until(lambda: words(), "poster: its box says why", 60); POSTER = words(); say("poster says:", POSTER); check("poster: the sentence", "photo's picture isn't on this computer" in POSTER and "Render photo again, take it out of poster" in POSTER and not re.search("[0-9a-f]{12}", POSTER), POSTER); s.shot("why-2-poster-just-now")
 def both(tag):
     for name, had in (("boat", BOAT), ("poster", POSTER)):
         s.box(name); until(lambda: words() == had, f"{tag}: {name} says the same", 20); s.shot(f"{tag}-{name}")
 # An approved picture that's rendered again; a video and a Character; at a small window.
 for name in ("sail", "film", "hero"):
-    o = s.p.cozy("render", name, "--json"); say(name, "asked:", o.code, (o.out + o.err)[-300:].strip())
+    if name == "film": o = s.p.cozy("render", name, "--json"); say(name, "asked:", o.code, (o.out + o.err)[-300:].strip())
     p.goto(f"{s.base}/nodes/{name}"); p.locator(".focus-viewport").first.wait_for(timeout=60000); until(lambda: words(), f"{name}: its box says why", 60); say(name, "says:", words()); s.shot(f"why-2-{name}")
     p.set_viewport_size({"width": 1024, "height": 640}); p.wait_for_timeout(800); s.shot(f"why-2-{name}-small")
     fits = p.evaluate("() => { const c = document.querySelector('.of-box'), b = document.querySelector('.focus-body'); if (!c || !b) return null; const x = c.getBoundingClientRect(), y = b.getBoundingClientRect(); return [x.bottom <= y.top + 1, y.height, x.height, [...c.querySelectorAll('button')].every((e) => e.getBoundingClientRect().bottom <= innerHeight)] }"); check(f"{name}: at a small window the card is whole and its box still has room", fits and fits[0] and fits[1] > 200 and fits[3], fits); p.set_viewport_size({"width": 1440, "height": 900})
-check("the approved one stays", '"pinned"' in (o := s.p.cozy("get", "sail", "--json")).out or "approved" in o.out, o.out[-600:])
+check("the approved take stays approved", APPROVED() == 1, APPROVED())
 canvas("why-3-canvas")
 look = "(name) => { const c = document.querySelector('.canvas-root').canvasInspection.card(name); return { state: c.rendered?.state, bounds: c.bounds, line: c.rendered?.labels.progress } }"
 for name in ("boat", "poster", "sail", "film", "hero"): v = p.evaluate(look, name); say("on the canvas:", name, v); check(f"{name}: a red dot and a line under it", v["state"] == "failed" and (v["line"] or {}).get("fullText"), v)
@@ -108,7 +117,7 @@ except Exception as e: check("the narrow box", False, e)
 both("why-4-reload")
 h.kill(signal.SIGTERM); h.start(); s.p.cozy("status"); p.goto(s.p.cozy("open", "--json").json()["url"]); p.locator(".canvas-root").wait_for(timeout=30000); s.base = p.url.split("?")[0].rstrip("/")
 canvas("why-5-canvas-restart"); both("why-6-restart")
-s.box("boat"); field = p.locator(".focus-viewport [contenteditable=true]").first; field.click(); p.keyboard.press("End"); p.keyboard.type(", in the fog", delay=20); p.wait_for_timeout(2500)
+s.box("boat"); field = p.locator('.focus-viewport [contenteditable][data-field="prompt"]').first; field.click(); p.keyboard.press("End"); p.keyboard.type(", in the fog", delay=20); p.wait_for_timeout(2500)
 check("other words don't take it away", words() == BOAT, words()); s.shot("why-7-other-words")
 far.start(); say("studio is back:", far.cozy("machine", "ls").out[-300:])
 until(lambda: '"studio"' in h.cozy("machine", "ls", "--json").out, "studio is listed", 10); p.wait_for_timeout(4000)
