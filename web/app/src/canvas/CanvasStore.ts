@@ -18,6 +18,7 @@ import type {
   Draft,
   Drafts,
   ErrorBody,
+  HistoryStep,
   HistoryStepped,
   Job,
   JsonValue,
@@ -133,7 +134,7 @@ import {
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
 import { indefiniteArticle, isEditPlate, mentionsIn, mentionsMoved, mentionsSaid, rowsIn, slotFieldFor, slotMentionPrefix, textsIn, toolSlotsOf } from "./text"
 import { clipOf, wire } from "./timeline/model"
-import { PageHistory, type Target } from "./history"
+import { PageHistory, SCOPE_CANVAS, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
 import {
   addOnsOn,
@@ -614,6 +615,9 @@ export class CanvasStore {
     this.projectId = projectId
     this.ports = { ...DEFAULT_PORTS, ...ports }
     this.history = new PageHistory(client, () => this.projectId, () => outbox.edits())
+    this.focusedName.subscribe(() => {
+      if (!this.retired) this.history.setScope(this.activeHistoryScope())
+    })
     this.initialSelection = new Set(selected)
     this.initialViewed = new Set(viewed)
     const { signal: abortSignal } = this.lifecycle
@@ -745,6 +749,15 @@ export class CanvasStore {
     }
     if (prev && prev.serverName !== record.serverName) {
       this.servedRevision.set(this.servedRevision.get() + 1)
+    }
+    const prevBoxId = prev?.serverAsset?.id || prev?.asset?.id
+    const nextBoxId = record.serverAsset?.id || record.asset?.id
+    if (!prevBoxId && nextBoxId) {
+      const prevName = prev?.serverName ?? prev?.localName ?? record.localName
+      this.history.rekeyScope(`node_name:${nameKey(prevName)}`, `node:${nextBoxId}`, record.id)
+      if (prev && prev.localName !== prevName) {
+        this.history.rekeyScope(`node_name:${nameKey(prev.localName)}`, `node:${nextBoxId}`, record.id)
+      }
     }
     if (prev && (prev.ui.viewed !== record.ui.viewed || prev.asset !== record.asset) && viewedTake(prev) !== viewedTake(record)) this.keepViewed()
   }
@@ -1575,7 +1588,7 @@ export class CanvasStore {
           nextAssetFields[field] = value as JsonValue
         }
         const pruneTyped = this.pruneTouchedFields(id, new Set(Object.keys(sendFields)))
-        const edit = this.step(`Switched ${key} draft`, [key])
+        const edit = this.stepNode(key, `Switched ${key} draft`)
         this.patch(
           key,
           { tool: nextTool, fields: nextAssetFields },
@@ -3164,7 +3177,7 @@ export class CanvasStore {
       ui: { ...cur.ui, viewed: undefined, ...(asset.kind === "image" ? { hereWords: undefined } : {}) },
     }))
     if (asset.pinned && asset.approved === number) return
-    const edit = this.step(`Selected version ${number} of ${key}`, [key])
+    const edit = this.stepNode(key, `Selected version ${number} of ${key}`)
     const saved = this.numberOf(rec, number)
     this.over(
       key,
@@ -3188,7 +3201,7 @@ export class CanvasStore {
     const cut: PageFile = { of: { sha256: from.sha256, path: from.path, number: number ?? shownOf(rec)?.number ?? 1 }, rect }
     const here = this.files.add(cut)
     const { number: next, row } = nextTake({ ...rec, asset }, { ...from, ...size, sha256: here, path: "", display_aspect: undefined })
-    const edit = this.step(`Cropped ${key}`, [key])
+    const edit = this.stepNode(key, `Cropped ${key}`)
     this.over<CropAssetResponse>(
       key,
       (now) => ({ ...row(now), version: next, approved: next, pinned: true }),
@@ -3903,7 +3916,7 @@ export class CanvasStore {
       if (open) this.ports.leaveHere()
       return
     }
-    const edit = this.step(`Discarded ${asset.noun} ${number} of ${key}`, [key])
+    const edit = this.stepNode(key, `Discarded ${asset.noun} ${number} of ${key}`)
     let note = 0
     this.dropTake(key, number, edit, () => dismiss(note))
     const charApproved = Boolean(
@@ -4042,7 +4055,7 @@ export class CanvasStore {
       return false
     }
     const { number, row } = nextTake({ ...rec, asset }, main)
-    const edit = merged ?? this.step(`Added ${what} to ${key}`, [key])
+    const edit = merged ?? this.stepNode(key, `Added ${what} to ${key}`)
     let note = 0
     this.over<VersionMoved>(
       key,
@@ -4073,7 +4086,7 @@ export class CanvasStore {
     const { viewed } = rec.ui
     const here = this.files.add(read.file)
     const { number, row } = nextTake({ ...rec, asset: rec.asset }, { ...main, sha256: here, path: "" })
-    const edit = this.step(`Added ${what} to ${key}`, [key])
+    const edit = this.stepNode(key, `Added ${what} to ${key}`)
     let source = ""
     let note = 0
     const undo = () => {
@@ -4293,7 +4306,7 @@ export class CanvasStore {
   }
 
   private retool(id: NodeId, key: string, step: ToolStep, said?: string) {
-    const edit = this.step(said ?? `Changed ${key}'s tool`, [key])
+    const edit = this.stepNode(key, said ?? `Changed ${key}'s tool`)
     const touched = new Set([...Object.keys(step.fields), ...Object.keys(step.row.fields ?? {})])
     const pruneTyped = this.pruneTouchedFields(id, touched)
     let note = 0
@@ -4322,7 +4335,7 @@ export class CanvasStore {
     const key = rec.localName
     this.patchUiById(rec.id, { hereWords: undefined, viewed: undefined })
     const noun = rec.asset?.noun ?? "version"
-    const by = edit ?? this.step(`Approved ${noun} ${number} of ${key}`, [key])
+    const by = edit ?? this.stepNode(key, `Approved ${noun} ${number} of ${key}`)
     const saved = this.numberOf(rec, number)
     this.over(
       key,
@@ -4337,7 +4350,7 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec) return
     const key = rec.localName
-    const edit = this.step(`${on ? "Starred" : "Unstarred"} ${key}`, [key])
+    const edit = this.stepNode(key, `${on ? "Starred" : "Unstarred"} ${key}`)
     this.patch(
       key,
       { starred: on },
@@ -4374,7 +4387,7 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec) return
     const key = rec.localName
-    const edit = this.step(`Unapproved ${key}`, [key])
+    const edit = this.stepNode(key, `Unapproved ${key}`)
     this.over(
       key,
       { pinned: false, approved: undefined },
@@ -5245,10 +5258,11 @@ export class CanvasStore {
 
   private writeStep(id: NodeId, key: string, fields: Record<string, unknown>, typed?: boolean): string {
     const said = Object.keys(fields).sort().join()
-    if (typed && this.typing?.id === id && this.typing.fields === said && this.history.latest()?.edit === this.typing.edit) {
+    const scope = this.nodeScopeFor(key)
+    if (typed && this.typing?.id === id && this.typing.fields === said && this.history.latest(scope)?.edit === this.typing.edit) {
       return this.typing.edit
     }
-    const edit = this.step(`Set ${this.fieldLabels(fields)} on ${key}`, [key])
+    const edit = this.stepNode(key, `Set ${this.fieldLabels(fields)} on ${key}`)
     this.typing = typed ? { id, fields: said, edit } : null
     return edit
   }
@@ -5262,7 +5276,7 @@ export class CanvasStore {
     const rec = this.get(key)
     if (!rec?.asset) return Promise.resolve(true)
     const id = rec.id
-    const before = this.history.latest()?.edit
+    const before = this.history.latest(this.nodeScopeFor(key))?.edit
     const edit = opts.edit ?? this.writeStep(id, key, fields, opts.typed)
     for (const field of Object.keys(fields)) this.begin(id, field, !opts.typed)
     this.applyOverlayEvent(id, {
@@ -5400,7 +5414,7 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec) return Promise.reject(new Error(`Unknown box ${name}`))
     const { id } = rec
-    const edit = this.step(`Set ${this.fieldLabels(fields)} on ${rec.localName}`, [rec.localName])
+    const edit = this.stepNode(rec.localName, `Set ${this.fieldLabels(fields)} on ${rec.localName}`)
     const saying = this.saying(id, fields, drawn)
     let asked: AssetPatch | undefined
     const drawnOn = (field: string) => {
@@ -5479,7 +5493,7 @@ export class CanvasStore {
     const fromTool = lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind)
     const toTool = lookupTool(this.tools.get(), tool, rec.asset.kind)
     const label = toTool ? toolName(toTool) : isAutoTool(tool) ? "Auto" : tool.split(/[/\\]/).at(-1)
-    const edit = this.step(`Switched ${key} to ${label}`, [key])
+    const edit = this.stepNode(key, `Switched ${key} to ${label}`)
     const currentFields: Record<string, unknown> = valuesOf(rec)
     const sendFields: Record<string, JsonValue> = {
       ...hiddenFieldsClearedOnSwitch(currentFields, fromTool, toTool),
@@ -5532,7 +5546,7 @@ export class CanvasStore {
     const fromTool = lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind)
     const toTool = lookupTool(this.tools.get(), patch.tool, rec.asset.kind)
     const label = toTool ? toolName(toTool) : patch.tool.split(/[/\\]/).at(-1) ?? patch.tool
-    const edit = this.step(`Pinned ${key} to ${label}`, [key])
+    const edit = this.stepNode(key, `Pinned ${key} to ${label}`)
     const currentFields: Record<string, unknown> = valuesOf(rec)
     const sendFields: Record<string, JsonValue> = {}
     if (toTool) {
@@ -5842,7 +5856,7 @@ export class CanvasStore {
   private mergeBoxes(target: string, names: string[]) {
     const kind = this.get(target)?.asset?.kind
     const merging = names.filter((one) => one !== target)
-    const edit = this.step(`Merged ${merging.join(", ")} into ${target}`, [target, ...merging])
+    const edit = this.step(`Merged ${merging.join(", ")} into ${target}`, [target, ...merging], undefined, SCOPE_CANVAS, undefined, true)
     const merged: string[] = []
     const rest: string[] = []
     for (const name of merging) {
@@ -6075,11 +6089,35 @@ export class CanvasStore {
 
   // ─── Undo & Redo ──────────────────────────────────────────────────────────
 
-  private step(words: string, names: string[], edit: string = crypto.randomUUID()): string {
+  /** History scope for single-node internal edits on `name`: `"node:<box_id>"`, falling back to `"node_name:<key>"` while unacked. */
+  nodeScopeFor(name: string): string {
+    const rec = this.get(name)
+    const boxId = rec?.serverAsset?.id || rec?.asset?.id
+    if (boxId) return `node:${boxId}`
+    return `node_name:${nameKey(rec?.serverName ?? rec?.localName ?? name)}`
+  }
+
+  /** Active history scope: `"canvas"` in free-roam mode, or `"node:<box_id>"` when focused on a node. */
+  activeHistoryScope(): string {
+    const focused = this.focusedName.get()
+    return focused ? this.nodeScopeFor(focused) : SCOPE_CANVAS
+  }
+
+  private step(
+    words: string,
+    names: string[],
+    edit: string = crypto.randomUUID(),
+    scope: string = SCOPE_CANVAS,
+    nodeId?: NodeId,
+    touchesAsset: boolean = scope !== SCOPE_CANVAS,
+  ): string {
     const before = this.early.get(edit) ?? []
     this.early.delete(edit)
     this.history.did({
       edit,
+      scope,
+      nodeId,
+      touchesAsset,
       words,
       before: [
         ...before,
@@ -6089,8 +6127,12 @@ export class CanvasStore {
     return edit
   }
 
-  newStep(words: string, names: string[] = [], edit?: string): string {
-    return this.step(words, names, edit)
+  private stepNode(name: string, words: string, edit?: string): string {
+    return this.step(words, [name], edit, this.nodeScopeFor(name), this.idOf(name), true)
+  }
+
+  newStep(words: string, names: string[] = [], edit?: string, scope: string = SCOPE_CANVAS, nodeId?: NodeId, touchesAsset: boolean = scope !== SCOPE_CANVAS): string {
+    return this.step(words, names, edit, scope, nodeId, touchesAsset)
   }
 
   private offer(edit: string, message: string): number {
@@ -6117,12 +6159,14 @@ export class CanvasStore {
     }
   }
 
-  undo(target = this.history.nextUndo()?.target) {
-    if (target) this.historyStep(target, true)
+  undo(target?: Target) {
+    const resolved = target ?? this.history.nextUndo(this.activeHistoryScope())?.target
+    if (resolved) this.historyStep(resolved, true)
   }
 
-  redo(target = this.history.nextRedo()?.target) {
-    if (target) this.historyStep(target, false)
+  redo(target?: Target) {
+    const resolved = target ?? this.history.nextRedo(this.activeHistoryScope())?.target
+    if (resolved) this.historyStep(resolved, false)
   }
 
   private historyStep(target: Target, back: boolean) {
@@ -6136,13 +6180,19 @@ export class CanvasStore {
     const shown = this.showStep(target, back)
     this.history.mark(target, back)
     const verb = back ? "undo" : "redo"
+    const body: HistoryStep = {
+      ...(target.entry !== undefined ? { entry: target.entry } : {}),
+      ...(target.edit !== undefined ? { edit: target.edit } : {}),
+      ...(target.scope !== undefined ? { scope: target.scope } : {}),
+    }
+    const refreshScope = target.scope ?? this.history.scopeOf(target)
     const note = this.note(`${back ? "Undone" : "Redone"}: ${words}`, undefined, {
       action: { label: back ? "Redo" : "Undo", run: () => (back ? this.redo(target) : this.undo(target)) },
     })
     this.stepped = note
     this.outbox.add<HistoryStepped>({
       changes: this.changedBy(target),
-      send: (once, action, heard) => this.client[verb](id, target, { once, action, heard }),
+      send: (once, action, heard) => this.client[verb](id, body, { once, action, heard }),
       done: (answer, at) => {
         shown.settle(at)
         if (answer.lost?.length) {
@@ -6151,7 +6201,7 @@ export class CanvasStore {
             action: { label: back ? "Redo" : "Undo", run: () => (back ? this.redo(target) : this.undo(target)) },
           })
         }
-        this.history.read()
+        this.history.read(refreshScope)
       },
       refused: (error) => {
         shown.release()
@@ -6159,10 +6209,12 @@ export class CanvasStore {
         dismiss(note)
         if (error instanceof ApiError && error.body.code === "history_unknown" && target.edit) {
           this.history.forget(target.edit)
+        } else if (error instanceof ApiError && error.body.code === "history_conflict") {
+          this.note(error.message, error)
         } else {
           this.note(`Couldn't ${verb} ${words}`, error)
         }
-        this.history.read()
+        this.history.read(refreshScope)
       },
     })
   }
@@ -6200,10 +6252,16 @@ export class CanvasStore {
     if (back) {
       step.after = step.before.map((held) => this.snap((held.node && this.nameOfId(held.node)) || held.name))
     }
-    return step.after && !back ? this.showAs(step.after, step.edit) : back ? this.showAs(step.before, step.edit) : { settle: () => {}, release: () => {} }
+    const touchesAsset = step.touchesAsset ?? step.scope !== SCOPE_CANVAS
+    return step.after && !back
+      ? this.showAs(step.after, step.edit, step.scope, touchesAsset)
+      : back
+        ? this.showAs(step.before, step.edit, step.scope, touchesAsset)
+        : { settle: () => {}, release: () => {} }
   }
 
-  private showAs(snaps: Snap[], edit: string): { settle(at?: number): void; release(): void } {
+  private showAs(snaps: Snap[], edit: string, scope: string = SCOPE_CANVAS, touchesAsset: boolean = scope !== SCOPE_CANVAS): { settle(at?: number): void; release(): void } {
+    const touchesCanvas = scope === SCOPE_CANVAS
     const overlays: Array<{ id: NodeId } & ReturnType<CanvasStore["overlayPatch"]>> = []
     const backIds: NodeId[] = []
     const hidden: Array<{ id: NodeId; serverName: string }> = []
@@ -6213,7 +6271,7 @@ export class CanvasStore {
     for (const snap of snaps) {
       const existing = (snap.node ? this.getById(snap.node) : undefined) ?? this.get(snap.name)
       if (!snap.record) {
-        if (!existing) continue
+        if (!touchesCanvas || !existing) continue
         const serverName = existing.serverName ?? existing.localName
         this.applyOverlayEvent(existing.id, {
           type: "user_delete",
@@ -6228,6 +6286,7 @@ export class CanvasStore {
         continue
       }
       if (!existing) {
+        if (!touchesCanvas) continue
         const restoreId = snap.node ?? this.allocId()
         const restoreRow = snap.row ?? cardOfPose(snap.record.pose)
         this.restoreSnapshot(
@@ -6243,7 +6302,7 @@ export class CanvasStore {
         backIds.push(restoreId)
         continue
       }
-      if (existing.localName !== snap.name) {
+      if (touchesCanvas && existing.localName !== snap.name) {
         const from = existing.localName
         this.applyOverlayEvent(existing.id, {
           type: "user_rename",
@@ -6256,7 +6315,7 @@ export class CanvasStore {
         renamed.push({ id: existing.id, from, to: snap.name })
       }
       const cur = this.getById(existing.id)!
-      if (snap.record.asset && cur.asset) {
+      if (touchesAsset && snap.record.asset && cur.asset) {
         clearTimeout(this.pauses.get(cur.id))
         this.pauses.delete(cur.id)
         this.typedFrom.delete(cur.id)
@@ -6267,7 +6326,7 @@ export class CanvasStore {
         this.reshape(cur.localName)
         this.keepWords(cur.id)
       }
-      if (snap.row && !sameCard(snap.row, cardOfPose(cur.pose))) {
+      if (touchesCanvas && snap.row && !sameCard(snap.row, cardOfPose(cur.pose))) {
         this.serverRows?.set(cur.localName, snap.row)
         const latest = this.getById(cur.id)!
         const attached_to = snap.row.attached_to?.trim() || undefined
@@ -6853,7 +6912,7 @@ export class CanvasStore {
 
   setShape(name: string, control: BoxField, width: number | undefined, shape: string) {
     const held = this.valueOf(name, control.field)
-    const edit = this.step(`Reshaped ${name}`, [name])
+    const edit = width !== undefined ? this.step(`Reshaped ${name}`, [name], undefined, SCOPE_CANVAS, undefined, true) : this.stepNode(name, `Reshaped ${name}`)
     if (held !== shape) void this.setField(name, control.field, shape, edit)
     this.patchUi(name, { shape: undefined })
     if (width !== undefined) this.setWidth(name, width, true, edit)
@@ -6973,7 +7032,7 @@ export class CanvasStore {
     return (this.state?.orphans ?? []).some((orphan) => nameKey(orphan.name) === key)
   }
 
-  place<T extends { name: string; etag?: string; kept?: Record<string, Card | null> }>(
+  place<T extends { name: string; id?: string; etag?: string; kept?: Record<string, Card | null> }>(
     wanted: string,
     spec: PlaceSpec,
     dropped: Card,
@@ -6988,7 +7047,7 @@ export class CanvasStore {
     return this.placeAll([{ wanted, spec, dropped }], one, refused, more)[0]
   }
 
-  placeAll<T extends { name: string; etag?: string }>(
+  placeAll<T extends { name: string; id?: string; etag?: string }>(
     boxes: { wanted: string; spec: PlaceSpec; dropped: Card }[],
     ask: (at: Card[], write: Write, pushes: Pushes, fields: AssetPatch["fields"][], names: string[]) => Promise<{ made: T[]; kept?: Record<string, Card | null> }>,
     refused: (error: unknown) => void,
@@ -7113,14 +7172,18 @@ export class CanvasStore {
           }
           const final = this.getById(id)
           if (!final) return
-          if (made.etag && final.asset) {
-            const withEtag = { ...final.asset, etag: made.etag }
+          if ((made.etag || made.id) && final.asset) {
+            const withMeta = {
+              ...final.asset,
+              ...(made.etag ? { etag: made.etag } : {}),
+              ...(made.id ? { id: made.id } : {}),
+            }
             this.commitRecord({
               ...final,
-              asset: withEtag,
+              asset: withMeta,
               overlay:
                 final.overlay.kind === "creating"
-                  ? { ...final.overlay, initialAsset: withEtag }
+                  ? { ...final.overlay, initialAsset: withMeta }
                   : final.overlay,
             })
           }

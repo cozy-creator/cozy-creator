@@ -211,8 +211,10 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
             super::video_timeline::check(folder, said.as_deref(), value, None)?;
         }
         folder.edit(|written| written.added(&name, &asked.tool, &fields).map(drop))?;
-        let etag = folder.reading_boxes(|written| written.get(&name).map(Boxed::etag))?.ok_or_else(|| own_lines(&name))?;
-        Ok(AssetMade { name, etag, kept })
+        let (box_id, etag) = folder
+            .reading_boxes(|written| written.get(&name).map(|held| (held.id.clone(), held.etag())))?
+            .ok_or_else(|| own_lines(&name))?;
+        Ok(AssetMade { name, id: box_id, etag, kept })
     })
 }
 
@@ -313,8 +315,10 @@ pub(super) async fn copy(
             Ok(())
         }))?;
         let made = pairs.iter().map(|(_, name, _)| -> Result<AssetMade, Error> {
-            let etag = folder.reading_boxes(|written| written.get(name).map(Boxed::etag))?.ok_or_else(|| own_lines(name))?;
-            Ok(AssetMade { name: name.clone(), etag, kept: BTreeMap::new() })
+            let (box_id, etag) = folder
+                .reading_boxes(|written| written.get(name).map(|held| (held.id.clone(), held.etag())))?
+                .ok_or_else(|| own_lines(name))?;
+            Ok(AssetMade { name: name.clone(), id: box_id, etag, kept: BTreeMap::new() })
         });
         let copied = Copied { made: made.collect::<Result<_, _>>()?, kept };
         // Its answer is kept with it, in its transaction (cl-885).

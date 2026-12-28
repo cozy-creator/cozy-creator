@@ -3274,6 +3274,7 @@ fn row(reading: &Reading, i: usize) -> Row {
     };
     Row {
         name: asset.name.clone(),
+        id: asset.id.clone(),
         standing: row_standing,
         making: vec![],
         takes: vec![],
@@ -4906,10 +4907,11 @@ fn element(project: &Project, id: &str, wanted: &str, at: Option<api::calcifer::
             Ok(())
         })?;
         history::take(folder, &name, number.get(), if file.field == "video" { "take" } else { "version" }, history::Took::Absent, history::Took::Listed);
-        Ok((name, kept))
+        let box_id = folder.reading_boxes(|written| written.get(&name).map(|held| held.id.clone()))?.unwrap_or_default();
+        Ok((name, box_id, kept))
     });
-    let (name, kept) = made.map_err(Refusal)?;
-    Ok(Imported { name, sha256: file.file.sha256, field: file.field.to_owned(), path: file.file.path, already: file.already, kept })
+    let (name, box_id, kept) = made.map_err(Refusal)?;
+    Ok(Imported { name, id: box_id, sha256: file.file.sha256, field: file.field.to_owned(), path: file.file.path, already: file.already, kept })
 }
 
 /// What measures project files, one ffprobe at a time beside the thumbnails' own turns (`thumbs::FFMPEGS`): what a page shows never

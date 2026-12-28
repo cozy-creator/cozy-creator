@@ -854,6 +854,9 @@ pub struct Import {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Imported {
     pub name: String,
+    /// Stable immutable box identity from `project.db`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub sha256: String,
     pub field: String,
     pub path: String,
@@ -1145,6 +1148,9 @@ pub enum Standing {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Asset {
     pub name: String,
+    /// Stable immutable box identity from `project.db`, preserved across renames.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     #[serde(default)]
     pub standing: Standing,
     /// The runs making a version of it now (`GET /v1/runs/{id}` says how far).
@@ -1374,6 +1380,9 @@ pub struct NewAsset {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct AssetMade {
     pub name: String,
+    /// Stable immutable box identity from `project.db`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub etag: String,
     /// Each of its `moves` another wrote since, left as it is: its row now (null: none).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2179,6 +2188,9 @@ pub struct HistoryEntry {
     pub edits: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undone: Option<Undone>,
+    /// History scope (`"canvas"` for canvas-level edits, `"node:<box_id>"` for single-node internal edits).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
 }
 
 /// When a history entry was undone, and by whom.
@@ -2203,7 +2215,7 @@ pub struct History {
     pub redo: Option<String>,
 }
 
-/// `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next.
+/// `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next (optionally scoped).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct HistoryStep {
@@ -2211,6 +2223,9 @@ pub struct HistoryStep {
     pub entry: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<String>,
+    /// Optional history scope (`"canvas"` or `"node:<box_id>"`). When set without `entry`/`edit`, steps strictly within this scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// What a step undid or redid; `already` when the entry asked was so already, or nothing was left of any.

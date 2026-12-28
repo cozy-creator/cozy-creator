@@ -14,7 +14,7 @@
 //! count on from the same one, so a merged history has numbers twice.
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
@@ -46,10 +46,143 @@ use crate::api::{Api, Refusal, parse};
 const ORBIT: &str = "orbit";
 /// `By::via` of a chat's edits.
 const CHAT: &str = "chat";
-/// How many entries a project keeps.
-const KEPT: usize = 200;
+/// History scope for canvas-level operations (create, delete, move, resize, rename, multi-node).
+pub(super) const SCOPE_CANVAS: &str = "canvas";
+/// How many entries a project keeps per scope.
+const KEPT_PER_SCOPE: usize = 200;
+/// Total history entry safety cap across all scopes in a project.
+const KEPT_TOTAL: usize = 2000;
 /// How many `GET` lists with no `limit`.
 const LISTED: usize = 50;
+
+/// Stable node-local history scope keyed by immutable `Boxed.id`, falling back to `node_name:<key>`
+/// only for legacy boxes without an id.
+pub(super) fn node_scope(id: &str, name: &str) -> String {
+    if !id.is_empty() {
+        format!("node:{id}")
+    } else {
+        format!("node_name:{}", name_key(name))
+    }
+}
+
+fn infer_scope_with_ids(changes: &[Change], ids: &BTreeMap<String, String>) -> String {
+    if changes.is_empty() {
+        return SCOPE_CANVAS.to_owned();
+    }
+    let mut single: Option<String> = None;
+    for change in changes {
+        let candidate = match change {
+            Change::Card { .. }
+            | Change::Renamed { .. }
+            | Change::Asset { before: None, .. }
+            | Change::Asset { after: None, .. } => return SCOPE_CANVAS.to_owned(),
+            Change::Asset { name, before: Some(before), after: Some(after) } => {
+                if (!before.id.is_empty() && !after.id.is_empty() && before.id != after.id)
+                    || name_key(&before.name) != name_key(&after.name)
+                {
+                    return SCOPE_CANVAS.to_owned();
+                }
+                let id = if !after.id.is_empty() {
+                    after.id.as_str()
+                } else if !before.id.is_empty() {
+                    before.id.as_str()
+                } else {
+                    ids.get(&name_key(name)).map(String::as_str).unwrap_or("")
+                };
+                node_scope(id, name)
+            }
+            Change::Fields { name, .. } | Change::Take { name, .. } | Change::Metadata { name, .. } => {
+                let id = ids.get(&name_key(name)).map(String::as_str).unwrap_or("");
+                node_scope(id, name)
+            }
+        };
+        match &single {
+            None => single = Some(candidate),
+            Some(held) if *held == candidate => {}
+            Some(_) => return SCOPE_CANVAS.to_owned(),
+        }
+    }
+    single.unwrap_or_else(|| SCOPE_CANVAS.to_owned())
+}
+
+pub(super) fn scope_of(changes: &[Change], written: &Written) -> String {
+    infer_scope(changes, Some(written))
+}
+
+pub(super) fn infer_scope(changes: &[Change], written: Option<&Written>) -> String {
+    let ids: BTreeMap<String, String> = written
+        .map(|w| w.boxes.iter().map(|held| (name_key(&held.name), held.id.clone())).collect())
+        .unwrap_or_default();
+    infer_scope_with_ids(changes, &ids)
+}
+
+fn normalize_scopes(entries: &mut [Entry], written: Option<&Written>) {
+    let mut ids: BTreeMap<String, String> = written
+        .map(|w| w.boxes.iter().map(|held| (name_key(&held.name), held.id.clone())).collect())
+        .unwrap_or_default();
+    for entry in entries.iter_mut().rev() {
+        if entry.scope.is_empty() {
+            entry.scope = infer_scope_with_ids(&entry.changes, &ids);
+        }
+        if entry.undone.is_some() {
+            continue;
+        }
+        for change in entry.changes.iter().rev() {
+            match change {
+                Change::Renamed { from, to } => {
+                    if let Some(id) = ids.remove(&name_key(to)) {
+                        ids.insert(name_key(from), id);
+                    }
+                }
+                Change::Asset { name, before, after } => {
+                    let key = name_key(name);
+                    let id = after
+                        .as_ref()
+                        .filter(|b| !b.id.is_empty())
+                        .or_else(|| before.as_ref().filter(|b| !b.id.is_empty()))
+                        .map(|b| b.id.clone());
+                    if before.is_none() && after.is_some() {
+                        ids.remove(&key);
+                    } else if let Some(id) = id {
+                        ids.insert(key, id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn trim_kept(entries: &mut Vec<Entry>) -> Vec<(String, u64)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in entries.iter() {
+        *counts.entry(entry.scope.clone()).or_default() += 1;
+    }
+    let mut excess: BTreeMap<String, usize> = counts
+        .into_iter()
+        .filter_map(|(scope, count)| count.checked_sub(KEPT_PER_SCOPE).filter(|&over| over > 0).map(|over| (scope, over)))
+        .collect();
+    let mut gone = Vec::new();
+    if !excess.is_empty() {
+        let mut kept = Vec::with_capacity(entries.len());
+        for entry in std::mem::take(entries) {
+            if let Some(drop_n) = excess.get_mut(&entry.scope)
+                && *drop_n > 0
+            {
+                *drop_n -= 1;
+                gone.push((entry.uid, entry.number));
+                continue;
+            }
+            kept.push(entry);
+        }
+        *entries = kept;
+    }
+    let over = entries.len().saturating_sub(KEPT_TOTAL);
+    if over > 0 {
+        gone.extend(entries.drain(..over).map(|entry| (entry.uid, entry.number)));
+    }
+    gone
+}
 
 /// What a take of an asset is: on its list, set aside, or not on record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +309,8 @@ pub(super) struct Entry {
     changes: Vec<Change>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undone: Option<Undone>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    scope: String,
 }
 
 impl Entry {
@@ -190,7 +325,16 @@ impl Entry {
                 names.push(change.name().to_owned());
             }
         }
-        HistoryEntry { id: self.uid.clone(), at_ms: self.at_ms, by: self.by.clone(), words: self.words.clone(), names, edits: self.edits.clone(), undone: self.undone.clone() }
+        HistoryEntry {
+            id: self.uid.clone(),
+            at_ms: self.at_ms,
+            by: self.by.clone(),
+            words: self.words.clone(),
+            names,
+            edits: self.edits.clone(),
+            undone: self.undone.clone(),
+            scope: self.scope.clone(),
+        }
     }
 
     /// `back` is what its change of that box brings back going `way`.
@@ -206,7 +350,17 @@ impl Entry {
     }
 
     fn row(&self) -> db::OpRow {
-        db::OpRow { uid: self.uid.clone(), id: self.number, at_ms: self.at_ms, by: json(&self.by), words: self.words.clone(), edits: json(&self.edits), changes: json(&self.changes), undone: self.undone.as_ref().map(json) }
+        db::OpRow {
+            uid: self.uid.clone(),
+            id: self.number,
+            at_ms: self.at_ms,
+            by: json(&self.by),
+            words: self.words.clone(),
+            edits: json(&self.edits),
+            changes: json(&self.changes),
+            undone: self.undone.as_ref().map(json),
+            scope: self.scope.clone(),
+        }
     }
 
     fn of(row: db::OpRow) -> Option<Self> {
@@ -219,6 +373,7 @@ impl Entry {
             edits: serde_json::from_str(&row.edits).unwrap_or_default(),
             changes: serde_json::from_str(&row.changes).ok()?,
             undone: row.undone.and_then(|undone| serde_json::from_str(&undone).ok()),
+            scope: row.scope,
         })
     }
 }
@@ -236,6 +391,7 @@ pub(super) fn over(was: &db::OpRow, now: &db::OpRow) -> db::OpRow {
         by: part::<By>(&was.by, &now.by),
         changes: part::<Vec<Change>>(&was.changes, &now.changes),
         undone: now.undone.as_ref().map(|now| was.undone.as_ref().map_or_else(|| now.clone(), |was| part::<Undone>(was, now))),
+        scope: if now.scope.is_empty() { was.scope.clone() } else { now.scope.clone() },
         ..now.clone()
     }
 }
@@ -278,20 +434,29 @@ impl Book {
 
 fn book(folder: &Folder) -> Arc<Book> {
     folder.book(|| {
-        let entries = match folder.ops() {
+        let mut entries: Vec<Entry> = match folder.ops() {
             Ok(rows) => rows.into_iter().filter_map(Entry::of).collect(),
             Err(error) => {
                 crate::private_io::warn_of(&folder.dir, &format!("its history can't be read ({})", error.code), || error.message.clone());
                 vec![]
             }
         };
+        if entries.iter().any(|entry| entry.scope.is_empty()) {
+            let written = folder.written().ok();
+            normalize_scopes(&mut entries, written.as_ref());
+        }
         Book { entries: Mutex::new(Arc::new(entries)), stepping: tokio::sync::Mutex::default() }
     })
 }
 
 /// `folder`'s history is `rows`: a merge brought another computer's entries, or renamed what they're about.
 pub(super) fn merged(folder: &Folder, rows: Vec<db::OpRow>) {
-    book(folder).change(|entries| *entries = rows.into_iter().filter_map(Entry::of).collect());
+    let mut entries: Vec<Entry> = rows.into_iter().filter_map(Entry::of).collect();
+    if entries.iter().any(|entry| entry.scope.is_empty()) {
+        let written = folder.written().ok();
+        normalize_scopes(&mut entries, written.as_ref());
+    }
+    book(folder).change(|held| *held = entries);
 }
 
 /// Who last changed `field` of box `name` (any of its fields with none): by an edit, or by undoing one, whichever came last. What a
@@ -340,7 +505,7 @@ pub(super) fn oldest_ms(folder: &Folder) -> Option<i64> {
 }
 
 /// `changes`, made by `by`, in `entries`: one more entry, or onto what `edits` began, if one did and it stands. The rows that change.
-fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change>, lock: Option<&Lock>) -> (Vec<db::OpRow>, Vec<(String, u64)>) {
+fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change>, written: &Written, lock: Option<&Lock>) -> (Vec<db::OpRow>, Vec<(String, u64)>) {
     let joins = entries.iter_mut().rev().find(|entry| entry.undone.is_none() && entry.edits.iter().any(|edit| edits.contains(edit)));
     if let Some(entry) = joins {
         for change in changes {
@@ -353,12 +518,14 @@ fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change
             }
         }
         entry.words = said_of(&entry.by, &entry.changes, lock);
+        entry.scope = scope_of(&entry.changes, written);
         let (number, uid, empty) = (entry.number, entry.uid.clone(), entry.changes.is_empty());
         if empty {
             entries.retain(|entry| entry.uid != uid);
             return (vec![], vec![(uid, number)]);
         }
-        return (entries.iter().filter(|entry| entry.uid == uid).map(Entry::row).collect(), vec![]);
+        let gone = trim_kept(entries);
+        return (entries.iter().filter(|entry| entry.uid == uid).map(Entry::row).collect(), gone);
     }
     let mut composed = vec![];
     changes.into_iter().for_each(|change| push(&mut composed, change));
@@ -367,11 +534,11 @@ fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change
     }
     let number = entries.last().map_or(0, |entry| entry.number) + 1;
     let words = said_of(&by, &composed, lock);
-    let entry = Entry { uid: super::new_key(), number, at_ms: now_ms(), by, words, edits, changes: composed, undone: None };
+    let scope = scope_of(&composed, written);
+    let entry = Entry { uid: super::new_key(), number, at_ms: now_ms(), by, words, edits, changes: composed, undone: None, scope };
     let row = entry.row();
     entries.push(entry);
-    let over = entries.len().saturating_sub(KEPT);
-    let gone = entries.drain(..over).map(|entry| (entry.uid, entry.number)).collect();
+    let gone = trim_kept(entries);
     (vec![row], gone)
 }
 
@@ -386,6 +553,8 @@ struct Walked<'a> {
     boxes: BTreeMap<String, Option<Boxed>>,
     /// By the name of each box that a change was to bring back, whether the last one did.
     back: BTreeMap<String, bool>,
+    /// Boxes whose creation (`Asset { before: None, after: Some(_) }`) stayed on `Way::Back`.
+    stayed_added: BTreeSet<String>,
 }
 
 impl Walked<'_> {
@@ -400,6 +569,12 @@ impl Walked<'_> {
             && way.ends(before, after).0.is_none()
         {
             self.back.insert(key.clone(), went);
+        }
+        if way == Way::Back
+            && !went
+            && matches!(change, Change::Asset { before: None, after: Some(_), .. })
+        {
+            self.stayed_added.insert(key.clone());
         }
         match change {
             Change::Asset { before, after, .. } if went => drop(self.boxes.insert(key, way.ends(before, after).1.clone())),
@@ -441,8 +616,151 @@ impl<'a> Now<'a> {
         (left, why)
     }
 
+    /// Projects a `node:*` scoped entry forward to the target box's current name (resolved by
+    /// immutable `Boxed.id`, or across standing renames for legacy `node_name:` entries) and
+    /// rewrites mentions of other boxes renamed since `entry`. Returns `Err(reasons)` when a
+    /// `node:<box_id>` box no longer exists so a new box reusing the old name is never matched.
+    fn resolved_for_node_scope(&self, entry: &Entry) -> Result<Entry, Vec<String>> {
+        let is_node_id = entry.scope.strip_prefix("node:");
+        let is_node_name = entry.scope.strip_prefix("node_name:");
+        if is_node_id.is_none() && is_node_name.is_none() {
+            return Ok(entry.clone());
+        }
+        let target_name: Option<String> = if let Some(box_id) = is_node_id {
+            match self.written.boxes.iter().find(|held| held.id == box_id) {
+                Some(held) => Some(held.name.clone()),
+                None => {
+                    let was = entry.changes.first().map(Change::name).unwrap_or("box");
+                    return Err(vec![format!("{was} is gone")]);
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut tracked: BTreeMap<String, Option<String>> = BTreeMap::new();
+        fn collect_mentions(tracked: &mut BTreeMap<String, Option<String>>, value: &Value) {
+            for mention in graph::mentions_in(value) {
+                if let Some(read) = graph::mention(&mention) {
+                    tracked.entry(name_key(read.name)).or_insert_with(|| Some(read.name.to_owned()));
+                }
+            }
+        }
+        for change in &entry.changes {
+            let name = change.name();
+            tracked.entry(name_key(name)).or_insert_with(|| Some(name.to_owned()));
+            match change {
+                Change::Fields { fields, .. } => {
+                    for (before, after) in fields.values() {
+                        collect_mentions(&mut tracked, before);
+                        collect_mentions(&mut tracked, after);
+                    }
+                }
+                Change::Asset { before, after, .. } => {
+                    for held in [before, after].into_iter().flatten() {
+                        for (_, value) in &held.fields {
+                            collect_mentions(&mut tracked, value);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for later in after(&self.entries, &entry.uid) {
+            if later.undone.is_some() {
+                continue;
+            }
+            for change in &later.changes {
+                match change {
+                    Change::Renamed { from, to } => {
+                        let from_key = name_key(from);
+                        for cur in tracked.values_mut() {
+                            if cur.as_deref().is_some_and(|n| name_key(n) == from_key) {
+                                *cur = Some(to.clone());
+                            }
+                        }
+                    }
+                    Change::Asset { name, before: Some(_), after: None } => {
+                        let gone_key = name_key(name);
+                        for cur in tracked.values_mut() {
+                            if cur.as_deref().is_some_and(|n| name_key(n) == gone_key) {
+                                *cur = None;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut moved: BTreeMap<String, String> = tracked
+            .into_iter()
+            .filter_map(|(orig_key, cur)| cur.filter(|now| name_key(now) != orig_key).map(|now| (orig_key, now)))
+            .collect();
+        if let Some(now) = &target_name {
+            for change in &entry.changes {
+                let orig_key = name_key(change.name());
+                if orig_key != name_key(now) {
+                    moved.insert(orig_key, now.clone());
+                }
+            }
+        }
+        let mention_rewrite = |said: &str| {
+            graph::mention(said).and_then(|read| {
+                let now = moved.get(&name_key(read.name))?;
+                graph::mention_moved(said, read.name, now)
+            })
+        };
+
+        let mut projected = entry.clone();
+        for change in &mut projected.changes {
+            let resolved_name = target_name
+                .clone()
+                .or_else(|| moved.get(&name_key(change.name())).cloned());
+            match change {
+                Change::Fields { name, fields } => {
+                    if let Some(now) = resolved_name {
+                        *name = now;
+                    }
+                    if !moved.is_empty() {
+                        for (key, (before, after)) in fields {
+                            rename_field_mentions(key, before, &mention_rewrite);
+                            rename_field_mentions(key, after, &mention_rewrite);
+                        }
+                    }
+                }
+                Change::Asset { name, before, after } => {
+                    if let Some(now) = &resolved_name {
+                        *name = now.clone();
+                    }
+                    for held in [before, after].into_iter().flatten() {
+                        if let Some(now) = &resolved_name {
+                            held.name = now.clone();
+                        }
+                        if !moved.is_empty() {
+                            held.fields
+                                .iter_mut()
+                                .for_each(|(key, value)| rename_field_mentions(key, value, &mention_rewrite));
+                        }
+                    }
+                }
+                Change::Take { name, .. } | Change::Metadata { name, .. } => {
+                    if let Some(now) = resolved_name {
+                        *name = now;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(projected)
+    }
+
     /// The same, and between them the changes that stay, as `entry` has them.
     fn parted(&self, entry: &Entry, way: Way) -> (Entry, Vec<Change>, Vec<String>) {
+        let entry = match self.resolved_for_node_scope(entry) {
+            Ok(projected) => projected,
+            Err(why) => return (Entry { changes: vec![], ..entry.clone() }, entry.changes.clone(), why),
+        };
+        let entry = &entry;
         let goes = |change: &mut Change, walked: &Walked, why: &mut Vec<String>| {
             let mut stays = |what: String| {
                 why.push(what);
@@ -536,7 +854,12 @@ impl<'a> Now<'a> {
             }
         };
         let (mut left, mut rest, mut why) = (entry.clone(), vec![], vec![]);
-        let mut walked = Walked { written: &self.written, boxes: BTreeMap::new(), back: BTreeMap::new() };
+        let mut walked = Walked {
+            written: &self.written,
+            boxes: BTreeMap::new(),
+            back: BTreeMap::new(),
+            stayed_added: BTreeSet::new(),
+        };
         // In the order they're put back in, as `taken`.
         let turned = |changes: &mut Vec<Change>| if way == Way::Back { changes.reverse() };
         turned(&mut left.changes);
@@ -556,9 +879,80 @@ impl<'a> Now<'a> {
             }
             went
         });
+        if way == Way::Back && !walked.stayed_added.is_empty() {
+            left.changes.retain(|change| {
+                if let Change::Card { name, before: None, after: Some(_) } = change
+                    && walked.stayed_added.contains(&name_key(name))
+                {
+                    rest.push(change.clone());
+                    return false;
+                }
+                true
+            });
+        }
         turned(&mut left.changes);
         turned(&mut rest);
         (left, rest, why)
+    }
+
+    /// Whether `now` currently holds any takes on record (`versions`, `discarded`, `unread`) or
+    /// in flight (`pending` / queued `asks`).
+    fn box_has_takes(&self, now: &Boxed) -> bool {
+        let has_lock_takes = self
+            .folder
+            .reading_lock(|lock| {
+                lock.asset(&now.name).is_some_and(|held| {
+                    (held.id.is_empty() || now.id.is_empty() || held.id == now.id) && held.has_versions()
+                })
+            })
+            .unwrap_or(false);
+        if has_lock_takes {
+            return true;
+        }
+        let key = name_key(&now.name);
+        self.folder
+            .walk_now()
+            .map(|walk| {
+                walk.pending.values().any(|pending| {
+                    if !pending.box_id.is_empty() && !now.id.is_empty() {
+                        pending.box_id == now.id
+                    } else {
+                        name_key(&pending.asset) == key
+                    }
+                }) || walk
+                    .walk
+                    .asks
+                    .iter()
+                    .flat_map(|ask| &ask.takes)
+                    .any(|take| name_key(&take.asset) == key)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Whether undoing `entry` on canvas would delete a newly created box that has since received
+    /// work (standing entries in its own node scope, takes on record or in flight, or modified
+    /// fields). Returns `"<Name> has changed since. Delete it instead."` when protected.
+    fn creation_protected(&self, entry: &Entry) -> Option<String> {
+        if entry.is_chats() {
+            return None;
+        }
+        for change in &entry.changes {
+            let Change::Asset { name, before: None, after: Some(was) } = change else { continue };
+            let Some(now) = self.written.get(name).filter(|now| was.id.is_empty() || was.id == now.id) else {
+                continue;
+            };
+            let scope = node_scope(&now.id, &now.name);
+            let legacy_scope = (!now.id.is_empty()).then(|| format!("node_name:{}", name_key(&now.name)));
+            let has_node_edits = self.entries.iter().any(|other| {
+                other.uid != entry.uid
+                    && other.undone.is_none()
+                    && (other.scope == scope || legacy_scope.as_deref() == Some(other.scope.as_str()))
+            });
+            if has_node_edits || self.box_has_takes(now) || !same_fields(was, now) {
+                return Some(format!("{} has changed since. Delete it instead.", now.name));
+            }
+        }
+        None
     }
 
     /// The boxes `entry` brings back going `way`, as the document has them: a deleted box stays in it, with what another computer wrote in it
@@ -596,22 +990,35 @@ impl<'a> Now<'a> {
         !self.left(entry, way).0.changes.is_empty()
     }
 
-    /// What a step back takes with nothing named: the newest that stands and has something left to take back.
-    fn undo_head(&self) -> Option<&Entry> {
-        self.entries.iter().rev().find(|entry| entry.undone.is_none() && self.takes(entry, Way::Back))
+    /// What a step back takes with nothing named: the newest that stands (in `scope`, if given) and has something left to take back.
+    /// In `"canvas"` scope, a protected box creation stops the walk instead of being silently skipped.
+    fn undo_head(&self, scope: Option<&str>) -> Option<&Entry> {
+        self.entries.iter().rev().find(|entry| {
+            scope.is_none_or(|s| entry.scope == s)
+                && entry.undone.is_none()
+                && (self.takes(entry, Way::Back)
+                    || (scope == Some(SCOPE_CANVAS) && self.creation_protected(entry).is_some()))
+        })
     }
 
-    /// What a step forward takes with nothing named: the last undone, unless an edit came after it.
-    fn redo_head(&self) -> Option<&Entry> {
+    /// What a step forward takes with nothing named: the last undone (in `scope`, if given), unless an edit in the same scope came after it.
+    fn redo_head(&self, scope: Option<&str>) -> Option<&Entry> {
+        let in_scope = |entry: &Entry| scope.is_none_or(|s| entry.scope == s);
         let undone_at = |entry: &Entry| entry.undone.as_ref().map_or(0, |undone| undone.at_ms);
         // Of those undone at once, the first: the last a step back took.
-        let last = self.entries.iter().rev().filter(|entry| entry.undone.is_some() && self.takes(entry, Way::Forth)).max_by_key(|entry| undone_at(entry))?;
-        let since = after(&self.entries, &last.uid).iter().any(|entry| entry.undone.is_none() && entry.at_ms > undone_at(last));
+        let last = self.entries
+            .iter()
+            .rev()
+            .filter(|entry| in_scope(entry) && entry.undone.is_some() && self.takes(entry, Way::Forth))
+            .max_by_key(|entry| undone_at(entry))?;
+        let since = after(&self.entries, &last.uid)
+            .iter()
+            .any(|entry| in_scope(entry) && entry.undone.is_none() && entry.at_ms > undone_at(last));
         (!since).then_some(last)
     }
 
-    fn told(&self) -> History {
-        History { entries: vec![], undo: self.undo_head().map(|entry| entry.uid.clone()), redo: self.redo_head().map(|entry| entry.uid.clone()) }
+    fn told(&self, scope: Option<&str>) -> History {
+        History { entries: vec![], undo: self.undo_head(scope).map(|entry| entry.uid.clone()), redo: self.redo_head(scope).map(|entry| entry.uid.clone()) }
     }
 }
 
@@ -955,7 +1362,7 @@ pub(super) async fn record(request: Request, next: Next) -> Response {
 }
 
 /// What the entry of an act that made `made` will be, its rows in `extra`: none when no edit's request is making it.
-pub(super) fn composed(folder: &Folder, made: Vec<Made>, extra: &mut db::Extra) -> Option<Vec<Entry>> {
+pub(super) fn composed(folder: &Folder, made: Vec<Made>, written: &Written, extra: &mut db::Extra) -> Option<Vec<Entry>> {
     let editing = EDITING.try_with(|editing| editing.borrow().clone()).ok()?;
     if editing.quiet || made.is_empty() {
         return None;
@@ -979,7 +1386,7 @@ pub(super) fn composed(folder: &Folder, made: Vec<Made>, extra: &mut db::Extra) 
     let lock = approves.then(|| folder.lock().ok()).flatten();
     let book = book(folder);
     let mut entries = Vec::clone(&book.entries());
-    let (rows, gone) = add(&mut entries, editing.by, editing.edits, changes, lock.as_ref());
+    let (rows, gone) = add(&mut entries, editing.by, editing.edits, changes, written, lock.as_ref());
     extra.ops.extend(rows);
     extra.ops_gone.extend(gone);
     Some(entries)
@@ -1030,6 +1437,7 @@ pub(super) fn prepare_system_entry(
     let book = book(folder);
     let mut entries = Vec::clone(&book.entries());
     let number = entries.last().map_or(0, |entry| entry.number) + 1;
+    let scope = scope_of(&changes, after);
     let entry = Entry {
         uid: super::new_key(),
         number,
@@ -1039,11 +1447,11 @@ pub(super) fn prepare_system_entry(
         edits: vec![edit_tag.to_owned()],
         changes,
         undone: None,
+        scope,
     };
     let row = entry.row();
     entries.push(entry);
-    let over = entries.len().saturating_sub(KEPT);
-    let gone = entries.drain(..over).map(|entry| (entry.uid, entry.number)).collect();
+    let gone = trim_kept(&mut entries);
     folder.write_ops(vec![row], gone)?;
     Ok(Some(entries))
 }
@@ -1052,7 +1460,7 @@ pub(super) fn prepare_system_entry(
 pub(super) fn tell(folder: &Folder) {
     let Ok(now) = Now::of(folder, book(folder).entries()) else { return };
     let said = |entry: Option<&Entry>| entry.map(|entry| Box::new(entry.listed()));
-    crate::events::history(&project_id(&folder.dir), said(now.undo_head()), said(now.redo_head()));
+    crate::events::history(&project_id(&folder.dir), said(now.undo_head(None)), said(now.redo_head(None)));
 }
 
 // The routes
@@ -1060,14 +1468,24 @@ pub(super) fn tell(folder: &Folder) {
 #[derive(Deserialize)]
 pub(super) struct Listing {
     limit: Option<usize>,
+    scope: Option<String>,
 }
 
 /// `GET /v1/projects/{id}/history`.
 pub(super) async fn list(State(api): State<Arc<Api>>, Path(id): Path<String>, Query(asked): Query<Listing>) -> Result<Json<History>, Refusal> {
     let project = api.projects.get(&api, &id)?;
     let now = Now::of(&project.folder, book(&project.folder).entries()).map_err(Refusal)?;
-    let limit = asked.limit.unwrap_or(LISTED).clamp(1, KEPT);
-    Ok(Json(History { entries: now.entries.iter().rev().take(limit).map(Entry::listed).collect(), ..now.told() }))
+    let scope = asked.scope.as_deref().filter(|s| !s.is_empty());
+    let limit = asked.limit.unwrap_or(LISTED).clamp(1, KEPT_PER_SCOPE);
+    let entries = now
+        .entries
+        .iter()
+        .rev()
+        .filter(|entry| scope.is_none_or(|s| entry.scope == s))
+        .take(limit)
+        .map(Entry::listed)
+        .collect();
+    Ok(Json(History { entries, ..now.told(scope) }))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1107,8 +1525,9 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
     let id = project.id.clone();
     let book = book(&project.folder);
     let _one = book.stepping.lock().await;
+    let scope = asked.scope.as_deref().filter(|s| !s.is_empty());
     let already = |now: &Now| {
-        let History { undo, redo, .. } = now.told();
+        let History { undo, redo, .. } = now.told(scope);
         HistoryStepped { entries: vec![], already: true, lost: vec![], undo, redo }
     };
     let now = Now::of(&project.folder, book.entries()).map_err(Refusal)?;
@@ -1128,15 +1547,23 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
         let mut entry = entry.clone();
         now.as_documented(&mut entry, way)?;
         let entry = &entry;
+        if way == Way::Back
+            && scope == Some(SCOPE_CANVAS)
+            && let Some(reason) = now.creation_protected(entry)
+        {
+            return Err(Error::new(Kind::Conflict, "history_conflict", reason).next("cozy open"));
+        }
+        let projected = now.resolved_for_node_scope(entry);
+        let expected_changes = projected.as_ref().map(|e| &e.changes).unwrap_or(&entry.changes);
         let (left, rest, passed) = now.parted(entry, way);
-        // One that is named goes back whole, or is refused with the reason: only the one whose turn it is goes back in part, and a chat's,
-        // where a person can't name less.
-        let early = way == Way::Back && !entry.is_chats() && left.changes != entry.changes && now.undo_head().is_none_or(|head| head.uid != entry.uid);
+        // One that is named goes back whole, or is refused with the reason: only the one whose turn it is (in its requested scope,
+        // or project-wide when unscoped) goes back in part, and a chat's, where a person can't name less.
+        let early = way == Way::Back && !entry.is_chats() && left.changes != *expected_changes && now.undo_head(scope).is_none_or(|head| head.uid != entry.uid);
         if named && (left.changes.is_empty() || early) {
             return Err(conflict(entry, passed.first().map_or("it changed since", String::as_str), way, !left.changes.is_empty()));
         }
         if left.changes.is_empty() {
-            return Ok((None, HistoryStepped { lost: passed, ..already(&now) }));
+            return Ok((None, vec![], HistoryStepped { lost: passed, ..already(&now) }));
         }
         // A step that only changed or emptied a text that stands against another's: that one is still told of.
         for change in &left.changes {
@@ -1152,9 +1579,11 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             }
         }
         let bare = taken(&api, &project, &id, &left, way, follows).map_err(|Refusal(why)| why)?;
+        let moved_names = left.listed().names;
         // What it passed over isn't the entry's any more, so a step the other way doesn't look for it. A chat's still stands, as an entry
-        // of its own: it can go back once what came after it did.
-        let mut marked = left;
+        // of its own: it can go back once what came after it did. When the whole projected entry applied cleanly, keep the original
+        // un-projected `entry` so cross-box mentions aren't permanently rewritten if a later rename is undone.
+        let mut marked = if left.changes == *expected_changes && rest.is_empty() { entry.clone() } else { left };
         let mut stands = None;
         let mut except: Vec<String> = vec![];
         if entry.is_chats() && !rest.is_empty() {
@@ -1164,7 +1593,8 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
                     except.push(name.to_owned());
                 }
             }
-            stands = Some(Entry { uid: super::new_key(), words: said_of(&entry.by, &rest, None), edits: vec![], changes: rest, undone: entry.undone.clone(), ..entry.clone() });
+            let rest_scope = scope_of(&rest, &written);
+            stands = Some(Entry { uid: super::new_key(), words: said_of(&entry.by, &rest, None), edits: vec![], changes: rest, undone: entry.undone.clone(), scope: rest_scope, ..entry.clone() });
         }
         if entry.is_chats() && way == Way::Forth {
             marked.words = said_of(&marked.by, &marked.changes, None);
@@ -1177,20 +1607,20 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
         project.folder.write_ops(stands.iter().chain([&marked]).map(Entry::row).collect(), vec![])?;
         let mut entries = Vec::clone(&now.entries);
         put_in(&mut entries, stands.as_ref(), &marked);
-        let History { undo, redo, .. } = Now::of(&project.folder, Arc::new(entries))?.told();
+        let History { undo, redo, .. } = Now::of(&project.folder, Arc::new(entries))?.told(scope);
         let lost = bare.into_iter().map(|held| held.said).chain(passed).collect();
         let answer = HistoryStepped { entries: vec![marked.listed()], already: false, lost, undo, redo };
         // Its answer is kept with it, in its transaction (cl-885).
         super::keyed::answering(StatusCode::OK, &answer);
-        Ok((Some((stands, marked)), answer))
+        Ok((Some((stands, marked)), moved_names, answer))
     });
-    let (marked, answer) = stepped.map_err(Refusal)?;
+    let (marked, moved_names, answer) = stepped.map_err(Refusal)?;
     if let Some((stands, marked)) = marked {
         book.change(|entries| put_in(entries, stands.as_ref(), &marked));
         tell(&project.folder);
     }
     drop(walking);
-    for name in answer.entries.iter().flat_map(|entry| &entry.names) {
+    for name in &moved_names {
         project.walker.lock().expect("walker lock").moved(name);
     }
     super::draft_takes::boxes_moved(&project);
@@ -1209,7 +1639,7 @@ fn put_in(entries: &mut Vec<Entry>, stands: Option<&Entry>, marked: &Entry) {
 fn chosen(now: &Now, asked: &HistoryStep, way: Way) -> Result<Option<Entry>, Error> {
     let entries = &now.entries;
     let stands = |entry: &Entry| entry.undone.is_none() == (way == Way::Back);
-    let unknown = |what: String| Error::new(Kind::NotFound, "history_unknown", format!("This project's history has no {what}. It keeps only the last {KEPT} edits.")).next("cozy open");
+    let unknown = |what: String| Error::new(Kind::NotFound, "history_unknown", format!("This project's history has no {what}. It keeps only the last {KEPT_PER_SCOPE} edits per scope.")).next("cozy open");
     let one = |entry: Option<&Entry>, what: String| match entry {
         None => Err(unknown(what)),
         Some(entry) if stands(entry) => Ok(Some(entry.clone())),
@@ -1221,9 +1651,10 @@ fn chosen(now: &Now, asked: &HistoryStep, way: Way) -> Result<Option<Entry>, Err
     if let Some(edit) = &asked.edit {
         return one(entries.iter().rev().find(|entry| entry.edits.contains(edit)), format!("edit {edit}"));
     }
+    let scope = asked.scope.as_deref().filter(|s| !s.is_empty());
     let head = match way {
-        Way::Back => now.undo_head(),
-        Way::Forth => now.redo_head(),
+        Way::Back => now.undo_head(scope),
+        Way::Forth => now.redo_head(scope),
     };
     match head {
         Some(entry) => Ok(Some(entry.clone())),
@@ -1288,6 +1719,7 @@ fn purged_boxes(folder: &Folder, entry: &Entry, way: Way) -> Result<Vec<Bare>, E
 
 fn conflict(entry: &Entry, what: &str, way: Way, in_part: bool) -> Error {
     let verb = way.verb();
+    let what = what.trim_end_matches('.');
     let error = Error::new(Kind::Conflict, "history_conflict", format!("Can't {verb} \"{}\": {what}.", entry.words)).next("cozy open");
     if in_part { error.remedy(format!("Undo the edits after it first, then {verb} this one again.")) } else { error }
 }
@@ -1369,3 +1801,7 @@ fn put(api: &Arc<Api>, project: &Arc<Project>, id: &str, change: &Change, way: W
         }
     }
 }
+
+#[cfg(test)]
+#[path = "history_scope_tests.rs"]
+mod scope_tests;
