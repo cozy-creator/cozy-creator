@@ -32,7 +32,7 @@ A box is a name and its fields, as `POST /v1/projects/{id}/assets` writes them a
 | `kyogre_art`, a dropped file: a hidden hash, and words for what mentions it | `{"approved": "65b436d4f9a3", "description": "The original art of Kyogre."}` |
 | `kyogre`, made and approved: it holds that file | `{"tool": "qwen-image-2/image", "prompt": "<style> <kyogre_art> as a realistic creature, front and back on one sheet.", "aspect_ratio": "3:2", "approved": "2aee8c40753d"}` |
 | `clash`, a shot | `{"tool": "minimax-h3/generate", "lora": [{"ref": "hf://someone/wushu", "strength": 0.8}], "prompt": "<style>\n[summary]\n<kyogre> and <groudon> fight on <coast>.\n\n[detailed_description]\n<groudon> slams the ground as in <stomp:48-120>.", "duration_s": 14, "first_frame": "<coast.2>"}` |
-| `edit`, free, with no machine | `{"tool": "cozy/edit", "fps": 24, "tracks": [{"clips": ["<awaken>", {"video": "<erupt>", "in": 12, "out": 132}, {"image": "<title_card>", "frames": 48}]}]}` |
+| `edit`, free, with no machine | `{"tool": "cozy/edit", "fps": 24, "timeline": {"tracks": [{"clips": [{"clip": "<awaken>"}, {"clip": "<erupt>", "in": 12, "out": 132}, {"clip": "<title_card>", "frames": 48}]}]}}` |
 
 ## What the platform reads
 
@@ -186,9 +186,9 @@ The model of every chat box, if it can call functions, has Cozy's: it reads, cha
 
 The package `cozy` is reserved: Calcifer runs it itself, free, with no machine, when it is rendered by name. An edit reads what each asset stands on, and leaves out one with no version yet. Approving one of its versions puts that film at the root. The same edit isn't rendered again: it says `(unchanged)`, and a deleted `.mp4` or `.otio` comes back at the next render. Each different edit is a version, holding its film, its timeline and the clips that made it.
 
-- **`cozy/edit`:** `tracks: [{clips}]`, one track for now, and a clip's place in the list is its place in the film. A clip is `<name>`, all of it; `{video: <name>, in: 12, out: 132}`, frames at its `fps` (24 by default) counted from 0, `out` exclusive; or `{image: <name>, frames: 48}`, 3 s with no `frames`. On the wire these are `timeline: {tracks: [{clips: [{clip: "<name>", in, out, frames}]}]}`. Sound comes with each clip. It writes `<name>.mp4` and `<name>.otio` at the root. A clip that can't be had, has no version yet, or names nothing is left out with a warning; the rest is cut, and the next render cuts it whole. A clip here that ffprobe can't read fails the edit, and the film that stands stays.
+- **`cozy/edit`:** `timeline: {tracks: [{clips}]}`, one track for now, and a clip's place in the list is its place in the film. A clip is `{clip: <name>}`, all of it; with `in: 12, out: 132`, frames at its `fps` (24 by default) counted from 0, `out` exclusive; or a still, `{clip: <name>, frames: 48}`, 3 s with no `frames`. Sound comes with each clip. It writes `<name>.mp4` and `<name>.otio` at the root. A clip that can't be had, has no version yet, or names nothing is left out with a warning; the rest is cut, and the next render cuts it whole. A clip here that ffprobe can't read fails the edit, and the film that stands stays.
 - **The canvas:** `aspect_ratio` and `resolution: 1440p` on it. Every clip fills it, center-cropped, a still's transparency going to black. A take at another rate is retimed. With no `resolution`, it's the first take's own size when that is the aspect but for a model's rounding, so such takes join with no encode.
-- **`cozy/frame`:** `{tool: cozy/frame, video: <clash>, at: 3}` is one frame of a video.
+- **`cozy/frame`:** one frame of a video, `{tool: cozy/frame, video: <clash>, at: 3}`. It's for projects that have one: `cozy apply` makes no new one.
 
 ## Runs
 

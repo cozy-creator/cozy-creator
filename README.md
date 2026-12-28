@@ -121,7 +121,7 @@ cozy doctor          # checks this computer; --fix repairs
 | `relayvsr` | `upscale` | RelayVSR: enlarges videos to 1080p, 1440p or 2160p |
 | `qwen3`, `qwen3.5`, `qwen4` | `ask`, `caption`, `write` | Qwen's language models: answer, describe pictures and videos, write |
 
-`cozy/edit` cuts videos and pictures into one film (`.mp4` and `.otio`), and `cozy/frame` takes one frame out of a video. Both run on your computer, on every system, and need no GPU.
+`cozy/edit` cuts videos and pictures into one film (`.mp4` and `.otio`). It runs on your computer, on every system, and needs no GPU.
 
 ---
 
