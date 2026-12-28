@@ -614,7 +614,7 @@ async fn hints_on_what_is_worn(req: &mut Request<'_>, [neutral, smile]: &[Image;
             Some("second") => "smiling",
             _ => return Ok(()),
         };
-        req.warn("photos", format!("Only the photo with the {only} face shows something worn on the head or face, and so does the face sheet. Photos that agree make a better one."));
+        req.warn("photos", format!("Only the photo with the {only} face shows something worn on the head or face, so the two halves of the face sheet differ. Photos that agree make a better one."));
     }
     Ok(())
 }
@@ -1328,7 +1328,7 @@ mod tests {
         assert_eq!(said(1, Ok(free), r#"{"answer":"first"}"#), Vec::<String>::new());
         assert_eq!(said(2, Ok(free), same), Vec::<String>::new());
         for (worn, face) in [(r#"{"answer":"first"}"#, "calm"), (r#"{"answer":"second"}"#, "smiling")] {
-            assert_eq!(said(2, Ok(free), worn), [format!("Only the photo with the {face} face shows something worn on the head or face, and so does the face sheet. Photos that agree make a better one.")]);
+            assert_eq!(said(2, Ok(free), worn), [format!("Only the photo with the {face} face shows something worn on the head or face, so the two halves of the face sheet differ. Photos that agree make a better one.")]);
         }
     }
 }
