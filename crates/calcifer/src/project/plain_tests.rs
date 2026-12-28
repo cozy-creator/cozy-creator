@@ -434,7 +434,7 @@ fn speculative_enhance_queues_on_busy_machine_and_withdraws_on_refresh_cl1855() 
             ..Default::default()
         });
         api.machines.stream_test_frame("rental", frame);
-        let listed = api.machines.list(&[project.id.clone()]).unwrap();
+        let listed = api.machines.list_for(false, &[project.id.clone()]).await.unwrap().machines;
         let rental_pic = listed.iter().find(|m| m.name == "rental").unwrap();
         let queued_live = rental_pic
             .status
@@ -481,7 +481,7 @@ fn speculative_enhance_queues_on_busy_machine_and_withdraws_on_refresh_cl1855() 
         })
         .await
         .expect("withdrawn Batch run must be canceled promptly");
-        let listed_after = api.machines.list(&[project.id.clone()]).unwrap();
+        let listed_after = api.machines.list_for(false, &[project.id.clone()]).await.unwrap().machines;
         let rental_after = listed_after.iter().find(|m| m.name == "rental").unwrap();
         assert!(
             !rental_after
