@@ -301,12 +301,12 @@ impl SpatialRgbGuide {
                         let (r, g, b, a) = if composite_rgba {
                             let a = pixels[off + 3];
                             (
-                                strassen_media::image::composite_channel_over_white(pixels[off], a),
-                                strassen_media::image::composite_channel_over_white(
+                                crate::white(pixels[off], a),
+                                crate::white(
                                     pixels[off + 1],
                                     a,
                                 ),
-                                strassen_media::image::composite_channel_over_white(
+                                crate::white(
                                     pixels[off + 2],
                                     a,
                                 ),
@@ -344,12 +344,12 @@ impl SpatialRgbGuide {
                         let (r, g, b, a) = if composite_rgba {
                             let a = pixels[off + 3];
                             (
-                                strassen_media::image::composite_channel_over_white(pixels[off], a),
-                                strassen_media::image::composite_channel_over_white(
+                                crate::white(pixels[off], a),
+                                crate::white(
                                     pixels[off + 1],
                                     a,
                                 ),
-                                strassen_media::image::composite_channel_over_white(
+                                crate::white(
                                     pixels[off + 2],
                                     a,
                                 ),
@@ -1874,7 +1874,7 @@ pub fn prune_white_margin_tokens_guide(
     //    teeth, hats, or eyes enclosed inside a subject are 100% unreachable and NEVER pruned.
     let mut border_white = vec![false; total_tokens];
     let mut queue = VecDeque::new();
-    for y in 0..height {
+    for y in 0..height.div_ceil(2) {
         for x in 0..width {
             if !is_border_cell(y, x, height, width) {
                 continue;
