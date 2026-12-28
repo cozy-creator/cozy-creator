@@ -44,12 +44,14 @@ registerHooks({
   },
 })
 
-const { isNewVideo, makesShots, onTimeline, planFromWords } = await import("../src/canvas/timeline/opens.ts")
+const { isNewVideo, makesShots, onTimeline, timelineFromWords } = await import("../src/canvas/timeline/opens.ts")
 const { tooLong, validPlanV2 } = await import("../src/canvas/timeline/videoPlan.ts")
 
 const H3 = "_/minimax-h3/generate"
 const box = (fields = {}, asset = {}, ui = {}) => ({ id: "b", localName: "Walk", overlay: { kind: "idle" }, ui, asset: { name: "Walk", kind: "video", tool: H3, fields, ...asset } })
 const plan = { version: 2, fps: { num: 24, den: 1 }, frames: 0, shots: [], clips: [] }
+
+const planFromWords = (view) => timelineFromWords(view).video_timeline
 
 describe("which video boxes open with the timeline (cl-1847)", () => {
   it("one that has a timeline, and a new, empty H3 box", () => {
@@ -57,6 +59,10 @@ describe("which video boxes open with the timeline (cl-1847)", () => {
     assert.ok(isNewVideo(box()))
     assert.ok(isNewVideo(box({ node_kind: "video", prompt: "  ", lora: [], quality: "full", turbo: false })), "Quality and Turbo are on the timeline's page, too")
     assert.ok(onTimeline(box({}, {}, { newTimeline: true })))
+  })
+
+  it("a new one that gets another model isn't on it any more", () => {
+    assert.ok(!onTimeline(box({}, { tool: "_/ltx-2.5/generate" }, { newTimeline: true })))
   })
 
   it("no other: not one with words, a picture or a take, and no other tool's", () => {
@@ -82,6 +88,11 @@ describe("which video boxes open with the timeline (cl-1847)", () => {
     assert.ok(validPlanV2(pinned))
     assert.deepEqual(pinned.shots[0].keyframes.map((k) => [k.image, Math.round(k.at_s * 24)]), [["<Pier>", 0], ["<Boat>", 48], ["<Sea>", 119]])
     assert.equal("seed" in pinned.shots[0], false)
+
+    // What its first shot has, the box has no more: Calcifer gives a box's own pictures to whichever shot opens and closes the video, and its seed to all.
+    const fields = timelineFromWords(box({ prompt: "Fog", first_frame: "<Pier>", last_frame: "<Sea>", seed: 41, quality: "full", aspect_ratio: "9:16" }))
+    assert.deepEqual({ ...fields, video_timeline: 0 }, { video_timeline: 0, first_frame: null, last_frame: null, seed: null })
+    assert.deepEqual(Object.keys(timelineFromWords(box({ prompt: "Fog" }))), ["video_timeline"])
 
     const long = planFromWords(box({ prompt: "Fog", duration_s: 40 }))
     assert.ok(validPlanV2(long) && !tooLong(long) && long.frames === 960, "one long shot stays whole")

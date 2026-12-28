@@ -73,6 +73,8 @@ describe("What a render makes, said before it's paid (cl-1847)", () => {
     const three = shotButton(plan, "seg2", will, [], ["seg3"])
     assert.deepEqual(three, { label: "Render 3 shots", title: "Street needs a picture of Harbour and Window, so those are rendered first.", makes: ["seg1", "seg3", "seg2"] })
     assert.equal(shotButton(plan, "seg3", will, [], []).refused, "Window has no script yet.")
+    const loop = "Harbour and Street wait for each other."
+    assert.equal(shotButton(plan, "seg1", { video: { shots: [], refused: loop }, shots: {} }, [], []).refused, loop)
     assert.ok(shotButton(plan, "seg9", will, [], []).refused, "one that Calcifer hasn't got yet isn't rendered on a guess")
   })
 

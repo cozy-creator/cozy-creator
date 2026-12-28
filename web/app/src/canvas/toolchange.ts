@@ -5,6 +5,8 @@ import { isEditMention } from "./ranges"
 import { madeHere, toolName } from "./shown"
 import { indefiniteArticle, mentionsIn, rowsIn, textsIn } from "./text"
 import { toolFitsNode } from "./palette"
+import { isAutoTool } from "./autoRoute"
+import { FIELD, timelineTool } from "./timeline/opens"
 
 // What a tool going on, off or swapped does to a box, worked out here so the box shows it at once. Calcifer does the same to the file (`with_tool`). A tool coming
 // off takes its fields and what they held with it (Paul, 11-06), and Undo puts them back; its pictures, takes, approval and description stay. This holds no state.
@@ -185,7 +187,7 @@ export function migratePromptField(fields: Fields, from: Tool | undefined, to: T
 /**
  * Maps every non-null key in `fields` that is declared `hidden` on either `from` or `to`
  * (excluding platform `OWN` keys and `"prompt"`) to `null`, so switching tools never carries
- * stale hidden (e.g. inferable) overrides across models (`cl-1844`).
+ * stale hidden (e.g. inferable) overrides across models (`cl-1844`). A timeline goes, too, where `to` makes no shots of one: Calcifer would render it all the same.
  */
 export function hiddenFieldsClearedOnSwitch(
   fields: Fields,
@@ -205,6 +207,7 @@ export function hiddenFieldsClearedOnSwitch(
       cleared[field] = null
     }
   }
+  if (fields[FIELD] != null && to && !isAutoTool(to.id) && !timelineTool(to.id)) cleared[FIELD] = null
   return cleared
 }
 const nounOf = (kind: string) => (kind === "video" ? "take" : "version")
@@ -303,6 +306,7 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   // in the field it reads them from. Never copy hidden (e.g. inferable) fields across tool switches (cl-1844).
   const asks = new Set(tool.fields.filter((field) => !field.hidden).map((field) => field.field))
   const { kept: addOns, lost } = addOnsOn(fields, from, tool)
+  if (fields[FIELD] != null && !timelineTool(tool.id)) lost.push("its timeline")
   const send: Fields = { ...initial, ...hiddenFieldsClearedOnSwitch(fields, from, tool), node_kind: tool.makes }
   for (const field of Object.keys(fields)) {
     if (!asks.has(field) && !OWN.includes(field) && field !== "prompt") send[field] = null

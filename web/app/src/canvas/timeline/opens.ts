@@ -9,9 +9,9 @@ import { addShotAndClip, initialPlanV2, maxKeyframeSeconds, rateOf, type ShotKey
 export const FIELD = "video_timeline"
 const TOOL = "minimax-h3/generate"
 
-/** Whether a video box's tool makes shots of a timeline out of words. */
-export const makesShots = (asset: Asset | null | undefined): boolean =>
-  asset?.kind === "video" && !asset.timeline && typeof asset.tool === "string" && canonicalToolId(asset.tool) === TOOL
+/** Whether `tool` makes shots of a timeline out of words. */
+export const timelineTool = (tool: string | null | undefined): boolean => typeof tool === "string" && canonicalToolId(tool) === TOOL
+export const makesShots = (asset: Asset | null | undefined): boolean => asset?.kind === "video" && !asset.timeline && timelineTool(asset.tool)
 
 /** What the timeline's page shows of the box itself, and what kind of box it is: set, nothing is lost there. */
 const SHOWN = new Set(["quality", "turbo", "node_kind", "starred"])
@@ -26,8 +26,9 @@ export function isNewVideo(view: NodeRecord): boolean {
 
 export const hasTimeline = (view: NodeRecord | undefined): boolean => view?.asset?.kind === "video" && !view.asset.timeline && valueIn(view, FIELD) != null
 
-/** `ui.newTimeline` is set as a new box is opened: one whose words are only cleared to be written anew stays on its page. */
-export const onTimeline = (view: NodeRecord | undefined): boolean => hasTimeline(view) || Boolean(view?.ui.newTimeline)
+/** `ui.newTimeline`: it shows, empty. So does a new box's as it's opened, and one whose last shot was taken out; a box whose words are only cleared
+ * to be written anew stays on its page. */
+export const onTimeline = (view: NodeRecord | undefined): boolean => hasTimeline(view) || Boolean(view?.ui.newTimeline && makesShots(view.asset))
 
 /** Whether Focus shows `view`'s timeline or its chat, and not a failed take or an orbit of it. */
 export function isVideoTimelineNode(view: NodeRecord | undefined): boolean {
@@ -36,9 +37,16 @@ export function isVideoTimelineNode(view: NodeRecord | undefined): boolean {
   return !(file && (orbitOf(file) || onlyHere(file.sha256)))
 }
 
-/** The timeline that an H3 box's own words make: one shot of them, of its length and seed, and with its pictures. What else the box says (Quality,
- * Turbo, sound) goes for all its shots. */
-export function planFromWords(view: NodeRecord): VideoPlanV2 {
+/** What a box keeps for itself no longer once its first shot has it: each later shot would get it as well. */
+const MOVED = ["first_frame", "last_frame", "keyframes", "seed"]
+
+/** An H3 box's fields once its own words are its timeline's first shot, of its length and seed, and with its pictures. What else the box says
+ * (Quality, Turbo, sound) goes for all its shots. */
+export function timelineFromWords(view: NodeRecord): { [FIELD]: VideoPlanV2; [moved: string]: unknown } {
+  return { [FIELD]: planFromWords(view), ...Object.fromEntries(MOVED.filter((field) => valueIn(view, field) != null).map((field) => [field, null])) }
+}
+
+function planFromWords(view: NodeRecord): VideoPlanV2 {
   const plan = initialPlanV2(undefined, 0)
   const fps = rateOf(plan)
   const seconds = Number(valueIn(view, "duration_s") ?? valueIn(view, "duration")) || 5

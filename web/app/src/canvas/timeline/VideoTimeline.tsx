@@ -645,7 +645,7 @@ function TimelineWorkspace({
       )
       const long = next && tooLong(next)
       if (long) {
-        say(`${shotDisplayLabel(long)} is longer than 15 seconds, so it can only stand alone. Shorten it first, or render it: that divides it.`)
+        say(`${shotDisplayLabel(long)} is longer than 15 seconds, so it can only stand alone. Shorten it first.`)
         return false
       }
       const persisted = isEmptyPayload ? null : next
@@ -655,6 +655,7 @@ function TimelineWorkspace({
       }
       if (draft) store.setDraft(current.localName, FIELD, persisted)
       else void store.setField(current.localName, FIELD, persisted)
+      if (!persisted) store.patchUi(current.localName, { newTimeline: true })
       return true
     },
     [store, view.id, saved],
@@ -994,7 +995,13 @@ function TimelineWorkspace({
     else store.run(name, { videoMakes: wholeVideo.makes })
   }
 
-  const handleRenderShot = (shotId: string, makes?: string[]) => store.run(name, { videoShot: shotId, videoMakes: makes })
+  const handleRenderShot = (shotId: string, makes?: string[]) => {
+    // Regenerated, it's to be another film: with the seed it was made from it would be the same one.
+    if (shotById(plan, shotId)?.seed != null && playingFilmForShot(films, shotId)) {
+      commitPlan({ ...plan, shots: plan.shots.map(({ seed, ...shot }) => (shot.id === shotId || seed == null ? shot : { ...shot, seed })) })
+    }
+    store.run(name, { videoShot: shotId, videoMakes: makes })
+  }
 
   const handleChooseFilm = (filmId: string) => {
     const projectId = store.projectId
