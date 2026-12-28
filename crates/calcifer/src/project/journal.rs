@@ -44,6 +44,8 @@ impl RunOwner {
     pub(crate) fn open(&self, attached: bool, known: bool) -> OpenProject { OpenProject { project: Arc::downgrade(&self.project), controller: self.controller.clone(), attached, known } }
     pub(crate) fn same_view(&self, other:&Self)->bool { Arc::ptr_eq(&self.project,&other.project) }
     pub(crate) fn project_id(&self) -> &str { &self.project.id }
+    /// `Project::step`, refused once the project is stopped: what it owes is sent by whoever opens it next.
+    pub(crate) fn step(&self) -> store::Result<super::Unended> { self.project.step().ok_or_else(|| StoreError::Locked("project_not_open".into())) }
     pub(crate) fn key(&self) -> String { self.project.key() }
     pub(crate) fn root(&self) -> &std::path::Path { &self.project.root }
     /// The keys of the rentals its renders order.

@@ -265,7 +265,7 @@ struct Tasks {
 }
 
 /// One of a project's tasks, until it has ended or been dropped.
-struct Unended(Arc<AtomicUsize>);
+pub(crate) struct Unended(Arc<AtomicUsize>);
 
 impl Drop for Unended {
     fn drop(&mut self) {
@@ -1862,6 +1862,19 @@ impl Project {
         tasks.stopped = true;
         std::mem::take(&mut tasks.going).iter().for_each(tokio::task::AbortHandle::abort);
     }
+
+    /// What a blocking thread does for it, which no abort reaches: a stop waits for it as for a task (`has_stopped`). None: it's stopped.
+    fn step(&self) -> Option<Unended> {
+        let tasks = self.tasks.lock().expect("tasks lock");
+        if tasks.stopped {
+            return None;
+        }
+        tasks.left.fetch_add(1, Ordering::AcqRel);
+        Some(Unended(tasks.left.clone()))
+    }
+
+    /// Whether it's stopped (`stops`): each of its tasks ends at its next wait.
+    fn is_stopped(&self) -> bool { self.tasks.lock().expect("tasks lock").stopped }
 
     /// Whether nothing goes on for it any more, once it's stopped (`stops`): waited for until `until`.
     fn has_stopped(&self, until: Instant) -> bool {
@@ -8698,6 +8711,10 @@ impl Walk {
         let run = match sent {
             Ok(run) => run,
             Err(error) => {
+                // Refused as the project stopped, which is no failure of it: the walk ends here, and the next start owes it (`owe_unsent`).
+                if self.project.is_stopped() {
+                    return std::future::pending().await;
+                }
                 self.folder().update_walk(|walk| {
                     walk.pending.remove(key);
                 })?;
