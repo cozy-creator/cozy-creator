@@ -4929,12 +4929,11 @@ mod model_need_tests {
         assert_eq!(ask("7.0", &["model"]).unwrap_err().code, "model_arch_unsupported");
         assert_eq!(ask_of(&names_a_part, "5.0", &[]).unwrap_err().code, "model_arch_unsupported");
         let experts = "can't run: its model's experts are stored in a way that this version of Cozy doesn't read. Install it again from its original files.";
-        for refused in [ask("8.0", &[]), ask("10.0", &[]), ask("9.0", &["model"]), ask_of(&names_a_part, "9.0", &[])] {
+        for refused in [ask("8.0", &[]), ask("10.0", &[]), ask("9.0", &[]), ask("9.0", &["model"]), ask_of(&names_a_part, "9.0", &[])] {
             let refused = refused.unwrap_err();
             assert!(refused.code == "model_arch_unsupported" && refused.message.contains(experts), "{}", refused.message);
         }
-        // Its other part runs.
-        ask("9.0", &[]).unwrap();
+        // Its other part runs, if a person names it: the loader takes the first one it knows.
         ask("9.0", &["text_encoder"]).unwrap();
         ask_of(&names_a_part, "2.0", &[]).unwrap();
     }

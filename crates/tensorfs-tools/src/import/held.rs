@@ -217,12 +217,15 @@ pub fn cant_load(archs: &Archs, parts: &[LoadPart], again: &str) -> Option<Strin
         return Some(experts(part.name));
     }
     let loaded = archs.get("*").filter(|_| !parts.is_empty())?;
-    let one_of: Vec<&LoadPart> = parts.iter().filter(|part| may_run(loaded, part)).collect();
-    match (one_of.as_slice(), parts) {
-        ([], [part]) => Some(kind(part.name)),
-        ([], _) => Some("none of its parts is of a kind that this version of Cozy can run here.".into()),
-        ([first, ..], _) => one_of.iter().all(|part| !part.readable).then(|| experts(first.name)),
+    if !parts.iter().any(|part| may_run(loaded, part)) {
+        return Some(match parts {
+            [part] => kind(part.name),
+            _ => "none of its parts is of a kind that this version of Cozy can run here.".into(),
+        });
     }
+    // The loader takes the first one it knows, whatever its experts look like.
+    let taken = parts.iter().find(|part| loaded.iter().any(|loaded| loaded == part.arch))?;
+    (!taken.readable).then(|| experts(taken.name))
 }
 
 /// Refuses a model of an architecture that `archs` rule out, or some of whose parts are in encodings no kernel computes with.
