@@ -1230,7 +1230,7 @@ pub(crate) fn load_composed_checkpoint_loras(
     let tensor_meta: BTreeMap<&str, &tensorfs::format::Tensor> =
         comp.tensors.iter().map(|t| (t.key.as_str(), t)).collect();
 
-    let mut ordered_aliases: Vec<(String, String, bool, f32)> = Vec::new();
+    let mut ordered_aliases: Vec<(String, String, bool, f64)> = Vec::new();
     for (idx, ad) in graph.adapters.iter().enumerate() {
         if !ad.component.is_empty() && ad.component != component {
             continue;
@@ -1242,14 +1242,15 @@ pub(crate) fn load_composed_checkpoint_loras(
             } else {
                 ad.reference.clone()
             };
-            ordered_aliases.push((alias, label, ad.pdd, ad.strength as f32));
+            ordered_aliases.push((alias, label, ad.pdd, ad.strength));
         }
     }
     for alias in layers_by_alias.keys() {
         if !ordered_aliases.iter().any(|(a, _, _, _)| a == alias) {
             let strength = layers_by_alias[alias]
-                .first()
-                .map_or(1.0, |l| l.strength as f32);
+                .iter()
+                .find(|l| l.strength != 0.0)
+                .map_or(0.0, |l| l.strength);
             ordered_aliases.push((alias.clone(), alias.clone(), false, strength));
         }
     }
@@ -1280,13 +1281,37 @@ pub(crate) fn load_composed_checkpoint_loras(
 
     let mut out = Vec::with_capacity(ordered_aliases.len());
     for (alias, label, explicit_pdd, adapter_strength) in ordered_aliases {
+        let strength = adapter_strength as f32;
+        if !adapter_strength.is_finite() || !strength.is_finite() {
+            return Err(Error::Weights(format!(
+                "composed view adapter {label:?} ({alias}) has non-finite strength {adapter_strength}"
+            )));
+        }
         let is_pdd = explicit_pdd || pdd_alias.as_deref() == Some(alias.as_str());
         let Some(entries) = layers_by_alias.get(&alias) else {
             continue;
         };
+        for entry in entries {
+            if !entry.strength.is_finite()
+                || !(entry.strength as f32).is_finite()
+                || !entry.alpha.is_finite()
+                || !(entry.alpha as f32).is_finite()
+            {
+                return Err(Error::Weights(format!(
+                    "composed view layer {:?} ({alias}) has non-finite alpha/strength ({}, {})",
+                    entry.target, entry.alpha, entry.strength
+                )));
+            }
+        }
+        if strength == 0.0 {
+            continue;
+        }
         let mut deltas = Vec::with_capacity(entries.len());
         let mut any_dora = false;
         for entry in entries {
+            if entry.strength == 0.0 {
+                continue;
+            }
             let target = canonicalize_module_key(&entry.target);
             if is_pdd && target == "proj_out" {
                 continue;
@@ -1336,11 +1361,13 @@ pub(crate) fn load_composed_checkpoint_loras(
             } else {
                 LoraFormat::StandardLora
             };
-            let eff_alpha = if adapter_strength.abs() > 1e-12 {
-                (entry.alpha * entry.strength / f64::from(adapter_strength)) as f32
-            } else {
-                entry.alpha as f32
-            };
+            let eff_alpha = (entry.alpha * entry.strength / f64::from(strength)) as f32;
+            if !eff_alpha.is_finite() {
+                return Err(Error::Weights(format!(
+                    "composed view layer {:?} ({alias}) effective alpha overflowed f32 (alpha={}, strength={}, adapter_strength={strength})",
+                    entry.target, entry.alpha, entry.strength
+                )));
+            }
             deltas.push(LoraLayerDelta::new(
                 target, ds[1], us[0], entry.rank, eff_alpha, down, up, dora_mag, fmt,
             )?);
@@ -1350,11 +1377,6 @@ pub(crate) fn load_composed_checkpoint_loras(
                 LoraFormat::Dora
             } else {
                 LoraFormat::StandardLora
-            };
-            let strength = if adapter_strength.is_finite() && adapter_strength != 0.0 {
-                adapter_strength
-            } else {
-                1.0
             };
             out.push(ComposedCheckpointLora {
                 name: label.clone(),
@@ -1749,12 +1771,79 @@ mod tests {
         // Legacy graph with `scale` (missing `strength`) fails loudly instead of defaulting to 0.0.
         let bad_ck = make_ck(serde_json::json!({
             "adapters": [{"ref": "a/look@0.1.0", "scale": 0.75, "component": "transformer"}],
-            "layers": [layer]
+            "layers": [layer.clone()]
         }));
         let err = load_composed_checkpoint_loras(&bad_ck, "transformer", false).unwrap_err();
         assert!(
             err.to_string().contains("strength"),
             "missing `strength` must fail loudly, got: {err}"
+        );
+
+        // Zero-strength adapter (`strength: 0.0`) is skipped cleanly instead of promoting to `1.0`.
+        let zero_adapter_ck = make_ck(serde_json::json!({
+            "adapters": [{"ref": "a/muted@0.1.0", "strength": 0.0, "component": "transformer"}],
+            "layers": [{
+                "component": "transformer",
+                "target": "proj_a",
+                "adapter": "adapter_0",
+                "rank": 1,
+                "alpha": 2.0,
+                "strength": 0.0
+            }]
+        }));
+        assert!(
+            load_composed_checkpoint_loras(&zero_adapter_ck, "transformer", false)
+                .unwrap()
+                .is_empty(),
+            "zero-strength adapter must be skipped, not promoted to 1.0"
+        );
+
+        // Non-zero adapter with all zero-strength layers is also skipped cleanly.
+        let zero_layer_ck = make_ck(serde_json::json!({
+            "adapters": [{"ref": "a/muted@0.1.0", "strength": 1.0, "component": "transformer"}],
+            "layers": [{
+                "component": "transformer",
+                "target": "proj_a",
+                "adapter": "adapter_0",
+                "rank": 1,
+                "alpha": 2.0,
+                "strength": 0.0
+            }]
+        }));
+        assert!(
+            load_composed_checkpoint_loras(&zero_layer_ck, "transformer", false)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Non-finite `f32` overflow on adapter or layer strength fails loudly (never promotes to `1.0`).
+        let overflow_adapter_ck = make_ck(serde_json::json!({
+            "adapters": [{"ref": "a/bad@0.1.0", "strength": 1e40, "component": "transformer"}],
+            "layers": [layer]
+        }));
+        let err = load_composed_checkpoint_loras(&overflow_adapter_ck, "transformer", false)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("non-finite"),
+            "non-finite adapter strength must fail loudly, got: {err}"
+        );
+
+        let overflow_layer_ck = make_ck(serde_json::json!({
+            "adapters": [{"ref": "a/bad@0.1.0", "strength": 0.0, "component": "transformer"}],
+            "layers": [{
+                "component": "transformer",
+                "target": "proj_a",
+                "adapter": "adapter_0",
+                "rank": 1,
+                "alpha": 2.0,
+                "strength": 1e40
+            }]
+        }));
+        let err = load_composed_checkpoint_loras(&overflow_layer_ck, "transformer", false)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("non-finite"),
+            "non-finite layer strength must fail loudly even when adapter strength is 0.0, got: {err}"
         );
     }
 

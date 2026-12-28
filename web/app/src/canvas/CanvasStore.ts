@@ -363,8 +363,9 @@ function nextTake(rec: NodeRecord & { asset: Asset }, main: MainFile): { number:
   const only = asset.prefixes?.length ? null : shownOf(rec, true)
   const alone = only ? [{ number: 1, prefix: "", main: only }] : []
   const number = Math.max(projectNodeTakes(rec).highestNumber, alone.length) + 1
+  const created_at_ms = Date.now()
   const row = (now: Asset) => {
-    const prefixes = [...(now.prefixes?.length ? now.prefixes : alone).filter((held) => held.number !== number), { number, prefix: "", main }]
+    const prefixes = [...(now.prefixes?.length ? now.prefixes : alone).filter((held) => held.number !== number), { number, prefix: "", main, created_at_ms }]
     return { prefixes, versions: prefixes.length, last_number: Math.max(now.last_number, number) }
   }
   return { number, row }
@@ -1223,7 +1224,8 @@ export class CanvasStore {
     const cur = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
     const drafts = held.heard.map((take): DraftTake => ({ id: take.id, number: take.number, createdAt: take.at_ms, tool: take.tool ?? null, fields: snapshotDraftFields(take.fields) }))
     const active = held.heard.find((take) => take.active)?.id ?? null
-    const next = followBox({ drafts, activeDraftId: active, nextNumber: Math.max(cur.nextNumber, ...drafts.map((draft) => draft.number + 1)) }, this.liveSeedFor(rec))
+    const nextNumber = drafts.reduce((max, draft) => Math.max(max, draft.number), 0) + 1
+    const next = followBox({ drafts, activeDraftId: active, nextNumber }, this.liveSeedFor(rec))
     if (deepEqualDraftValue(cur, next)) return
     if (drafts.length) this.draftTakes.set(id, next)
     else this.draftTakes.delete(id)
@@ -1328,10 +1330,11 @@ export class CanvasStore {
       const live = this.liveSeedFor(rec)
       const active = cur.activeDraftId ?? state.drafts.find((draft) => draft.id === state.activeDraftId && saysSame(draft, live))?.id ?? null
       const more = state.drafts.filter((draft) => !cur.drafts.some((has) => has.id === draft.id))
+      const merged = [...cur.drafts, ...more].sort((a, b) => (b.createdAt - a.createdAt) || (b.number - a.number))
       this.draftTakes.set(rec.id, {
-        drafts: [...cur.drafts, ...more].sort((a, b) => b.number - a.number),
+        drafts: merged,
         activeDraftId: active,
-        nextNumber: Math.max(cur.nextNumber, state.nextNumber),
+        nextNumber: merged.reduce((max, draft) => Math.max(max, draft.number), 0) + 1,
       })
       // The box was changed elsewhere since: what it says now is a draft of its own.
       if (state.activeDraftId && !active) this.ensureDraftForId(rec.id, false)
@@ -1391,7 +1394,7 @@ export class CanvasStore {
   }
 
   private highestTakeNumberOf(rec: NodeRecord): number {
-    return projectNodeTakes(rec, this.draftTakes.get(rec.id)?.drafts ?? []).highestNumber
+    return projectNodeTakes(rec).highestNumber
   }
 
   /** Unless a switch is next (`keep` false), a box that refused a draft's words is read again first. */
@@ -2509,25 +2512,6 @@ export class CanvasStore {
     const nextFetching = snapshot.fetching.get(asset.name)
     // A take this page showed before Calcifer had it (a crop) is there already.
     const nextSlid = renderRes.slid !== undefined && !prev.asset?.prefixes?.some((held) => held.number === renderRes.slid) ? renderRes.slid : cur.ui.slid
-    let nextTakeSlots = cur.ui.takeSlots
-    if (cur.ui.takeSlots) {
-      const landedIds = new Set<string>(
-        (asset.prefixes ?? []).map((p) => p.id).filter((x): x is string => Boolean(x)),
-      )
-      const suppressedIds = renderRes.render.suppressedTakes
-      let changed = false
-      const kept: Record<string, number> = {}
-      for (const [takeId, slotNum] of Object.entries(cur.ui.takeSlots)) {
-        if (!landedIds.has(takeId) && !suppressedIds.has(takeId)) {
-          kept[takeId] = slotNum
-        } else {
-          changed = true
-        }
-      }
-      if (changed) {
-        nextTakeSlots = Object.keys(kept).length ? kept : undefined
-      }
-    }
     const uiChanged =
       Boolean(cur.ui.queued) !== nextQueued ||
       cur.ui.noRoom !== nextNoRoom ||
@@ -2539,8 +2523,7 @@ export class CanvasStore {
       cur.ui.hereWords !== nextHereWords ||
       cur.ui.continuing !== nextContinuing ||
       cur.ui.continuingFps !== nextContinuingFps ||
-      cur.ui.slid !== nextSlid ||
-      cur.ui.takeSlots !== nextTakeSlots
+      cur.ui.slid !== nextSlid
     const nextRun = renderRes.updateRun ? renderRes.nextRun : cur.run
     const recordChanged =
       uiChanged ||
@@ -2564,7 +2547,6 @@ export class CanvasStore {
             continuing: nextContinuing,
             continuingFps: nextContinuingFps,
             slid: nextSlid,
-            takeSlots: nextTakeSlots,
           }
         : cur.ui
 
@@ -3570,7 +3552,6 @@ export class CanvasStore {
     if (!also.videoSpan && !also.pickup && rec.ui.continuing && also.question === undefined) also = { ...also, pickup: rec.ui.continuing }
     const wasEditingDraft = !also.videoSpan && Boolean(rec.ui.hereWords) && !watched(rec)
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
-    const submittingSlotNumber = submittingDraftId ? this.draftTakeById(key, submittingDraftId)?.number : undefined
 
     const take = also.take ?? newTakeId()
     if (!also.videoSpan && !also.take) this.aims.set(id, take)
@@ -3589,10 +3570,9 @@ export class CanvasStore {
       return
     }
 
-    // Convert the draft slot in place into the newly queued/running take (Owner decision 2026-12-18):
-    // remove the draft entry BEFORE adding the optimistic take, anchor its original `vN` slot number
-    // so the rendering take never jumps above higher-numbered takes, and immediately exit editable
-    // prompt mode (`words = false`) for every asset kind (image, video, audio, text tool).
+    // Remove the promoted draft BEFORE adding the optimistic take, stamp its creation time so it
+    // sits at the exact chronological position it will hold once Calcifer replies (`cl-1854`), and
+    // immediately exit editable prompt mode (`words = false`) for every asset kind.
     if (submittingDraftId) {
       const curDrafts = this.draftTakes.get(id)
       if (curDrafts) {
@@ -3603,13 +3583,10 @@ export class CanvasStore {
       }
     }
 
+    const askedAt = Date.now()
     this.updateRecord(id, (cur) => ({
       ...cur,
-      render: addOptimisticTake(cur.render, take, also.characterLook),
-      ui:
-        submittingSlotNumber !== undefined
-          ? { ...cur.ui, takeSlots: { ...cur.ui.takeSlots, [take]: submittingSlotNumber } }
-          : cur.ui,
+      render: addOptimisticTake(cur.render, take, also.characterLook, askedAt),
     }))
 
     const aimed = this.aims.get(id) === take
@@ -3620,7 +3597,7 @@ export class CanvasStore {
     this.clearAssetLevelFailures(id, asset)
     this.updateRecord(id, (cur) => ({
       ...cur,
-      render: startRenderOverlay(cur.render, { takeId: take, characterLook: also.characterLook }),
+      render: startRenderOverlay(cur.render, { takeId: take, characterLook: also.characterLook, createdAt: askedAt }),
       ui: {
         ...cur.ui,
         waiting: undefined,

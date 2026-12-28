@@ -1842,3 +1842,156 @@ fn white_margins_stay_where_they_are_meant() {
     let edit_ref = H3ReferenceInput { is_edit: true, ..base_ref };
     assert!(!has_margins_to_cut(InferenceProfile::Fast, &edit_ref));
 }
+
+#[test]
+fn lossless_attention_pins_in_h3_block_attention_approx() {
+    use strassen::SmArch;
+    use strassen::adapter::{AttentionBackend, ModelWorkload};
+    use strassen::kernels::QuantLane;
+    use crate::plugin_video_req::h3_turbo_sparse_schedule;
+    use crate::runner::H3DitBlockSpec;
+
+    let make_spec = |policy: AttentionPolicy, step_idx: usize, global_seq_len: usize| {
+        let mut outliers = vec![false; 50];
+        outliers[45] = true;
+        H3DitBlockSpec {
+            segments: Vec::new(),
+            step_idx,
+            total_steps: 8,
+            global_seq_len,
+            protected_prefix: 128,
+            attn_policy: policy,
+            outlier_key_blocks: outliers,
+            sequence_parallel: false,
+            ff_stripes: 1,
+            fold_norm_weights: false,
+        }
+    };
+
+    // 1. Pinning any 16-bit lossless backend on a Fast Sol policy (where `dense_step_backend`
+    //    was `Int8Mma`) updates `dense_step_backend` and forces `Approx::Exact` on all 50 blocks.
+    let fast_sol = AttentionPolicy::from_sparse_schedule(
+        h3_turbo_sparse_schedule(InferenceProfile::Fast),
+        InferenceProfile::Fast,
+        SmArch::Sm120,
+    );
+    assert_eq!(fast_sol.dense_step_backend, AttentionBackend::Int8Mma);
+    for pin in [
+        AttentionBackend::Auto,
+        AttentionBackend::Cudnn,
+        AttentionBackend::FlashAttention,
+        AttentionBackend::Fp16Accum,
+    ] {
+        let pinned = fast_sol.clone().with_validated_backend(pin, SmArch::Sm120).unwrap();
+        assert_eq!(pinned.dense_step_backend, pin);
+        for step_idx in [0usize, 5usize] {
+            let spec = make_spec(pinned.clone(), step_idx, 48_000);
+            for blk in 0..50 {
+                assert_eq!(
+                    spec.block_attention_approx(blk),
+                    Approx::Exact,
+                    "lossless pin {pin:?} leaked non-Exact attention at step={step_idx} blk={blk}"
+                );
+            }
+        }
+    }
+
+    // Even a manually constructed non-sparse lossless policy with stale `dense_step_backend = Int8Mma`
+    // must never consult `dense_step_backend`.
+    let stale_dense_backend = fast_sol.clone().with_backend(AttentionBackend::Cudnn);
+    assert_eq!(stale_dense_backend.dense_step_backend, AttentionBackend::Int8Mma);
+    let stale_spec = make_spec(stale_dense_backend, 0, 48_000);
+    for blk in 0..50 {
+        assert_eq!(stale_spec.block_attention_approx(blk), Approx::Exact);
+    }
+
+    // 2. Default non-sparse ImageDit (`Int8Mma`) keeps `Approx::Int8Dense` unchanged on 1 MP images
+    //    (e.g. 1024 tokens), while an explicit lossless pin switches it to `Approx::Exact`.
+    let img_pol = AttentionPolicy::from_table_for_lane(
+        ModelWorkload::ImageDit,
+        InferenceProfile::Quality,
+        SmArch::Sm120,
+        QuantLane::Int8ConvRot,
+    );
+    assert_eq!(img_pol.backend, AttentionBackend::Int8Mma);
+    let short_spec = make_spec(img_pol.clone(), 0, 1024);
+    assert_eq!(short_spec.block_attention_approx(0), Approx::Exact);
+    assert_eq!(short_spec.block_attention_approx(1), Approx::Exact);
+    assert_eq!(short_spec.block_attention_approx(45), Approx::Exact);
+    assert_eq!(short_spec.block_attention_approx(10), Approx::Int8Dense);
+
+    let pinned_img = img_pol
+        .with_validated_backend(AttentionBackend::Cudnn, SmArch::Sm120)
+        .unwrap();
+    let short_pinned = make_spec(pinned_img, 0, 1024);
+    for blk in 0..50 {
+        assert_eq!(short_pinned.block_attention_approx(blk), Approx::Exact);
+    }
+}
+
+#[test]
+fn export_h3_av_context_sidecar_exports_on_audio_only_carried_context() {
+    use cozy_plugin_spec::ModelInputs as _;
+    let input = cozy_model_catalog::models::minimax_h3::GenerateInput::from_wire_value(
+        json!({"prompt": {"text": "Ocean waves."}}),
+    )
+    .unwrap();
+    let Ok(MinimaxH3PreparedRequest::Standard(mut req)) =
+        crate::plugin_video_req::prepare_generate_request(&input, (None, None))
+    else {
+        panic!("expected Standard request");
+    };
+    (req.width, req.height) = (128, 128);
+    req.export_av_context = true;
+    req.successor_carry_frames = 22;
+    req.successor_carry_audio = true;
+
+    let video: Mp4Probe = serde_json::from_value(json!({
+        "width": 128, "height": 128, "fps_num": 24, "fps_den": 1, "frame_count": 124,
+        "duration_secs": null, "has_audio": true, "time_base": [1, 24], "metadata": {},
+    }))
+    .unwrap();
+    let decoded = H3DecodedMuxResult {
+        mp4_bytes: vec![],
+        video,
+        num_frames: 124,
+        seams: vec![],
+        sound_warning: None,
+        composite_warning: None,
+        composite_report: None,
+        video_ncthw_f32: vec![0.25; 24 * 37 * 8 * 8],
+        f_lat: 37,
+        h_lat: 8,
+        w_lat: 8,
+    };
+    let n_aud = crate::continuation::audio_ticks(124) as usize;
+    let sample = H3DenoiseOutput {
+        target_video_f32: vec![],
+        target_audio_f32: vec![0.1; 2 * n_aud * 32],
+        target_audio_rows: 2 * n_aud,
+        target_audio_cols: 32,
+    };
+    // Audio-only carried input (`carried_frames == 0`, `carried_audio == true`): head_frames() = 24,
+    // delivered = 100, sample = 124 (`Carry::new(0, true)`).
+    let meta = H3PostDenoiseMeta {
+        effective_num_frames: 124,
+        deliver_start_frame: 24,
+        deliver_end_frame: 124,
+        carried_frames: 0,
+        carried_audio: true,
+        ..Default::default()
+    };
+    let (latents, prov) = export_h3_av_context_sidecar(
+        &MinimaxH3Config::fl2va(),
+        &req,
+        &H3RequestAdapterBundle::default(),
+        &sample,
+        &decoded,
+        &meta,
+    )
+    .unwrap();
+    assert!(prov.is_some());
+    let bytes = latents.expect("audio-only carried context must export AVContext sidecar");
+    let ctx = AVContext::decode_safetensors(&bytes).unwrap();
+    assert_eq!(ctx.carry(), Carry::new(22, true).unwrap());
+}

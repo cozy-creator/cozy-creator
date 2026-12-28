@@ -1846,6 +1846,7 @@ impl Machines {
             machine.addresses = self.local.reach_addresses();
             machine.peers = self.local.admitted_peers();
             machine.pairing_open_until_ms = self.local.pairing_open_until_ms();
+            machine.disk_full = if self.local.running() { None } else { self.local.disk_full(false) };
         }
         if self.peer_needs_pairing(row) {
             machine.needs_pairing = true;
@@ -3201,7 +3202,15 @@ pub(crate) async fn remove_model(
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Json<wire::RemovedModel>, Refusal> {
     let asked: wire::RemoveModel = crate::api::parse(&body?)?;
-    let row = api.machines.named_now(&name).await.map_err(Refusal)?;
+    let row = match api.machines.named_now(&name).await {
+        // On a full disk it can't: a person makes room by removing one all the same (cl-1857).
+        Err(why) if why.code == crate::local::START_FAILED => {
+            let removed = api.machines.local.remove_unstarted(&asked.model).await.map_err(Refusal)?.ok_or(Refusal(why))?;
+            api.calcifer.machine_changed();
+            return Ok(Json(removed));
+        }
+        row => row.map_err(Refusal)?,
+    };
     let (row, link) = api.machines.linked(&row.name).map_err(Refusal)?;
     match link.remove_model(&asked).await {
         Ok(removed) => {
