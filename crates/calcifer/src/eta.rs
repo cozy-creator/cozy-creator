@@ -112,14 +112,16 @@ struct Track {
 }
 
 impl Took {
-    /// A completed run's phases, by its machine's start (ms) and how it ended there; none without its executor's `measurements`.
+    /// A completed run's phases, by its machine's start (ms) and how it ended there. One that waited for its calls has none, as they
+    /// hold the waits: it's timed as a whole, without them (cl-1822). So is a `.wasm` package's, which has no `measurements`.
     pub(crate) fn of(machine: &str, started_at_ms: i64, outcome: &Outcome, megapixels: Option<f64>) -> Option<Self> {
-        if started_at_ms <= 0 || outcome.execution_ms == 0 {
+        let own_ms = outcome.execution_ms.saturating_sub(outcome.waited_ms);
+        if started_at_ms <= 0 || own_ms == 0 {
             return None;
         }
-        let measured: Measured = serde_json::from_str(outcome.measurements.as_ref()?.get()).ok()?;
-        let (started, end) = (started_at_ms as f64, started_at_ms as f64 + outcome.execution_ms as f64);
-        let attribution = measured.attribution;
+        let measured: Measured = outcome.measurements.as_ref().map_or(Ok(Measured::default()), |own| serde_json::from_str(own.get())).ok()?;
+        let (started, end) = (started_at_ms as f64, started_at_ms as f64 + own_ms as f64);
+        let attribution = if outcome.waited_ms == 0 { measured.attribution } else { Attribution::default() };
         let mut spans: Vec<(&String, &Span)> = attribution.stages.iter().filter(|(name, _)| !name.starts_with("host · ")).collect();
         spans.sort_by(|a, b| a.1.started_unix_ms.total_cmp(&b.1.started_unix_ms));
         let stages: Vec<StageTook> = spans
@@ -148,9 +150,11 @@ impl Took {
         self.lead_ms + self.stages.iter().map(|stage| stage.ms).sum::<f64>() + self.tail_ms
     }
 
-    /// Its `work` in place of its megapixels, for a run whose own is known; none where its function declared none.
+    /// Its `work` in place of its megapixels, for a run whose own is known; none where its function declared none, or where it's timed as
+    /// a whole, of which nothing scales.
     pub(crate) fn by_work(self) -> Option<Self> {
-        Some(Took { megapixels: Some(work(&self.size)?), ..self })
+        let work = work(&self.size).filter(|_| !self.stages.is_empty())?;
+        Some(Took { megapixels: Some(work), ..self })
     }
 
     /// As it would have been at `megapixels`: its steps and what follows them scale with the picture, what comes before doesn't.
@@ -299,7 +303,9 @@ impl Prior {
         };
         let chosen: Vec<(Took, bool)> = if sized.is_empty() { like.iter().map(|took| took.at(megapixels)).collect() } else { sized.iter().map(|took| ((*took).clone(), false)).collect() };
         let scaled = chosen.iter().any(|(_, scaled)| *scaled);
-        let tooks: Vec<&Took> = chosen.iter().map(|(took, _)| took).collect();
+        // Those timed as the newest is, by phases or as a whole: a whole run is all lead, and beside it the lead of another says nothing.
+        let whole = chosen[0].0.stages.is_empty();
+        let tooks: Vec<&Took> = chosen.iter().map(|(took, _)| took).filter(|took| took.stages.is_empty() == whole).collect();
         let of = |pick: &dyn Fn(&Took) -> Option<f64>| median(&tooks.iter().filter_map(|took| pick(took)).collect::<Vec<_>>());
         let newest = tooks[0];
         let stages = newest
@@ -881,6 +887,22 @@ mod tests {
         let took = Took::of("here", 1_000, &ended(1, 32_000, &measured), None).unwrap();
         let of = |steps| Prior::of(&[took.clone()], "here", "", None).unwrap().with_steps(steps).total_ms();
         assert_eq!((of(None), of(Some(40))), (32_000.0, 52_000.0));
+    }
+
+    /// `character/find_in_video` before and after its waits were taken off: three runs by their phases, with 94 ms before the first, and one
+    /// as a whole. The next goes by those timed as the newest is.
+    #[test]
+    fn a_run_timed_as_a_whole_doesnt_mix_with_phases() {
+        let phase = StageTook { name: "Looking through the video".into(), ms: 53_794.0, steps: None };
+        let phases = Took { machine: "here".into(), width: 1, lead_ms: 94.0, stages: vec![phase], ..Default::default() };
+        let whole = Took { lead_ms: 14_000.0, stages: vec![], ..phases.clone() };
+        let next = |ran: &[&Took]| {
+            let ran: Vec<Took> = ran.iter().map(|took| (*took).clone()).collect();
+            let prior = Prior::of(&ran, "here", "", None).unwrap();
+            (prior.total_ms(), prior.runs)
+        };
+        assert_eq!(next(&[&whole, &phases, &phases, &phases]), (14_000.0, 1));
+        assert_eq!(next(&[&phases, &whole, &whole]), (53_888.0, 1));
     }
 
     /// Ideogram's edit at 4 megapixels (35.6 s) times its edit of a 12 megapixel photo, which took 237.5 s.

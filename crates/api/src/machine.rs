@@ -1340,6 +1340,10 @@ pub struct Outcome {
     pub measurements: Option<Json>,
     /// Its own time running its callable, every attempt summed; 0: unknown.
     pub execution_ms: u64,
+    /// Of that, the time in which it only waited for its calls: for a GPU, their weights or their executors, while none of them
+    /// computed. The next run needn't wait so (cl-1822).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub waited_ms: u64,
     /// A memoizable callable's computation (`sha256:<hex>`), whether it ran or was answered.
     pub computation_digest: String,
     /// Answered from a result this machine held: nothing ran.
