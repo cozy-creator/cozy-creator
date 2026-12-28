@@ -73,12 +73,11 @@ fn there(folder: &Folder, written: &Written, lock: &Lock) -> Vec<There> {
                     if is_live || !seen.insert(known) {
                         return None;
                     }
-                    // A row whose time is over is of an earlier deletion: Undo brought the box back without its files, and it held none as it went again.
-                    let again = |held: &&Asset| held.lapsed(now) && of.at_ms + purge::window_ms() > now;
-                    let held = held(lock, back).filter(|held| !again(held));
+                    // A row that's over or emptied is of an earlier deletion: Undo brought the box back without its files, and it held none as it went again.
+                    let held = held(lock, back).filter(|held| held.holds() && !held.lapsed(now));
                     // A box that held no file has no row.
                     let at_ms = held.and_then(|held| held.deleted_ms).unwrap_or(of.at_ms);
-                    if held.is_some_and(|held| held.lapsed(now) || !held.holds()) || at_ms + purge::window_ms() <= now {
+                    if at_ms + purge::window_ms() <= now {
                         return None;
                     }
                     let approved = format::approved_file(back.get("approved"), lock);
