@@ -3463,7 +3463,12 @@ pub(crate) mod tests {
             let cfg = api::config::Config { hub_url: api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap(), ..Default::default() };
             tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
 
+            // The number under which an earlier version sent run reports.
+            let number = platform::paths::Home::under(&dir.path().join("home")).calcifer().join("report-id");
+            std::fs::create_dir_all(number.parent().unwrap()).unwrap();
+            std::fs::write(&number, "0".repeat(32)).unwrap();
             let api = calcifer_in(dir.path(), cfg.hub_url.clone());
+            assert!(!number.exists());
             let (api, base, film) = film_of(api, dir.path()).await;
             let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let hubs = format!("http://{}/v1", listen.local_addr().unwrap());

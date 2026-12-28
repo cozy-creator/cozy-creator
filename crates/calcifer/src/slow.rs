@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::{Calcifer, RunId, eta, lock, project::fit, store::{self, RunJournal}};
 
-pub(crate) const SLOW_RUN: &str = "slow_run";
+const SLOW_RUN: &str = "slow_run";
 const SLOWER: f64 = 1.4;
 const LONGER_MS: f64 = 20_000.0;
 /// A GPU busy this long in a call, held back for heat or at its host's power limit more than this share of it, was slowed

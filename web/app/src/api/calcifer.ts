@@ -3855,14 +3855,9 @@ export type Said = { level: NoteLevel, message: string, names?: Array<string>, }
 export type Sent = { "file": Digest } | { "tree": Digest };
 
 /**
- * `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
+ * `GET /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
  */
 export type Settings = {
-/**
- * Each run's function, package, versions, GPU, size and times go to the Hub anonymously: never its prompts, inputs,
- * outputs or names, and nothing that says who ran it (cl-1006).
- */
-send_performance_data: boolean,
 /**
  * Top-level `dev = true`: unhides dev-only CLI options, config keys, and `calcifer.use_ssh`.
  */

@@ -111,9 +111,9 @@ pub(crate) struct Machines {
     pub(crate) forgetting: Mutex<HashMap<String, bool>>,
     /// Moves when a machine becomes ready or ends: what plans re-plan on (cl-967).
     pub(crate) arrivals: tokio::sync::watch::Sender<u64>,
-    /// Anonymous performance data: whether it's sent, and the reports waiting (cl-1006).
-    pub(crate) reports: crate::reports::Reports,
-    /// `(dev, use_ssh)` from `config.toml`: updated atomically by `PUT`/`PATCH /v1/settings` and read on every rental.
+    /// What rewrites prompts (`calcifer.prompt_enhancer`).
+    pub(crate) prompt_enhancer: Mutex<api::canonical_prompt::EnhancerMode>,
+    /// `(dev, use_ssh)` from `config.toml`: updated atomically by `PATCH /v1/settings` and read on every rental.
     pub(crate) dev_ssh: Mutex<(bool, bool)>,
     /// Optional explicit `machine.securefs` executable override from `config.toml` (`cl-1379`).
     pub(crate) securefs: Option<PathBuf>,
@@ -288,7 +288,8 @@ impl Machines {
         };
         let local = crate::local::Local::new(&home, user_home, config)
             .with_shared_writer(attach_shared_writer);
-        let reports = crate::reports::Reports::new(config, &home);
+        // Cozy sends no run reports: the number they went under goes.
+        let _ = std::fs::remove_file(home.calcifer().join("report-id"));
         let me = Arc::new(Self {
             hubs: Hubs::new(&home, config.hub_url.clone()),
             providers: (providers != v1::ProviderAccess::default()).then_some(providers),
@@ -316,7 +317,7 @@ impl Machines {
             maybe_owed: true.into(),
             forgetting: Mutex::default(),
             arrivals: tokio::sync::watch::channel(0).0,
-            reports,
+            prompt_enhancer: Mutex::new(config.calcifer.prompt_enhancer.clone().unwrap_or_default()),
             dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
             securefs: config.machine.securefs.clone(),
             minting_rental_keys: Mutex::default(),
