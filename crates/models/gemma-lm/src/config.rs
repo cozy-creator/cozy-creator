@@ -65,6 +65,10 @@ impl Gemma4Config {
         if let Some(other) = kinds.iter().find(|kind| *kind != "full_attention" && *kind != "sliding_attention") {
             return Err(bad(format!("a layer of the kind {other}")));
         }
+        // `transformers` computes the last layer as a global one, whatever is written here.
+        if kinds[layers - 1] != "full_attention" {
+            return Err(bad("the last layer isn't called full_attention".into()));
+        }
         let (kv_heads, head_dim) = (count("num_key_value_heads")?, count("head_dim")?);
         Ok(Self {
             layers,

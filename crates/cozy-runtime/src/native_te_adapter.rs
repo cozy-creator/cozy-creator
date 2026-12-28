@@ -2740,6 +2740,7 @@ mod tests {
             "qwen3_vl" => tensorfs::format::COZY_ARCH_QWEN3_VL_LM,
             "qwen3_5" => tensorfs::format::COZY_ARCH_QWEN3_5_LM,
             "qwen4" | "qwen4exp" => tensorfs::format::COZY_ARCH_QWEN4_LM,
+            "gemma4" => tensorfs::format::COZY_ARCH_GEMMA4_LM,
             _ => "cozy.other_lm/1",
         };
         let comp = Component {
