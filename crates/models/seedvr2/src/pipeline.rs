@@ -164,6 +164,7 @@ async fn restore_window_inner<'r>(
             resized_src_rgb.push(resized);
         }
     }
+    drop(padded_frames);
 
     let mut rng = Noise::torch_cpu(options.seed);
     if options.input_noise_scale > 0.0 {
@@ -266,38 +267,43 @@ pub(crate) fn match_colors(
         &mut state,
         |(req, _), ti, res_chw, src_chw| {
             req.check_cancelled()?;
-            let src_rgb = &sources[ti];
-            res_chw
-                .par_chunks_mut(width)
-                .zip(src_chw.par_chunks_mut(width))
-                .enumerate()
-                .for_each(|(row, (res, src))| {
-                    let (ch, y) = (row / height, row % height);
-                    let at = ((ch * decoded.frames + ti) * decoded.height + decoded.top + y)
-                        * decoded.width
-                        + decoded.left;
-                    for x in 0..width {
-                        res[x] = decoded.cthw[at + x];
-                        src[x] = f32::from(src_rgb[(y * width + x) * 3 + ch]) / 127.5 - 1.0;
-                    }
-                });
+            if hw > 0 {
+                let src_rgb = &sources[ti];
+                res_chw
+                    .par_chunks_mut(width)
+                    .zip(src_chw.par_chunks_mut(width))
+                    .enumerate()
+                    .for_each(|(row, (res, src))| {
+                        let (ch, y) = (row / height, row % height);
+                        let at = ((ch * decoded.frames + ti) * decoded.height + decoded.top + y)
+                            * decoded.width
+                            + decoded.left;
+                        for x in 0..width {
+                            res[x] = decoded.cthw[at + x];
+                            src[x] = f32::from(src_rgb[(y * width + x) * 3 + ch]) / 127.5 - 1.0;
+                        }
+                    });
+            }
             Ok::<(), AuthorError>(())
         },
         |(req, out_frames), ti, corrected| {
             req.check_cancelled()?;
             let mut data = vec![0u8; hw * 3];
-            data.par_chunks_mut(width * 3).enumerate().for_each(|(y, out)| {
-                for (k, px) in out.iter_mut().enumerate() {
-                    let v = corrected[(k % 3) * hw + y * width + k / 3];
-                    *px = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                }
-            });
+            if hw > 0 {
+                data.par_chunks_mut(width * 3).enumerate().for_each(|(y, out)| {
+                    for (k, px) in out.iter_mut().enumerate() {
+                        let v = corrected[(k % 3) * hw + y * width + k / 3];
+                        *px = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
+                });
+            }
             out_frames.push(RgbImage { width, height, data });
             req.count(ti + 1, n, "frames");
             Ok(())
         },
+        |(req, _)| req.check_cancelled(),
     )?;
 
     Ok(out_frames)

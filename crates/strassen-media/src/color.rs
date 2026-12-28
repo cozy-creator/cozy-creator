@@ -209,23 +209,57 @@ fn each_pixel(planes: [&mut [f32]; 3], convert: impl Fn(usize) -> [f32; 3] + Syn
     });
 }
 
+/// Maximum total pixels (`frame_count * height * width`) handled by the exact full-batch sort
+/// path (~7–8 1080p frames, <= ~512 MiB peak RAM). Above this threshold, batch `Lab`, `Hsv`, and
+/// `WaveletAdaptive` automatically switch to a 2-pass streaming 65,535-bin CDF estimator whose
+/// memory is O(1) in frame count (~3–13 MiB histograms + 1 frame).
+const EXACT_BATCH_PIXEL_LIMIT: usize = 16 * 1024 * 1024;
+/// 65,535 bins (`65,534` even intervals) so `0.0` in `[-128, 128]` lands on exact bin `32,767`,
+/// giving ~0.002 Lab / ~0.000015 HSV resolution (~250× finer than 1 `u8` LSB).
+const CDF_BINS: usize = 65_535;
+const CDF_LAST: usize = CDF_BINS - 1;
+const LAB_L_MIN: f32 = 0.0;
+const LAB_L_MAX: f32 = 100.0;
+const LAB_AB_MIN: f32 = -128.0;
+const LAB_AB_MAX: f32 = 128.0;
+const SCATTER_HEARTBEAT_MASK: usize = (1 << 20) - 1;
+
+#[inline]
+fn rgb_to_lab_pixel(r_in: f32, g_in: f32, b_in: f32) -> [f32; 3] {
+    let r = srgb_to_linear(((f64::from(r_in) + 1.0) * 0.5).clamp(0.0, 1.0));
+    let g = srgb_to_linear(((f64::from(g_in) + 1.0) * 0.5).clamp(0.0, 1.0));
+    let b = srgb_to_linear(((f64::from(b_in) + 1.0) * 0.5).clamp(0.0, 1.0));
+    let fx =
+        lab_f((RGB_TO_XYZ[0][0] * r + RGB_TO_XYZ[0][1] * g + RGB_TO_XYZ[0][2] * b) / D65[0]);
+    let fy =
+        lab_f((RGB_TO_XYZ[1][0] * r + RGB_TO_XYZ[1][1] * g + RGB_TO_XYZ[1][2] * b) / D65[1]);
+    let fz =
+        lab_f((RGB_TO_XYZ[2][0] * r + RGB_TO_XYZ[2][1] * g + RGB_TO_XYZ[2][2] * b) / D65[2]);
+    [
+        (116.0 * fy - 16.0) as f32,
+        (500.0 * (fx - fy)) as f32,
+        (200.0 * (fy - fz)) as f32,
+    ]
+}
+
+#[inline]
+fn lab_to_rgb_pixel(l: f32, a: f32, b: f32) -> [f32; 3] {
+    let fy = (f64::from(l) + 16.0) / 116.0;
+    let fx = fy + f64::from(a) / 500.0;
+    let fz = fy - f64::from(b) / 200.0;
+    let x = lab_f_inv(fx) * D65[0];
+    let y = lab_f_inv(fy) * D65[1];
+    let z = lab_f_inv(fz) * D65[2];
+    let r = linear_to_srgb(XYZ_TO_RGB[0][0] * x + XYZ_TO_RGB[0][1] * y + XYZ_TO_RGB[0][2] * z);
+    let g = linear_to_srgb(XYZ_TO_RGB[1][0] * x + XYZ_TO_RGB[1][1] * y + XYZ_TO_RGB[1][2] * z);
+    let b = linear_to_srgb(XYZ_TO_RGB[2][0] * x + XYZ_TO_RGB[2][1] * y + XYZ_TO_RGB[2][2] * z);
+    [r, g, b].map(|v| (v.clamp(0.0, 1.0) * 2.0 - 1.0) as f32)
+}
+
 fn to_lab_into(rgb: &[f32], hw: usize, l_out: &mut [f32], a_out: &mut [f32], b_out: &mut [f32]) {
     let (r_in, g_in, b_in) = (&rgb[..hw], &rgb[hw..2 * hw], &rgb[2 * hw..3 * hw]);
     each_pixel([l_out, a_out, b_out], |i| {
-        let r = srgb_to_linear(((f64::from(r_in[i]) + 1.0) * 0.5).clamp(0.0, 1.0));
-        let g = srgb_to_linear(((f64::from(g_in[i]) + 1.0) * 0.5).clamp(0.0, 1.0));
-        let b = srgb_to_linear(((f64::from(b_in[i]) + 1.0) * 0.5).clamp(0.0, 1.0));
-        let fx =
-            lab_f((RGB_TO_XYZ[0][0] * r + RGB_TO_XYZ[0][1] * g + RGB_TO_XYZ[0][2] * b) / D65[0]);
-        let fy =
-            lab_f((RGB_TO_XYZ[1][0] * r + RGB_TO_XYZ[1][1] * g + RGB_TO_XYZ[1][2] * b) / D65[1]);
-        let fz =
-            lab_f((RGB_TO_XYZ[2][0] * r + RGB_TO_XYZ[2][1] * g + RGB_TO_XYZ[2][2] * b) / D65[2]);
-        [
-            (116.0 * fy - 16.0) as f32,
-            (500.0 * (fx - fy)) as f32,
-            (200.0 * (fy - fz)) as f32,
-        ]
+        rgb_to_lab_pixel(r_in[i], g_in[i], b_in[i])
     });
 }
 
@@ -241,19 +275,7 @@ fn from_lab_into(l_in: &[f32], a_in: &[f32], b_in: &[f32], out: &mut [f32], hw: 
     let (r_out, rest) = out.split_at_mut(hw);
     let (g_out, b_out) = rest.split_at_mut(hw);
     each_pixel([r_out, g_out, b_out], |i| {
-        let fy = (f64::from(l_in[i]) + 16.0) / 116.0;
-        let fx = fy + f64::from(a_in[i]) / 500.0;
-        let fz = fy - f64::from(b_in[i]) / 200.0;
-        let x = lab_f_inv(fx) * D65[0];
-        let y = lab_f_inv(fy) * D65[1];
-        let z = lab_f_inv(fz) * D65[2];
-        let r =
-            linear_to_srgb(XYZ_TO_RGB[0][0] * x + XYZ_TO_RGB[0][1] * y + XYZ_TO_RGB[0][2] * z);
-        let g =
-            linear_to_srgb(XYZ_TO_RGB[1][0] * x + XYZ_TO_RGB[1][1] * y + XYZ_TO_RGB[1][2] * z);
-        let b =
-            linear_to_srgb(XYZ_TO_RGB[2][0] * x + XYZ_TO_RGB[2][1] * y + XYZ_TO_RGB[2][2] * z);
-        [r, g, b].map(|v| (v.clamp(0.0, 1.0) * 2.0 - 1.0) as f32)
+        lab_to_rgb_pixel(l_in[i], a_in[i], b_in[i])
     });
 }
 
@@ -263,80 +285,118 @@ fn from_lab(lab: &[Vec<f32>; 3], hw: usize) -> Vec<f32> {
     out
 }
 
-fn scatter_quantile_match<I: Copy + Send + Sync>(
+fn scatter_quantile_match<I: Copy + Ord + Send + Sync, C, E>(
     values: &mut [f32],
     reference: Vec<f32>,
     blend_weight: f32,
-    from_usize: impl Fn(usize) -> I + Sync,
-    to_usize: impl Fn(I) -> usize,
-) {
+    (from_usize, to_usize): (impl Fn(usize) -> I + Sync, impl Fn(I) -> usize),
+    ctx: &mut C,
+    heartbeat: &mut impl FnMut(&mut C) -> Result<(), E>,
+) -> Result<(), E> {
     let mut order: Vec<(f32, I)> = values
         .par_iter()
         .enumerate()
         .map(|(i, &v)| (v, from_usize(i)))
         .collect();
-    order.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    heartbeat(ctx)?;
+    // Tie-break by original index so flat/neutral groups preserve CUDA `torch.sort` stability.
+    order.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    heartbeat(ctx)?;
     if blend_weight == 0.0 {
-        for (&(_, idx), ref_val) in order.iter().zip(reference) {
+        for (rank, (&(_, idx), ref_val)) in order.iter().zip(reference).enumerate() {
+            if rank > 0 && (rank & SCATTER_HEARTBEAT_MASK) == 0 {
+                heartbeat(ctx)?;
+            }
             values[to_usize(idx)] = ref_val;
         }
     } else {
         let ref_weight = (1.0 - f64::from(blend_weight)) as f32;
-        for (&(orig_val, idx), ref_val) in order.iter().zip(reference) {
+        for (rank, (&(orig_val, idx), ref_val)) in order.iter().zip(reference).enumerate() {
+            if rank > 0 && (rank & SCATTER_HEARTBEAT_MASK) == 0 {
+                heartbeat(ctx)?;
+            }
             values[to_usize(idx)] = blend_weight * orig_val + ref_weight * ref_val;
         }
     }
+    Ok(())
 }
 
 /// Exact quantile matching (`values.len() == reference.len()`), writing
 /// `blend_weight * values + (1 - blend_weight) * matched` in place while sorting `reference` in place.
-fn quantile_match_in_place(values: &mut [f32], mut reference: Vec<f32>, blend_weight: f32) {
+fn quantile_match_in_place<C, E>(
+    values: &mut [f32],
+    mut reference: Vec<f32>,
+    blend_weight: f32,
+    ctx: &mut C,
+    heartbeat: &mut impl FnMut(&mut C) -> Result<(), E>,
+) -> Result<(), E> {
     let n = values.len();
     debug_assert_eq!(n, reference.len());
     if n == 0 {
-        return;
+        return Ok(());
     }
+    heartbeat(ctx)?;
     reference.par_sort_unstable_by(f32::total_cmp);
+    heartbeat(ctx)?;
     if u32::try_from(n - 1).is_ok() {
-        scatter_quantile_match(values, reference, blend_weight, |i| i as u32, |i| i as usize);
+        scatter_quantile_match(
+            values,
+            reference,
+            blend_weight,
+            (|i| i as u32, |i| i as usize),
+            ctx,
+            heartbeat,
+        )
     } else {
-        scatter_quantile_match(values, reference, blend_weight, |i| i, |i| i);
+        scatter_quantile_match(values, reference, blend_weight, (|i| i, |i| i), ctx, heartbeat)
     }
 }
 
-fn quantile_match_channel(
+fn quantile_match_channel<C, E>(
     dst: &mut [f32],
     src: Vec<f32>,
     blend_weight: f32,
     active_idx: Option<&[usize]>,
-) {
+    ctx: &mut C,
+    heartbeat: &mut impl FnMut(&mut C) -> Result<(), E>,
+) -> Result<(), E> {
     if let Some(indices) = active_idx {
         let mut dst_active: Vec<f32> = indices.iter().map(|&i| dst[i]).collect();
         let src_active: Vec<f32> = indices.iter().map(|&i| src[i]).collect();
         drop(src);
-        quantile_match_in_place(&mut dst_active, src_active, blend_weight);
+        quantile_match_in_place(&mut dst_active, src_active, blend_weight, ctx, heartbeat)?;
         for (&i, val) in indices.iter().zip(dst_active) {
             dst[i] = val;
         }
+        Ok(())
     } else {
-        quantile_match_in_place(dst, src, blend_weight);
+        quantile_match_in_place(dst, src, blend_weight, ctx, heartbeat)
     }
 }
 
-fn scatter_quantile_resample<I: Copy + Send + Sync>(
+fn scatter_quantile_resample<I: Copy + Ord + Send + Sync, C, E>(
     mut mine: Vec<(f32, I)>,
     mut their: Vec<f32>,
     to_usize: impl Fn(I) -> usize,
     matched: &mut [f32],
-) {
-    mine.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    ctx: &mut C,
+    heartbeat: &mut impl FnMut(&mut C) -> Result<(), E>,
+) -> Result<(), E> {
+    heartbeat(ctx)?;
+    mine.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    heartbeat(ctx)?;
     their.par_sort_unstable_by(f32::total_cmp);
+    heartbeat(ctx)?;
     let denom = mine.len().saturating_sub(1).max(1) as u128;
     let last_ref = (their.len() - 1) as u128;
     for (rank, &(_, idx)) in mine.iter().enumerate() {
+        if rank > 0 && (rank & SCATTER_HEARTBEAT_MASK) == 0 {
+            heartbeat(ctx)?;
+        }
         let r_idx = ((rank as u128 * last_ref) / denom) as usize;
         matched[to_usize(idx)] = their[r_idx];
     }
+    Ok(())
 }
 
 fn lab_frame_masked(
@@ -352,9 +412,10 @@ fn lab_frame_masked(
     let [mut l_c, mut a_c, mut b_c] = to_lab(&wav, hw);
     drop(wav);
     let [l_s, a_s, b_s] = to_lab(source, hw);
-    quantile_match_channel(&mut a_c, a_s, 0.0, active_idx);
-    quantile_match_channel(&mut b_c, b_s, 0.0, active_idx);
-    quantile_match_channel(&mut l_c, l_s, 0.8, active_idx);
+    let mut noop = |_: &mut ()| Ok::<(), std::convert::Infallible>(());
+    let Ok(()) = quantile_match_channel(&mut a_c, a_s, 0.0, active_idx, &mut (), &mut noop);
+    let Ok(()) = quantile_match_channel(&mut b_c, b_s, 0.0, active_idx, &mut (), &mut noop);
+    let Ok(()) = quantile_match_channel(&mut l_c, l_s, 0.8, active_idx, &mut (), &mut noop);
     from_lab(&[l_c, a_c, b_c], hw)
 }
 
@@ -465,31 +526,36 @@ fn to_hs_into(rgb: &[f32], hw: usize, h_out: &mut [f32], s_out: &mut [f32]) {
         });
 }
 
+#[inline]
+fn hsv_to_rgb_pixel(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h6 = h * 6.0;
+    let ch = |offset: f32| -> f32 {
+        let k = (offset + h6).rem_euclid(6.0);
+        let f = k.min(4.0 - k).clamp(0.0, 1.0);
+        ((v - v * s * f).clamp(0.0, 1.0)) * 2.0 - 1.0
+    };
+    [ch(5.0), ch(3.0), ch(1.0)]
+}
+
 fn from_hsv_into(h_in: &[f32], s_in: &[f32], v_in: &[f32], out: &mut [f32], hw: usize) {
     let (r_out, rest) = out.split_at_mut(hw);
     let (g_out, b_out) = rest.split_at_mut(hw);
     each_pixel([r_out, g_out, b_out], |i| {
-        let h6 = h_in[i] * 6.0;
-        let s = s_in[i];
-        let v = v_in[i];
-        let ch = |offset: f32| -> f32 {
-            let k = (offset + h6).rem_euclid(6.0);
-            let f = k.min(4.0 - k).clamp(0.0, 1.0);
-            ((v - v * s * f).clamp(0.0, 1.0)) * 2.0 - 1.0
-        };
-        [ch(5.0), ch(3.0), ch(1.0)]
+        hsv_to_rgb_pixel(h_in[i], s_in[i], v_in[i])
     });
 }
 
-fn collect_and_resample_bin<I: Copy + Send + Sync>(
+#[allow(clippy::too_many_arguments)]
+fn collect_and_resample_bin<I: Copy + Ord + Send + Sync, C, E>(
     (h_c, s_c): (&[f32], &[f32]),
     their: Vec<f32>,
     active_idx: Option<&[usize]>,
     in_bin: impl Fn(f32) -> bool + Sync,
-    from_usize: impl Fn(usize) -> I + Sync,
-    to_usize: impl Fn(I) -> usize,
+    (from_usize, to_usize): (impl Fn(usize) -> I + Sync, impl Fn(I) -> usize),
     matched: &mut [f32],
-) {
+    ctx: &mut C,
+    heartbeat: &mut impl FnMut(&mut C) -> Result<(), E>,
+) -> Result<(), E> {
     let mine: Vec<(f32, I)> = if let Some(indices) = active_idx {
         indices
             .par_iter()
@@ -503,22 +569,26 @@ fn collect_and_resample_bin<I: Copy + Send + Sync>(
             .collect()
     };
     if mine.len() > 100 {
-        scatter_quantile_resample(mine, their, to_usize, matched);
+        scatter_quantile_resample(mine, their, to_usize, matched, ctx, heartbeat)?;
     }
+    Ok(())
 }
 
-fn match_hsv_saturation_bins(
+#[allow(clippy::too_many_arguments)]
+fn match_hsv_saturation_bins<C, E>(
     h_c: &[f32],
     s_c: &[f32],
     h_s: &[f32],
     s_s: &[f32],
     active_idx: Option<&[usize]>,
-    tick: &impl Fn(),
-) -> Vec<f32> {
+    ctx: &mut C,
+    heartbeat: &mut impl FnMut(&mut C) -> Result<(), E>,
+) -> Result<Vec<f32>, E> {
     let n = s_c.len();
     let mut matched = s_c.to_vec();
     let use_u32 = u32::try_from(n.saturating_sub(1)).is_ok();
     for bin in 0..12usize {
+        heartbeat(ctx)?;
         let low = bin as f32 / 12.0;
         let high = (bin + 1) as f32 / 12.0;
         let in_bin = |h: f32| (h >= low && h < high) || (bin == 0 && h >= 11.0 / 12.0);
@@ -541,25 +611,26 @@ fn match_hsv_saturation_bins(
                     their,
                     active_idx,
                     in_bin,
-                    |i| i as u32,
-                    |i| i as usize,
+                    (|i| i as u32, |i| i as usize),
                     &mut matched,
-                );
+                    ctx,
+                    heartbeat,
+                )?;
             } else {
                 collect_and_resample_bin(
                     (h_c, s_c),
                     their,
                     active_idx,
                     in_bin,
-                    |i| i,
-                    |i| i,
+                    (|i| i, |i| i),
                     &mut matched,
-                );
+                    ctx,
+                    heartbeat,
+                )?;
             }
         }
-        tick();
     }
-    matched
+    Ok(matched)
 }
 
 fn hsv_frame_masked(
@@ -575,7 +646,9 @@ fn hsv_frame_masked(
     let mut h_s = vec![0.0_f32; hw];
     let mut s_s = vec![0.0_f32; hw];
     to_hs_into(source, hw, &mut h_s, &mut s_s);
-    let matched = match_hsv_saturation_bins(&h_c, &s_c, &h_s, &s_s, active_idx, &|| {});
+    let mut noop = |_: &mut ()| Ok::<(), std::convert::Infallible>(());
+    let Ok(matched) =
+        match_hsv_saturation_bins(&h_c, &s_c, &h_s, &s_s, active_idx, &mut (), &mut noop);
     let mut out = vec![0.0_f32; 3 * hw];
     from_hsv_into(&h_c, &matched, &v_c, &mut out, hw);
     out
@@ -628,7 +701,9 @@ fn wavelet_adaptive_frame_masked(
     let mut h_s = vec![0.0_f32; hw];
     let mut s_s = vec![0.0_f32; hw];
     to_hs_into(source, hw, &mut h_s, &mut s_s);
-    let matched_s = match_hsv_saturation_bins(&h_c, &s_c, &h_s, &s_s, active_idx, &|| {});
+    let mut noop = |_: &mut ()| Ok::<(), std::convert::Infallible>(());
+    let Ok(matched_s) =
+        match_hsv_saturation_bins(&h_c, &s_c, &h_s, &s_s, active_idx, &mut (), &mut noop);
     drop(h_s);
     let mut hsv_rgb = vec![0.0_f32; 3 * hw];
     from_hsv_into(&h_c, &matched_s, &v_c, &mut hsv_rgb, hw);
@@ -731,16 +806,426 @@ pub fn correct_frame_chw_f32_masked(
     }
 }
 
+#[inline]
+fn value_to_bin(v: f32, min_val: f32, inv_span: f32) -> usize {
+    let norm = ((v - min_val) * inv_span).clamp(0.0, 1.0);
+    ((norm * (CDF_LAST as f32)).round() as usize).min(CDF_LAST)
+}
+
+#[inline]
+fn hsv_hue_bin_middle(h: f32) -> usize {
+    let mut b = ((h * 12.0) as usize).clamp(1, 10);
+    if h < b as f32 / 12.0 {
+        b -= 1;
+    } else if h >= (b + 1) as f32 / 12.0 && b < 10 {
+        b += 1;
+    }
+    b
+}
+
+fn accumulate_channel_hist(
+    vals: &[f32],
+    mask: Option<(&[u8], u8)>,
+    min_val: f32,
+    inv_span: f32,
+    hist: &mut [u64],
+) -> u64 {
+    let mut added = 0u64;
+    if let Some((m, least)) = mask {
+        for (&v, &a) in vals.iter().zip(m) {
+            if a >= least {
+                hist[value_to_bin(v, min_val, inv_span)] += 1;
+                added += 1;
+            }
+        }
+    } else {
+        for &v in vals {
+            hist[value_to_bin(v, min_val, inv_span)] += 1;
+        }
+        added = vals.len() as u64;
+    }
+    added
+}
+
+fn accumulate_hsv_hists(
+    h_vals: &[f32],
+    s_vals: &[f32],
+    mask: Option<(&[u8], u8)>,
+    hists: &mut [Vec<u64>; 12],
+    counts: &mut [u64; 12],
+) {
+    for (i, (&h, &s)) in h_vals.iter().zip(s_vals).enumerate() {
+        if let Some((m, least)) = mask
+            && m[i] < least
+        {
+            continue;
+        }
+        let s_bin = value_to_bin(s, 0.0, 1.0);
+        if (0.0..1.0 / 12.0).contains(&h) {
+            hists[0][s_bin] += 1;
+            counts[0] += 1;
+        } else if h >= 11.0 / 12.0 {
+            hists[0][s_bin] += 1;
+            counts[0] += 1;
+            if h < 1.0 {
+                hists[11][s_bin] += 1;
+                counts[11] += 1;
+            }
+        } else if h >= 1.0 / 12.0 {
+            let b = hsv_hue_bin_middle(h);
+            hists[b][s_bin] += 1;
+            counts[b] += 1;
+        }
+    }
+}
+
+#[inline]
+fn hsv_lookup_matched_sat(h: f32, s: f32, luts: &[Option<Vec<f32>>; 12]) -> f32 {
+    let s_bin = value_to_bin(s, 0.0, 1.0);
+    if (0.0..1.0 / 12.0).contains(&h) {
+        luts[0].as_deref().map_or(s, |lut| lut[s_bin])
+    } else if h >= 11.0 / 12.0 {
+        if h < 1.0
+            && let Some(lut11) = luts[11].as_deref()
+        {
+            lut11[s_bin]
+        } else {
+            luts[0].as_deref().map_or(s, |lut0| lut0[s_bin])
+        }
+    } else if h >= 1.0 / 12.0 {
+        let b = hsv_hue_bin_middle(h);
+        luts[b].as_deref().map_or(s, |lut| lut[s_bin])
+    } else {
+        s
+    }
+}
+
+/// Build a monotonic quantile-transfer LUT from two 65,535-bin histograms (`O(CDF_BINS)`),
+/// mapping each content bin's midpoint rank smoothly into the reference distribution so tied
+/// neutral bins never produce salt-and-pepper noise.
+fn build_cdf_lut(
+    content_hist: &[u64],
+    n_c: u64,
+    ref_hist: &[u64],
+    n_r: u64,
+    min_val: f32,
+    max_val: f32,
+) -> Vec<f32> {
+    let span = f64::from(max_val) - f64::from(min_val);
+    let step = span / (CDF_LAST as f64);
+    let mut lut = vec![0.0_f32; CDF_BINS];
+    if n_c == 0 || n_r == 0 {
+        for (b, slot) in lut.iter_mut().enumerate() {
+            *slot = (f64::from(min_val) + (b as f64) * step) as f32;
+        }
+        return lut;
+    }
+    let scale = if n_c > 1 && n_r > 1 {
+        ((n_r - 1) as f64) / ((n_c - 1) as f64)
+    } else {
+        0.0
+    };
+    let mut cum_c: u64 = 0;
+    let mut j: usize = 0;
+    let mut cum_r: u64 = 0;
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let c_i = content_hist[i];
+        let mid_rank_c = if c_i > 0 {
+            (cum_c as f64) + 0.5 * ((c_i - 1) as f64)
+        } else {
+            (cum_c.min(n_c - 1)) as f64
+        };
+        let r_target = mid_rank_c * scale;
+        while j < CDF_LAST && ((cum_r + ref_hist[j]) as f64) <= r_target {
+            cum_r += ref_hist[j];
+            j += 1;
+        }
+        let ref_count = ref_hist[j];
+        let val = if ref_count > 0 {
+            let frac = ((r_target - (cum_r as f64) + 0.5) / (ref_count as f64)).clamp(0.0, 1.0);
+            let center = f64::from(min_val) + (j as f64) * step;
+            (center + (frac - 0.5) * step).clamp(f64::from(min_val), f64::from(max_val))
+        } else {
+            f64::from(min_val) + (j as f64) * step
+        };
+        *slot = val as f32;
+        cum_c += c_i;
+    }
+    lut
+}
+
+fn batch_has_partial_mask(alpha_masks: Option<&[&[u8]]>, frame_count: usize, hw: usize) -> bool {
+    let Some(masks) = alpha_masks else {
+        return false;
+    };
+    debug_assert_eq!(masks.len(), frame_count);
+    let mut active = 0usize;
+    let total = frame_count.saturating_mul(hw);
+    for &mask in masks {
+        if mask.len() == hw {
+            let least = least_alpha(mask);
+            active += mask.iter().filter(|&&a| a >= least).count();
+        } else {
+            active += hw;
+        }
+    }
+    active > 0 && active < total
+}
+
+#[allow(clippy::too_many_arguments)]
+fn streaming_cdf_lab_batch<C, E>(
+    frame_count: usize,
+    height: usize,
+    width: usize,
+    alpha_masks: Option<&[&[u8]]>,
+    ctx: &mut C,
+    load_frame: &mut impl FnMut(&mut C, usize, &mut [f32], &mut [f32]) -> Result<(), E>,
+    emit_frame: &mut impl FnMut(&mut C, usize, &[f32]) -> Result<(), E>,
+    heartbeat: &mut impl FnMut(&mut C) -> Result<(), E>,
+) -> Result<(), E> {
+    let hw = height * width;
+    let inv_l = 1.0 / (LAB_L_MAX - LAB_L_MIN);
+    let inv_ab = 1.0 / (LAB_AB_MAX - LAB_AB_MIN);
+    let use_mask = batch_has_partial_mask(alpha_masks, frame_count, hw);
+
+    let mut l_c_hist = vec![0u64; CDF_BINS];
+    let mut a_c_hist = vec![0u64; CDF_BINS];
+    let mut b_c_hist = vec![0u64; CDF_BINS];
+    let mut l_s_hist = vec![0u64; CDF_BINS];
+    let mut a_s_hist = vec![0u64; CDF_BINS];
+    let mut b_s_hist = vec![0u64; CDF_BINS];
+    let mut n_total = 0u64;
+
+    let mut res_chw = vec![0.0_f32; 3 * hw];
+    let mut src_chw = vec![0.0_f32; 3 * hw];
+    let mut l_buf = vec![0.0_f32; hw];
+    let mut a_buf = vec![0.0_f32; hw];
+    let mut b_buf = vec![0.0_f32; hw];
+
+    // Pass 1: stream frames one at a time and accumulate 65,535-bin Lab histograms (O(1) RAM).
+    for t in 0..frame_count {
+        load_frame(ctx, t, &mut res_chw, &mut src_chw)?;
+        heartbeat(ctx)?;
+        let eff_mask = alpha_masks.and_then(|m| effective_frame_mask(m[t], hw));
+        let mask_pred = if use_mask {
+            alpha_masks
+                .and_then(|m| (m[t].len() == hw).then(|| (m[t], least_alpha(m[t]))))
+        } else {
+            None
+        };
+        let wav = wavelet_frame_masked(&res_chw, &src_chw, height, width, eff_mask);
+        to_lab_into(&wav, hw, &mut l_buf, &mut a_buf, &mut b_buf);
+        drop(wav);
+        let (nl, _) = rayon::join(
+            || accumulate_channel_hist(&l_buf, mask_pred, LAB_L_MIN, inv_l, &mut l_c_hist),
+            || {
+                rayon::join(
+                    || accumulate_channel_hist(&a_buf, mask_pred, LAB_AB_MIN, inv_ab, &mut a_c_hist),
+                    || accumulate_channel_hist(&b_buf, mask_pred, LAB_AB_MIN, inv_ab, &mut b_c_hist),
+                )
+            },
+        );
+        n_total += nl;
+
+        to_lab_into(&src_chw, hw, &mut l_buf, &mut a_buf, &mut b_buf);
+        rayon::join(
+            || accumulate_channel_hist(&l_buf, mask_pred, LAB_L_MIN, inv_l, &mut l_s_hist),
+            || {
+                rayon::join(
+                    || accumulate_channel_hist(&a_buf, mask_pred, LAB_AB_MIN, inv_ab, &mut a_s_hist),
+                    || accumulate_channel_hist(&b_buf, mask_pred, LAB_AB_MIN, inv_ab, &mut b_s_hist),
+                )
+            },
+        );
+        heartbeat(ctx)?;
+    }
+    drop((l_buf, a_buf, b_buf));
+
+    let lut_a = build_cdf_lut(&a_c_hist, n_total, &a_s_hist, n_total, LAB_AB_MIN, LAB_AB_MAX);
+    drop((a_c_hist, a_s_hist));
+    heartbeat(ctx)?;
+    let lut_b = build_cdf_lut(&b_c_hist, n_total, &b_s_hist, n_total, LAB_AB_MIN, LAB_AB_MAX);
+    drop((b_c_hist, b_s_hist));
+    heartbeat(ctx)?;
+    let lut_l = build_cdf_lut(&l_c_hist, n_total, &l_s_hist, n_total, LAB_L_MIN, LAB_L_MAX);
+    drop((l_c_hist, l_s_hist));
+    heartbeat(ctx)?;
+
+    // Pass 2: stream frames one at a time, applying fused wavelet -> Lab -> LUT -> RGB.
+    let mut out_chw = vec![0.0_f32; 3 * hw];
+    for t in 0..frame_count {
+        load_frame(ctx, t, &mut res_chw, &mut src_chw)?;
+        heartbeat(ctx)?;
+        let eff_mask = alpha_masks.and_then(|m| effective_frame_mask(m[t], hw));
+        let mask_pred = if use_mask {
+            alpha_masks
+                .and_then(|m| (m[t].len() == hw).then(|| (m[t], least_alpha(m[t]))))
+        } else {
+            None
+        };
+        let wav = wavelet_frame_masked(&res_chw, &src_chw, height, width, eff_mask);
+        let (r_in, g_in, b_in) = (&wav[..hw], &wav[hw..2 * hw], &wav[2 * hw..3 * hw]);
+        let (r_out, rest) = out_chw.split_at_mut(hw);
+        let (g_out, b_out) = rest.split_at_mut(hw);
+        each_pixel([r_out, g_out, b_out], |i| {
+            let [l, a, b] = rgb_to_lab_pixel(r_in[i], g_in[i], b_in[i]);
+            if let Some((m, least)) = mask_pred
+                && m[i] < least
+            {
+                return lab_to_rgb_pixel(l, a, b);
+            }
+            let l_m = lut_l[value_to_bin(l, LAB_L_MIN, inv_l)];
+            let a_m = lut_a[value_to_bin(a, LAB_AB_MIN, inv_ab)];
+            let b_m = lut_b[value_to_bin(b, LAB_AB_MIN, inv_ab)];
+            lab_to_rgb_pixel(0.8 * l + 0.2 * l_m, a_m, b_m)
+        });
+        drop(wav);
+        emit_frame(ctx, t, &out_chw)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn streaming_cdf_hsv_batch<C, E>(
+    frame_count: usize,
+    height: usize,
+    width: usize,
+    adaptive: bool,
+    alpha_masks: Option<&[&[u8]]>,
+    ctx: &mut C,
+    load_frame: &mut impl FnMut(&mut C, usize, &mut [f32], &mut [f32]) -> Result<(), E>,
+    emit_frame: &mut impl FnMut(&mut C, usize, &[f32]) -> Result<(), E>,
+    heartbeat: &mut impl FnMut(&mut C) -> Result<(), E>,
+) -> Result<(), E> {
+    let hw = height * width;
+    let use_mask = batch_has_partial_mask(alpha_masks, frame_count, hw);
+
+    let mut c_hists: [Vec<u64>; 12] = std::array::from_fn(|_| vec![0u64; CDF_BINS]);
+    let mut r_hists: [Vec<u64>; 12] = std::array::from_fn(|_| vec![0u64; CDF_BINS]);
+    let mut c_counts = [0u64; 12];
+    let mut r_counts = [0u64; 12];
+
+    let mut res_chw = vec![0.0_f32; 3 * hw];
+    let mut src_chw = vec![0.0_f32; 3 * hw];
+    let mut h_buf = vec![0.0_f32; hw];
+    let mut s_buf = vec![0.0_f32; hw];
+
+    // Pass 1: accumulate 12 hue-bin saturation histograms across the batch in O(1) RAM.
+    for t in 0..frame_count {
+        load_frame(ctx, t, &mut res_chw, &mut src_chw)?;
+        heartbeat(ctx)?;
+        let mask_pred = if use_mask {
+            alpha_masks
+                .and_then(|m| (m[t].len() == hw).then(|| (m[t], least_alpha(m[t]))))
+        } else {
+            None
+        };
+        to_hs_into(&res_chw, hw, &mut h_buf, &mut s_buf);
+        accumulate_hsv_hists(&h_buf, &s_buf, mask_pred, &mut c_hists, &mut c_counts);
+        to_hs_into(&src_chw, hw, &mut h_buf, &mut s_buf);
+        accumulate_hsv_hists(&h_buf, &s_buf, mask_pred, &mut r_hists, &mut r_counts);
+        heartbeat(ctx)?;
+    }
+    drop((h_buf, s_buf));
+
+    let mut luts: [Option<Vec<f32>>; 12] = std::array::from_fn(|_| None);
+    for bin in 0..12 {
+        heartbeat(ctx)?;
+        if c_counts[bin] > 100 && r_counts[bin] > 100 {
+            luts[bin] = Some(build_cdf_lut(
+                &c_hists[bin],
+                c_counts[bin],
+                &r_hists[bin],
+                r_counts[bin],
+                0.0,
+                1.0,
+            ));
+        }
+    }
+    drop((c_hists, r_hists));
+
+    // Pass 2: stream frames one at a time, applying fused HSV LUT (and wavelet blend if adaptive).
+    let mut out_chw = vec![0.0_f32; 3 * hw];
+    for t in 0..frame_count {
+        load_frame(ctx, t, &mut res_chw, &mut src_chw)?;
+        heartbeat(ctx)?;
+        let mask_pred = if use_mask {
+            alpha_masks
+                .and_then(|m| (m[t].len() == hw).then(|| (m[t], least_alpha(m[t]))))
+        } else {
+            None
+        };
+        if !adaptive {
+            let (r_in, g_in, b_in) = (&res_chw[..hw], &res_chw[hw..2 * hw], &res_chw[2 * hw..3 * hw]);
+            let (r_out, rest) = out_chw.split_at_mut(hw);
+            let (g_out, b_out) = rest.split_at_mut(hw);
+            each_pixel([r_out, g_out, b_out], |i| {
+                let [h, s, v] = rgb_to_hsv_pixel(r_in[i], g_in[i], b_in[i]);
+                let matched_s = if let Some((m, least)) = mask_pred
+                    && m[i] < least
+                {
+                    s
+                } else {
+                    hsv_lookup_matched_sat(h, s, &luts)
+                };
+                hsv_to_rgb_pixel(h, matched_s, v)
+            });
+        } else {
+            let eff_mask = alpha_masks.and_then(|m| effective_frame_mask(m[t], hw));
+            let base = wavelet_frame_masked(&res_chw, &src_chw, height, width, eff_mask);
+            let (r_in, g_in, b_in) = (&res_chw[..hw], &res_chw[hw..2 * hw], &res_chw[2 * hw..3 * hw]);
+            let (sr_in, sg_in, sb_in) =
+                (&src_chw[..hw], &src_chw[hw..2 * hw], &src_chw[2 * hw..3 * hw]);
+            let (r_out, rest) = out_chw.split_at_mut(hw);
+            let (g_out, b_out) = rest.split_at_mut(hw);
+            each_pixel([r_out, g_out, b_out], |i| {
+                let [h, res_sat, v] = rgb_to_hsv_pixel(r_in[i], g_in[i], b_in[i]);
+                let ref_sat = rgb_neg1_pos1_saturation(sr_in[i], sg_in[i], sb_in[i]);
+                let matched_s = if let Some((m, least)) = mask_pred
+                    && m[i] < least
+                {
+                    res_sat
+                } else {
+                    hsv_lookup_matched_sat(h, res_sat, &luts)
+                };
+                let [hr, hg, hb] = hsv_to_rgb_pixel(h, matched_s, v);
+                let base_r = base[i];
+                let base_g = base[hw + i];
+                let base_b = base[2 * hw + i];
+                let base_sat = rgb_neg1_pos1_saturation(base_r, base_g, base_b);
+                let w_raw = 1.0 / (1.0 + (-5.0 * (res_sat - ref_sat - 0.15)).exp());
+                let w_blend = if base_sat - ref_sat > 0.075 {
+                    w_raw
+                } else {
+                    0.0
+                };
+                let inv = 1.0 - w_blend;
+                [
+                    base_r * inv + hr * w_blend,
+                    base_g * inv + hg * w_blend,
+                    base_b * inv + hb * w_blend,
+                ]
+            });
+        }
+        emit_frame(ctx, t, &out_chw)?;
+    }
+    Ok(())
+}
+
 /// Apply `method` color matching to a batch of `frame_count` planar `[3, height, width]` `f32`
-/// frames streamed through `load_frame` and `emit_frame`.
+/// frames streamed through `load_frame` and `emit_frame`, invoking `check_step` (alongside
+/// liveness signs) between frames, channels/bins, sorts, and every `2^20` scattered pixels for
+/// cooperative cancellation.
 ///
 /// Matches upstream `numz/ComfyUI-SeedVR2_VideoUpscaler` (`color_fix.py`):
 /// - `Lab`, `Hsv`, and `WaveletAdaptive` pool all frames of the batch together for quantile /
-///   hue-conditional saturation histogram matching while streaming RGB frames one at a time to
-///   avoid keeping all `f32` RGB inputs and outputs resident simultaneously.
+///   hue-conditional saturation histogram matching. Small batches (`<= 16M` pixels) use exact
+///   index-stable sorting; larger batches (long / 4K videos) automatically use a bounded-RAM
+///   2-pass streaming 65,535-bin CDF estimator (`O(1)` memory in frame count).
 /// - `Wavelet`, `Adain`, and `None` operate per frame.
-/// - `load_frame` must be idempotent for a given frame index `t` (`WaveletAdaptive` reads each
-///   frame once for batch HSV statistics and once when emitting its blended output).
+/// - `load_frame` must be idempotent for a given frame index `t` (`WaveletAdaptive` and the
+///   2-pass streaming CDF path read each frame once for batch statistics and once when emitting
+///   matched outputs).
 #[allow(clippy::too_many_arguments)]
 pub fn correct_batch_chw_f32_streaming<C, E>(
     frame_count: usize,
@@ -749,8 +1234,36 @@ pub fn correct_batch_chw_f32_streaming<C, E>(
     method: ColorCorrection,
     alpha_masks: Option<&[&[u8]]>,
     ctx: &mut C,
+    load_frame: impl FnMut(&mut C, usize, &mut [f32], &mut [f32]) -> Result<(), E>,
+    emit_frame: impl FnMut(&mut C, usize, &[f32]) -> Result<(), E>,
+    check_step: impl FnMut(&mut C) -> Result<(), E>,
+) -> Result<(), E> {
+    correct_batch_chw_f32_streaming_with_limit(
+        frame_count,
+        height,
+        width,
+        method,
+        alpha_masks,
+        EXACT_BATCH_PIXEL_LIMIT,
+        ctx,
+        load_frame,
+        emit_frame,
+        check_step,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn correct_batch_chw_f32_streaming_with_limit<C, E>(
+    frame_count: usize,
+    height: usize,
+    width: usize,
+    method: ColorCorrection,
+    alpha_masks: Option<&[&[u8]]>,
+    exact_pixel_limit: usize,
+    ctx: &mut C,
     mut load_frame: impl FnMut(&mut C, usize, &mut [f32], &mut [f32]) -> Result<(), E>,
     mut emit_frame: impl FnMut(&mut C, usize, &[f32]) -> Result<(), E>,
+    mut check_step: impl FnMut(&mut C) -> Result<(), E>,
 ) -> Result<(), E> {
     if frame_count == 0 {
         return Ok(());
@@ -765,10 +1278,15 @@ pub fn correct_batch_chw_f32_streaming<C, E>(
         debug_assert_eq!(masks.len(), frame_count);
     }
 
-    let hw = height * width;
-    let mut res_chw = vec![0.0_f32; 3 * hw];
-    let mut src_chw = vec![0.0_f32; 3 * hw];
+    let sign = Sign::of_this_run();
+    let mut heartbeat = |ctx: &mut C| -> Result<(), E> {
+        if let Some(s) = &sign {
+            s.give();
+        }
+        check_step(ctx)
+    };
 
+    let hw = height * width;
     // Per-frame methods (`None`, `Wavelet`, `Adain`) and single-frame batches stream 1 frame at a time.
     if frame_count == 1
         || matches!(
@@ -776,8 +1294,11 @@ pub fn correct_batch_chw_f32_streaming<C, E>(
             ColorCorrection::None | ColorCorrection::Wavelet | ColorCorrection::Adain
         )
     {
+        let mut res_chw = vec![0.0_f32; 3 * hw];
+        let mut src_chw = vec![0.0_f32; 3 * hw];
         for t in 0..frame_count {
             load_frame(ctx, t, &mut res_chw, &mut src_chw)?;
+            heartbeat(ctx)?;
             if method == ColorCorrection::None {
                 emit_frame(ctx, t, &res_chw)?;
             } else {
@@ -790,13 +1311,51 @@ pub fn correct_batch_chw_f32_streaming<C, E>(
         return Ok(());
     }
 
-    let sign = Sign::of_this_run();
-    let tick = || {
-        if let Some(s) = &sign {
-            s.give();
-        }
+    let total_exact = frame_count
+        .checked_mul(hw)
+        .filter(|&n| n <= exact_pixel_limit);
+    let Some(total) = total_exact else {
+        return match method {
+            ColorCorrection::Lab => streaming_cdf_lab_batch(
+                frame_count,
+                height,
+                width,
+                alpha_masks,
+                ctx,
+                &mut load_frame,
+                &mut emit_frame,
+                &mut heartbeat,
+            ),
+            ColorCorrection::Hsv => streaming_cdf_hsv_batch(
+                frame_count,
+                height,
+                width,
+                false,
+                alpha_masks,
+                ctx,
+                &mut load_frame,
+                &mut emit_frame,
+                &mut heartbeat,
+            ),
+            ColorCorrection::WaveletAdaptive => streaming_cdf_hsv_batch(
+                frame_count,
+                height,
+                width,
+                true,
+                alpha_masks,
+                ctx,
+                &mut load_frame,
+                &mut emit_frame,
+                &mut heartbeat,
+            ),
+            ColorCorrection::None | ColorCorrection::Wavelet | ColorCorrection::Adain => {
+                unreachable!()
+            }
+        };
     };
-    let total = frame_count * hw;
+
+    let mut res_chw = vec![0.0_f32; 3 * hw];
+    let mut src_chw = vec![0.0_f32; 3 * hw];
     let active_storage = batch_active_indices(alpha_masks, frame_count, hw);
     let active = active_storage.as_deref();
 
@@ -829,19 +1388,17 @@ pub fn correct_batch_chw_f32_streaming<C, E>(
                     &mut a_s[range.clone()],
                     &mut b_s[range],
                 );
-                tick();
+                heartbeat(ctx)?;
             }
             drop((res_chw, src_chw));
 
-            quantile_match_channel(&mut a_c, a_s, 0.0, active);
-            tick();
-            quantile_match_channel(&mut b_c, b_s, 0.0, active);
-            tick();
-            quantile_match_channel(&mut l_c, l_s, 0.8, active);
-            tick();
+            quantile_match_channel(&mut a_c, a_s, 0.0, active, ctx, &mut heartbeat)?;
+            quantile_match_channel(&mut b_c, b_s, 0.0, active, ctx, &mut heartbeat)?;
+            quantile_match_channel(&mut l_c, l_s, 0.8, active, ctx, &mut heartbeat)?;
 
             let mut out_chw = vec![0.0_f32; 3 * hw];
             for t in 0..frame_count {
+                heartbeat(ctx)?;
                 let range = t * hw..(t + 1) * hw;
                 from_lab_into(
                     &l_c[range.clone()],
@@ -871,16 +1428,25 @@ pub fn correct_batch_chw_f32_streaming<C, E>(
                     &mut v_c[range.clone()],
                 );
                 to_hs_into(&src_chw, hw, &mut h_s[range.clone()], &mut s_s[range]);
-                tick();
+                heartbeat(ctx)?;
             }
 
-            let matched_s = match_hsv_saturation_bins(&h_c, &s_c, &h_s, &s_s, active, &tick);
+            let matched_s = match_hsv_saturation_bins(
+                &h_c,
+                &s_c,
+                &h_s,
+                &s_s,
+                active,
+                ctx,
+                &mut heartbeat,
+            )?;
             drop(h_s);
 
             let mut out_chw = vec![0.0_f32; 3 * hw];
             if method == ColorCorrection::Hsv {
                 drop((res_chw, src_chw, s_c, s_s));
                 for t in 0..frame_count {
+                    heartbeat(ctx)?;
                     let range = t * hw..(t + 1) * hw;
                     from_hsv_into(
                         &h_c[range.clone()],
@@ -895,6 +1461,7 @@ pub fn correct_batch_chw_f32_streaming<C, E>(
                 let mut hsv_rgb = vec![0.0_f32; 3 * hw];
                 for t in 0..frame_count {
                     load_frame(ctx, t, &mut res_chw, &mut src_chw)?;
+                    heartbeat(ctx)?;
                     let eff_mask = alpha_masks.and_then(|m| effective_frame_mask(m[t], hw));
                     let base = wavelet_frame_masked(&res_chw, &src_chw, height, width, eff_mask);
                     let range = t * hw..(t + 1) * hw;
@@ -949,6 +1516,7 @@ pub fn correct_batch_chw_f32(
             out.push(corrected.to_vec());
             Ok(())
         },
+        |_| Ok(()),
     );
     out
 }
@@ -1332,6 +1900,246 @@ mod tests {
                 max_post_clamp_diff > 0.05,
                 "{m:?} must be affected by unclamped decoder overshoot before final clamp (diff={max_post_clamp_diff})"
             );
+        }
+    }
+
+    #[test]
+    fn exact_sort_tie_breaking_is_index_order_stable() {
+        let n = 512usize;
+        let mut values = vec![0.0_f32; n];
+        let reference: Vec<f32> = (0..n).map(|i| i as f32 * 0.25).collect();
+        let mut noop = |_: &mut ()| Ok::<(), std::convert::Infallible>(());
+        let Ok(()) = quantile_match_in_place(&mut values, reference.clone(), 0.0, &mut (), &mut noop);
+        assert_eq!(
+            values, reference,
+            "tied neutral values must preserve exact original index order matching CUDA torch.sort"
+        );
+
+        let mine: Vec<(f32, u32)> = (0..n as u32).map(|i| (0.5_f32, i)).collect();
+        let mut matched = vec![0.0_f32; n];
+        let Ok(()) = scatter_quantile_resample(
+            mine,
+            (0..256).map(|i| i as f32 / 255.0).collect(),
+            |i| i as usize,
+            &mut matched,
+            &mut (),
+            &mut noop,
+        );
+        assert!(
+            matched.windows(2).all(|w| w[0] <= w[1]),
+            "tied HSV saturations must map monotonically in original index order"
+        );
+    }
+
+    #[test]
+    fn streaming_cdf_matches_exact_sort_for_lab_hsv_and_wavelet_adaptive() {
+        let (h, w) = (32usize, 32usize);
+        let hw = h * w;
+        // 3-frame batch with smooth gradients + lighting shift across frames (distinct values so
+        // exact sort and 65,535-bin CDF agree tightly without arbitrary tie-ordering divergence).
+        let mut restored_frames = vec![vec![0.0_f32; 3 * hw]; 3];
+        let mut source_frames = vec![vec![0.0_f32; 3 * hw]; 3];
+        for f in 0..3usize {
+            let f_shift = (f as f32 - 1.0) * 0.22;
+            for y in 0..h {
+                for x in 0..w {
+                    let i = y * w + x;
+                    let u = x as f32 / (w - 1) as f32;
+                    let v = y as f32 / (h - 1) as f32;
+                    let hi = if ((x ^ y) & 1) == 0 { 0.14_f32 } else { -0.14_f32 };
+                    // Distinct smooth red/orange/warm tones (>100 px per hue bin) + oversaturation.
+                    let sr = (-0.30 + 0.70 * u + 0.20 * v + f_shift).clamp(-0.95, 0.95);
+                    let sg = (-0.55 + 0.45 * u + 0.35 * v + f_shift * 0.6).clamp(-0.95, 0.95);
+                    let sb = (-0.70 + 0.30 * u + 0.30 * v + f_shift * 0.4).clamp(-0.95, 0.95);
+                    source_frames[f][i] = sr;
+                    source_frames[f][hw + i] = sg;
+                    source_frames[f][2 * hw + i] = sb;
+
+                    restored_frames[f][i] = (sr + 0.25 + hi - f_shift * 0.4).clamp(-0.98, 0.98);
+                    restored_frames[f][hw + i] = (sg - 0.18 - hi * 0.4).clamp(-0.98, 0.98);
+                    restored_frames[f][2 * hw + i] = (sb - 0.22 - hi * 0.3).clamp(-0.98, 0.98);
+                }
+            }
+        }
+
+        let run_with_limit = |method: ColorCorrection, limit: usize| -> Vec<Vec<f32>> {
+            let mut out = Vec::with_capacity(3);
+            let Ok(()) = correct_batch_chw_f32_streaming_with_limit(
+                3,
+                h,
+                w,
+                method,
+                None,
+                limit,
+                &mut out,
+                |_, t, res, src| {
+                    res.copy_from_slice(&restored_frames[t]);
+                    src.copy_from_slice(&source_frames[t]);
+                    Ok::<(), std::convert::Infallible>(())
+                },
+                |out, _, corrected| {
+                    out.push(corrected.to_vec());
+                    Ok(())
+                },
+                |_| Ok(()),
+            );
+            out
+        };
+
+        for method in [
+            ColorCorrection::Lab,
+            ColorCorrection::Hsv,
+            ColorCorrection::WaveletAdaptive,
+        ] {
+            let exact = run_with_limit(method, usize::MAX);
+            let cdf = run_with_limit(method, 0);
+            let max_diff = exact
+                .iter()
+                .zip(&cdf)
+                .flat_map(|(a, b)| a.iter().zip(b))
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 0.01,
+                "streaming 65,535-bin CDF diverged from exact sort for {method:?} (max_diff={max_diff})"
+            );
+        }
+
+        // Verify HSV `min_pixels > 100` across the whole batch in streaming CDF mode:
+        // 60 green pixels/frame -> 120 > 100 across 2 frames (matched!), while
+        // 40 blue pixels/frame -> 80 <= 100 across 2 frames (left untouched!).
+        let mut r_bin = vec![vec![0.0_f32; 3 * hw]; 2];
+        let mut s_bin = vec![vec![0.0_f32; 3 * hw]; 2];
+        for f in 0..2 {
+            for i in 0..hw {
+                let ramp = (i as f32 / hw as f32) * 0.2;
+                if i < 60 {
+                    // Pure green hue (bin 4): high saturation in restored, low in source.
+                    r_bin[f][i] = -0.9 + ramp * 0.1;
+                    r_bin[f][hw + i] = 0.7 + ramp;
+                    r_bin[f][2 * hw + i] = -0.9 + ramp * 0.1;
+                    s_bin[f][i] = 0.2 + ramp * 0.2;
+                    s_bin[f][hw + i] = 0.7 + ramp;
+                    s_bin[f][2 * hw + i] = 0.2 + ramp * 0.2;
+                } else if i < 100 {
+                    // Pure blue hue (bin 8): only 80 px total across 2 frames -> skipped!
+                    r_bin[f][i] = -0.9;
+                    r_bin[f][hw + i] = -0.9;
+                    r_bin[f][2 * hw + i] = 0.8;
+                    s_bin[f][i] = 0.3;
+                    s_bin[f][hw + i] = 0.3;
+                    s_bin[f][2 * hw + i] = 0.8;
+                } else {
+                    // Neutral grey background (h = 0, s = 0).
+                    r_bin[f][i] = 0.0;
+                    r_bin[f][hw + i] = 0.0;
+                    r_bin[f][2 * hw + i] = 0.0;
+                    s_bin[f][i] = 0.0;
+                    s_bin[f][hw + i] = 0.0;
+                    s_bin[f][2 * hw + i] = 0.0;
+                }
+            }
+        }
+        let mut exact_hsv = Vec::new();
+        let Ok(()) = correct_batch_chw_f32_streaming_with_limit(
+            2,
+            h,
+            w,
+            ColorCorrection::Hsv,
+            None,
+            usize::MAX,
+            &mut exact_hsv,
+            |_, t, res, src| {
+                res.copy_from_slice(&r_bin[t]);
+                src.copy_from_slice(&s_bin[t]);
+                Ok::<(), std::convert::Infallible>(())
+            },
+            |out, _, c| {
+                out.push(c.to_vec());
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        let mut cdf_hsv = Vec::new();
+        let Ok(()) = correct_batch_chw_f32_streaming_with_limit(
+            2,
+            h,
+            w,
+            ColorCorrection::Hsv,
+            None,
+            0,
+            &mut cdf_hsv,
+            |_, t, res, src| {
+                res.copy_from_slice(&r_bin[t]);
+                src.copy_from_slice(&s_bin[t]);
+                Ok::<(), std::convert::Infallible>(())
+            },
+            |out, _, c| {
+                out.push(c.to_vec());
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        // Green bin (120 > 100) was matched by both exact and CDF; blue bin (80 <= 100) untouched.
+        assert!(
+            (cdf_hsv[0][0] - r_bin[0][0]).abs() > 0.5,
+            "streaming CDF HSV must match hue bin with 60+60=120 > 100 pixels"
+        );
+        assert!(
+            (cdf_hsv[0][60] - r_bin[0][60]).abs() < 1e-6,
+            "streaming CDF HSV must skip hue bin with 40+40=80 <= 100 pixels"
+        );
+        let bin_diff = exact_hsv[0]
+            .iter()
+            .zip(&cdf_hsv[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            bin_diff < 0.01,
+            "streaming CDF HSV bin threshold parity mismatch (diff={bin_diff})"
+        );
+    }
+
+    #[test]
+    fn batch_streaming_cancellation_aborts_mid_batch_cleanly() {
+        let (h, w) = (16usize, 16usize);
+        let hw = h * w;
+        let frame = vec![0.2_f32; 3 * hw];
+        for limit in [usize::MAX, 0usize] {
+            for method in [ColorCorrection::Lab, ColorCorrection::Hsv] {
+                let mut state = (0usize, 0usize); // (checks, emitted)
+                let res = correct_batch_chw_f32_streaming_with_limit(
+                    3,
+                    h,
+                    w,
+                    method,
+                    None,
+                    limit,
+                    &mut state,
+                    |_, _, res, src| {
+                        res.copy_from_slice(&frame);
+                        src.copy_from_slice(&frame);
+                        Ok::<(), &str>(())
+                    },
+                    |(_, emitted), _, _| {
+                        *emitted += 1;
+                        Ok(())
+                    },
+                    |(checks, _)| {
+                        *checks += 1;
+                        if *checks >= 3 {
+                            Err("cancelled")
+                        } else {
+                            Ok(())
+                        }
+                    },
+                );
+                assert_eq!(res, Err("cancelled"), "limit={limit} method={method:?}");
+                assert_eq!(
+                    state.1, 0,
+                    "cancelled batch must abort before emitting frames (limit={limit} method={method:?})"
+                );
+            }
         }
     }
 }
