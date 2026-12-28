@@ -17,7 +17,7 @@ use api::names::shown;
 use api::{
     calcifer::{
         Adjustment, EtaBasis, Event, Heard, Machine, MachineState, NoteLevel, On, OutputItem, Progress, Run, RunQuote,
-        RunRequest, Stalled, Status, Submitted,
+        RunRequest, Stalled, Status, Submitted, project::NO_BUDGET,
     },
     error::{Error, Kind},
 };
@@ -47,7 +47,12 @@ pub(crate) async fn submit_request(ctx: &Context, ask: &mut RunRequest, key: &st
         Some(project) => crate::calcifer_client::path(&["v1", "projects", project, "runs", "submit"]),
         None => "/v1/runs".into(),
     };
-    let submitted: Submitted = calcifer.post(&route, &*ask, Some(key)).await?;
+    let submitted: Submitted = loop {
+        match calcifer.post(&route, &*ask, Some(key)).await {
+            Err(unset) if unset.code == NO_BUDGET && output::can_ask(ctx) => crate::settings::budget(&calcifer, unset).await?,
+            submitted => break submitted?,
+        }
+    };
     for note in &submitted.notes {
         match note.level {
             NoteLevel::Info => output::say(ctx, &note.message),

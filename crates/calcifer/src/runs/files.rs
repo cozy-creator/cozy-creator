@@ -390,7 +390,7 @@ fn store_at(root: PathBuf) -> Result<StoreHandle, Error> {
         now = MOVED.wait(now).unwrap_or_else(|e| e.into_inner());
     }
     let handle = open_active_writer(root.clone()).map_err(unusable)?;
-    engine::in_process::share(handle.store());
+    engine::in_process::share(handle.store(), None);
     let closed = Arc::new((Mutex::new(false), Condvar::new()));
     let standalone = Arc::new(StandaloneWriter { writer: Arc::clone(&handle.writer), _signal: StandaloneDropSignal(Arc::clone(&closed)) });
     now.standalone = Some((root, Arc::downgrade(&standalone), closed));

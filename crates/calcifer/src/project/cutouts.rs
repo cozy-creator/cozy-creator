@@ -96,6 +96,7 @@ impl Walk {
                 project: Some(self.project.id.clone()),
                 on: target.on.clone(),
                 hub: target.hub.clone(),
+                downloads: self.may_download(job, true),
                 priority,
                 began: Some(Box::new(move |run| began.began(run))),
                 ..Default::default()
@@ -117,6 +118,11 @@ impl Walk {
                         self.project.walker.lock().expect("walker lock").missed.insert(job.to_owned(), missed);
                     }
                     return Err(Error::new(Kind::Unavailable, UNMADE, "Nobody could be looked for."));
+                }
+                // What looks for them isn't on this computer, and is large: the person is asked, as for the video's own models.
+                Err(why) if let Some(bytes) = vlm::unagreed(&why).filter(|_| !self.asks_nobody(job)) => {
+                    self.waits_for_word(job, name, bytes, &["Qwen4".to_owned()], true)?;
+                    return Err(Error::new(Kind::Unavailable, UNMADE, "Its person is asked first."));
                 }
                 // One that failed says nothing of who is in the film: the shot isn't made, and paid, without them. The next render looks again.
                 Err(why) => {

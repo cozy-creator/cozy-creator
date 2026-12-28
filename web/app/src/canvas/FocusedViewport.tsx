@@ -225,7 +225,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
                 : version !== undefined
                   ? `v${version}`
                   : lookOnItsWay
-                    ? view.ui.noRoom || view.ui.noMachine || view.ui.waiting
+                    ? view.ui.noRoom || view.ui.noMachine || view.ui.asks || view.ui.waiting
                       ? "Waiting"
                       : "Rendering"
                     : null

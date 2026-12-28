@@ -187,6 +187,32 @@ inferred_params?: { [key in string]: JsonValue },
 shot?: string | null, };
 
 /**
+ * A render waiting on a person's own computer for their word on what it downloads there first (cl-1762): once, on how much Cozy's models
+ * may take of it; after that only where they allowed less than Cozy needs to run well. A rental never waits for it.
+ */
+export type Asks = {
+/**
+ * `Cozy keeps its models on this computer, up to 100 GB.` Or `This downloads 19 GB first (FLUX.3 Klein).`
+ */
+line: string,
+/**
+ * What is free, what the models take, and what this render downloads.
+ */
+detail: string,
+/**
+ * What it downloads: `19 GB`.
+ */
+size: string,
+/**
+ * The budget to agree to, or to change. None: there's one.
+ */
+budget?: Budget | null,
+/**
+ * `NoRoom::missed`.
+ */
+missed?: MissedRental | null, };
+
+/**
  * An asset: a stable name holding a set of files.
  */
 export type Asset = { name: string,
@@ -576,6 +602,19 @@ needs_cozy?: string,
  * Whether installing it updates Cozy first.
  */
 updates_cozy?: boolean, };
+
+/**
+ * What Cozy's models may take in all on a person's own computer (`machine.models_budget`), as it's offered to them.
+ */
+export type Budget = { offered_bytes: number,
+/**
+ * The disk allows no more.
+ */
+most_bytes: number,
+/**
+ * With less than this Cozy asks before each download.
+ */
+enough_bytes: number, };
 
 /**
  * Who made a change to a project: the page (`client` names its tab), the CLI, a chat box of the project (`client` is its name), or another client of the API.
@@ -1859,6 +1898,10 @@ disk_room_bytes: number,
  */
 disk_leaves_bytes: number,
 /**
+ * The most that models may take there, as its person set it (`machine.models_budget`); 0: not set.
+ */
+disk_budget_bytes: number,
+/**
  * The room its usual models need, when it has less (`machine::Disk::short_of`): `cozy doctor` and the Machines panel warn. 0: it
  * has room.
  */
@@ -2465,6 +2508,10 @@ models?: Array<Removable>,
  * (`POST /v1/projects/{id}/assets/{name}/as-written`): it's this that has no room, or all that's left to remove.
  */
 rewriter?: string | null,
+/**
+ * It's what the models may take that has no room for it, not the disk: the budget that would.
+ */
+budget?: Budget | null,
 /**
  * The machine that was rented for it and never came up, until it's sent again.
  */
@@ -3124,6 +3171,10 @@ no_room?: NoRoom | null,
  */
 no_machine?: NoMachine | null,
 /**
+ * It waits for a person's word before it downloads anything to their computer.
+ */
+asks?: Asks | null,
+/**
  * It waits for rewrites: its own prompt's, or those of others it goes with.
  */
 rewriting: boolean,
@@ -3254,7 +3305,7 @@ detail?: string,
  */
 next?: Array<string>,
 /**
- * With `machine_disk_full`, of a run that began nothing: the bytes its models still take there (cl-1762).
+ * With `machine_disk_full`, of a run that began nothing, and with `download_unagreed`: the bytes its models still take there (cl-1762).
  */
 needs_bytes?: number, };
 
@@ -3878,6 +3929,10 @@ agreed?: Agreed | null,
  * This render's prompt enhancer (`"auto"`, `"native"`, `"qwen4"` or `"off"`; Owner decision 2026-12-18).
  */
 rewriter?: string | null,
+/**
+ * Within a budget that's set it downloads to this computer without asking, however small that is: a terminal says so and goes on.
+ */
+downloads?: boolean,
 /**
  * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */

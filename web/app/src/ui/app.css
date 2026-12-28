@@ -1901,6 +1901,16 @@ video.preview.on {
 .status.no-room p.muted {
   font-size: var(--small);
 }
+input.budget {
+  width: auto;
+  padding: 2px 6px;
+  border: 1px solid var(--line2);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  text-align: right;
+}
 .status.no-room .ways {
   display: flex;
   flex-wrap: wrap;

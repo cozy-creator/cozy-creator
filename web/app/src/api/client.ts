@@ -966,6 +966,11 @@ export class Client {
     await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/as-written`, { method: "POST" }, { once })
   }
 
+  /** Asset `name`'s renders that wait for a person's word may download to this computer; with `budget`, the models there may take that much. */
+  async agreeToDownloads(id: string, name: string, budget?: number, once?: AbortSignal): Promise<void> {
+    await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/downloads`, { method: "POST", body: JSON.stringify({ budget_bytes: budget }), headers: { "Content-Type": "application/json" } }, { once })
+  }
+
   /** These takes, by id, dropped from the queue or their runs canceled (cl-945). */
   cancelTakes(id: string, takes: string[], once?: AbortSignal): Promise<unknown> {
     return this.write("POST", `${project(id)}/cancel`, { names: [], takes }, undefined, { once })

@@ -1496,6 +1496,17 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             }
         }
     }
+    // A person is asked here how much Cozy's models may take of their own computer, before anything is sent (cl-1762). Its machine refuses what
+    // this counts too little of (`RunSpec::downloads`). Within a budget a run goes on, and says what comes; what Calcifer asks for by itself has
+    // its render's word. One that goes to another machine has none, should it come here later.
+    if key.starts_with(crate::vlm::OWN_KEY) {
+        submit.spec.downloads.clone_from(&ask.downloads);
+    } else if ask.warm.is_some() {
+        submit.spec.downloads = v1::Allowed::any();
+    } else if purpose == For::Run && submit.on.is_local() {
+        notes.extend(told_first(api, &hub, &submit, &resolved, &callable.name, unwritten.as_ref().map(|unwritten| &unwritten.rewriting)).await?);
+        submit.spec.downloads = if api.machines.models_budget().is_some() { v1::Allowed::any() } else { Default::default() };
+    }
     if let Some(goes) = &submit.goes {
         let words = if goes.divide { "Qwen4 divides its description over them first." } else { "Each gets the prompt as it's written." };
         notes.push(Note { level: NoteLevel::Info, message: format!("It's made in {} segments, one after the other, each from the end of the one before. {words}", goes.count()) });
@@ -1547,6 +1558,18 @@ pub(crate) fn resolve_direct_run_enhancer_mode(
         });
     }
     Ok(global)
+}
+
+/// What `submit` of `function` downloads to this computer, with what rewrites its prompt, where its person is told of it (cl-1762); an error
+/// while nobody has said how much Cozy's models may take here.
+async fn told_first(api: &Arc<Api>, hub: &str, submit: &SubmitRun, resolved: &Resolved, function: &str, rewriting: Option<&crate::enhance::Rewriting>) -> Result<Option<Note>, Error> {
+    if !matches!(resolved, Resolved::Release { .. }) {
+        return Ok(None);
+    }
+    let request: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
+    let dir = submit.out.as_deref().unwrap_or(Path::new("."));
+    let said = Box::pin(crate::project::downloads_here(api, hub, dir, &resolved.package(), function, request.as_ref(), &submit.spec.models, rewriting)).await?;
+    Ok(said.map(|message| Note { level: NoteLevel::Info, message }))
 }
 
 /// Converts bound `RunSpec.models` choices into the `{"models": {<slot>: <ref>}}` shape expected
@@ -1924,6 +1947,7 @@ pub(crate) async fn prefetch_upcoming(
                     source: Some(v1::Source::Release(v1::Release::of(&package, &card.release, card.digest().unwrap_or_default()))),
                     entrypoint,
                     lane: lane.clone(),
+                    downloads: v1::Allowed::any(),
                     ..Default::default()
                 }
             }
@@ -1947,6 +1971,7 @@ pub(crate) async fn prefetch_upcoming(
                         ..Default::default()
                     }],
                     lane: lane.clone(),
+                    downloads: v1::Allowed::any(),
                     ..Default::default()
                 }
             }
@@ -2803,7 +2828,7 @@ pub(crate) mod tests {
                         let backend = crate::vlm::VlmBackend::CalciferRun { api: asking, project_id: Some(project), on, hub: String::new(), agreed: None, target: "qwen4/ask".into(), checkpoint: crate::vlm::default_qwen4_checkpoint().into(), loras: vec![] };
                         let question = crate::vlm::ChatRequest {
                             system: String::new(), user: "a cat".into(), plain: true, images: vec![], max_edge: None, max_tokens: 64, temperature: 0.0, top_p: None, top_k: None, presence_penalty: None,
-                            thinking: false, stop: vec![], priority: ::api::machine::Priority::Interactive, allow_rent: false, cancel: None,
+                            thinking: false, stop: vec![], priority: ::api::machine::Priority::Interactive, allow_rent: false, downloads: Default::default(), cancel: None,
                         };
                         return format!("{:?}", crate::vlm::complete_chat_with_execution(&backend, question).await);
                     }

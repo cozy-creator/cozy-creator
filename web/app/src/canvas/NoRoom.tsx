@@ -1,9 +1,10 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { AS_WRITTEN } from "../ui/errorCopy"
 import { useCallback, useState } from "react"
-import type { NoRoom, Rented } from "../api/calcifer"
+import type { Asks, Budget, MissedRental, NoRoom, Rented } from "../api/calcifer"
 import { projectQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
+import { diskBytes } from "../panels/format"
 import { Order } from "../panels/machines/Rent"
 import { order, place } from "../panels/machines/order"
 import { useRemovable } from "../panels/machines/removable"
@@ -24,31 +25,32 @@ export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
   const { missed } = held
   const [renting, setRenting] = useState(Boolean(missed))
   const { models, rows } = useRemovable(held.machine, held.models)
-  if (renting) {
-    return (
-      <div className="status no-room canvas-control" role="group" aria-label="Render on a new rental">
-        <div>
-          {missed && <p role="alert">{missed.line}</p>}
-          <p>{held.why}</p>
-          <RentFor name={name} again={missed?.sku ? { on: `new:${missed.sku}`, gpus: missed.gpus ?? undefined } : undefined} onRented={() => setRenting(false)} />
-          <button type="button" className="act canvas-control" onClick={() => setRenting(false)}>
-            Back
-          </button>
-        </div>
-      </div>
-    )
-  }
+  const budget = useBudget(held.budget)
+  if (renting) return <RentInstead name={name} missed={missed} why={held.why} onDone={() => setRenting(false)} />
   return (
     <div className="status no-room canvas-control" role="group" aria-label="Waiting for disk space">
       <div>
         {missed && <p role="alert">{missed.line}</p>}
         <p>{held.why}</p>
         <p className="muted">{held.detail}</p>
-        <p className="muted">
-          {held.short && models.length ? `Remove a model you don't need, or free ${held.short} otherwise: it then renders by itself.` : held.ways}
-        </p>
+        {held.budget ? (
+          <p>
+            Let them use up to <BudgetField value={budget.value} onChange={budget.setValue} />
+            {models.length > 0 && ", or remove one you don't need"}.
+          </p>
+        ) : (
+          <p className="muted">
+            {held.short && models.length ? `Remove a model you don't need, or free ${held.short} otherwise: it then renders by itself.` : held.ways}
+          </p>
+        )}
+        {budget.over && <p className="muted">{budget.over}</p>}
         <div className="ways">
-          <button type="button" className="tb primary canvas-control" onClick={() => setRenting(true)}>
+          {held.budget && (
+            <button type="button" className="tb primary canvas-control" disabled={budget.bytes === undefined} onClick={() => store.agreeToDownloads(name, budget.bytes)}>
+              OK, render
+            </button>
+          )}
+          <button type="button" className={`tb ${held.budget ? "" : "primary"} canvas-control`} onClick={() => setRenting(true)}>
             Render on a new rental
           </button>
           {held.rewriter && (
@@ -59,6 +61,80 @@ export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
         </div>
       </div>
       {rows}
+    </div>
+  )
+}
+
+const GB = 1e9
+
+/** How much of this computer Cozy's models may take, in GB, inside the sentence that says it. */
+export function BudgetField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  return (
+    <>
+      <input className="budget canvas-control" inputMode="numeric" aria-label="GB for Cozy's models" value={value} size={Math.max(3, value.length)} onChange={(event) => onChange(event.target.value.replace(/\D/g, "").slice(0, 6))} /> GB
+    </>
+  )
+}
+
+/** A budget as it's written: what it comes to (none: the disk has no such room, or nothing is written), that it's `over` what the disk has,
+ *  or too `small` for no question to be asked. */
+function useBudget(budget?: Budget | null) {
+  const offered = budget ? String(Math.floor(budget.offered_bytes / GB)) : ""
+  // Until it's written over it's what is offered now, which can come or grow while the notice stands.
+  const [written, setValue] = useState<string>()
+  const value = written ?? offered
+  if (!budget) return { value, setValue, bytes: undefined }
+  const bytes = value === offered ? budget.offered_bytes : Number(value) * GB
+  const over = bytes > budget.most_bytes ? `The disk has room for up to ${Math.floor(budget.most_bytes / GB)} GB.` : undefined
+  const small = bytes < budget.enough_bytes ? `Running well on your own computer takes about ${diskBytes(budget.enough_bytes)}. With less, Cozy asks before each download.` : undefined
+  return { value, setValue, bytes: over || !bytes ? undefined : bytes, over, small }
+}
+
+/** Before Cozy's models come to a person's own computer (cl-1762): how much of it they may take, told once and changed right here, and one
+ *  press lets the render go on. With less than Cozy needs to run well, each render that downloads asks. */
+export function AsksNotice({ name, asks }: { name: string; asks: Asks }) {
+  const store = useCanvasStore()
+  const { missed } = asks
+  const [renting, setRenting] = useState(Boolean(missed))
+  const budget = useBudget(asks.budget)
+  if (renting) return <RentInstead name={name} missed={missed} why={asks.detail} onDone={() => setRenting(false)} />
+  return (
+    <div className="status no-room canvas-control" role="group" aria-label="Before it downloads">
+      <div>
+        {asks.budget ? (
+          <p>
+            Cozy keeps its models on this computer, up to <BudgetField value={budget.value} onChange={budget.setValue} />.
+          </p>
+        ) : (
+          <p>{asks.line}</p>
+        )}
+        <p className="muted">{asks.detail}</p>
+        {(budget.over ?? budget.small) && <p className="muted">{budget.over ?? budget.small}</p>}
+        <div className="ways">
+          <button type="button" className="tb primary canvas-control" disabled={Boolean(asks.budget) && budget.bytes === undefined} onClick={() => store.agreeToDownloads(name, budget.bytes)}>
+            {asks.budget ? "OK, render" : `Download ${asks.size} and render`}
+          </button>
+          <button type="button" className="tb canvas-control" onClick={() => setRenting(true)}>
+            Render on a new rental
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** The other way for a render that waits: a machine rented for it. */
+function RentInstead({ name, missed, why, onDone }: { name: string; missed?: MissedRental | null; why: string; onDone: () => void }) {
+  return (
+    <div className="status no-room canvas-control" role="group" aria-label="Render on a new rental">
+      <div>
+        {missed && <p role="alert">{missed.line}</p>}
+        <p>{why}</p>
+        <RentFor name={name} again={missed?.sku ? { on: `new:${missed.sku}`, gpus: missed.gpus ?? undefined } : undefined} onRented={onDone} />
+        <button type="button" className="act canvas-control" onClick={onDone}>
+          Back
+        </button>
+      </div>
     </div>
   )
 }

@@ -527,7 +527,7 @@ impl Local {
     }
 
     /// Builds the config for an in-process boot, overlaying mutable machine settings
-    /// (`gpu_memory_limit`, `mode`) from `<home>/config.toml` when present while preserving
+    /// (`gpu_memory_limit`, `models_budget`, `mode`) from `<home>/config.toml` when present while preserving
     /// this `Local`'s root, store, and test settings.
     fn effective_config(&self) -> config::Config {
         let mut cfg = self.config.clone();
@@ -535,6 +535,7 @@ impl Local {
             && let Ok(disk) = toml::from_str::<config::Config>(&raw)
         {
             cfg.machine.gpu_memory_limit = disk.machine.gpu_memory_limit;
+            cfg.machine.models_budget = disk.machine.models_budget;
             cfg.machine.mode = disk.machine.mode;
         }
         cfg

@@ -414,7 +414,7 @@ impl Store {
             })
             .collect();
         let lengths = objects.into_iter().map(|(sha, (length, _))| (sha, length)).collect();
-        Ok(Room { lanes, spare, lengths, roots })
+        Ok(Room { lanes, spare, lengths, holders })
     }
 
     /// What fetches that were cut have of the disk.
@@ -464,7 +464,8 @@ pub struct Room {
     /// What nothing keeps, freed by any collection.
     pub spare: u64,
     lengths: HashMap<String, u64>,
-    roots: BTreeSet<String>,
+    /// The processes that hold each object.
+    holders: HashMap<String, BTreeSet<u32>>,
 }
 
 /// One lane of a `Room`: its model as people name it, its last use, and the processes whose live
@@ -487,17 +488,29 @@ impl RoomLane {
 
 impl Room {
     /// The bytes dropping every lane `may` takes would free, with what nothing keeps: an object
-    /// goes only once no other lane keeps it and no active hold, lease, or root pins it.
+    /// goes only once no other lane keeps it, and each process that holds it holds one of those lanes that keep it, and lets it go.
     pub fn freed(&self, may: impl Fn(&RoomLane) -> bool) -> u64 {
+        self.spare + self.gone(may).values().sum::<u64>()
+    }
+
+    /// The objects that would go so, and the bytes of each.
+    pub fn gone(&self, may: impl Fn(&RoomLane) -> bool) -> HashMap<&str, u64> {
         let kept: BTreeSet<&str> = self.lanes.iter().filter(|l| !may(l)).flat_map(|l| l.digests.iter().map(String::as_str)).collect();
-        let gone: BTreeSet<&str> = self
-            .lanes
-            .iter()
-            .filter(|l| may(l))
-            .flat_map(|l| l.digests.iter().map(String::as_str))
-            .filter(|d| !kept.contains(d) && !self.roots.contains(*d))
-            .collect();
-        self.spare + gone.iter().map(|d| self.lengths.get(*d).copied().unwrap_or(0)).sum::<u64>()
+        let mut gone: HashMap<&str, BTreeSet<u32>> = HashMap::new();
+        for lane in self.lanes.iter().filter(|l| may(l)) {
+            for digest in lane.digests.iter().map(String::as_str).filter(|d| !kept.contains(d)) {
+                gone.entry(digest).or_default().extend(&lane.holders);
+            }
+        }
+        gone.retain(|digest, lets| self.holders.get(*digest).is_none_or(|holders| holders.is_subset(lets)));
+        gone.into_keys().map(|digest| (digest, self.lengths.get(digest).copied().unwrap_or(0))).collect()
+    }
+
+    /// What each lane `may` takes keeps, and the bytes of it that would go (`gone`).
+    pub fn going(&self, may: impl Fn(&RoomLane) -> bool) -> Vec<(BTreeSet<String>, u64)> {
+        let gone = self.gone(&may);
+        let each = self.lanes.iter().filter(|lane| may(lane));
+        each.map(|lane| (lane.digests.clone(), lane.digests.iter().filter_map(|digest| gone.get(digest.as_str())).sum())).collect()
     }
 
     /// Bytes exclusively kept by `lane` (not kept by any other lane in this `Room`), ignoring
@@ -548,6 +561,12 @@ fn touch(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::thread;
+
+    /// What says how much its disk has free, and what sets much of it aside: one at a time.
+    static DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn disk() -> std::sync::MutexGuard<'static, ()> {
+        DISK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     #[test]
     fn room_is_read_only_and_never_unlinks_file_roots() {
@@ -642,6 +661,7 @@ mod tests {
     /// what a guess brought, but for one that stays by any of its names (cl-1762). A person's word is enough for all.
     #[test]
     fn on_a_shared_disk_no_model_goes_by_itself() {
+        let _disk = disk();
         let dir = tempfile::tempdir().unwrap();
         let (_writer, store) = super::super::test_store(dir.path());
         let long_ago = fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(90 * 86_400));
@@ -689,6 +709,7 @@ mod tests {
     /// names, one that frees next to nothing, or a run's file (cl-1762).
     #[test]
     fn on_a_shared_disk_only_old_models_go_for_another() {
+        let _disk = disk();
         const DAY: Duration = Duration::from_secs(86_400);
         let dir = tempfile::tempdir().unwrap();
         let (_writer, store) = super::super::test_store(dir.path());
@@ -743,9 +764,67 @@ mod tests {
         assert_eq!(went(stays.0.length, For::Person), ["zzz/its-other-name@1.0.0 bf16"]);
     }
 
+    /// A budget moves only what models leave free: one that doesn't fit in it is refused, and for it goes the model unused longest, however
+    /// lately that was, and never one that stays. What is raised lets it come (cl-1762).
+    #[test]
+    fn models_stay_within_their_budget() {
+        let _disk = disk();
+        const SIZE: u64 = 3 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
+        if room_on(dir.path()).unwrap().0 < 20 << 30 {
+            return; // Too small a disk for it.
+        }
+        store.share_disk(1, Duration::MAX, |model| model == "org/stays");
+        assert!(store.models_leave() <= 1, "without a budget nothing changes");
+        let of = |n: u8| ObjectRef { length: SIZE, ..ObjectRef::of(&[n]) };
+        let model = |name: &str, n: u8, minutes: u64| {
+            // As large as it says, though nothing is written.
+            let (weights, path) = (of(n), store.path(&of(n)).unwrap());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let file = File::create(&path).unwrap();
+            super::super::allocate(&file, SIZE).unwrap();
+            file.set_len(SIZE).unwrap();
+            let header = crate::format::Header::new(vec![weights.clone()], None, vec![], Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = store.put_tree(&crate::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+            store.update_ref(name, |_| {
+                let mut model = Model::new(name);
+                model.set_lane("1.0.0", "bf16", tree.clone());
+                Some(model)
+            }).unwrap();
+            store.used(&header.sha256, [&header, &weights, &tree]).unwrap();
+            let at = fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(60 * minutes));
+            [&header, &tree].iter().map(|digest| store.root().join("uses").join(&digest.sha256)).filter(|record| record.exists())
+                .for_each(|record| platform::durable::set_times(&record, at).unwrap());
+            weights
+        };
+        let [stays, older, lately] = [("org/stays", 1, 90), ("org/older", 2, 20), ("org/lately", 3, 5)].map(|(name, n, minutes)| model(name, n, minutes));
+        let held = || [&stays, &older, &lately].map(|weights| store.path(weights).unwrap().exists());
+        let coming = of(4);
+
+        store.set_budget(Some(21 << 29));
+        assert!(matches!(store.partial_of_model(&coming), Err(super::super::Error::Low { incoming: SIZE, .. })));
+        let went: Vec<String> = store.make_room_for_model(SIZE).unwrap().evicted.into_iter().map(|model| model.name).collect();
+        assert_eq!((went, held()), (vec!["org/older@1.0.0 bf16".to_owned()], [true, false, true]));
+        let open = store.partial_of_model(&coming).unwrap();
+        // What comes counts, and one that can't fit even so takes nothing with it.
+        let next = of(5);
+        assert!(store.partial_of_model(&next).is_err());
+        assert!(store.make_room_for_model(2 * SIZE).unwrap().evicted.is_empty());
+        assert_eq!(held(), [true, false, true]);
+        store.set_budget(Some(20 << 30));
+        assert!(store.partial_of_model(&next).is_ok());
+        // As much as the disk allows is a budget too.
+        store.set_budget(Some(u64::MAX >> 1));
+        assert!(store.goes_unasked(&BTreeSet::from(["org/lately@1.0.0 bf16".into()]), SystemTime::now()));
+        drop(open);
+    }
+
     /// Two that would fit alone and not together: one comes, however close they ask. One that was cut has its room still.
     #[test]
     fn models_asked_for_at_once_leave_free_together_what_one_does() {
+        let _disk = disk();
         const SIZE: u64 = 1 << 30;
         let dir = tempfile::tempdir().unwrap();
         let (_writer, store) = super::super::test_store(dir.path());

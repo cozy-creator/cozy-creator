@@ -8,7 +8,7 @@ import { autoWords, type CardViewModel, compactAutoWords, shapeFallback } from "
 import { carryOnMove } from "../carry"
 import { useCanvasStore } from "../context"
 import { fieldsOf } from "../controls"
-import { NoRoomNotice } from "../NoRoom"
+import { AsksNotice, NoRoomNotice } from "../NoRoom"
 import { ratioWords } from "../ratios"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "../RenderOnNew"
 import { SlowNotice } from "../RenderTime"
@@ -122,7 +122,8 @@ export function hasStatusNotice(view: NodeRecord, will: string | null | undefine
     view.ui.waiting ||
       (asset.standing === "making" && view.run?.stalled) ||
       view.ui.noRoom ||
-      view.ui.noMachine,
+      view.ui.noMachine ||
+      view.ui.asks,
   )
 }
 
@@ -171,6 +172,7 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
   }
   // Its models fit on none of its machines' disks (cl-1175): how much room it lacks, and the ways out.
   if (view.ui.noRoom) return <NoRoomNotice key={view.ui.noRoom.missed?.line} name={name} held={view.ui.noRoom} />
+  if (view.ui.asks) return <AsksNotice key={view.ui.asks.missed?.line} name={name} asks={view.ui.asks} />
   // Its machines lack a GPU or memory for it (cl-1279, cl-1585): why, and where to get one that can run it.
   if (view.ui.noMachine) {
     return (
