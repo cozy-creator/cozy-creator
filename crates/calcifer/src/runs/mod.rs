@@ -1344,9 +1344,13 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             // or fewer GPUs in service than explicitly asked): refused before anything downloads, with the rental its asker may choose instead.
             // So is a run that names its machine: no model runs on a CPU, and it would say so only after its download (cr-760).
             if let Err(e) = &chosen
-                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
+                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | "machine_gpu_unusable" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
                 && !estimates
             {
+                // A new driver costs nothing, a rental does.
+                if e.code == "machine_gpu_unusable" {
+                    return Err(e.clone());
+                }
                 return Err(e.clone().next(format!("cozy run {} … --on new:<card>", ask.target)).next("cozy machine rent"));
             }
             if set.len() > 1 {
@@ -4162,6 +4166,34 @@ pub(crate) mod tests {
                 let refused = code(&v1::StatusFrame { gpus: vec![], serving_gpus: 0, ..with_a_card.clone() }).await.unwrap_err();
                 assert_eq!((refused.0.as_str(), refused.1.as_str()), ("machine_no_gpu", "bare has no GPU, and this needs one: run it on a new rental."), "{target}");
                 assert_eq!(code(&with_a_card).await, Ok(()), "{target}");
+            }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// Somebody whose driver is too old was told that they have no GPU, and to rent one. A new driver costs nothing.
+    #[test]
+    fn a_driver_that_is_too_old_is_named_and_no_rental() {
+        use api::machine as v1;
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            crate::project::files_room_tests::rental(&api, "bare", 1, Some(1 << 40));
+            let with_a_card = api.machines.live_frame("bare").unwrap();
+            let node = v1::NodeStatus { gpu_problems: vec![platform::gpu::below_floor("535.54").unwrap()], ..with_a_card.node.clone() };
+            let old = v1::StatusFrame { node, gpus: vec![], serving_gpus: 0, ..with_a_card };
+            // Named, and as the only machine of a run that names none.
+            for (machine, on) in [("bare", vec![super::On::Machine("bare".into())]), ("local", vec![])] {
+                api.machines.stream_test_frame(machine, old.clone());
+                let ask = RunRequest {
+                    target: "qwen3/ask".into(), on, project: Some(id.clone()), no_enhance: true,
+                    input: serde_json::json!({"prompt": "Hi"}).as_object().cloned(), ..Default::default()
+                };
+                let refused = super::prepare(&api, machine, &ask, super::For::Run).await.map(drop).unwrap_err();
+                let here = if machine == "local" { "This computer" } else { machine };
+                let says = format!("{here} can't use its GPU: the NVIDIA driver 535.54 is too old, update it to {} or newer.", platform::gpu::DRIVER_FLOOR);
+                assert_eq!((refused.code.as_str(), refused.message.as_str()), ("machine_gpu_unusable", says.as_str()));
+                assert!(!serde_json::to_string(&refused).unwrap().contains("new:"), "{refused:?}");
             }
             api.down().await.unwrap();
         });

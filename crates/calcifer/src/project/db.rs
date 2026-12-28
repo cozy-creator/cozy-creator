@@ -34,6 +34,8 @@ pub(crate) const WAL: &str = "project.db-wal";
 /// This schema's `user_version`. A database at any other version or missing required v1 tables
 /// is refused before any writable pragma.
 pub(super) const VERSION: i64 = 1;
+/// The highest number a Cozy before v0.1.0 gave its schema, before they began again at 1: the next one is 8.
+const OLD: i64 = 7;
 /// What the keys a project held wait for, once (cl-1075): the next open names it by a key no other folder's name proposes.
 pub(super) const KEY_REVIEW: &str = "key_review";
 /// The keys its runs were named by, `KEY-N` (cl-987), in the order it took them: the last is its key now. It travels with the folder.
@@ -397,11 +399,29 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
     Ok(lock)
 }
 
+/// A project that a newer Cozy wrote in a way this one can't read: it's left as it is, never opened in an older state.
+fn newer(path: &Path) -> Error {
+    Error::new(Kind::Validation, "project_db_version", format!("{} was last changed by a newer Cozy, which keeps projects in a way this one can't read. Nothing in it is changed.", path.display()))
+        .remedy("Update Cozy, then open the project again.")
+        .next("cozy update")
+}
+
 fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(|error| sql(path, error))?;
+    if version > OLD {
+        return Err(newer(path));
+    }
     if version != VERSION {
         return Err(Error::new(Kind::Validation, "project_db_version", format!("{} uses schema {version}, and Cozy only opens schema {VERSION}.", path.display()))
             .remedy("Keep this database safe, and make a new project in a separate empty folder."));
+    }
+    // Its format first: a newer Cozy may have other tables.
+    let format: Option<i64> = match has_table(conn, "crdt_document").and_then(|has| Ok(has && has_column(conn, "crdt_document", "format")?)).map_err(|error| sql(path, error))? {
+        true => conn.query_row("SELECT format FROM crdt_document WHERE id = 1", [], |row| row.get(0)).optional().map_err(|error| sql(path, error))?,
+        false => None,
+    };
+    if format.is_some_and(|format| format > crdt::FORMAT) {
+        return Err(newer(path));
     }
     let required_tables = ["meta", "boxes", "fields", "canvas", "lock_runs", "runs", "project_keys", "crdt_document", "crdt_changes"];
     let mut valid_schema = true;
@@ -421,10 +441,6 @@ fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
         return Err(Error::new(Kind::Validation, "project_db_version", format!("{} is missing required schema {VERSION} tables or columns.", path.display()))
             .remedy("Keep this database safe, and make a new project in a separate empty folder."));
     }
-    let format: Option<i64> = conn
-        .query_row("SELECT format FROM crdt_document WHERE id = 1", [], |row| row.get(0))
-        .optional()
-        .map_err(|error| sql(path, error))?;
     match format {
         Some(format) if format == crdt::FORMAT => Ok(()),
         Some(format) => Err(Error::new(
