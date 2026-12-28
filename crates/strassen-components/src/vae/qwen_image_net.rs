@@ -6,11 +6,13 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use strassen::author::CausalConv3d;
 use strassen::author::tile::log_tile_step_down;
 use strassen::exec::{ExecError, PlanError, WeightEncoding};
 use strassen::prelude::*;
 use tensorfs::format::Component;
 
+use super::channels_last::{self, conv, from_nchw, nearest_2x, to_nchw};
 use crate::vae::{in_fp16_or_bf16, vae_bf16_fallback_slot};
 use crate::{Error, Result};
 
@@ -621,7 +623,7 @@ pub fn qwen_image_vae_encode_moments<'g>(
         cfg.conv_weights_2d,
     );
     let enc = ops.sub("encoder");
-    let mut cur = lone_conv(&enc, "conv_in", rgb, first_c, 3, 1, c2d)?;
+    let mut cur = from_nchw(&enc, lone_conv(&enc, "conv_in", rgb, first_c, 3, 1, c2d)?)?;
     let mut flat_idx = 0usize;
     for (i, pair) in dims.windows(2).enumerate() {
         let (in_d, out_d, down) = (pair[0], pair[1], i + 1 < cfg.dim_mult.len());
@@ -634,15 +636,7 @@ pub fn qwen_image_vae_encode_moments<'g>(
                     r_in = out_d;
                 }
                 if down {
-                    let padded = stage.pad_2d(h_s, 1, 1)?;
-                    h_s = stage.sub("downsampler.resample").conv2d(
-                        "1",
-                        padded,
-                        out_d,
-                        [3, 3],
-                        [2, 2],
-                        [0, 0],
-                    )?;
+                    h_s = halve(&stage.sub("downsampler.resample"), h_s, out_d)?;
                 }
                 let (ft, fs) = (if temp_down { 2 } else { 1 }, if down { 2 } else { 1 });
                 stage.add(h_s, avg_down_3d(stage, stage_in, in_d, out_d, ft, fs)?)
@@ -657,20 +651,15 @@ pub fn qwen_image_vae_encode_moments<'g>(
                 r_in = out_d;
             }
             if down {
-                cur = enc.block(flat_idx, "down_blocks", |b| {
-                    let padded = b.pad_2d(cur, 1, 1)?;
-                    b.sub("resample")
-                        .conv2d("1", padded, out_d, [3, 3], [2, 2], [0, 0])
-                })?;
+                cur = enc.block(flat_idx, "down_blocks", |b| halve(&b.sub("resample"), cur, out_d))?;
                 flat_idx += 1;
             }
         }
     }
 
     cur = mid_block(&enc, cur, last_c, cfg)?;
-    cur = enc.silu(rms_norm_c(&enc, "norm_out", cur, false, cfg.norm_eps)?)?;
-    cur = lone_conv(&enc, "conv_out", cur, two_z, 3, 1, c2d)?;
-    lone_conv(ops, "quant_conv", cur, two_z, 1, 0, c2d)
+    cur = normed_conv(&enc, ["norm_out", "conv_out"], cur, two_z, None, cfg)?;
+    lone_conv(ops, "quant_conv", to_nchw(&enc, cur)?, two_z, 1, 0, c2d)
 }
 
 /// Encode NCHW `[N, in_channels, H, W]` pixels in `[-1, 1]` into per-channel normalized posterior
@@ -717,7 +706,7 @@ pub fn qwen_image_vae_decode_raw<'g>(
     let (top_c, c2d, temp_up) = (dims[0], cfg.conv_weights_2d, cfg.temperal_upsample());
     let pq = lone_conv(ops, "post_quant_conv", latent, cfg.z_dim, 1, 0, c2d)?;
     let dec = ops.sub("decoder");
-    let mut cur = lone_conv(&dec, "conv_in", pq, top_c, 3, 1, c2d)?;
+    let mut cur = from_nchw(&dec, lone_conv(&dec, "conv_in", pq, top_c, 3, 1, c2d)?)?;
     cur = mid_block(&dec, cur, top_c, cfg)?;
 
     for (i, pair) in dims.windows(2).enumerate() {
@@ -735,34 +724,20 @@ pub fn qwen_image_vae_decode_raw<'g>(
                 r_in = out_d;
             }
             if up {
-                let up2x = stage.upsample_nearest_2x(h_s)?;
-                if cfg.is_residual {
-                    h_s = stage.sub("upsampler.resample").conv2d(
-                        "1",
-                        up2x,
-                        out_d,
-                        [3, 3],
-                        [1, 1],
-                        [1, 1],
-                    )?;
-                    h_s = stage.add(h_s, dup_up_3d(stage, stage_in, in_d, out_d, ft, 2)?)?;
+                let up2x = nearest_2x(stage, h_s)?;
+                let around = CausalConv3d { edges: [1; 4], ..Default::default() };
+                h_s = if cfg.is_residual {
+                    let residual = Some(dup_up_3d(stage, stage_in, in_d, out_d, ft, 2)?);
+                    conv(&stage.sub("upsampler.resample"), "1", up2x, out_d, 3, CausalConv3d { residual, ..around })?
                 } else {
-                    h_s = stage.sub("upsamplers.0.resample").conv2d(
-                        "1",
-                        up2x,
-                        out_d / 2,
-                        [3, 3],
-                        [1, 1],
-                        [1, 1],
-                    )?;
-                }
+                    conv(&stage.sub("upsamplers.0.resample"), "1", up2x, out_d / 2, 3, around)?
+                };
             }
             Ok(h_s)
         })?;
     }
 
-    cur = dec.silu(rms_norm_c(&dec, "norm_out", cur, false, cfg.norm_eps)?)?;
-    lone_conv(&dec, "conv_out", cur, cfg.out_channels, 3, 1, c2d)
+    to_nchw(&dec, normed_conv(&dec, ["norm_out", "conv_out"], cur, cfg.out_channels, None, cfg)?)
 }
 
 /// Denormalize normalized NCHW `[N, z_dim, H_lat, W_lat]` latents (`z * latents_std + latents_mean`)
@@ -1160,22 +1135,30 @@ fn shape_nchw<'g>(ops: &Ops<'g>, x: Value<'g>, op: &str) -> AuthorResult<[usize;
         })
 }
 
-fn rms_norm_c<'g>(
+/// RMS norm over each pixel's channels. A checkpoint holds the scale with the axes it broadcasts over.
+fn rms_norm_c<'g>(ops: &Ops<'g>, name: &str, x: Value<'g>, axes: usize, eps: f32) -> AuthorResult<Value<'g>> {
+    let mut held = vec![channels_last::shape(ops, x)?[4]];
+    held.resize(axes, 1);
+    ops.rms_norm_with_weight(name, &format!("{name}.gamma"), &held, x, eps, false)
+}
+
+/// Norm, SiLU and a 3 × 3 convolution, each named, plus `residual`. A kernel over time meets only zeros before its last tap.
+fn normed_conv<'g>(
     ops: &Ops<'g>,
-    name: &str,
+    [norm, name]: [&str; 2],
     x: Value<'g>,
-    images: bool,
-    eps: f32,
+    oc: usize,
+    residual: Option<Value<'g>>,
+    cfg: &QwenImageVaeConfig,
 ) -> AuthorResult<Value<'g>> {
-    let [_, c, _, _] = shape_nchw(ops, x, "channel_rms_norm")?;
-    let nhwc = ops.permute(x, &[0, 2, 3, 1])?;
-    let key = format!("{name}.gamma");
-    let normed = if images {
-        ops.rms_norm_with_weight(name, &key, &[c, 1, 1], nhwc, eps, false)?
-    } else {
-        ops.rms_norm_with_weight(name, &key, &[c, 1, 1, 1], nhwc, eps, false)?
-    };
-    ops.permute(normed, &[0, 3, 1, 2])
+    let x = ops.silu(rms_norm_c(ops, norm, x, 4, cfg.norm_eps)?)?;
+    let with = CausalConv3d { edges: [1; 4], residual, ..Default::default() };
+    Ok(ops.causal_conv3d(name, x, oc, [if cfg.conv_weights_2d { 1 } else { 3 }, 3, 3], with)?.0)
+}
+
+/// Half the size, with a row and a column of zeros at the far edges.
+fn halve<'g>(ops: &Ops<'g>, x: Value<'g>, oc: usize) -> AuthorResult<Value<'g>> {
+    conv(ops, "1", x, oc, 3, CausalConv3d { stride: [1, 2, 2], edges: [0, 1, 0, 1], ..Default::default() })
 }
 
 fn lone_conv<'g>(
@@ -1208,31 +1191,9 @@ fn resnet<'g>(
     oc: usize,
     cfg: &QwenImageVaeConfig,
 ) -> AuthorResult<Value<'g>> {
-    let (eps, c2d) = (cfg.norm_eps, cfg.conv_weights_2d);
-    let h = lone_conv(
-        ops,
-        "conv1",
-        ops.silu(rms_norm_c(ops, "norm1", x, false, eps)?)?,
-        oc,
-        3,
-        1,
-        c2d,
-    )?;
-    let h = lone_conv(
-        ops,
-        "conv2",
-        ops.silu(rms_norm_c(ops, "norm2", h, false, eps)?)?,
-        oc,
-        3,
-        1,
-        c2d,
-    )?;
-    let skip = if ic != oc {
-        lone_conv(ops, "conv_shortcut", x, oc, 1, 0, c2d)?
-    } else {
-        x
-    };
-    ops.add(h, skip)
+    let skip = if ic != oc { conv(ops, "conv_shortcut", x, oc, 1, CausalConv3d::default())? } else { x };
+    let h = normed_conv(ops, ["norm1", "conv1"], x, oc, None, cfg)?;
+    normed_conv(ops, ["norm2", "conv2"], h, oc, Some(skip), cfg)
 }
 
 fn mid_block<'g>(
@@ -1249,17 +1210,10 @@ fn mid_block<'g>(
 }
 
 fn mid_attn<'g>(ops: &Ops<'g>, x: Value<'g>, c: usize, eps: f32) -> AuthorResult<Value<'g>> {
-    let [n, _, h, w] = shape_nchw(ops, x, "mid_attention")?;
+    let [n, _, h, w, _] = channels_last::shape(ops, x)?;
     let seq = h * w;
-    let qkv = ops.conv2d(
-        "to_qkv",
-        rms_norm_c(ops, "norm", x, true, eps)?,
-        3 * c,
-        [1, 1],
-        [1, 1],
-        [0, 0],
-    )?;
-    let flat = ops.permute(ops.reshape(qkv, [n, 3 * c, seq])?, &[0, 2, 1])?;
+    let qkv = conv(ops, "to_qkv", rms_norm_c(ops, "norm", x, 3, eps)?, 3 * c, 1, CausalConv3d::default())?;
+    let flat = ops.reshape(qkv, [n, seq, 3 * c])?;
     let q = ops.reshape(ops.slice(flat, 2, 0, c)?, [n, seq, 1, c])?;
     let k = ops.reshape(ops.slice(flat, 2, c, c)?, [n, seq, 1, c])?;
     let v = ops.reshape(ops.slice(flat, 2, 2 * c, c)?, [n, seq, 1, c])?;
@@ -1281,11 +1235,7 @@ fn mid_attn<'g>(ops: &Ops<'g>, x: Value<'g>, c: usize, eps: f32) -> AuthorResult
     } else {
         ops.attention(q, &[(k, v)], &Attn::new(1, 1, c))?
     };
-    let ao = ops.reshape(
-        ops.permute(ops.reshape(attn, [n, seq, c])?, &[0, 2, 1])?,
-        [n, c, h, w],
-    )?;
-    ops.add(x, ops.conv2d("proj", ao, c, [1, 1], [1, 1], [0, 0])?)
+    conv(ops, "proj", ops.reshape(attn, [n, 1, h, w, c])?, c, 1, CausalConv3d { residual: Some(x), ..Default::default() })
 }
 
 /// Exact lone-frame `QwenImage21AvgDown3D` shortcut matching `qwen_image.rs`.
@@ -1300,26 +1250,21 @@ fn avg_down_3d<'g>(
     if ic == oc && ft == 1 && fs == 1 {
         return Ok(x);
     }
-    let [n, _, h, w] = shape_nchw(ops, x, "avg_down_3d")?;
+    let [n, _, h, w, _] = channels_last::shape(ops, x)?;
     let (oh, ow, group_size) = (h / fs, w / fs, (ic * ft * fs * fs) / oc);
-    let x5 = ops.reshape(x, [n, ic, 1, h, w])?;
-    let padded = if ft > 1 {
-        let mut frames = vec![ops.scale(x5, 0.0)?; ft - 1];
-        frames.push(x5);
-        ops.concat(&frames, 2)?
-    } else {
-        x5
-    };
-    let folded = ops.permute(
-        ops.reshape(padded, [n, ic * ft, oh, fs, ow, fs])?,
-        &[0, 1, 3, 5, 2, 4],
-    )?;
-    let grouped = ops.reshape(folded, [n, oc, group_size, oh, ow])?;
-    let mut acc = ops.slice(grouped, 2, 0, 1)?;
-    for g in 1..group_size {
-        acc = ops.add(acc, ops.slice(grouped, 2, g, 1)?)?;
+    let blocks = ops.permute(ops.reshape(x, [n, oh, fs, ow, fs, ic])?, &[0, 1, 3, 5, 2, 4])?;
+    let mut blocks = ops.reshape(blocks, [n, oh, ow, ic, 1, fs * fs])?;
+    if ft > 1 {
+        let mut frames = vec![ops.scale(blocks, 0.0)?; ft - 1];
+        frames.push(blocks);
+        blocks = ops.concat(&frames, 4)?;
     }
-    ops.reshape(ops.scale(acc, 1.0 / (group_size as f32))?, [n, oc, oh, ow])
+    let grouped = ops.reshape(blocks, [n, oh, ow, oc, group_size])?;
+    let mut acc = ops.slice(grouped, 4, 0, 1)?;
+    for g in 1..group_size {
+        acc = ops.add(acc, ops.slice(grouped, 4, g, 1)?)?;
+    }
+    ops.reshape(ops.scale(acc, 1.0 / (group_size as f32))?, [n, 1, oh, ow, oc])
 }
 
 /// Exact lone-frame `QwenImage21DupUp3D` shortcut matching `qwen_image.rs`.
@@ -1332,18 +1277,14 @@ fn dup_up_3d<'g>(
     fs: usize,
 ) -> AuthorResult<Value<'g>> {
     if ic == oc && fs == 2 {
-        return ops.upsample_nearest_2x(x);
+        return nearest_2x(ops, x);
     }
-    let [n, _, h, w] = shape_nchw(ops, x, "dup_up_3d")?;
+    let [n, _, h, w, _] = channels_last::shape(ops, x)?;
     let repeats = (oc * ft * fs * fs) / ic;
-    let exp = ops.reshape(x, [n, ic, 1, h, w])?;
-    let rep = ops.concat(&vec![exp; repeats], 2)?;
-    let last_t = ops.slice(ops.reshape(rep, [n, oc, ft, fs * fs, h, w])?, 2, ft - 1, 1)?;
-    let sp = ops.permute(
-        ops.reshape(last_t, [n, oc, fs, fs, h, w])?,
-        &[0, 1, 4, 2, 5, 3],
-    )?;
-    ops.reshape(sp, [n, oc, h * fs, w * fs])
+    let rep = ops.expand(ops.reshape(x, [n, h, w, ic, 1])?, &[n, h, w, ic, repeats])?;
+    let last_t = ops.slice(ops.reshape(rep, [n, h, w, oc, ft, fs * fs])?, 4, ft - 1, 1)?;
+    let blocks = ops.permute(ops.reshape(last_t, [n, h, w, oc, fs, fs])?, &[0, 1, 4, 2, 5, 3])?;
+    ops.reshape(blocks, [n, 1, h * fs, w * fs, oc])
 }
 
 fn affine_channels<'g>(
@@ -1445,8 +1386,8 @@ mod tests {
             in_channels: 4,
             out_channels: 4,
             z_dim: 4,
-            base_dim: 4,
-            decoder_base_dim: 4,
+            base_dim: 8,
+            decoder_base_dim: 8,
             dim_mult: vec![1, 2, 4, 4],
             num_res_blocks: 1,
             temperal_downsample: vec![false, true, true],

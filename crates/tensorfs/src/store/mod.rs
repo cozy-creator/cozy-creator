@@ -1315,7 +1315,7 @@ pub struct Stretch {
     held: Arc<Mutex<Vec<(u64, u64)>>>,
     refused: Refused,
     path: PathBuf,
-    paced: durable::Paced,
+    pub(crate) paced: durable::Paced,
     /// Unflushed contiguous stretch pending write to `.held`.
     pending: Option<(u64, u64)>,
 }
@@ -1357,6 +1357,14 @@ impl Stretch {
             }
         }
         Ok(())
+    }
+
+    /// Returns once the disk has all that this one wrote. Its last write: another begins with nothing of it to wait behind.
+    pub fn finish(&mut self) -> crate::err::Result<()> {
+        let open = self.file.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(file) = open.as_ref() else { return Ok(()) };
+        let finished = self.paced.finish(file);
+        finished.map_err(|error| self.refuse(error))
     }
 
     /// Nothing of the partial is resumed: its files go at once, for a kill that comes before its drop.
@@ -1406,6 +1414,13 @@ impl Partial {
             paced: durable::Paced::default(),
             pending: None,
         }
+    }
+
+    /// As `writer`, for a request of a download: they take turns at the disk.
+    pub(crate) fn writer_of_many(&self) -> Stretch {
+        let mut writer = self.writer();
+        writer.paced = durable::Paced::one_of_many();
+        writer
     }
 
     /// Takes the file from every writer, once the writes under way are done.

@@ -149,10 +149,12 @@ fn causal_conv<'g>(
 fn encoder_conv_in<'g>(vae: &Ops<'g>, state: &mut CausalConvState<'g>, x: Value<'g>, out_c: usize) -> AuthorResult<Value<'g>> {
     let key = "encoder.conv_in";
     let x = vae.permute(x, &[0, 2, 3, 4, 1])?;
-    let first = vae.slice(x, 1, 0, 1)?;
     let x = match state.kept(key)? {
         Some(kept) => vae.concat(&[kept, x], 1)?,
-        None => vae.concat(&[first, first, x], 1)?,
+        None => {
+            let first = vae.slice(x, 1, 0, 1)?;
+            vae.concat(&[first, first, x], 1)?
+        }
     };
     let keep = state.keep(3, 1);
     if keep > 0 {
@@ -415,13 +417,13 @@ pub(crate) fn ensure_finite_vae_slice(vals: &[f32], stage: &str) -> AuthorResult
 }
 
 /// How far a pass over all tiles is, one slice of time after another: a single tile of a long video can take minutes.
-struct Slices {
+pub(crate) struct Slices {
     done: usize,
     total: usize,
 }
 
 impl Slices {
-    fn of(total: usize) -> Self {
+    pub(crate) fn of(total: usize) -> Self {
         Self { done: 0, total }
     }
 
@@ -438,7 +440,7 @@ impl Slices {
 /// returning `Ok(None)` if any slice produces a non-finite (`NaN`/`±Inf`) value so the caller can
 /// cleanly retry the entire tile from slice 0 in `BF16` with a fresh causal cache.
 #[allow(clippy::too_many_arguments)]
-async fn encode_spatial_tile<'r>(
+pub(crate) async fn encode_spatial_tile<'r>(
     req: &mut Request<'r>,
     slot: &str,
     dtype: DType,
@@ -560,8 +562,27 @@ async fn decode_spatial_tile<'r>(
     Ok(Some(tile_rgb))
 }
 
-fn has_seedvr2_bf16_fallback(req: &Request<'_>, probe_key: &str) -> bool {
-    req.weight_encoding(Some(VAE_BF16_FALLBACK_SLOT), probe_key) == Some(WeightEncoding::Bf16)
+/// What `tile` makes in FP16; if a value overflows there or cuDNN doesn't take one of its convolutions, what it makes in BF16, from
+/// its beginning. `tile` gets the slot and its type, and gives `None` for values that aren't finite.
+pub(crate) async fn in_fp16_or_bf16<'r, T>(
+    req: &mut Request<'r>,
+    probe_key: &str,
+    op: &str,
+    tile: impl AsyncFn(&mut Request<'r>, &str, DType) -> AuthorResult<Option<T>>,
+) -> AuthorResult<T> {
+    let not_finite = |detail: &str| AuthorError::InvalidOp { op: op.to_owned(), detail: format!("SeedVR2 CausalVideoVAE produced non-finite values {detail}") };
+    let declined = match tile(req, VAE_COMPONENT_NAME, DType::Fp16).await {
+        Ok(Some(made)) => return Ok(made),
+        Ok(None) => None,
+        Err(err) if err.is_declined() => Some(err),
+        Err(err) => return Err(err),
+    };
+    if req.weight_encoding(Some(VAE_BF16_FALLBACK_SLOT), probe_key) != Some(WeightEncoding::Bf16) {
+        return Err(declined.unwrap_or_else(|| not_finite("in FP16 (no BF16 fallback slot mounted)")));
+    }
+    let why = declined.map_or_else(|| "a value isn't finite".to_owned(), |err| err.to_string());
+    tracing::warn!("{op}: a tile doesn't work in FP16, {why}; it runs again in BF16");
+    tile(req, VAE_BF16_FALLBACK_SLOT, DType::Bf16).await?.ok_or_else(|| not_finite("in both FP16 and BF16"))
 }
 
 /// Encode `[3, T, H, W]` `f32` pixels in `[-1, 1]` into a scaled `[T_lat, H_lat, W_lat, C_lat]`
@@ -669,66 +690,10 @@ pub async fn vae_encode_video<'r>(
             let px0 = lx0 * vs;
             let pw = tw_lat * vs;
 
-            let tile_post = match encode_spatial_tile(
-                req,
-                VAE_COMPONENT_NAME,
-                DType::Fp16,
-                cfg,
-                pixels_cthw_f32,
-                t,
-                h,
-                w,
-                py0,
-                ph,
-                px0,
-                pw,
-                t_lat,
-                th_lat,
-                tw_lat,
-                &t_ranges,
-                &slices,
-            )
-            .await?
-            {
-                Some(post) => post,
-                None if has_seedvr2_bf16_fallback(req, "encoder.conv_in.weight") => {
-                    tracing::warn!(
-                        tile_y = yi,
-                        tile_x = xi,
-                        "SeedVR2 CausalVideoVAE FP16 encode tile produced non-finite values; retrying tile in BF16"
-                    );
-                    encode_spatial_tile(
-                        req,
-                        VAE_BF16_FALLBACK_SLOT,
-                        DType::Bf16,
-                        cfg,
-                        pixels_cthw_f32,
-                        t,
-                        h,
-                        w,
-                        py0,
-                        ph,
-                        px0,
-                        pw,
-                        t_lat,
-                        th_lat,
-                        tw_lat,
-                        &t_ranges,
-                        &slices,
-                    )
-                    .await?
-                    .ok_or_else(|| AuthorError::InvalidOp {
-                        op: "vae_encode_video".into(),
-                        detail: "SeedVR2 CausalVideoVAE encode produced non-finite values in both FP16 and BF16".into(),
-                    })?
-                }
-                None => {
-                    return Err(AuthorError::InvalidOp {
-                        op: "vae_encode_video".into(),
-                        detail: "SeedVR2 CausalVideoVAE FP16 encode produced non-finite values (no BF16 fallback slot mounted)".into(),
-                    });
-                }
-            };
+            let tile_post = in_fp16_or_bf16(req, "encoder.conv_in.weight", "vae_encode_video", async |req, slot, dtype| {
+                encode_spatial_tile(req, slot, dtype, cfg, pixels_cthw_f32, t, h, w, py0, ph, px0, pw, t_lat, th_lat, tw_lat, &t_ranges, &slices).await
+            })
+            .await?;
             slices.advance(t_ranges.len());
             for ch in 0..c2 {
                 for ti in 0..t_lat {
@@ -904,52 +869,10 @@ pub async fn vae_decode_video<'r>(
         async |req, slices, tile_z, tile_sh| {
             let (th_lat, tw_lat) = (tile_sh[3], tile_sh[4]);
             let (ph, pw) = (th_lat * vs, tw_lat * vs);
-            let tile_rgb = match decode_spatial_tile(
-                req,
-                VAE_COMPONENT_NAME,
-                DType::Fp16,
-                cfg,
-                tile_z,
-                tile_sh,
-                t_out,
-                ph,
-                pw,
-                &t_ranges,
-                slices,
-            )
-            .await?
-            {
-                Some(rgb) => rgb,
-                None if has_seedvr2_bf16_fallback(req, "decoder.conv_in.weight") => {
-                    tracing::warn!(
-                        "SeedVR2 CausalVideoVAE FP16 decode tile produced non-finite pixels; retrying tile in BF16"
-                    );
-                    decode_spatial_tile(
-                        req,
-                        VAE_BF16_FALLBACK_SLOT,
-                        DType::Bf16,
-                        cfg,
-                        tile_z,
-                        tile_sh,
-                        t_out,
-                        ph,
-                        pw,
-                        &t_ranges,
-                        slices,
-                    )
-                    .await?
-                    .ok_or_else(|| AuthorError::InvalidOp {
-                        op: "vae_decode_video".into(),
-                        detail: "SeedVR2 CausalVideoVAE decode produced non-finite pixels in both FP16 and BF16".into(),
-                    })?
-                }
-                None => {
-                    return Err(AuthorError::InvalidOp {
-                        op: "vae_decode_video".into(),
-                        detail: "SeedVR2 CausalVideoVAE FP16 decode produced non-finite pixels (no BF16 fallback slot mounted)".into(),
-                    });
-                }
-            };
+            let tile_rgb = in_fp16_or_bf16(req, "decoder.conv_in.weight", "vae_decode_video", async |req, slot, dtype| {
+                decode_spatial_tile(req, slot, dtype, cfg, tile_z, tile_sh, t_out, ph, pw, &t_ranges, slices).await
+            })
+            .await?;
             slices.advance(t_ranges.len());
             HostTensor::from_f32(&tile_rgb, [1, 3, t_out, ph, pw])
         },

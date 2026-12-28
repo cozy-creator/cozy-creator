@@ -17,7 +17,7 @@
 mod estimate;
 mod expr;
 pub mod labels;
-pub use estimate::{Card, Cost, Declared, Estimated, OUTPUTS};
+pub use estimate::{Card, Cost, Declared, Estimated, Pictures, pictures, OUTPUTS};
 pub use expr::{MAX_ALLOC_BYTES, MAX_STEPS};
 
 use std::{
@@ -264,12 +264,12 @@ impl Admitted {
     }
 
     /// Evaluates admitted `estimate` size variables for `entrypoint` against `sent` under budget.
-    pub fn cost(&self, entrypoint: &str, sent: &Value) -> Cost {
+    pub fn cost(&self, entrypoint: &str, sent: &Value, pictures: &Pictures) -> Cost {
         let Some(entry) = self.entries.get(entrypoint) else {
             return Cost::fallback(sent, vec![]);
         };
         match &entry.request {
-            Ok(schema) => Cost::from_admitted(schema, &entry.estimate, sent),
+            Ok(schema) => Cost::from_admitted(schema, &entry.estimate, sent, pictures),
             Err(why) => Cost::fallback(
                 sent,
                 entry
@@ -284,13 +284,13 @@ impl Admitted {
     }
 
     /// The plan of a call of `entrypoint` in `document` using this admitted rule set.
-    pub fn plan(&self, document: &Value, others: &[Other<'_>], entrypoint: &str, sent: Option<&Value>) -> Plan {
+    pub fn plan(&self, document: &Value, others: &[Other<'_>], entrypoint: &str, sent: Option<&Value>, pictures: &Pictures) -> Plan {
         if api::interface::entrypoint(document, entrypoint).is_none() {
             return Plan::default();
         }
         let answers = sent.map(|sent| self.answers(entrypoint, sent)).unwrap_or_default();
         let wants = wants(document, others, entrypoint, &answers);
-        let cost = sent.map(|sent| self.cost(entrypoint, sent)).unwrap_or_default();
+        let cost = sent.map(|sent| self.cost(entrypoint, sent, pictures)).unwrap_or_default();
         Plan { answers, wants, cost }
     }
 }
@@ -357,7 +357,7 @@ pub fn plan(document: &Value, others: &[Other<'_>], entrypoint: &str, sent: Opti
     let Some(entry) = api::interface::entrypoint(document, entrypoint) else { return Plan::default() };
     let answers = sent.map(|sent| answers(entry, sent)).unwrap_or_default();
     let wants = wants(document, others, entrypoint, &answers);
-    let cost = sent.map(|sent| Cost::of(entry, sent)).unwrap_or_default();
+    let cost = sent.map(|sent| Cost::of(entry, sent, &Pictures::new())).unwrap_or_default();
     Plan { answers, wants, cost }
 }
 
@@ -1330,7 +1330,11 @@ impl<'a> Checker<'a> {
                 (1, Some(Kind::Text | Kind::Any | Kind::Optional(_))) => Ok(Kind::Float),
                 _ => Err("`words(text)` counts a text's words".into()),
             },
-            other if !matches!(self.mode, Mode::Rule) => Err(format!("`{other}` isn't something an estimate may call; it calls `measured`, `pow`, `sum`, `min`, `max`, `words`, and what a rule may")),
+            "megapixels" if matches!(self.mode, Mode::Size) => match (args.len(), args.first()) {
+                (1, Some(Kind::Text | Kind::Any | Kind::Optional(_))) => Ok(Kind::Float),
+                _ => Err("`megapixels(file)` takes a picture of the request".into()),
+            },
+            other if !matches!(self.mode, Mode::Rule) => Err(format!("`{other}` isn't something an estimate may call; it calls `measured`, `pow`, `sum`, `min`, `max`, `words`, `megapixels` in a size, and what a rule may")),
             other => Err(format!("`{other}` isn't something a rule may call; {MAY}")),
         }
     }
@@ -1573,12 +1577,41 @@ mod tests {
         assert_eq!(holds(fl2va, &with_pickup), Ok(false));
     }
 
+    /// Ideogram's steps of three edits on one card, by the pixels asked and the picture read: 1.13, 2.78 and 18.7 s.
+    #[test]
+    fn an_edits_step_grows_with_its_picture() {
+        let interface = api::builtins::find("ideogram-4-6").unwrap().interface_value();
+        assert_eq!(estimate_faults(&interface), Vec::<String>::new());
+        let pictures = Pictures::from([("sha256:hd".to_owned(), 2.0736), ("sha256:photo".to_owned(), 12.0), ("sha256:phone".to_owned(), 48.0), ("sha256:most".to_owned(), 16.777)]);
+        let cost = |function: &str, more: Value, file: &str| {
+            let mut sent = json!({"prompt": {"text": "A hat for image 1", "references": [{"key": "a", "type": "image", "role": "edit", "file": file}]}});
+            sent.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            Cost::of(api::interface::entrypoint(&interface, function).unwrap(), &sent, &pictures)
+        };
+        let work = |function: &str, more: Value, file: &str| cost(function, more, file).size.values["work"];
+        let hd = work("generate", json!({"megapixels": 4}), "sha256:hd");
+        for (step_s, asked) in [(1.13, work("generate", json!({}), "sha256:hd")), (18.7, work("generate", json!({}), "sha256:photo"))] {
+            assert!((asked / hd * 2.78 / step_s - 1.0).abs() < 0.05, "{} for {step_s} s", asked / hd * 2.78);
+        }
+        // The Canvas always names its megapixels; a shape asked for makes the usual four.
+        assert_eq!(work("image", json!({"megapixels": 4}), "sha256:hd"), hd);
+        assert_eq!(work("generate", json!({"aspect_ratio": "1:1"}), "sha256:hd"), hd);
+        let words = Cost::of(api::interface::entrypoint(&interface, "generate").unwrap(), &json!({"prompt": "A lighthouse"}), &pictures);
+        assert!((words.size.values["work"] - 16.384 * (1.0 + 0.0585 * 16.384)).abs() < 1e-6 && words.size.values["steps"] == 12.0);
+        // The model makes anything above 4096 x 4096 smaller first.
+        for more in [json!({}), json!({"megapixels": 4})] {
+            assert_eq!(work("generate", more.clone(), "sha256:phone"), work("generate", more, "sha256:most"));
+        }
+        let unmeasured = cost("generate", json!({}), "sha256:elsewhere");
+        assert!(unmeasured.unmeasured() && unmeasured.size.values["steps"] == 12.0 && !unmeasured.size.values.contains_key("work"));
+    }
+
     #[test]
     fn real_h3_and_qwen_image_2_estimates() {
         // Real MiniMax-H3 shot estimate formula (`duration_s`) + generic list-sum comprehension coverage.
         let h3_builtin = api::builtins::find("minimax-h3").expect("minimax-h3 builtin").interface_value();
         let h3_gen = api::interface::entrypoint(&h3_builtin, "generate").expect("minimax-h3/generate");
-        let h3_cost = Cost::of(h3_gen, &json!({"duration_s": 10.0, "turbo": true}));
+        let h3_cost = Cost::of(h3_gen, &json!({"duration_s": 10.0, "turbo": true}), &Pictures::new());
         assert!(h3_cost.faults.is_empty(), "h3 estimate faults: {:?}", h3_cost.faults);
         assert!(h3_cost.size_unanswered.is_empty());
         assert_eq!(h3_cost.size.values.get("seconds"), Some(&10.0));
@@ -1586,7 +1619,15 @@ mod tests {
         assert_eq!(h3_cost.size.values.get("steps"), Some(&8.0));
         // A pickup samples the frames it goes on from too.
         let pickup = json!({"duration_s": 10.0, "pickup": {"take": {}, "out_frame": 90}, "carried_frames": 39});
-        assert_eq!(Cost::of(h3_gen, &pickup).size.values.get("seconds"), Some(&11.625));
+        assert_eq!(Cost::of(h3_gen, &pickup, &Pictures::new()).size.values.get("seconds"), Some(&11.625));
+
+        // Its formula reads only a row's seconds, so one from before the function declared its steps times it all the same.
+        let mut refs = References::default();
+        let request = JobSize { values: [("seconds".to_owned(), 15.0)].into(), ..Default::default() };
+        refs.add("minimax-h3", &[Benchmark { function: "generate".into(), gpu: "NVIDIA GeForce RTX 5090".into(), gpus: 1, warm_ms: 230_000, request, ..Default::default() }]);
+        let card = Card { gpu: "NVIDIA GeForce RTX 5090".into(), gpus: 1, memory_bytes: 32 << 30, ..Default::default() };
+        let shot = Cost::of(h3_gen, &json!({"duration_s": 15.0, "turbo": true}), &Pictures::new());
+        assert_eq!(shot.on("minimax-h3/generate", &card, &refs).ms.map(f64::round), Some(230_000.0));
 
         // Preserve `sum(list.map(...))` estimate comprehension coverage (multi-segment timing curve).
         let shot_seconds = "sum(request.clips.map(c, double(c.duration)))";
@@ -1615,7 +1656,7 @@ mod tests {
         let doc = json!({"entrypoints": [h3_entry]});
         assert_eq!(estimate_faults(&doc), Vec::<String>::new());
 
-        let cost = Cost::of(&doc["entrypoints"][0], &json!({"clips": [{"duration": 15}, {"duration": 15}], "turbo": true}));
+        let cost = Cost::of(&doc["entrypoints"][0], &json!({"clips": [{"duration": 15}, {"duration": 15}], "turbo": true}), &Pictures::new());
         assert!(cost.faults.is_empty());
         assert!(cost.size_unanswered.is_empty());
         assert_eq!(cost.size.values.get("clips"), Some(&2.0));
@@ -1682,6 +1723,7 @@ mod tests {
         let qcost = Cost::of(
             &qdoc["entrypoints"][0],
             &json!({"prompt": "A red bicycle against a white wall at night.", "prompt_upsampling": false}),
+            &Pictures::new(),
         );
         assert_eq!(qcost.size.values.get("megapixels"), Some(&2.0));
         assert_eq!(qcost.size.values.get("steps"), Some(&4.0));

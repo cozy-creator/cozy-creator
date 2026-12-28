@@ -331,9 +331,8 @@ pub const SPEC: ModelSpec = ModelSpec {
             target: "qwen3.5/ask",
             t2i_slots: &["expander_t2i"],
             i2i_slots: &["expander_i2i"],
-            // Empty `system` instructs the LLM runtime to load each enhancer checkpoint's own
-            // embedded `system_prompt.txt` verbatim (cl-1432 / QP-4), passing the user's draft
-            // unmodified without Cozy-injected addenda (Owner decision, 2026-12-23).
+            // Empty `system`: the runtime reads each enhancer checkpoint's own `system_prompt.txt` word for word (cl-1432), and the
+            // user's draft goes as it is.
             system_t2i: NativeSystemPrompt::Static(""),
             system_i2i: NativeSystemPrompt::Static(""),
             user_t2i: NativeUserFormat::PlainDraft,

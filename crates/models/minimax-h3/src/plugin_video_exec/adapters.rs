@@ -12,8 +12,9 @@ use strassen::engine::Engine;
 use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_model::{
-    EntrypointPrepareHints, INVOKE_UNBOUND_RESOURCE_KEY, ModelError, ResolvedRequestAdapters,
-    Result as ModelResult, VARIANT_NAME_RESOURCE_KEY, WeightSlots, prefetch_checkpoint_needs,
+    EntrypointPrepareHints, HeldAdapters, INVOKE_UNBOUND_RESOURCE_KEY, ModelError,
+    ResolvedRequestAdapters, Result as ModelResult, VARIANT_NAME_RESOURCE_KEY, WeightSlots,
+    prefetch_checkpoint_needs,
     validate_lora_adapter_against_component,
 };
 use tensorfs::store::Checkpoint;
@@ -26,7 +27,7 @@ use crate::audio_vae::{H3_AUDIO_VAE_SLOT, H3AudioVaeConfig, mount_h3_audio_vae_c
 use crate::checkpoints::{
     H3ReferenceMemo, LoadedUpscale2kOverlay, extract_pdd8_component_safetensors, h3_trunk_need_set,
     load_base_adaln_tables_from_checkpoint, load_orb360_lora_from_checkpoint,
-    load_side_file_adaln_tables, load_upscale_2k_overlay_from_checkpoint, mount_h3_dit_on_store,
+    load_side_file_adaln_tables, load_upscale_2k_overlay_from_checkpoint, mount_h3_dit_on_store, upscale_2k_layout,
     mount_h3_vae_on_store, parse_pdd8_adaln_tables_from_safetensors, resolve_effective_trunk,
 };
 use crate::pdd::{AdalnPrunedHostTables, Pdd8TurboOverlay, PddOutputHeads};
@@ -632,7 +633,7 @@ pub(crate) fn mount_h3_video_slots(
 pub(crate) fn resolve_h3_request_adapters(
     hints: &EntrypointPrepareHints,
     weights: &WeightSlots,
-    prev_fingerprint: Option<&[String]>,
+    held: &mut HeldAdapters<'_>,
 ) -> ModelResult<Option<ResolvedRequestAdapters>> {
     let prepared = hints
         .prepared_state::<MinimaxH3PreparedRequest>()
@@ -684,7 +685,7 @@ pub(crate) fn resolve_h3_request_adapters(
                     p.mode.default_strength().to_bits()
                 ));
             }
-            if prev_fingerprint == Some(fingerprint.as_slice()) {
+            if held.serve(&fingerprint) {
                 return Ok(None);
             }
 
@@ -753,7 +754,7 @@ pub(crate) fn resolve_h3_request_adapters(
                 format!("pdd8:{pdd8_sha}"),
                 format!("orb360:{}", orb_ck.id().sha256),
             ];
-            if prev_fingerprint == Some(fingerprint.as_slice()) {
+            if held.serve(&fingerprint) {
                 return Ok(None);
             }
 
@@ -813,13 +814,13 @@ pub(crate) fn resolve_h3_request_adapters(
                 .upscale_lora
                 .as_ref()
                 .map_or("none", |c| c.id().sha256.as_str());
-            let fingerprint = vec![format!(
-                "upscale:{reg_sha}:{:?}:{}:{:?}",
-                up_req.resolution,
-                up_req.strength.to_bits(),
-                up_req.preset
-            )];
-            if prev_fingerprint == Some(fingerprint.as_slice()) {
+            // The same LoRA serves every size. Only one without a table of its own steps has one made for this start.
+            let start = match &checkpoints.upscale_lora {
+                Some(ck) if upscale_2k_layout(ck)?.is_some() => None,
+                _ => Some(up_req.strength.to_bits()),
+            };
+            let fingerprint = vec![format!("upscale:{reg_sha}:{start:?}")];
+            if held.serve(&fingerprint) {
                 return Ok(None);
             }
 

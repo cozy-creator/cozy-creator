@@ -147,13 +147,13 @@ pub fn process(pid: u32) -> io::Result<ProcessMemory> {
     sys::process(pid)
 }
 
-/// One process's resident anonymous bytes now. Linux only; elsewhere `Unsupported`.
+/// One process's resident bytes now that are in no file. Linux and Windows; elsewhere `Unsupported`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Resident {
     pub anon: u64,
 }
 
-/// Reads `pid`'s [`Resident`] now; `Unsupported` off Linux.
+/// Reads `pid`'s [`Resident`] now.
 pub fn resident(pid: u32) -> io::Result<Resident> {
     sys::resident(pid)
 }

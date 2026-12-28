@@ -111,6 +111,8 @@ pub(super) struct ActiveDecodeState<'s> {
     prompt_count: u32,
     max_ctx: Option<usize>,
     cached_len: usize,
+    /// See [`RequestHost::llm_prefix_saved_at`].
+    _saved_later: Option<Arc<()>>,
     prefill_tokens: u64,
     prefill_us: u64,
     gen_t0: Instant,
@@ -495,7 +497,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
 
                     // What is already read of this prompt: by this session, or by an earlier one.
                     let live = self.session.consumed > 0;
-                    let mut read = 0;
+                    let (mut read, mut went_on) = (0, None);
                     let mut state = std::mem::take(&mut self.session.state);
                     if live {
                         let cached_media_spans = self.session.history.prefix_media_spans();
@@ -520,7 +522,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             state.head = None;
                         }
                     } else if self.session.reusable {
-                        let query = LlmPrefixQuery {
+                        let query = &*went_on.insert(LlmPrefixQuery {
                             authority_scope: active_scope.clone(),
                             role: self.session.role.clone(),
                             model_ptr,
@@ -534,8 +536,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             kinds: self.prompt.kinds().to_vec(),
                             media_spans: query_media_spans,
                             drafts: if drafting { self.draft } else { DraftPolicy::Off },
-                        };
-                        if let Some((matched, saved)) = host.llm_prefix_lookup(&query)? {
+                        });
+                        if let Some((matched, saved)) = host.llm_prefix_lookup(query)? {
                             read = matched;
                             state = saved.map(|rec| Ok::<_, AuthorError>(wrap_tensor(rec.clone(), None)))?;
                         }
@@ -598,6 +600,11 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     {
                         checkpoint_ends.clear();
                     }
+                    // The answer to a question that was asked before may leave it saved where it is.
+                    let resumable = !self.session.state.target.recurrent() || self.prompt.turn_boundaries().is_empty();
+                    let saved_at = if resumable { Some(full_n) } else { checkpoint_ends.last().copied() };
+                    let saved_later = went_on.filter(|_| cached_len > 0).zip(saved_at);
+                    let saved_later = saved_later.map(|(message, end)| host.llm_prefix_saved_at(message, end));
 
                     let prefill_tokens = (full_n - cached_len) as u64;
                     let prefill_t0 = Instant::now();
@@ -737,6 +744,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         prompt_count,
                         max_ctx,
                         cached_len,
+                        _saved_later: saved_later,
                         prefill_tokens,
                         prefill_us,
                         gen_t0,

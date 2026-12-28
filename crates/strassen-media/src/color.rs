@@ -8,50 +8,10 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-/// Minimum alpha level (`[0, 255]`) included in masked color-correction statistics when any pixel
-/// reaches this threshold (excludes faint ringing / anti-aliased background fringe, `cr-711`).
-const ALPHA_MASK_THRESHOLD: u8 = 16;
-/// Lower and upper bounds on AdaIN standard-deviation scaling to prevent amplifying residual VAE
-/// noise on denoised dark/flat scenes (`cr-711`).
-const ADAIN_SCALE_MIN: f64 = 0.25;
-const ADAIN_SCALE_MAX: f64 = 2.5;
-
-#[inline]
-fn effective_alpha_threshold(mask: &[u8]) -> u8 {
-    if mask.iter().any(|&a| a >= ALPHA_MASK_THRESHOLD) {
-        ALPHA_MASK_THRESHOLD
-    } else {
-        1
-    }
-}
-
-#[inline]
-fn finite_or(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v
-    } else if fallback.is_finite() {
-        fallback
-    } else {
-        0.0
-    }
-}
-
-#[inline]
-fn norm_to_unit_f64(v: f32) -> f64 {
-    if v.is_finite() {
-        ((f64::from(v) + 1.0) * 0.5).clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
-}
-
-#[inline]
-fn norm_to_unit_f32(v: f32) -> f32 {
-    if v.is_finite() {
-        ((v + 1.0) * 0.5).clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
+/// The least alpha that counts as the subject, so the faint fringe a cut-out leaves doesn't pull its colors. 1 where nothing reaches it.
+fn least_alpha(mask: &[u8]) -> u8 {
+    const SUBJECT: u8 = 16;
+    if mask.iter().any(|&a| a >= SUBJECT) { SUBJECT } else { 1 }
 }
 
 /// Color correction method matching upstream `Correction`.
@@ -140,52 +100,12 @@ fn wavelet_frame_masked(
     h: usize,
     w: usize,
     alpha_mask: Option<&[u8]>,
-    any_non_finite: bool,
 ) -> Vec<f32> {
     let hw = h * w;
     let mut out = vec![0.0_f32; 3 * hw];
-    if any_non_finite {
-        let threshold = alpha_mask.map(effective_alpha_threshold).unwrap_or(0);
-        out.par_chunks_mut(hw).enumerate().for_each(|(c, dst)| {
-            let r_ch = &restored[c * hw..(c + 1) * hw];
-            let s_ch = &source[c * hw..(c + 1) * hw];
-            let mut m_f32 = vec![0.0_f32; hw];
-            let mut r_m = vec![0.0_f32; hw];
-            let mut s_m = vec![0.0_f32; hw];
-            for i in 0..hw {
-                let alpha_ok = alpha_mask.is_none_or(|mask| mask[i] >= threshold);
-                if alpha_ok && r_ch[i].is_finite() && s_ch[i].is_finite() {
-                    m_f32[i] = 1.0;
-                    r_m[i] = r_ch[i];
-                    s_m[i] = s_ch[i];
-                }
-            }
-            let m_low = low_pass_channel(&m_f32, h, w);
-            let r_low = low_pass_channel(&r_m, h, w);
-            let s_low = low_pass_channel(&s_m, h, w);
-            for i in 0..hw {
-                if !r_ch[i].is_finite() {
-                    dst[i] = finite_or(s_ch[i], 0.0).clamp(-1.0, 1.0);
-                } else {
-                    let alpha_ok = alpha_mask.is_none_or(|mask| mask[i] >= threshold);
-                    if alpha_ok && m_low[i] > 1e-6 {
-                        let rl = r_low[i] / m_low[i];
-                        let sl = s_low[i] / m_low[i];
-                        dst[i] = (r_ch[i] - rl + sl).clamp(-1.0, 1.0);
-                    } else {
-                        dst[i] = r_ch[i].clamp(-1.0, 1.0);
-                    }
-                }
-            }
-        });
-        return out;
-    }
     if let Some(mask) = alpha_mask {
-        let threshold = effective_alpha_threshold(mask);
-        let m_f32: Vec<f32> = mask
-            .iter()
-            .map(|&a| if a >= threshold { 1.0 } else { 0.0 })
-            .collect();
+        let least = least_alpha(mask);
+        let m_f32: Vec<f32> = mask.iter().map(|&a| if a >= least { 1.0 } else { 0.0 }).collect();
         let m_low = low_pass_channel(&m_f32, h, w);
         out.par_chunks_mut(hw).enumerate().for_each(|(c, dst)| {
             let r_ch = &restored[c * hw..(c + 1) * hw];
@@ -195,7 +115,7 @@ fn wavelet_frame_masked(
             let r_low = low_pass_channel(&r_m, h, w);
             let s_low = low_pass_channel(&s_m, h, w);
             for i in 0..hw {
-                if mask[i] >= threshold {
+                if mask[i] >= least {
                     let denom = m_low[i].max(1e-6);
                     let rl = r_low[i] / denom;
                     let sl = s_low[i] / denom;
@@ -291,9 +211,9 @@ fn to_lab(rgb: &[f32], hw: usize) -> [Vec<f32>; 3] {
     let mut b_ch = vec![0.0_f32; hw];
     let (r_in, g_in, b_in) = (&rgb[..hw], &rgb[hw..2 * hw], &rgb[2 * hw..3 * hw]);
     each_pixel([&mut l_ch, &mut a_ch, &mut b_ch], |i| {
-        let r = srgb_to_linear(norm_to_unit_f64(r_in[i]));
-        let g = srgb_to_linear(norm_to_unit_f64(g_in[i]));
-        let b = srgb_to_linear(norm_to_unit_f64(b_in[i]));
+        let r = srgb_to_linear(((f64::from(r_in[i]) + 1.0) * 0.5).clamp(0.0, 1.0));
+        let g = srgb_to_linear(((f64::from(g_in[i]) + 1.0) * 0.5).clamp(0.0, 1.0));
+        let b = srgb_to_linear(((f64::from(b_in[i]) + 1.0) * 0.5).clamp(0.0, 1.0));
         let fx =
             lab_f((RGB_TO_XYZ[0][0] * r + RGB_TO_XYZ[0][1] * g + RGB_TO_XYZ[0][2] * b) / D65[0]);
         let fy =
@@ -370,16 +290,12 @@ fn lab_frame_masked(
     w: usize,
     alpha_mask: Option<&[u8]>,
     active_idx: Option<&[usize]>,
-    any_non_finite: bool,
 ) -> Vec<f32> {
     let hw = h * w;
-    let wav = wavelet_frame_masked(restored, source, h, w, alpha_mask, any_non_finite);
+    let wav = wavelet_frame_masked(restored, source, h, w, alpha_mask);
+    let [mut l_c, mut a_c, mut b_c] = to_lab(&wav, hw);
+    let [l_s, a_s, b_s] = to_lab(source, hw);
     if let Some(indices) = active_idx {
-        if indices.is_empty() {
-            return wav;
-        }
-        let [mut l_c, mut a_c, mut b_c] = to_lab(&wav, hw);
-        let [l_s, a_s, b_s] = to_lab(source, hw);
         let gather = |plane: &[f32]| -> Vec<f32> { indices.iter().map(|&i| plane[i]).collect() };
         let (l_cf, l_sf) = (gather(&l_c), gather(&l_s));
         let (a_cf, a_sf) = (gather(&a_c), gather(&a_s));
@@ -395,8 +311,6 @@ fn lab_frame_masked(
         }
         return from_lab(&[l_c, a_c, b_c], hw);
     }
-    let [mut l_c, a_c, b_c] = to_lab(&wav, hw);
-    let [l_s, a_s, b_s] = to_lab(source, hw);
     let (l_m, (a_m, b_m)) = rayon::join(
         || quantile_match(&l_c, &l_s),
         || rayon::join(|| quantile_match(&a_c, &a_s), || quantile_match(&b_c, &b_s)),
@@ -414,73 +328,39 @@ fn adain_frame_masked(
     active_idx: Option<&[usize]>,
 ) -> Vec<f32> {
     let mut out = vec![0.0_f32; 3 * hw];
+    let n = active_idx.map_or(hw, <[usize]>::len);
+    let n_f = n.max(1) as f64;
+    let denom = n.saturating_sub(1).max(1) as f64;
     for c in 0..3 {
         let r = &restored[c * hw..(c + 1) * hw];
         let s = &source[c * hw..(c + 1) * hw];
-        let mut r_sum = 0.0_f64;
-        let mut s_sum = 0.0_f64;
-        let mut finite_n = 0usize;
-        if let Some(indices) = active_idx {
-            for &i in indices {
-                if r[i].is_finite() && s[i].is_finite() {
-                    r_sum += f64::from(r[i]);
-                    s_sum += f64::from(s[i]);
-                    finite_n += 1;
-                }
-            }
+        let (r_mean, s_mean, r_var, s_var) = if let Some(indices) = active_idx {
+            let rm = indices.iter().map(|&i| f64::from(r[i])).sum::<f64>() / n_f;
+            let sm = indices.iter().map(|&i| f64::from(s[i])).sum::<f64>() / n_f;
+            let rv = indices
+                .iter()
+                .map(|&i| (f64::from(r[i]) - rm).powi(2))
+                .sum::<f64>()
+                / denom;
+            let sv = indices
+                .iter()
+                .map(|&i| (f64::from(s[i]) - sm).powi(2))
+                .sum::<f64>()
+                / denom;
+            (rm, sm, rv, sv)
         } else {
-            for i in 0..hw {
-                if r[i].is_finite() && s[i].is_finite() {
-                    r_sum += f64::from(r[i]);
-                    s_sum += f64::from(s[i]);
-                    finite_n += 1;
-                }
-            }
-        }
-        let dst = &mut out[c * hw..(c + 1) * hw];
-        if finite_n == 0 {
-            for i in 0..hw {
-                dst[i] = finite_or(r[i], s[i]);
-            }
-            continue;
-        }
-        let n_f = finite_n as f64;
-        let denom = finite_n.saturating_sub(1).max(1) as f64;
-        let r_mean = r_sum / n_f;
-        let s_mean = s_sum / n_f;
-        let mut r_var_sum = 0.0_f64;
-        let mut s_var_sum = 0.0_f64;
-        if let Some(indices) = active_idx {
-            for &i in indices {
-                if r[i].is_finite() && s[i].is_finite() {
-                    r_var_sum += (f64::from(r[i]) - r_mean).powi(2);
-                    s_var_sum += (f64::from(s[i]) - s_mean).powi(2);
-                }
-            }
-        } else {
-            for i in 0..hw {
-                if r[i].is_finite() && s[i].is_finite() {
-                    r_var_sum += (f64::from(r[i]) - r_mean).powi(2);
-                    s_var_sum += (f64::from(s[i]) - s_mean).powi(2);
-                }
-            }
-        }
-        let r_var = r_var_sum / denom;
-        let s_var = s_var_sum / denom;
-        let raw_scale = (s_var + 1e-5).sqrt() / (r_var + 1e-5).sqrt();
-        let scale = if raw_scale.is_finite() {
-            raw_scale.clamp(ADAIN_SCALE_MIN, ADAIN_SCALE_MAX) as f32
-        } else {
-            1.0
+            let rm = r.iter().map(|&v| f64::from(v)).sum::<f64>() / n_f;
+            let sm = s.iter().map(|&v| f64::from(v)).sum::<f64>() / n_f;
+            let rv = r.iter().map(|&v| (f64::from(v) - rm).powi(2)).sum::<f64>() / denom;
+            let sv = s.iter().map(|&v| (f64::from(v) - sm).powi(2)).sum::<f64>() / denom;
+            (rm, sm, rv, sv)
         };
+        let scale = ((s_var + 1e-5).sqrt() / (r_var + 1e-5).sqrt()) as f32;
         let rm = r_mean as f32;
         let sm = s_mean as f32;
+        let dst = &mut out[c * hw..(c + 1) * hw];
         for i in 0..hw {
-            dst[i] = if r[i].is_finite() {
-                (r[i] - rm) * scale + sm
-            } else {
-                finite_or(s[i], sm)
-            };
+            dst[i] = (r[i] - rm) * scale + sm;
         }
     }
     out
@@ -492,9 +372,9 @@ fn to_hsv(rgb: &[f32], hw: usize) -> [Vec<f32>; 3] {
     let mut v_ch = vec![0.0_f32; hw];
     let (r_in, g_in, b_in) = (&rgb[..hw], &rgb[hw..2 * hw], &rgb[2 * hw..3 * hw]);
     for i in 0..hw {
-        let r = norm_to_unit_f32(r_in[i]);
-        let g = norm_to_unit_f32(g_in[i]);
-        let b = norm_to_unit_f32(b_in[i]);
+        let r = ((r_in[i] + 1.0) * 0.5).clamp(0.0, 1.0);
+        let g = ((g_in[i] + 1.0) * 0.5).clamp(0.0, 1.0);
+        let b = ((b_in[i] + 1.0) * 0.5).clamp(0.0, 1.0);
         let max_v = r.max(g).max(b);
         let min_v = r.min(g).min(b);
         let spread = max_v - min_v;
@@ -588,10 +468,9 @@ fn wavelet_adaptive_frame_masked(
     w: usize,
     alpha_mask: Option<&[u8]>,
     active_idx: Option<&[usize]>,
-    any_non_finite: bool,
 ) -> Vec<f32> {
     let hw = h * w;
-    let base = wavelet_frame_masked(restored, source, h, w, alpha_mask, any_non_finite);
+    let base = wavelet_frame_masked(restored, source, h, w, alpha_mask);
     let saturated = hsv_frame_masked(restored, source, hw, active_idx);
     let ref_sat = to_hsv(source, hw)[1].clone();
     let res_sat = to_hsv(restored, hw)[1].clone();
@@ -625,8 +504,7 @@ pub fn correct_frame_chw_f32(
 
 /// Apply `method` color matching to planar `[3, H, W]` `f32` frames in `[-1.0, 1.0]`, computing
 /// global distribution statistics (Lab quantiles, AdaIN mean/variance, HSV hue-bin saturation)
-/// strictly over `alpha_mask[i] >= 16` pixels (falling back to `> 0` only when no pixel reaches
-/// `16`) and ignoring non-finite (`NaN`/`Inf`) pixels so a bad pixel never poisons the frame.
+/// strictly over the subject's pixels (`least_alpha`) when an RGBA alpha plane is provided.
 pub fn correct_frame_chw_f32_masked(
     restored: &[f32],
     source: &[f32],
@@ -641,80 +519,33 @@ pub fn correct_frame_chw_f32_masked(
     let hw = height * width;
     debug_assert_eq!(restored.len(), 3 * hw);
     debug_assert_eq!(source.len(), 3 * hw);
-    let any_non_finite =
-        restored.iter().any(|v| !v.is_finite()) || source.iter().any(|v| !v.is_finite());
-    let valid_mask = alpha_mask.filter(|mask| mask.len() == hw);
-    let active_storage: Option<Vec<usize>> = if let Some(mask) = valid_mask {
-        let threshold = effective_alpha_threshold(mask);
-        let idxs: Vec<usize> = (0..hw)
-            .filter(|&i| {
-                mask[i] >= threshold
-                    && (!any_non_finite
-                        || (restored[i].is_finite()
-                            && restored[hw + i].is_finite()
-                            && restored[2 * hw + i].is_finite()
-                            && source[i].is_finite()
-                            && source[hw + i].is_finite()
-                            && source[2 * hw + i].is_finite()))
-            })
+    let active_storage: Option<Vec<usize>> = alpha_mask.and_then(|mask| {
+        if mask.len() != hw {
+            return None;
+        }
+        let least = least_alpha(mask);
+        let idxs: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &a)| (a >= least).then_some(i))
             .collect();
-        if !any_non_finite && (idxs.is_empty() || idxs.len() == hw) {
+        if idxs.is_empty() || idxs.len() == hw {
             None
         } else {
             Some(idxs)
         }
-    } else if any_non_finite {
-        let idxs: Vec<usize> = (0..hw)
-            .filter(|&i| {
-                restored[i].is_finite()
-                    && restored[hw + i].is_finite()
-                    && restored[2 * hw + i].is_finite()
-                    && source[i].is_finite()
-                    && source[hw + i].is_finite()
-                    && source[2 * hw + i].is_finite()
-            })
-            .collect();
-        Some(idxs)
-    } else {
-        None
-    };
+    });
     let active = active_storage.as_deref();
-    let eff_mask = valid_mask.filter(|_| active.is_some());
+    let eff_mask = active.is_some().then_some(alpha_mask).flatten();
     match method {
-        ColorCorrection::None => {
-            if !any_non_finite {
-                restored.to_vec()
-            } else {
-                restored
-                    .iter()
-                    .zip(source.iter())
-                    .map(|(&r, &s)| finite_or(r, s))
-                    .collect()
-            }
-        }
-        ColorCorrection::Wavelet => {
-            wavelet_frame_masked(restored, source, height, width, eff_mask, any_non_finite)
-        }
-        ColorCorrection::Lab => lab_frame_masked(
-            restored,
-            source,
-            height,
-            width,
-            eff_mask,
-            active,
-            any_non_finite,
-        ),
+        ColorCorrection::None => restored.to_vec(),
+        ColorCorrection::Wavelet => wavelet_frame_masked(restored, source, height, width, eff_mask),
+        ColorCorrection::Lab => lab_frame_masked(restored, source, height, width, eff_mask, active),
         ColorCorrection::Adain => adain_frame_masked(restored, source, hw, active),
         ColorCorrection::Hsv => hsv_frame_masked(restored, source, hw, active),
-        ColorCorrection::WaveletAdaptive => wavelet_adaptive_frame_masked(
-            restored,
-            source,
-            height,
-            width,
-            eff_mask,
-            active,
-            any_non_finite,
-        ),
+        ColorCorrection::WaveletAdaptive => {
+            wavelet_adaptive_frame_masked(restored, source, height, width, eff_mask, active)
+        }
     }
 }
 
@@ -895,67 +726,6 @@ mod tests {
         assert!(
             (masked_lab_g - src_g).abs() < (unmasked_lab_g - src_g).abs(),
             "masked Lab ({masked_lab_g}) should stay closer to source fg ({src_g}) than unmasked Lab ({unmasked_lab_g})"
-        );
-    }
-
-    #[test]
-    fn color_correction_guards_nan_inf_and_clamps_adain_scale() {
-        let (h, w) = (16usize, 16usize);
-        let hw = h * w;
-        let mut source = vec![0.0_f32; 3 * hw];
-        let mut restored = vec![0.0_f32; 3 * hw];
-        for i in 0..hw {
-            let t = (i as f32) / (hw as f32) * 0.4 - 0.2;
-            for c in 0..3 {
-                source[c * hw + i] = t + 0.1 * c as f32;
-                restored[c * hw + i] = t + 0.05 + 0.1 * c as f32;
-            }
-        }
-        // Inject single-pixel NaN, +Inf, -Inf into restored channels (reproduces FP16 VAE overflow).
-        restored[0] = f32::NAN;
-        restored[hw + 17] = f32::INFINITY;
-        restored[2 * hw + 33] = f32::NEG_INFINITY;
-
-        for m in [
-            ColorCorrection::Adain,
-            ColorCorrection::Wavelet,
-            ColorCorrection::Lab,
-            ColorCorrection::Hsv,
-            ColorCorrection::WaveletAdaptive,
-            ColorCorrection::None,
-        ] {
-            let out = correct_frame_chw_f32(&restored, &source, h, w, m);
-            assert!(
-                out.iter().all(|v| v.is_finite()),
-                "{m:?} leaked non-finite value into output"
-            );
-            // Unaffected distant pixel must not collapse to black (-1.0) or NaN.
-            let sample = out[hw / 2];
-            assert!(
-                (sample - source[hw / 2]).abs() < 0.25,
-                "{m:?} distorted healthy pixel: got {sample} vs source {}",
-                source[hw / 2]
-            );
-        }
-
-        // AdaIN scale cap: denoised dark scene with 10x smaller restored std than source std must
-        // clamp scale at ADAIN_SCALE_MAX (2.5) instead of blowing up subtle noise by ~10x.
-        let mut dark_src = vec![0.0_f32; 3 * hw];
-        let mut dark_res = vec![0.0_f32; 3 * hw];
-        for i in 0..hw {
-            let sign = if i % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
-            for c in 0..3 {
-                dark_src[c * hw + i] = -0.8 + 0.20 * sign; // std = 0.20
-                dark_res[c * hw + i] = -0.8 + 0.02 * sign; // std = 0.02 -> raw scale ~= 10x
-            }
-        }
-        let clamped = correct_frame_chw_f32(&dark_res, &dark_src, h, w, ColorCorrection::Adain);
-        // With scale clamped to 2.5: -0.8 + 0.02 * 2.5 = -0.75 (deviation = 0.05, not 0.20).
-        let dev = (clamped[0] - (-0.8)).abs();
-        assert!(
-            (dev - 0.05).abs() < 1e-2,
-            "expected AdaIN scale capped at 2.5 (dev ~0.05), got dev={dev} (val={})",
-            clamped[0]
         );
     }
 

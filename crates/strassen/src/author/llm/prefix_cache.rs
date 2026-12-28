@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Weak;
 
 use serde::{Deserialize, Serialize};
 
@@ -267,8 +268,41 @@ impl CachedPrefixEntry {
         }
     }
 
+    /// Whether `later` goes on from all of it.
+    pub(crate) fn leads_to(&self, later: &PrefixCandidate<'_>) -> bool {
+        later.consumed > self.consumed && validate_reusable_prefix(&self.candidate(), later) == self.consumed
+    }
+
     pub(super) fn bytes(&self) -> u64 {
         bytes_of([self])
+    }
+}
+
+/// A message that goes on from a saved point and is saved itself at `end` tokens. That's so as long as somebody has `alive`.
+pub(crate) struct SavedLater {
+    pub(crate) message: LlmPrefixQuery,
+    pub(crate) end: usize,
+    pub(crate) alive: Weak<()>,
+}
+
+impl LlmPrefixQuery {
+    pub(crate) fn candidate(&self) -> PrefixCandidate<'_> {
+        PrefixCandidate {
+            authority_scope: self.authority_scope.as_deref(),
+            role: &self.role,
+            model_ptr: self.model_ptr,
+            config_digest: self.config_digest,
+            weights_revision: self.weights_revision,
+            adapter_digest: self.adapter_digest,
+            template_id: self.template_id.as_deref(),
+            consumed: self.tokens.len(),
+            tokens: &self.tokens,
+            positions: &self.positions,
+            mrope_positions: self.mrope_positions.as_deref(),
+            kinds: &self.kinds,
+            media_spans: &self.media_spans,
+            has_recurrent: false,
+        }
     }
 }
 
@@ -296,22 +330,7 @@ impl LlmPrefixCache {
         &mut self,
         query: &LlmPrefixQuery,
     ) -> Option<(usize, ModelState<DeviceTensorId>)> {
-        let query_cand = PrefixCandidate {
-            authority_scope: query.authority_scope.as_deref(),
-            role: &query.role,
-            model_ptr: query.model_ptr,
-            config_digest: query.config_digest,
-            weights_revision: query.weights_revision,
-            adapter_digest: query.adapter_digest,
-            template_id: query.template_id.as_deref(),
-            consumed: query.tokens.len(),
-            tokens: &query.tokens,
-            positions: &query.positions,
-            mrope_positions: query.mrope_positions.as_deref(),
-            kinds: &query.kinds,
-            media_spans: &query.media_spans,
-            has_recurrent: false,
-        };
+        let query_cand = query.candidate();
         // The longest match, and the longest that can be drafted from.
         let (mut best, mut drafted) = ((0, 0), (0, 0));
         for (idx, entry) in self.entries.iter().enumerate() {
@@ -436,6 +455,30 @@ impl LlmPrefixCache {
                 *value = grown.clone();
             }
         }
+    }
+
+    /// The tensors that only earlier points of a conversation keep, also those before the point at which a message in `to_come` will
+    /// be saved. The next message goes on from the latest, so without these a conversation is read again only if its last message
+    /// is written anew, or was stopped before it was saved.
+    pub(crate) fn only_in_earlier_points(&self, to_come: &[SavedLater]) -> BTreeSet<u64> {
+        let is_earlier = |old: &CachedPrefixEntry| {
+            let to_come = to_come.iter().map(|saved| PrefixCandidate { consumed: saved.end, ..saved.message.candidate() });
+            let mut later = self.entries.iter().map(CachedPrefixEntry::candidate).chain(to_come);
+            !old.is_system && later.any(|later| old.leads_to(&later))
+        };
+        let (earlier, latest): (Vec<_>, Vec<_>) = self.entries.iter().partition(|&entry| is_earlier(entry));
+        let ids = |entries: Vec<&CachedPrefixEntry>| entries.into_iter().flat_map(|entry| entry.state.values().map(DeviceTensorId::id)).collect();
+        let (earlier, latest): (BTreeSet<u64>, BTreeSet<u64>) = (ids(earlier), ids(latest));
+        &earlier - &latest
+    }
+
+    /// Drops the entries of which something isn't kept any more, and returns their tensors for release.
+    pub(crate) fn take_lost(&mut self, kept: impl Fn(&DeviceTensorId) -> bool) -> Vec<DeviceTensorId> {
+        let mut to_release = Vec::new();
+        for lost in self.entries.extract_if(.., |entry| !entry.state.values().all(&kept)) {
+            Self::entry_release_ids(lost, &mut to_release);
+        }
+        to_release
     }
 
     /// Drain all entries and return their retained `DeviceTensorId`s for release.

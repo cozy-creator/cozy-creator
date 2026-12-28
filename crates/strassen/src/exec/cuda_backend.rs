@@ -1551,6 +1551,8 @@ pub struct LiveExecBackend {
     pub(crate) model_fits: bool,
     /// Whether the step's plan leaves room for what is loaded that only other steps of its model read, as they come next.
     pub(crate) others_stay: bool,
+    /// Whether not even the step's smallest plan has room beside all tensors that are on the device.
+    pub(crate) tensors_must_leave: bool,
     /// The least bytes of tensors that the whole model had no room beside when it was tried.
     pub(crate) refused_beside: Option<u64>,
     /// Whether layers are streamed for now whose experts are to come back.
@@ -1594,8 +1596,13 @@ fn to_host(engine: &Engine, store: &mut DeviceTensorStore, handle: &DeviceTensor
     store.evict_to_host_ram_cpu(handle)
 }
 
+fn lacks_ram(moved: &Result<(), ExecError>) -> bool {
+    matches!(moved, Err(ExecError::OutOfMemory { short, .. }) if short.memory == Memory::Ram)
+}
+
 /// Moves saved chats and then the longest idle tensors, up to `bytes` of them, to host memory, counting them in `total`.
-/// `in_use` stay, and `protected_ids` as long as there are others.
+/// `in_use` stay, and `protected_ids` as long as there are others. What finds no RAM stays on the device, but if they `may_forget`,
+/// saved chats are forgotten.
 fn idle_to_host(
     engine: &Engine,
     store: &mut DeviceTensorStore,
@@ -1604,9 +1611,30 @@ fn idle_to_host(
     protected_ids: &BTreeSet<u64>,
     in_use: &BTreeSet<u64>,
     total: &mut u64,
+    may_forget: bool,
 ) -> Result<(), ExecError> {
     let idle = store.evict_lru_to_host_ram_candidates_excluding(bytes, protected_ids, in_use);
-    all_to_host(engine, store, stats, idle.iter(), total)
+    // Saved chats take the place of those used longer ago, if that is room for all that leave now, but an earlier point of a chat
+    // only that of others like it. Which finds none is forgotten, the one used last least of all, and read again.
+    let (saved, others): (Vec<_>, Vec<_>) = idle.into_iter().partition(|handle| may_forget && store.is_only_saved(handle));
+    let (earlier, latest): (Vec<_>, Vec<_>) = saved.into_iter().partition(|handle| store.is_earlier_point(handle.id()));
+    for (saved, only_earlier) in [(latest, false), (earlier, true)] {
+        let leaving: u64 = saved.iter().map(DeviceTensorId::byte_len).sum();
+        let takes_places = leaving <= store.host_ram_budget().remaining_bytes() as u64 + store.saved_bytes_in_ram(only_earlier);
+        for handle in saved.iter().rev() {
+            let mut moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
+            let lacking = handle.byte_len().saturating_sub(store.host_ram_budget().remaining_bytes() as u64).max(1);
+            if takes_places && lacks_ram(&moved) && store.forget_saved(lacking, if only_earlier { 0 } else { lacking }) > 0 {
+                moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
+            }
+            if lacks_ram(&moved) {
+                *total += store.forget_on_device(handle).unwrap_or(0);
+            } else {
+                moved?;
+            }
+        }
+    }
+    all_to_host(engine, store, stats, others.iter(), total)
 }
 
 fn all_to_host<'t>(
@@ -1684,6 +1712,7 @@ impl LiveExecBackend {
             left_behind: BTreeSet::new(),
             model_fits: false,
             others_stay: false,
+            tensors_must_leave: false,
             refused_beside: None,
             #[cfg(feature = "cuda")]
             experts_streamed: false,
@@ -1997,7 +2026,7 @@ impl LiveExecBackend {
         let beyond = self.beyond_limit(bytes);
         if beyond > 0 && self.retain_pinned_within_budget && !self.running.is_empty() {
             let running = self.running.clone();
-            if let Err(error) = self.move_idle_tensors(beyond, &BTreeSet::new(), &running, &mut 0) {
+            if let Err(error) = self.move_idle_tensors(beyond, &BTreeSet::new(), &running, &mut 0, true) {
                 tracing::warn!("idle tensors stay on the GPU: {error}");
             }
         }
@@ -2077,6 +2106,17 @@ impl LiveExecBackend {
         cap
     }
 
+    /// Whether the experts of `layers`, some of which gave their RAM back, may return there.
+    pub(crate) fn experts_may_return(&self, layers: &[ExpertLayer]) -> bool {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let missing = self.ram_missing_for(layers) as usize;
+            return experts::room_in_ram(missing).is_ok() && varena::global_pinned_host_budget().may_return(missing);
+        }
+        let _ = layers;
+        false
+    }
+
     /// Whether the experts of `layers` can be page-locked.
     pub(crate) fn has_ram_for_experts(&self, layers: &[ExpertLayer]) -> bool {
         #[cfg(feature = "cuda")]
@@ -2088,6 +2128,22 @@ impl LiveExecBackend {
         }
         let _ = layers;
         false
+    }
+
+    /// The same, but saved chats make way in RAM if that is enough.
+    pub(crate) fn make_ram_for_experts(&mut self, layers: &[ExpertLayer]) -> bool {
+        if self.has_ram_for_experts(layers) {
+            return true;
+        }
+        let needed: u64 = layers.iter().map(ExpertLayer::bytes_in_ram).sum();
+        let lacking = needed.saturating_sub(self.ram_for_experts());
+        if !(1..=self.tensor_store.saved_bytes_in_ram(false)).contains(&lacking) {
+            return false;
+        }
+        let forgotten = self.forget_saved(lacking, lacking);
+        let found = self.has_ram_for_experts(layers);
+        tracing::info!(layers = layers.len(), lacking, forgotten, found, "saved chats make way in RAM for experts");
+        found
     }
 
     /// The bytes that the slots of each of these layers have copied in since it got them. The card has to be read for that.
@@ -2119,16 +2175,29 @@ impl LiveExecBackend {
         false
     }
 
+    /// What experts take of RAM.
+    pub(crate) fn expert_bytes_in_ram(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            return experts::in_ram(state).map(|(_, all)| all.bytes()).sum();
+        }
+        0
+    }
+
+    /// Experts that are in RAM only to come back sooner leave it.
+    pub(crate) fn drop_waiting_experts(&mut self) {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_mut().filter(|_| self.experts_streamed) {
+            state.experts_in_ram.clear();
+        }
+    }
+
     /// The page-locked RAM that experts have, and what they could still get.
     pub(crate) fn ram_for_experts(&self) -> u64 {
         let budget = varena::global_pinned_host_budget();
         let free = varena::ledger::host::admission(&varena::ledger::host::budget()).max(0) as u64;
         let free = free.min(budget.remaining_bytes() as u64);
-        #[cfg(feature = "cuda")]
-        if let Some(state) = &self.cuda_state {
-            return free + experts::in_ram(state).map(|(_, all)| all.bytes()).sum::<u64>();
-        }
-        free
+        free + self.expert_bytes_in_ram()
     }
 
     /// Whether the experts of a layer are kept in RAM besides the card.
@@ -2140,6 +2209,13 @@ impl LiveExecBackend {
         false
     }
 
+    /// Whether a saved chat that finds no room in RAM is forgotten as soon as a step lacks room. For experts it is, which would be
+    /// loaded again for every token, and where the step has no room beside it anyway. Else the step does with a few blocks fewer,
+    /// or some are loaded again, and the chat needn't be read again.
+    fn may_forget(&self) -> bool {
+        self.model_fits || self.tensors_must_leave
+    }
+
     /// See [`idle_to_host`].
     fn move_idle_tensors(
         &mut self,
@@ -2147,8 +2223,10 @@ impl LiveExecBackend {
         protected_ids: &BTreeSet<u64>,
         in_use: &BTreeSet<u64>,
         total: &mut u64,
+        may_forget: bool,
     ) -> Result<(), ExecError> {
-        let done = idle_to_host(&self.engine, &mut self.tensor_store, &mut self.stats, bytes, protected_ids, in_use, total);
+        let may_forget = may_forget && self.dist.is_none();
+        let done = idle_to_host(&self.engine, &mut self.tensor_store, &mut self.stats, bytes, protected_ids, in_use, total, may_forget);
         done.map_err(|err| err.measured_by(self))
     }
 
@@ -2291,7 +2369,8 @@ impl LiveExecBackend {
 
     /// Live state in host memory would cross the bus at every step. So as long as the GPU has no `len` bytes for what
     /// `make` does, others leave first: idle tensors, then the working memory and the graphs that the next step makes
-    /// again, then weights, those needed last first, and last what other running requests keep. `in_use` stays.
+    /// again, then weights, those needed last first, and last what other running requests keep. `in_use` stays. A saved chat that
+    /// finds no room in RAM is forgotten only after the weights (but see [`Self::may_forget`]).
     fn making_room<T>(
         &mut self,
         len: u64,
@@ -2299,14 +2378,14 @@ impl LiveExecBackend {
         mut make: impl FnMut(&mut Self) -> crate::Result<T>,
     ) -> crate::Result<T> {
         let mut stay: BTreeSet<u64> = in_use.union(&self.running).copied().collect();
-        let mut moved = false;
+        let (mut moved, mut forgot) = (false, false);
         loop {
             let tried = make(self);
             if !matches!(tried, Err(Error::OutOfMemory(_) | Error::ForeignMemoryPressure { .. })) {
                 return tried;
             }
             if !std::mem::replace(&mut moved, true) {
-                if let Err(error) = self.move_idle_tensors(len, &BTreeSet::new(), &stay, &mut 0) {
+                if let Err(error) = self.move_idle_tensors(len, &BTreeSet::new(), &stay, &mut 0, self.may_forget()) {
                     tracing::warn!("idle tensors stay on the GPU: {error}");
                 }
                 continue;
@@ -2324,6 +2403,12 @@ impl LiveExecBackend {
                     tracing::info!("{freed} B of weights left the card, as {len} B of live state had no room");
                     continue;
                 }
+            }
+            if !std::mem::replace(&mut forgot, true) {
+                if let Err(error) = self.move_idle_tensors(len, &BTreeSet::new(), &stay, &mut 0, true) {
+                    tracing::warn!("idle tensors stay on the GPU: {error}");
+                }
+                continue;
             }
             if stay.len() == in_use.len() {
                 return tried;
@@ -2378,7 +2463,9 @@ impl LiveExecBackend {
             return Ok(());
         }
         let in_use = self.active_direct_input_ids.union(&self.running).copied().collect();
-        self.move_idle_tensors(tier_plan.bytes_to_move_to_host_ram, protected_ids, &in_use, &mut 0)
+        // Without a plan the tensors pass the limit by themselves.
+        let may_forget = plan_vram == 0 || self.may_forget();
+        self.move_idle_tensors(tier_plan.bytes_to_move_to_host_ram, protected_ids, &in_use, &mut 0, may_forget)
     }
 
     pub fn import_tensor(
@@ -2424,6 +2511,34 @@ impl LiveExecBackend {
         let remaining = self.tensor_store.release_saved(handle)?;
         self.sync_tensor_store_stats();
         Ok(remaining)
+    }
+
+    /// The most RAM that experts can have now: what they have, what is free, and what saved chats would leave them. Never more
+    /// than on a computer on which nothing else runs.
+    pub(crate) fn most_ram_for_experts(&self) -> u64 {
+        let computer = varena::most_pinned_bytes(platform::contain::host_memory::computer()) as u64;
+        (self.ram_for_experts() + self.tensor_store.saved_bytes_in_ram(false)).min(computer)
+    }
+
+    pub(crate) fn tensor_store_has_forgotten(&mut self) -> bool {
+        self.tensor_store.has_forgotten()
+    }
+
+    /// See [`DeviceTensorStore::earlier_points_in_use`]. A gang forgets none, so nothing waits for them there.
+    pub(crate) fn earlier_points_in_use(&self) -> u64 {
+        if self.dist.is_some() { 0 } else { self.tensor_store.earlier_points_in_use() }
+    }
+
+    /// See [`DeviceTensorStore::forget_saved`]. The ranks of a gang go on from the same saved chat, so none may forget one by itself.
+    pub(crate) fn forget_saved(&mut self, bytes: u64, from_latest: u64) -> u64 {
+        if self.dist.is_some() {
+            return 0;
+        }
+        let freed = self.tensor_store.forget_saved(bytes, from_latest);
+        // Else the computer's free RAM doesn't show it before a second has passed.
+        platform::heap::give_back();
+        self.sync_tensor_store_stats();
+        freed
     }
 
     pub fn invalidate_tensor_generation(&mut self) -> u64 {
@@ -9675,7 +9790,7 @@ impl ExecBackend for LiveExecBackend {
         };
         if idle_first && self.retain_pinned_within_budget && lacking > 0 {
             let (in_use, mut moved) = (self.active_direct_input_ids.union(&self.running).copied().collect(), 0);
-            if let Err(error) = self.move_idle_tensors(lacking, &BTreeSet::new(), &in_use, &mut moved) {
+            if let Err(error) = self.move_idle_tensors(lacking, &BTreeSet::new(), &in_use, &mut moved, self.may_forget()) {
                 tracing::warn!("idle tensors stay on the device: {error}");
             }
             lacking = lacking.saturating_sub(moved);
@@ -10477,7 +10592,8 @@ impl ExecBackend for LiveExecBackend {
         if stays != Stays::Nothing {
             in_use.extend(&self.running);
         }
-        if let Err(error) = self.move_idle_tensors(lacking, &BTreeSet::new(), &in_use, &mut moved) {
+        let may_forget = self.may_forget() || stays == Stays::Nothing;
+        if let Err(error) = self.move_idle_tensors(lacking, &BTreeSet::new(), &in_use, &mut moved, may_forget) {
             tracing::warn!("idle tensors stay on the GPU: {error}");
         }
         // The tensors that are left count against the limit, weights don't.
@@ -11638,10 +11754,17 @@ impl CausalConvPlan {
     }
 }
 
+/// The card has no kernel for an [`OpKind::CausalConv3d`] of these shapes in `dtype`; whoever asked may have another type.
+#[cfg(any(feature = "cuda", test))]
+fn declined_causal_conv3d(node: &OpNode, dtype: DType) -> PlanError {
+    let kernel_id = if dtype == DType::Fp16 { "cudnn_conv3d_ndhwc_f16" } else { "cudnn_conv3d_ndhwc_bf16" };
+    PlanError::KernelDeclined { kernel_id: kernel_id.to_owned(), node_name: node.name.clone() }
+}
+
 #[cfg(test)]
 mod workspace_query_tests {
     use super::*;
-    use crate::author::{CheckpointWeightStore, MemoryWeightResolver, Net, compile_plan_for};
+    use crate::author::{AuthorError, CausalConv3d, CheckpointWeightStore, MemoryWeightResolver, Net, compile_plan_for};
     use crate::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
     use crate::kernels::SmArch;
 
@@ -11674,6 +11797,38 @@ mod workspace_query_tests {
             asked,
             vec![Some("cublasLtMatmulAlgoGetHeuristic".to_owned())]
         );
+    }
+
+    /// Whoever asks for a 3D convolution that cuDNN doesn't take in FP16 can tell that from any other error, and BF16 is still there.
+    #[test]
+    fn a_declined_causal_conv3d_says_so_and_plans_in_another_type() {
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let planned = |dtype| {
+            let mut r = MemoryWeightResolver::new();
+            for (key, shape) in [("conv.weight", vec![8, 8, 3, 3, 3]), ("conv.bias", vec![8])] {
+                match dtype {
+                    DType::Fp16 => r.insert_f16("model", key, shape).unwrap(),
+                    _ => r.insert_bf16("model", key, shape).unwrap(),
+                };
+            }
+            let x = TensorDesc::contiguous(vec![1, 5, 16, 16, 8], dtype);
+            let g = Net::record(&[("x", x)], &r, |net, x| Ok(net.causal_conv3d("conv", x[0], 8, [3, 3, 3], CausalConv3d::default())?.0)).unwrap();
+            compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |node, _| match node.op {
+                OpKind::CausalConv3d { .. } if dtype == DType::Fp16 => Err(declined_causal_conv3d(node, dtype)),
+                _ => Ok(1 << 20),
+            })
+            .map(|_| ())
+        };
+        let declined = planned(DType::Fp16).unwrap_err();
+        assert!(matches!(&declined, PlanError::KernelDeclined { kernel_id, .. } if kernel_id == "cudnn_conv3d_ndhwc_f16"), "{declined}");
+        assert!(AuthorError::from(ExecError::from(declined)).is_declined());
+        planned(DType::Bf16).unwrap();
     }
 
     /// An F32 conv2d gets the arena's free bytes for more rows a strip, and the arena stays the size
@@ -12880,9 +13035,9 @@ impl LiveExecBackend {
             ) => {
                 let x = input(0, 5)?;
                 let given = (padding.before == FramesBefore::Given).then(|| input(1, 5)).transpose()?;
-                CausalConvPlan::new(cuda.ops(), x, given, *out_channels, *kernel, *stride, *padding, *keep, norm.as_ref().map(|norm| norm.groups))
-                    .map(|plan| plan.bytes() as u64)
-                    .ok_or_else(|| Error::Unsupported(format!("no kernel for a causal_conv3d on {:?} {}", x.shape, x.dtype)))
+                let plan = CausalConvPlan::new(cuda.ops(), x, given, *out_channels, *kernel, *stride, *padding, *keep, norm.as_ref().map(|norm| norm.groups))
+                    .ok_or_else(|| declined_causal_conv3d(node, x.dtype))?;
+                Ok(plan.bytes() as u64)
             }
             // The arm splits the slice into 256-aligned im2col and output halves; each holds at
             // least one output row strip.
@@ -13014,6 +13169,7 @@ impl LiveExecBackend {
         let usable_limit = self.memory_limit();
         let mut tensor_bytes = self.tensor_store.resident_tensor_bytes().saturating_add(self.uncounted_bytes());
         tensor_bytes = tensor_bytes.saturating_add(self.bytes_in_place(|lies| lies != Lies::InRam, true));
+        let may_forget = self.may_forget() && self.dist.is_none();
         let state = self.cuda_state.get_or_insert_with(CudaExecState::new);
         state.prepared_outputs.clear();
         let mut exec_layout_changed = false;
@@ -13138,9 +13294,9 @@ impl LiveExecBackend {
         };
         if let Some(bytes) = idle_first.map(|least| least.max(lacking)).filter(|&bytes| retains && bytes > 0) {
             let (in_use, mut moved) = (self.active_direct_input_ids.union(&self.running).copied().collect(), 0);
-            // Without room in RAM weights leave after all.
+            // Without room in RAM weights leave after all, or a chat is forgotten.
             if let Err(error) =
-                idle_to_host(&self.engine, &mut self.tensor_store, &mut self.stats, bytes, &BTreeSet::new(), &in_use, &mut moved)
+                idle_to_host(&self.engine, &mut self.tensor_store, &mut self.stats, bytes, &BTreeSet::new(), &in_use, &mut moved, may_forget)
             {
                 tracing::warn!("idle tensors stay on the GPU: {error}");
             }
@@ -17435,7 +17591,7 @@ impl LiveExecBackend {
                     let before = given.then(|| input_descs[1]);
                     let groups = norm.as_ref().map(|norm| norm.groups);
                     let plan = CausalConvPlan::new(ops, x, before, *out_channels, *kernel, *stride, *padding, *keep, groups)
-                        .ok_or_else(|| failed(Error::Unsupported("the loaded kernel library can't run this causal_conv3d".into())))?;
+                        .ok_or_else(|| declined_causal_conv3d(node, x.dtype))?;
                     let space = workspace_slice.filter(|space| space.len as usize >= plan.bytes()).ok_or_else(|| ExecError::Backend {
                         context: node.name.clone(),
                         detail: format!("causal_conv3d needs {} B of workspace", plan.bytes()),
@@ -17496,7 +17652,7 @@ impl LiveExecBackend {
                         .conv3d_ndhwc(x.dtype, read, turned, out, plan.input, *out_channels, [plan.taps, kh, kw], *stride, &part(plan.scratch), stream)
                         .map_err(failed)?;
                     if !ran {
-                        return Err(failed(Error::Unsupported("cuDNN declined a planned causal_conv3d".into())));
+                        return Err(declined_causal_conv3d(node, x.dtype).into());
                     }
 
                     let cv = cuda.conv_vae_ops().ok_or_else(|| failed(Error::Unsupported("the kernel library has no conv_vae ops".into())))?;

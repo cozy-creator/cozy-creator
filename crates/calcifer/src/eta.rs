@@ -17,6 +17,9 @@ use api::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+/// The size variable a function's step takes in proportion to, where it declares one (`EstimateSpec::size`): attention over a picture's
+/// tokens takes the square of them, so three times the pixels can take seven times as long.
+const WORK: &str = "work";
 /// How many of the newest runs like it a prior stands on.
 const RECENT: usize = 5;
 /// A run within this share of another's megapixels is its size.
@@ -154,6 +157,11 @@ impl Took {
         self.lead_ms + self.stages.iter().map(|stage| stage.ms).sum::<f64>() + self.tail_ms
     }
 
+    /// Its `work` in place of its megapixels, for a run whose own is known; none where its function declared none.
+    pub(crate) fn by_work(self) -> Option<Self> {
+        Some(Took { megapixels: Some(work(&self.size)?), ..self })
+    }
+
     /// As it would have been at `megapixels`: its steps and what follows them scale with the picture, what comes before doesn't.
     fn at(&self, megapixels: Option<f64>) -> (Self, bool) {
         let (Some(want), Some(had)) = (megapixels, self.megapixels.filter(|mp| *mp > 0.0)) else { return (self.clone(), false) };
@@ -172,6 +180,11 @@ impl Took {
         scaled.megapixels = Some(want);
         (scaled, true)
     }
+}
+
+/// What a step of a run of `size` takes, where its function says.
+pub(crate) fn work(size: &JobSize) -> Option<f64> {
+    size.get(WORK).filter(|work| *work > 0.0)
 }
 
 /// What a run is asked.
@@ -383,11 +396,12 @@ pub(crate) fn like(history: &[Took], machine: &str, gpu: &str) -> Option<(Vec<Ti
 
 /// What a run's machine quoted as it was sent (cl-816), on this computer's clock: when it would start and finish, and what that
 /// stands on. Either unknown where nothing measured times it there.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Quoted {
     pub start_at: Option<f64>,
     pub finish_at: Option<f64>,
     pub basis: Basis,
+    pub size: JobSize,
 }
 
 /// An estimate of what a run has left.
@@ -633,7 +647,7 @@ impl Clock {
         // What's left of the phase it's in, and how well that phase keeps to what was expected of it.
         let ((current, fit), rest) = match (self.started, &self.stage, whole) {
             (None, ..) => {
-                let queued = self.quoted.and_then(|quoted| quoted.finish_at).map_or(0.0, |finish| finish - here);
+                let queued = self.quoted.as_ref().and_then(|quoted| quoted.finish_at).map_or(0.0, |finish| finish - here);
                 let fetching = self.fetching_ms.unwrap_or(0.0);
                 ((fetching, 1.0), (prior?.total_ms()).max(queued - fetching))
             }
@@ -838,6 +852,24 @@ mod tests {
         let took = Took::of("here", "", 1_000, 32_000, &measured.to_string(), None).unwrap();
         let of = |steps| Prior::of(&[took.clone()], "here", "", None).unwrap().with_steps(steps).total_ms();
         assert_eq!((of(None), of(Some(40))), (32_000.0, 52_000.0));
+    }
+
+    /// Ideogram's edit at 4 megapixels (35.6 s) times its edit of a 12 megapixel photo, which took 237.5 s.
+    #[test]
+    fn a_run_is_timed_by_what_a_step_of_it_takes() {
+        let measured = serde_json::json!({ "size": { "steps": 12, "work": 38.2 }, "attribution": {
+            "stages": {
+                "encoding prompt": { "started_unix_ms": 1_000.0, "ended_unix_ms": 1_546.0, "total_ms": 546.0 },
+                "denoising": { "started_unix_ms": 1_546.0, "ended_unix_ms": 4_356.0, "total_ms": 2_810.0 },
+                "sampling": { "started_unix_ms": 4_356.0, "ended_unix_ms": 34_906.0, "total_ms": 30_550.0 },
+                "decoding": { "started_unix_ms": 34_906.0, "ended_unix_ms": 36_561.0, "total_ms": 1_655.0 }
+            },
+            "steps": { "sampling": { "count": 12, "first_ms": 0.03, "total_ms": 30_550.0 } }
+        } });
+        let took = Took::of("here", "", 1_000, 35_634, &measured.to_string(), Some(4.2)).unwrap().by_work().unwrap();
+        let photo = Prior::of(&[took], "here", "", Some(259.5)).unwrap().total_ms();
+        assert!((photo / 237_500.0 - 1.0).abs() < 0.1, "{photo}");
+        assert!(Took::default().by_work().is_none());
     }
 
     #[test]
