@@ -662,7 +662,7 @@ fn a_prompt_that_isnt_in_its_models_form_isnt_sent() {
         let again = runs("prompt-enhancer/enhance").into_iter().find(|run| run.state != crate::store::State::Settled).unwrap();
         assert!(seed(&again).is_some_and(|seed| seed > 1), "{:?}", seed(&again));
         api.calcifer.fail(&again.id, v1::Reason { code: "request_refused".into(), message: why.into(), ..Default::default() }).unwrap();
-        until("that render ends", &|| project.folder.walk_now().unwrap().is_empty() && !*project.walking.lock().unwrap()).await;
+        until("that render ends", &|| project.jobs.board().jobs.iter().filter(|job| job.asset == "Banner" && job.error.is_some()).count() == 2).await;
 
         renders(&api, &project, json!({"names": ["Banner"], "on": [], "no_enhance": true})).await;
         until("the typed words are sent", &|| runs("ideogram").len() == 1).await;

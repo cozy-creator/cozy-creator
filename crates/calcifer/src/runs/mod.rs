@@ -2552,7 +2552,7 @@ pub(crate) mod tests {
                 up(&api, dir.path(), "rental");
                 let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
                 let (code, why) = if refused { ("request_refused", "Qwen-4 gave no usable answer, twice: it only repeats the request.") } else { ("invalid_input", "the graphics card had no room for the whole answer") };
-                api.calcifer.fail(&rewrite.id, ::api::machine::Reason { code: code.into(), message: why.into(), ..Default::default() }).unwrap();
+                api.calcifer.ended_here(&rewrite.id, Err(::api::error::Error::new(::api::error::Kind::Unavailable, code, why)));
                 let ended = run_that(&api, &id, "goes or ends", |row| row.id.as_str() == run && matches!(row.state, crate::store::State::Accepted | crate::store::State::Settled)).await;
                 match refused {
                     true => {
