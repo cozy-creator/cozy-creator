@@ -290,7 +290,7 @@ fn encrypted_vault_frame_extraction_stays_in_private_cache_with_zero_stray_asset
         let home = api.machines.hubs.home();
         let (png_sha, png_path) = super::video_timeline::extract_frame_ref(
             &project.folder,
-            &home,
+            home,
             &resolved_path,
             &video_sha,
             48,
