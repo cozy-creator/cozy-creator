@@ -22,6 +22,22 @@ o = s.p.cozy("run", "flux.3-klein/image", "prompt=a wooden boat", "--no-enhance"
 check("a script stops and names the command", o.code != 0 and "cozy config set machine.models_budget" in words, words); check("nothing came for it", gone() < 0.3, f"{gone():.2f} GB")
 say(said(h.cozy("config", "set", "machine.models_budget", "60GB"))); s.box("boat"); s.render(); words, b = asks("boat", 90); b and b.click(); n = len(s.runs())
 over(n + 1); before = gone(); say("here", {k: round(v["total_bytes"] / 1e9, 1) for k, v in held(h).items()}, f"{before:.1f} GB", s.runs()[:3])
+# The Hub is gone, silently: its packets are dropped. What's here renders all the same, and asks nothing.
+import socket
+HOSTS = ("tensorhub.com", "api.tensorhub.com", "www.tensorhub.com")
+def hub(cut):
+    if not cut: subprocess.run(["sudo", "nft", "delete", "table", "inet", "gone"]); return
+    subprocess.run(["sudo", "nft", "add table inet gone"], check=True); subprocess.run(["sudo", "nft", "add chain inet gone out { type filter hook output priority 0 ; }"], check=True)
+    for host in HOSTS:
+        try: found = {(f, a[0]) for f, _, _, _, a in socket.getaddrinfo(host, 443, proto=6)}
+        except OSError as e: say(host, e); continue
+        for f, ip in found: subprocess.run(["sudo", "nft", f"add rule inet gone out {'ip6' if f == socket.AF_INET6 else 'ip'} daddr {ip} drop"], check=True)
+    r = subprocess.run(["curl", "-s", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", "https://" + HOSTS[0]], capture_output=True, text=True); say("the Hub answers:", r.stdout, "exit", r.returncode); check("the Hub is gone", r.returncode != 0)
+hub(True); n = len(s.runs()); t = time.time(); s.box("boat"); s.render(); words, b = "", None
+while time.time() - t < 240 and len([r for r in s.runs() if r[1] not in ("queued", "in_progress")]) <= n:
+    words = words or s.says(); time.sleep(.5)
+got = s.runs(); say(f"without a Hub it was over after {time.time() - t:.0f} s:", got[:1], "| asked:", words); s.shot("gate-no-hub"); check("without a Hub what's here goes on, and nothing asks", len(got) > n and "CUDA device" in got[0][2] and not words, (got[:2], words))
+t = time.time(); o = s.p.cozy("run", "flux.3-klein/image", "prompt=a wooden boat", "--no-enhance"); say(f"cozy run without a Hub, {time.time() - t:.0f} s ::", said(o)[-400:]); check("so does cozy run", "CUDA device" in said(o), said(o)); hub(False)
 s.box("far"); s.render(); words, b = asks("far", 180); say(f"{gone():.1f} GB", s.runs()[:4])
 check("a model from Hugging Face is asked for", re.search(r"Download (8|7\.\d|\d\d)", words), words); check("and named", "FLUX.2 Klein" in words, words); check("nothing of it came before the word", gone() < before + 0.3, f"{gone():.1f} GB after {before:.1f}")
 if b:
