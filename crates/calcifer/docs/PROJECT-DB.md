@@ -24,6 +24,8 @@ an `edited-*` side copy. The retained version's media and timeline stay in `file
 
 ## Schema
 
+The schema's number (`user_version`) is 1. Cozys up to v0.29.0 went up to 7 before it began again, so the next change of it is number 8; the document's `format` has only been 1, and its next is 2. A project with a higher number than those is refused as one that a newer Cozy has changed, and nothing in it is touched.
+
 | Table | Row |
 |---|---|
 | `crdt_document(id, format, snapshot, heads)` | The complete native Automerge snapshot and causal heads; logical schema 1 |
