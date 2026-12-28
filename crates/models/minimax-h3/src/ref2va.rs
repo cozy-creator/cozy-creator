@@ -34,6 +34,11 @@ pub(crate) fn thins_clips(profile: InferenceProfile) -> bool {
     profile == InferenceProfile::Aggressive
 }
 
+/// Whether an edit computes only what it changes from its second step on (`cr-783`): only in the mode `fast`, until it's judged.
+pub(crate) fn leaves_rows_out(profile: InferenceProfile) -> bool {
+    profile == InferenceProfile::Aggressive
+}
+
 /// Whether the white around a character sheet is left out (`cr-677`).
 pub(crate) fn cuts_white_margins(profile: InferenceProfile) -> bool {
     profile != InferenceProfile::Exact
@@ -766,6 +771,44 @@ impl Ref2VaPackedPlan {
     }
 
     #[inline]
+    /// The same plan with only the target video's `kept` rows, each at its own place and time (`cr-783`).
+    pub fn keeping_target(&self, kept: &KeptTokens) -> Result<Self> {
+        let (conditions, targets) = self.video_indices.split_at(self.num_condition_video_rows);
+        let kept_rows = kept.rows(targets, 1).map_err(|e| MinimaxH3Error::Geometry(e.to_string()))?;
+        let mut stays = vec![true; self.total_tokens()];
+        targets.iter().for_each(|&row| stays[row] = false);
+        kept_rows.iter().for_each(|&row| stays[row] = true);
+        let mut next = 0;
+        let place: Vec<usize> = stays.iter().map(|&stays| (next, next += usize::from(stays)).0).collect();
+        let moved = |rows: &[usize]| rows.iter().map(|&row| place[row]).collect::<Vec<_>>();
+        fn left<T: Copy>(rows: &[T], stays: &[bool]) -> Vec<T> {
+            rows.iter().zip(stays).filter(|(_, stays)| **stays).map(|(&row, _)| row).collect()
+        }
+
+        let mut video_latents = self.condition_video_slice().to_vec();
+        video_latents.extend(
+            kept.rows(self.target_video_slice(), self.video_patch_dim).map_err(|e| MinimaxH3Error::Geometry(e.to_string()))?,
+        );
+        Ok(Self {
+            position_ids: left(&self.position_ids, &stays),
+            token_tags: left(&self.token_tags, &stays),
+            text_indices: moved(&self.text_indices),
+            video_indices: moved(&[conditions, &kept_rows].concat()),
+            audio_indices: moved(&self.audio_indices),
+            video_latents,
+            audio_latents: self.audio_latents.clone(),
+            row_timestep_plan: self
+                .row_timestep_plan
+                .iter()
+                .map(|step| StepTimestepPlan {
+                    unique_timesteps: step.unique_timesteps.clone(),
+                    timestep_indices: left(&step.timestep_indices, &stays),
+                })
+                .collect(),
+            ..*self
+        })
+    }
+
     pub fn total_tokens(&self) -> usize {
         self.token_tags.len()
     }

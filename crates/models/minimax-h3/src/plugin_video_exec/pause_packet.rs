@@ -41,6 +41,9 @@ pub(super) struct H3PostDenoiseMeta {
     pub(super) splice: Option<SpliceAt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) retake_warnings: Vec<String>,
+    /// The target rows that an edit goes on computing (`cr-783`). The others hold the source's latents already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) edited: Option<KeptTokens>,
 }
 
 /// Live multi-GPU Ulysses rank-0 -> follower broadcast header (`DistributedPlan<H3DenoiseHeader>`).
@@ -708,6 +711,7 @@ mod tests {
                 overlap_s: 1.0 / 24.0,
             }),
             retake_warnings: vec!["retake_snap".into()],
+            edited: None,
         };
         let hs_ht = make_text_hidden(plan.text_indices.len(), cfg.text_dim as usize);
 

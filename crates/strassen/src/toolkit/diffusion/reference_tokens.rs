@@ -7,7 +7,7 @@
 use crate::{Error, Result};
 
 /// The tokens of one reference that a model reads, in their own order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KeptTokens {
     of: usize,
     /// Ascending: the makers' sparse attention computes with blocks of consecutive tokens, so another order changes the video even

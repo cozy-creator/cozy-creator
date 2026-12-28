@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod edited_tokens;
 mod reference_tokens;
 mod schedules;
 mod solvers;
@@ -12,6 +13,7 @@ pub mod spatial_prune;
 mod thin_clip;
 mod white_margins;
 
+pub use edited_tokens::edited_tokens;
 pub use reference_tokens::KeptTokens;
 pub use spatial_prune::{
     CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,

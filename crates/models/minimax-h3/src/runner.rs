@@ -5,6 +5,7 @@
 //! (ZERO `HostAuthorSession`, ZERO `RunCtx`, ZERO manual `req.advance` loops).
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -1224,6 +1225,7 @@ fn build_local_segments_for_step(
 /// Source of Qwen3-VL text conditioning hidden states for [`denoise_h3_ref2va_on_request`]:
 /// either an already-on-device [`Tensor`] straight from `req.encode_text` (zero D2H/H2D copy!)
 /// or raw BF16 host bytes (e.g. received over NCCL broadcast on Ulysses follower ranks).
+#[derive(Clone, Copy)]
 pub enum H3TextCondInput<'a, 'r> {
     Device(&'a Tensor<'r>),
     HostBf16(&'a [u8]),
@@ -1391,7 +1393,7 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         outlier_key_blocks,
         block_norm_weights,
         report_steps,
-        0,
+        0..schedule.num_evaluations(),
         false,
     )
     .await?
@@ -1424,7 +1426,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     outlier_key_blocks: &[bool],
     block_norm_weights: Option<&[(Vec<f32>, Vec<f32>)]>,
     report_steps: bool,
-    start_step: usize,
+    steps: Range<usize>,
     resumable: bool,
 ) -> AuthorResult<H3DenoiseOutcome> {
     let num_steps = schedule.num_evaluations();
@@ -1436,13 +1438,13 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     let rank_cfg = req.distributed().rank();
     let is_sp = rank_cfg.is_distributed();
 
-    if start_step > num_steps {
+    if steps.start > steps.end || steps.end > num_steps {
         return Err(AuthorError::InvalidOp {
             op: "denoise_h3_ref2va_resumable_on_request".into(),
-            detail: format!("start_step {start_step} exceeds total steps {num_steps}"),
+            detail: format!("steps {steps:?} of {num_steps}"),
         });
     }
-    if start_step == num_steps {
+    if steps.is_empty() {
         if is_sp && rank_cfg.rank != 0 {
             return Ok(H3DenoiseOutcome::FollowerCompleted);
         }
@@ -1454,8 +1456,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         }));
     }
 
-    let step_lo = start_step;
-    let step_hi = num_steps;
+    let (step_lo, step_hi) = (steps.start, steps.end);
     let mut cur_target_video = plan.target_video_slice().to_vec();
     let mut cur_target_audio = plan.target_audio_slice().to_vec();
     let total_v_rows = plan.target_video_rows();
@@ -1835,6 +1836,101 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         target_audio_rows: total_a_rows,
         target_audio_cols: a_dim,
     }))
+}
+
+/// What every step of a request has in common.
+pub(crate) struct Denoiser<'a, 'r> {
+    pub(crate) cfg: &'a MinimaxH3Config,
+    pub(crate) schedule: &'a H3DualSchedule,
+    pub(crate) text_cond: H3TextCondInput<'a, 'r>,
+    pub(crate) pdd8_heads: Option<&'a PddOutputHeads>,
+    pub(crate) adaln_source: &'a H3AdalnSource,
+    pub(crate) attn_policy: &'a AttentionPolicy,
+    pub(crate) outlier_key_blocks: &'a [bool],
+    pub(crate) block_norm_weights: Option<&'a [(Vec<f32>, Vec<f32>)]>,
+    pub(crate) is_leader: bool,
+}
+
+impl<'r> Denoiser<'_, 'r> {
+    async fn steps(&self, req: &mut Request<'r>, plan: &Ref2VaPackedPlan, steps: Range<usize>) -> AuthorResult<H3DenoiseOutcome> {
+        denoise_h3_ref2va_resumable_on_request(
+            req,
+            self.cfg,
+            plan,
+            self.schedule,
+            self.text_cond,
+            self.pdd8_heads,
+            self.adaln_source,
+            self.attn_policy,
+            self.outlier_key_blocks,
+            self.block_norm_weights,
+            self.is_leader,
+            steps,
+            true,
+        )
+        .await
+    }
+
+    /// All steps from `start` on. With the `source` of an edit, the first step finds the rows that the edit changes, and only those
+    /// are computed after it (`cr-783`). The others take the source's latents at once, as nobody reads them before the decoder: so
+    /// a paused run needs only to know which rows are `edited`.
+    pub(crate) async fn run(
+        &self,
+        req: &mut Request<'r>,
+        plan: &mut Ref2VaPackedPlan,
+        source: Option<Vec<f32>>,
+        edited: &mut Option<KeptTokens>,
+        start: usize,
+    ) -> AuthorResult<H3DenoiseOutcome> {
+        let all = self.schedule.num_evaluations();
+        let mut start = start;
+        // Several cards would each have to hear which rows stay.
+        if let Some(source) = source.filter(|_| start == 0 && all > 2 && !req.distributed().rank().is_distributed()) {
+            let mut outcome = self.steps(req, plan, 0..1).await?;
+            let (H3DenoiseOutcome::Completed(H3DenoiseOutput { target_video_f32: video, target_audio_f32: audio, .. })
+            | H3DenoiseOutcome::Paused { target_video_f32: video, target_audio_f32: audio, .. }) = &mut outcome
+            else {
+                return Ok(outcome);
+            };
+            // Along the first step's direction to the end: `x0 = x + (x' - x) / (1 - sigma' / sigma)`.
+            let sigmas = &self.schedule.video.sigmas;
+            let whole = 1.0 / (1.0 - sigmas[1] / sigmas[0]);
+            let estimate: Vec<f32> = plan.target_video_slice().iter().zip(&*video).map(|(before, after)| before + (after - before) * whole).collect();
+            let [_, patch_h, patch_w] = plan.patch_size;
+            let grid = [plan.num_latent_frames as usize, (plan.latent_height / patch_h) as usize, (plan.latent_width / patch_w) as usize];
+            *edited = edited_tokens(&estimate, &source, grid, plan.video_patch_dim).map_err(|e| invalid_op("edited_tokens", e))?;
+            tracing::info!(rows = edited.as_ref().map_or(plan.target_video_rows(), KeptTokens::len), of = plan.target_video_rows(), "what an edit changes");
+            if let Some(edited) = edited {
+                *video = with_rows(source, edited, video, true);
+            }
+            if matches!(outcome, H3DenoiseOutcome::Paused { .. }) {
+                return Ok(outcome);
+            }
+            plan.set_target_latents(video, audio).map_err(|e| invalid_op("set_target_latents", e))?;
+            start = 1;
+        }
+        let Some(edited) = edited else {
+            return self.steps(req, plan, start..all).await;
+        };
+        let short = plan.keeping_target(edited).map_err(|e| invalid_op("keeping_target", e))?;
+        let mut outcome = self.steps(req, &short, start..all).await?;
+        if let H3DenoiseOutcome::Completed(H3DenoiseOutput { target_video_f32: video, .. })
+        | H3DenoiseOutcome::Paused { target_video_f32: video, .. } = &mut outcome
+        {
+            *video = with_rows(plan.target_video_slice().to_vec(), edited, video, false);
+        }
+        Ok(outcome)
+    }
+}
+
+/// `whole` with the `kept` rows of `rows`, which holds either every row or only those.
+fn with_rows(mut whole: Vec<f32>, kept: &KeptTokens, rows: &[f32], every: bool) -> Vec<f32> {
+    let width = whole.len() / kept.of();
+    for (nth, &at) in kept.indices().iter().enumerate() {
+        let from = if every { at as usize } else { nth };
+        whole[at as usize * width..][..width].copy_from_slice(&rows[from * width..][..width]);
+    }
+    whole
 }
 
 /// Schedule-scoped hoisted AdaLN modulation tables computed ONCE pre-step-0 for `Full` modulation
@@ -3081,7 +3177,7 @@ mod tests {
                         ol,
                         *nw_opt,
                         true,
-                        0,
+                        0..s.num_evaluations(),
                         true,
                     )
                     .await?;
@@ -3202,7 +3298,7 @@ mod tests {
                             ol,
                             *nw_opt,
                             true,
-                            0,
+                            0..s.num_evaluations(),
                             true,
                         )
                         .await?;

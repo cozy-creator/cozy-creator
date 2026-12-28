@@ -1527,6 +1527,7 @@ fn slice_h3_delivered_audio_separates_joined_splice_and_unjoined_continuation_co
         entry_audio_offset: Rational::ZERO,
         splice: None,
         retake_warnings: Vec::new(),
+        edited: None,
     };
     let (standalone_l, standalone_r) =
         slice_h3_delivered_audio(&l362, &r362, &meta362, false, 0, false);
@@ -1555,6 +1556,7 @@ fn slice_h3_delivered_audio_separates_joined_splice_and_unjoined_continuation_co
         entry_audio_offset: Rational::from_ratio_const(-1, 3),
         splice: None,
         retake_warnings: Vec::new(),
+        edited: None,
     };
     let (u2_l, _) = slice_h3_delivered_audio(&l311, &r311, &meta311_unjoined, true, 22, true);
     assert_eq!(u2_l.len(), 385_333);
@@ -1584,6 +1586,7 @@ fn slice_h3_delivered_audio_separates_joined_splice_and_unjoined_continuation_co
             overlap_s: 1.0 / 24.0,
         }),
         retake_warnings: Vec::new(),
+        edited: None,
     };
     for entry in [
         Rational::ZERO,
@@ -1615,6 +1618,7 @@ fn slice_h3_delivered_audio_separates_joined_splice_and_unjoined_continuation_co
             overlap_s: 1.0 / 24.0,
         }),
         retake_warnings: Vec::new(),
+        edited: None,
     };
     let (rt_l, _) = slice_h3_delivered_audio(&l311, &r311, &meta_retake, false, 0, false);
     assert_eq!(rt_l.len(), 212_000);

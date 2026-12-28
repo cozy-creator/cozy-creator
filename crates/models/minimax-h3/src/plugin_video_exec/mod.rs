@@ -95,11 +95,11 @@ use crate::plugin_video_req::{
 use crate::ref2va::{
     AnchorLatentInput, DeterministicNormalRng, GuideLatentInput, H3_MAX_CANVAS_RATIO,
     H3_QWEN_VIDEO_SAMPLE_FPS, Ref2VaPackedPlan, RefKind, RefLayoutEntry, VisualConditionLatent,
-    clip_canvas_size, cuts_white_margins, pack_ref2va_noised_latents, thins_clips,
+    clip_canvas_size, cuts_white_margins, leaves_rows_out, pack_ref2va_noised_latents, thins_clips,
 };
 use crate::runner::{
-    H3AdalnSource, H3DenoiseOutcome, H3DenoiseOutput, H3TextCondInput, PrecomputedAdalnTables,
-    canonical_f32_bits, denoise_h3_ref2va_resumable_on_request,
+    Denoiser, H3AdalnSource, H3DenoiseOutcome, H3DenoiseOutput, H3TextCondInput, PrecomputedAdalnTables,
+    canonical_f32_bits,
 };
 use crate::upscale::UpscaleResolution;
 use crate::video_vae::decoder::{
@@ -114,7 +114,7 @@ use crate::{
     H3_AUDIO_SAMPLING_RATE, H3_AUDIO_TAG, H3_FPS, H3_TEXT_TAG, H3_VAE_SPATIAL_COMPRESSION,
     H3_VIDEO_TAG, H3DualSchedule, KeyframeAnchor, MinimaxH3Config, MinimaxH3Modulation,
     MinimaxH3Variant, audio_latent_num_frames, h3_token_tags_from_token_kinds,
-    unpatchify_video_latents, video_latent_num_frames,
+    patchify_video_latents, unpatchify_video_latents, video_latent_num_frames,
 };
 
 pub use self::adapters::{
@@ -1008,6 +1008,8 @@ struct H3EncodedConditions {
 /// Complete denoise-ready pipeline state connecting Stages 1–4 (or the `cr-497` resume fast-path)
 /// to the unified `leader_prepare_then_run` denoise & decode stage.
 struct H3PreparedDenoiseState<'r> {
+    /// The source's latents, a row for each of the target's, of an edit that may leave rows out.
+    source: Option<Vec<f32>>,
     plan: Ref2VaPackedPlan,
     schedule: H3DualSchedule,
     start_step: usize,
@@ -1022,6 +1024,7 @@ enum H3InputPreparation<'r> {
 }
 
 struct H3LeaderLocal<'a, 'r> {
+    source: Option<Vec<f32>>,
     h3_req: Cow<'a, MinimaxH3Request>,
     work_dir: PathBuf,
     encoded_hidden: Option<Tensor<'r>>,
@@ -1060,6 +1063,7 @@ fn prepare_or_resume_h3_inputs<'r>(
             ..Default::default()
         });
         return Ok(H3InputPreparation::Resumed(H3PreparedDenoiseState {
+            source: None,
             plan: ckpt.plan,
             schedule: ckpt.schedule,
             start_step: ckpt.next_step,
@@ -1979,6 +1983,7 @@ fn assemble_h3_denoise_plan<'r>(
     prompt: H3EncodedPrompt<'r>,
     conds: H3EncodedConditions,
     retake_delivery: Option<&RetakeDeliveryInfo>,
+    profile: InferenceProfile,
 ) -> AuthorResult<H3PreparedDenoiseState<'r>> {
     let v_channels = cfg.in_channels as usize;
     let a_channels = cfg.audio_in_channels as usize;
@@ -2082,6 +2087,21 @@ fn assemble_h3_denoise_plan<'r>(
 
     log_step_tokens(eff_req.counted_tokens, &plan, prompt.token_tags.len());
 
+    // A new style or somebody else's movements change every row.
+    let edits_a_part = matches!(eff_req.plate, Some(PlateMode::CharacterSwap | PlateMode::HeadSwap | PlateMode::VfxEdit))
+        && eff_req.retake.is_none()
+        && eff_req.pickup.is_none()
+        && eff_req.continuation.is_none()
+        && eff_req.keyframes.is_empty();
+    let shape = [1, v_channels, plan.num_latent_frames as usize, plan.latent_height as usize, plan.latent_width as usize];
+    let source = conds
+        .owned_guide
+        .as_ref()
+        .filter(|guide| leaves_rows_out(profile) && edits_a_part && guide.shape == shape)
+        .map(|guide| patchify_video_latents(&guide.video, shape[1], shape[2], shape[3], shape[4]))
+        .transpose()
+        .map_err(|e| invalid_op("patchify_video_latents", e))?;
+
     let schedule = H3DualSchedule::build(eff_req.steps, eff_req.turbo)
         .map_err(|e| invalid_op("H3DualSchedule::build", e))?;
     plan.build_timestep_plan(&schedule)
@@ -2134,9 +2154,11 @@ fn assemble_h3_denoise_plan<'r>(
         retake_warnings: retake_delivery
             .map(|retake| retake.plan.warnings.clone())
             .unwrap_or_default(),
+        edited: None,
     };
 
     Ok(H3PreparedDenoiseState {
+        source,
         plan,
         schedule,
         start_step: 0,
@@ -2670,6 +2692,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                             prompt,
                             conds,
                             retake_delivery.as_ref(),
+                            attn_policy.profile,
                         )?
                     }
                 };
@@ -2682,6 +2705,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                 Ok(LeaderPrep::Proceed {
                     plan,
                     leader_local: H3LeaderLocal {
+                        source: prepared.source,
                         h3_req,
                         work_dir,
                         encoded_hidden: prepared.encoded_hidden,
@@ -2733,23 +2757,20 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                         ));
                     }
                 };
-                let denoise_out = match denoise_h3_ref2va_resumable_on_request(
-                    req,
+                let denoiser = Denoiser {
                     cfg,
-                    &plan,
-                    &schedule,
+                    schedule: &schedule,
                     text_cond,
-                    adapters.pdd8_heads.as_deref(),
-                    &adaln_source,
-                    &attn_policy,
-                    &meta.outlier_key_blocks,
-                    meta.block_norm_weights.as_deref(),
+                    pdd8_heads: adapters.pdd8_heads.as_deref(),
+                    adaln_source: &adaln_source,
+                    attn_policy: &attn_policy,
+                    outlier_key_blocks: &meta.outlier_key_blocks,
+                    block_norm_weights: meta.block_norm_weights.as_deref(),
                     is_leader,
-                    start_step,
-                    true,
-                )
-                .await?
-                {
+                };
+                let source = leader_local.as_mut().and_then(|local| local.source.take());
+                let mut edited = leader_local.as_mut().and_then(|local| local.post_meta.edited.take());
+                let denoise_out = match denoiser.run(req, &mut plan, source, &mut edited, start_step).await? {
                     H3DenoiseOutcome::Completed(out) => out,
                     H3DenoiseOutcome::FollowerCompleted => {
                         req.check_cancelled()?;
@@ -2778,9 +2799,10 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                         target_video_f32,
                         target_audio_f32,
                     } => {
-                        let local = leader_local.ok_or_else(|| {
+                        let mut local = leader_local.ok_or_else(|| {
                             invalid_op("pack_h3_step_checkpoint", "missing rank-0 local state")
                         })?;
+                        local.post_meta.edited = edited;
                         plan.set_target_latents(&target_video_f32, &target_audio_f32)
                             .map_err(|e| invalid_op("set_target_latents", e))?;
                         let text_hidden = match hs_dev.as_ref() {
