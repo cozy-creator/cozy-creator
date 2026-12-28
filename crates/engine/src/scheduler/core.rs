@@ -389,7 +389,18 @@ impl Core {
     /// Compute `(job_id, min_vram_bytes, ideal_vram_bytes, gpu_count, priority)` for the
     /// highest-priority waiting (paused or queued) job when requesting a lease from an external
     /// GPU arbiter.
+    ///
+    /// When `best.model_key` is not yet warm on any live GPU, `ideal_vram_bytes` includes
+    /// conservative cold-load transient headroom (multi-component weight staging + CUDA/cuBLAS/
+    /// cuDNN/graph-capture compile workspace, capped at `+24 GiB` and clamped to GPU total VRAM)
+    /// so an external arbiter naturally staggers simultaneous multi-tenant cold wakes instead of
+    /// granting concurrent cold spikes onto one GPU, then drops back to steady-state demand once
+    /// the model is warm (`cr-721`).
     pub(super) fn external_lease_request_spec(&self) -> Option<(JobId, u64, u64, u32, Priority)> {
+        const COLD_LEASE_EXTRA_MULTIPLIER: u64 = 2;
+        const COLD_LEASE_COMPILE_FLOOR_BYTES: u64 = 4 << 30;
+        const COLD_LEASE_EXTRA_CAP_BYTES: u64 = 24 << 30;
+
         let best = self
             .paused
             .values()
@@ -404,7 +415,32 @@ impl Core {
             })
             .map(|(s, _)| s)?;
         let min_vram = best.needs_vram_bytes.unwrap_or(best.per_rank_vram_bytes);
-        let ideal_vram = best.effective_concurrent_vram_bytes().max(min_vram);
+        let steady_vram = best
+            .effective_concurrent_vram_bytes()
+            .max(best.bound_slots_vram_bytes)
+            .max(min_vram);
+        let is_warm = !best.model_key.is_empty()
+            && self.gpus.values().any(|r| {
+                r.is_live() && r.warm_models.iter().any(|m| m == &best.model_key)
+            });
+        let ideal_vram = if is_warm || steady_vram == 0 {
+            steady_vram
+        } else {
+            let cold_extra = steady_vram
+                .saturating_mul(COLD_LEASE_EXTRA_MULTIPLIER)
+                .saturating_add(COLD_LEASE_COMPILE_FLOOR_BYTES)
+                .min(COLD_LEASE_EXTRA_CAP_BYTES);
+            let peak = steady_vram.saturating_add(cold_extra);
+            let gpu_total = self
+                .gpus
+                .values()
+                .map(|r| r.total_vram)
+                .filter(|&v| v > 0)
+                .max()
+                .unwrap_or(0);
+            let clamped = if gpu_total > 0 { peak.min(gpu_total) } else { peak };
+            clamped.max(min_vram)
+        };
         let gpu_count = self.effective_widths(best).into_iter().max().unwrap_or(1).max(1);
         Some((best.id, min_vram, ideal_vram, gpu_count, best.priority))
     }
@@ -4727,5 +4763,120 @@ mod tests {
         let mut alone = needs(12);
         alone.caller_id = None;
         assert!(c.apply(Tick(8), Event::SubmitJob(alone)).is_empty() && c.held_external_lease_insufficient_for_waiting());
+    }
+
+    #[test]
+    fn cr721_external_lease_request_includes_cold_headroom_and_bound_slots_until_warm() {
+        const MIB: u64 = 1 << 20;
+        let mut c = Core::new();
+        let _ = c.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: vec![GpuDeviceInfo {
+                    gpu: gpu(0),
+                    ordinal: 0,
+                    total_vram_bytes: 96 * GIB,
+                }],
+                topology: PairwiseTopology::SingleGpu,
+                host_budget_limit_bytes: 256 * GIB,
+            },
+        );
+        let _ = c.apply(
+            Tick(1),
+            Event::WorkerRegistered {
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                step_yield: true,
+                nccl_version: 0,
+            },
+        );
+        let _ = c.apply(Tick(2), Event::ExternalArbiterConfigured { required: true });
+
+        // Cold flux.3-klein-like job (4 GiB streaming floor, 9315 MiB steady-state) on a 96 GiB card:
+        // ideal_vram includes cold-load transient compile/staging headroom so 4-way simultaneous cold
+        // wakes cannot all pack concurrently (`3 * ideal + min > 96 GiB`), while min_vram stays 4 GiB.
+        let steady = 9315 * MIB;
+        let mut spec = job(10, Priority::Normal, "klein-cold", vec![1]);
+        spec.per_rank_vram_bytes = 4 * GIB;
+        spec.concurrent_vram_bytes = steady;
+        spec.bound_slots_vram_bytes = steady;
+        let _ = c.apply(Tick(3), Event::SubmitJob(spec.clone()));
+        let (jid, min_vram, cold_ideal, gpus, _) =
+            c.external_lease_request_spec().expect("cold lease spec");
+        assert_eq!((jid, min_vram, gpus), (JobId(10), 4 * GIB, 1));
+        assert!(
+            cold_ideal > 30 * GIB && cold_ideal <= 96 * GIB,
+            "cold ideal ({} MiB) must reflect transient cold spike and stagger 4-way 96 GiB wakes",
+            cold_ideal / MIB
+        );
+        assert!(
+            cold_ideal.saturating_mul(3).saturating_add(min_vram) > 96 * GIB,
+            "3 concurrent cold grants + 4th min must exceed 96 GiB so arbiter staggers the 4th"
+        );
+
+        // Once the model is warm on the GPU, ideal_vram drops immediately back to steady-state
+        // so all 4 warm fractional tenants co-pack cleanly on one 96 GiB GPU.
+        let _ = c.apply(
+            Tick(4),
+            Event::WarmModelsUpdated {
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                warm_models: vec!["klein-cold".into()],
+            },
+        );
+        let (_, warm_min, warm_ideal, _, _) =
+            c.external_lease_request_spec().expect("warm lease spec");
+        assert_eq!((warm_min, warm_ideal), (4 * GIB, steady));
+
+        // Bound on_demand pipeline slots (e.g. text encoder + upsampler) raise steady & cold demand.
+        let mut multi = job(11, Priority::Interactive, "multi-slot", vec![1]);
+        multi.per_rank_vram_bytes = 4 * GIB;
+        multi.concurrent_vram_bytes = 9 * GIB;
+        multi.bound_slots_vram_bytes = 15 * GIB;
+        let _ = c.apply(Tick(5), Event::SubmitJob(multi));
+        let (jid_m, min_m, cold_m, _, _) =
+            c.external_lease_request_spec().expect("multi-slot cold spec");
+        assert_eq!((jid_m, min_m), (JobId(11), 4 * GIB));
+        assert_eq!(cold_m, 15 * GIB + 24 * GIB, "15 GiB bound slots + 24 GiB capped cold headroom");
+        let _ = c.apply(
+            Tick(6),
+            Event::WarmModelsUpdated {
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                warm_models: vec!["multi-slot".into()],
+            },
+        );
+        let (_, _, warm_m, _, _) = c.external_lease_request_spec().expect("multi-slot warm spec");
+        assert_eq!(warm_m, 15 * GIB);
+
+        // On a smaller 24 GiB GPU, cold ideal is clamped to physical GPU total (never exceeds card).
+        let mut small = Core::new();
+        let _ = small.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: vec![GpuDeviceInfo {
+                    gpu: gpu(0),
+                    ordinal: 0,
+                    total_vram_bytes: 24 * GIB,
+                }],
+                topology: PairwiseTopology::SingleGpu,
+                host_budget_limit_bytes: 64 * GIB,
+            },
+        );
+        let _ = small.apply(Tick(1), Event::ExternalArbiterConfigured { required: true });
+        let _ = small.apply(Tick(2), Event::SubmitJob(spec));
+        let (_, small_min, small_ideal, _, _) =
+            small.external_lease_request_spec().expect("small gpu cold spec");
+        assert_eq!((small_min, small_ideal), (4 * GIB, 24 * GIB));
+
+        // Weightless (0 VRAM) jobs stay at 0 rather than fabricating cold headroom.
+        let mut zero = Core::new();
+        let _ = zero.apply(Tick(0), Event::ExternalArbiterConfigured { required: true });
+        let mut z = job(12, Priority::Normal, "weightless", vec![1]);
+        z.per_rank_vram_bytes = 0;
+        z.concurrent_vram_bytes = 0;
+        let _ = zero.apply(Tick(1), Event::SubmitJob(z));
+        let (_, z_min, z_ideal, _, _) = zero.external_lease_request_spec().expect("zero vram spec");
+        assert_eq!((z_min, z_ideal), (0, 0));
     }
 }
