@@ -26,9 +26,12 @@ jobs:
           printf 'dev = true\n' > "$HOME/.cozy/config.toml"
           "$b" open --port 18828 --json > /dev/null
           umask 077; printf '%s' "$KEY" > "$RUNNER_TEMP/key.json"
-          rc=0; "$b" login --key "$RUNNER_TEMP/key.json" > "$RUNNER_TEMP/login.txt" 2>&1 || rc=$?
+          rc=0; "$b" login --key "$RUNNER_TEMP/key.json" --json > "$RUNNER_TEMP/login.txt" 2>&1 || rc=$?
+          echo "key file: $(wc -c < "$RUNNER_TEMP/key.json") bytes, fields: $(jq -r 'keys|join(" ")' "$RUNNER_TEMP/key.json" 2>/dev/null || echo "no JSON")"
           rm -f "$RUNNER_TEMP/key.json"
-          echo "login: exit $rc"; [ "$rc" = 0 ] || { grep -oE '"code": *"[^"]*"|expired|revoked|refused|unknown' "$RUNNER_TEMP/login.txt" | sort -u; exit 1; }
+          echo "login: exit $rc, codes: $(grep -oE '"code": *"[a-z_.]+"' "$RUNNER_TEMP/login.txt" | sort -u | tr '\n' ' ' || true)"
+          grep -hE "hub_|device_key|status" "$HOME"/.cozy/*.log "$HOME"/.cozy/logs/* 2>/dev/null | grep -oE 'HTTP [0-9]{3}|"code": *"[a-z_.]+"|device_key[a-z_.]*' | sort | uniq -c | head || true
+          [ "$rc" = 0 ] || exit 1
           rc=0; "$b" whoami --json > "$RUNNER_TEMP/who.json" 2>&1 || rc=$?
           echo "whoami: exit $rc, fields: $(jq -r 'keys|join(" ")' "$RUNNER_TEMP/who.json" 2>/dev/null || echo unreadable)"
           for p in "--provider vast" "--provider runpod"; do
