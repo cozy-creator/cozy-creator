@@ -3444,6 +3444,142 @@ pub(crate) mod tests {
         });
     }
 
+    /// What a box shows of a model comes from its card as it was read once. The Hub is asked for one that wasn't, and never for what Cozy's own
+    /// tools read by default.
+    #[test]
+    fn a_box_and_the_tools_ask_nothing_that_is_known_here() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (hears, is_gone) = (heard.clone(), gone.clone());
+            let hub = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+                let path = request.uri().path().to_owned();
+                hears.lock().unwrap().push(path.clone());
+                match path.as_str() {
+                    _ if is_gone.load(std::sync::atomic::Ordering::SeqCst) => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    "/v1/models/acme/lora" => axum::Json(serde_json::json!({"model": {"org": "acme", "name": "lora", "created_at": "2026-12-01T00:00:00Z", "kind": "lora",
+                        "family": "flux-3-klein", "triggers": ["ohwx"], "strength": 0.8, "tags": ["style"]}, "releases": [], "checkpoints": []})).into_response(),
+                    "/v1/models" => axum::Json(serde_json::json!({"models": [{"org": "black-forest-labs", "name": "flux-3-klein", "kind": "base", "family": "flux-3-klein",
+                        "expert": {"summary": "All-round"}}], "search": {"total": 1}})).into_response(),
+                    _ => (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": {"code": "not_found", "message": "nothing"}}))).into_response(),
+                }
+            });
+            use axum::response::IntoResponse as _;
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = calcifer_in(dir.path(), api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap());
+            tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listen.local_addr().unwrap());
+            let routes = crate::hub::routes().route("/v1/tools", axum::routing::get(crate::toolbox::list)).with_state(api.clone());
+            tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+            let get = async |path: &str| reqwest::get(format!("{base}/{path}")).await.unwrap().json::<serde_json::Value>().await.unwrap();
+
+            let tools = get("tools").await;
+            let slots = tools["tools"].as_array().unwrap().iter().flat_map(|tool| tool["models"].as_array().into_iter().flatten().chain(tool.get("model")));
+            let unknown: Vec<_> = slots.filter(|slot| slot["default"].is_string() && slot["kind"].is_null()).map(|slot| slot["default"].clone()).collect();
+            assert!(unknown.is_empty(), "add these to `OURS`: {unknown:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert_eq!(*heard.lock().unwrap(), Vec::<String>::new());
+
+            for _ in 0..3 {
+                let card = get("models/acme/lora?kept=true").await;
+                assert_eq!((&card["triggers"], &card["strength"], &card["family"]), (&serde_json::json!(["ohwx"]), &0.8.into(), &"flux-3-klein".into()), "{card}");
+            }
+            // One of a person's own has no card, and the page is told so without an error.
+            assert_eq!(get("models/local/hers?kept=true").await["model"], "local/hers");
+            assert_eq!(*heard.lock().unwrap(), ["/v1/models/acme/lora"]);
+
+            // That one card isn't all that Auto chooses by: it reads the catalog beside its first choice, and never again.
+            let reads = || heard.lock().unwrap().iter().filter(|path| *path == "/v1/models").count();
+            for _ in 0..3 {
+                let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![] };
+                crate::router::prepare_route_with_api(&api, None, "", None, None, None, input, false).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                assert_eq!(reads(), 1);
+            }
+
+            // With the Hub gone, the lists show what was seen of it, and say so.
+            gone.store(true, std::sync::atomic::Ordering::SeqCst);
+            let all = get("models?q=klein&family=flux-3-klein").await;
+            assert_eq!((&all["kept"], &all["total"], &all["models"][0]["model"]), (&true.into(), &1.into(), &"black-forest-labs/flux-3-klein".into()), "{all}");
+            let loras = get("models?role=lora&tag=style").await;
+            assert_eq!((&loras["total"], &loras["models"][0]["triggers"]), (&1.into(), &serde_json::json!(["ohwx"])), "{loras}");
+            let card = get("models/acme/lora").await;
+            assert_eq!((&card["kept"], &card["strength"], &card["releases"]), (&true.into(), &0.8.into(), &serde_json::json!([])), "{card}");
+            // By this the picker knows that it goes with its box's model.
+            assert_eq!((&card["kind"], &card["family"]), (&"lora".into(), &"flux-3-klein".into()), "{card}");
+            for unseen in ["models/acme/unseen", "models/acme/lora?release=1.0.0"] {
+                assert!(get(unseen).await["error"].is_object(), "{unseen}");
+            }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// Auto's choice comes before its render, and doesn't wait for a Hub that takes the question and says nothing: by what an earlier version kept
+    /// of its models it goes on at once, and with nothing kept only the first one waits.
+    #[test]
+    fn auto_waits_for_no_silent_hub() {
+        use ::api::machine as v1;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        /// A question the Hub has open, until who asked gives up.
+        struct Open(std::sync::Arc<AtomicUsize>);
+        impl Drop for Open {
+            fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); }
+        }
+        deep(async {
+            for kept in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (open, most) = <(std::sync::Arc<AtomicUsize>, std::sync::Arc<AtomicUsize>)>::default();
+                let asked = most.clone();
+                let hub = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+                    let _open = (request.uri().path() == "/v1/models").then(|| {
+                        most.fetch_max(open.fetch_add(1, SeqCst) + 1, SeqCst);
+                        Open(open.clone())
+                    });
+                    std::future::pending::<()>().await;
+                });
+                let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+                tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+                if kept {
+                    let cache = platform::paths::Home::under(&dir.path().join("home")).cache_dir();
+                    std::fs::create_dir_all(&cache).unwrap();
+                    let klein = serde_json::json!({(format!("{origin} black-forest-labs/flux-3-klein")): {"model": "black-forest-labs/flux-3-klein", "role": "model", "family": "flux-3-klein"}});
+                    std::fs::write(cache.join("kept-model-catalog.json"), klein.to_string()).unwrap();
+                }
+                let (api, _, id) = film_of(calcifer_in(dir.path(), origin.clone()), dir.path()).await;
+                assert_eq!(api.machines.hubs.model_tags.entries_for_hub(origin.as_str()).len(), usize::from(kept));
+                // This computer, the only machine, with a card and Qwen4.
+                api.machines.local_up().await.unwrap();
+                while api.machines.live_frame("local").is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let (qwen4, release) = crate::vlm::default_qwen4_checkpoint().split_once('@').unwrap();
+                let held = v1::Checkpoint { tree: format!("sha256:{}", "a".repeat(64)), manifest: format!("sha256:{}", "b".repeat(64)), role: "model".into(), release: release.into(),
+                    bytes: 20 << 30, held_bytes: 20 << 30, complete: Some(true), ..Default::default() };
+                api.machines.stream_test_frame("local", v1::StatusFrame {
+                    node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::RELEASE.into(), ..Default::default() },
+                    gpus: vec![v1::Gpu { name: "NVIDIA GeForce RTX 5090".into(), memory_bytes: 32 << 30, ..Default::default() }],
+                    serving_gpus: 1, queue: Some(vec![]), files_memory_bytes: Some(64 << 30), swap: Some(v1::Swap::Off),
+                    models: vec![v1::Model { model: qwen4.into(), checkpoints: vec![held], ..Default::default() }],
+                    ..Default::default()
+                });
+                let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
+                for n in 1..=3 {
+                    let ask = serde_json::from_value::<RunRequest>(serde_json::json!({"target": "auto", "project": id, "terms": ["prompt=a cat"]})).unwrap();
+                    let (key, began) = (format!("auto-{n}"), std::time::Instant::now());
+                    super::request(&api, &key, ask).await.unwrap();
+                    assert!(store.recorded(&super::auto_route_run_key(&key)).unwrap().is_some(), "its routing wasn't sent");
+                    let waited = began.elapsed() > std::time::Duration::from_secs(4);
+                    assert_eq!(waited, !kept && n == 1, "kept {kept}, choice {n}: {:?}", began.elapsed());
+                }
+                assert_eq!(asked.load(SeqCst), 1, "its catalog is read once at a time");
+                api.down().await.unwrap();
+            }
+        });
+    }
+
     /// The Hub isn't asked about what a person named themselves: a model or LoRA of their own, a file, another place's address, a package of
     /// their own. Not as a box opens, its render is estimated or sent, and not beside a public LoRA, which it's still asked about.
     #[test]

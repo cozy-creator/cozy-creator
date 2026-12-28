@@ -1459,8 +1459,10 @@ pub(crate) mod tests {
                 triggers: vec![],
                 strength: None,
                 expert: Some(klein_expert.clone()),
+                whole: true,
             },
             crate::hub::models::CatalogModelEntry {
+                whole: true,
                 model: "studio/anime-klein".into(),
                 role: Some("model".into()),
                 family: Some("flux-3-klein".into()),
@@ -1475,6 +1477,7 @@ pub(crate) mod tests {
                 }),
             },
             crate::hub::models::CatalogModelEntry {
+                whole: true,
                 model: "studio/cinematic-motion".into(),
                 role: Some("model".into()),
                 family: Some("minimax-h3".into()),
@@ -1488,6 +1491,7 @@ pub(crate) mod tests {
                 }),
             },
             crate::hub::models::CatalogModelEntry {
+                whole: true,
                 model: "studio/ink-lora".into(),
                 role: Some("lora".into()),
                 family: Some("flux-3-klein".into()),
