@@ -645,8 +645,10 @@ impl CozyRunner {
                         last_steps = observed_steps;
                     }
                     last_telemetry = KernelTelemetry::extract_from_run_show(&show_val);
+                    // ComfyUI is timed on the machine. The whole time here also has the way there and the result's way back.
+                    let on_machine = show_val["settled_at_ms"].as_f64().zip(show_val["started_at_ms"].as_f64()).map(|(end, start)| round3((end - start) / 1000.0));
                     pictures.push(json!({
-                        "prompt": words, "seed": seed, "e2e_s": elapsed,
+                        "prompt": words, "seed": seed, "e2e_s": elapsed, "on_machine_s": on_machine,
                         "text_encoded_s": last_telemetry.stages_ms.get("encoding prompt").map(|ms| round3(ms / 1000.0)),
                     }));
                     if let Some(ms) = show_val
@@ -2514,7 +2516,7 @@ esac
             r#"#!/bin/sh
 cd "{}" || exit 1
 case "$1 $2" in
-  "run show") [ -e no-record ] && exit 4; echo "{{\"id\": \"$3\", \"status\": \"completed\", \"measurements\": {{\"attribution\": {{\"stages\": {{\"encoding prompt\": {{\"total_ms\": 1250.0}}}}}}}}}}" ;;
+  "run show") [ -e no-record ] && exit 4; echo "{{\"id\": \"$3\", \"status\": \"completed\", \"started_at_ms\": 1000, \"settled_at_ms\": 3500, \"measurements\": {{\"attribution\": {{\"stages\": {{\"encoding prompt\": {{\"total_ms\": 1250.0}}}}}}}}}}" ;;
   "run "*)
     n=$(ls sent-*.json 2>/dev/null | wc -l | tr -d ' ')
     while [ $# -gt 0 ]; do
@@ -2538,8 +2540,8 @@ esac
         assert_eq!([0, 1, 2].map(|run| sent(run)["seed"].as_u64().unwrap()), [case.seed, case.seed + 1, case.seed + 2]);
         let prompts = [0, 1, 2].map(|run| sent(run)["prompt"].clone());
         assert_eq!(prompts, [0, 1, 2].map(|run| json!(words::of_run(&case.prompt, run))));
-        let kept = saved.metadata[words::PICTURES].as_array().unwrap().iter().map(|picture| (picture["prompt"].clone(), picture["text_encoded_s"].as_f64()));
-        assert_eq!(kept.collect::<Vec<_>>(), prompts.map(|prompt| (prompt, Some(1.25))));
+        let kept = saved.metadata[words::PICTURES].as_array().unwrap().iter().map(|picture| (picture["prompt"].clone(), picture["on_machine_s"].as_f64(), picture["text_encoded_s"].as_f64()));
+        assert_eq!(kept.collect::<Vec<_>>(), prompts.map(|prompt| (prompt, Some(2.5), Some(1.25))));
         assert_eq!((saved.seed, saved.run_id.as_deref(), saved.width, saved.height), (Some(case.seed), Some("R-0"), Some(32), Some(32)));
         let kept = cache.blob_abs_path(saved.output_blob.as_deref().unwrap());
         assert_eq!(fs::read(kept).unwrap(), fs::read(dir.path().join("out-0.png")).unwrap());
