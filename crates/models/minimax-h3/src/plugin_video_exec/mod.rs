@@ -123,7 +123,7 @@ pub use self::adapters::{
     resolve_orbit_orb360_lora_from_weights, select_minimax_h3_checkpoints_from_weights,
 };
 pub(crate) use self::adapters::{
-    H3RequestAdapterBundle, H3VideoSessionMeta, mount_h3_video_slots, resolve_h3_request_adapters,
+    H3RequestAdapterBundle, H3VideoSessionMeta, mount_h3_latent_upscaler, mount_h3_video_slots, resolve_h3_request_adapters,
 };
 pub use self::upscale::{execute_minimax_h3_upscale_on_request, resolve_upscale_draft_hw};
 pub use crate::ref2va::{slice_trailing_stereo_audio_latent_ticks, trim_stereo_audio_latent_ticks};
@@ -136,6 +136,7 @@ pub(super) fn invalid_op(op: &str, err: impl std::fmt::Display) -> AuthorError {
 }
 
 pub(crate) const H3_VIDEO_META_RESOURCE_KEY: &str = "minimax_h3:session_meta";
+pub(crate) const H3_LATENT_UPSCALER_RESOURCE_KEY: &str = "minimax_h3:latent_upscaler";
 pub(crate) const H3_ADAPTER_BUNDLE_RESOURCE_KEY: &str = "minimax_h3:adapter_bundle";
 pub(crate) const VAE_ENCODER_SLOT: &str = "vae_encoder";
 pub(crate) const VAE_DECODER_SLOT: &str = "vae_decoder";

@@ -110,7 +110,6 @@ pub struct CompanionSlotSpec {
     pub component_name: &'static str,
     pub fallback_slots: &'static [&'static str],
     pub unbound_leaves: &'static [&'static str],
-    pub include_in_warm_key: bool,
 }
 
 /// Host-side custom slot mount closure executed once per warm [`crate::HostAuthorSession`].
@@ -252,6 +251,28 @@ pub struct EntrypointSlotMount {
     /// Whether missing this slot is fatal (`true`) or cleanly skipped (`false`).
     pub required: bool,
     pub kind: SlotMountKind,
+}
+
+impl EntrypointSlotMount {
+    /// The checkpoint bound to its weight slot, or to the first fallback that has one.
+    pub(crate) fn bound_checkpoint<'a>(&self, weights: &'a WeightSlots) -> Option<&'a Arc<tensorfs::store::Checkpoint>> {
+        std::iter::once(&self.weight_slot)
+            .chain(&self.fallback_weight_slots)
+            .find_map(|s| weights.checkpoint(s).or_else(|| weights.checkpoint_by_leaf(s)))
+    }
+
+    /// What it's mounted from with these `weights`, `None` if they have nothing for it.
+    pub(crate) fn source(&self, weights: &WeightSlots) -> Result<Option<String>> {
+        Ok(match &self.kind {
+            SlotMountKind::CheckpointComponent { .. } => resolve_checkpoint_component_slot(weights, self)?
+                .map(|(ck, component)| format!("{}:{component}", ck.id().sha256)),
+            SlotMountKind::NativeTextEncoder { .. } => self
+                .bound_checkpoint(weights)
+                .or_else(|| weights.checkpoints().map(|(_, ck)| ck).find(|ck| ck.header().component("text_encoder").is_some()))
+                .map(|ck| ck.id().sha256.clone()),
+            SlotMountKind::Custom { .. } | SlotMountKind::NativeLlm => self.bound_checkpoint(weights).map(|ck| ck.id().sha256.clone()),
+        })
+    }
 }
 
 /// Declarative mount plan executed once per warm [`crate::HostAuthorSession`] by the host.

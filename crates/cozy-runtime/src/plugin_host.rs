@@ -1824,7 +1824,7 @@ impl PluginHost {
             .then(|| Arc::clone(&active_dit))
         });
 
-        let plugin_companions: Vec<(&str, &str, Arc<tensorfs::store::Checkpoint>, bool)> = pkg
+        let plugin_companions: Vec<(&str, &str, Arc<tensorfs::store::Checkpoint>)> = pkg
             .companion_slots()
             .iter()
             .filter_map(|comp_spec| {
@@ -1860,7 +1860,6 @@ impl PluginHost {
                     comp_spec.slot_name,
                     comp_spec.component_name,
                     ck,
-                    comp_spec.include_in_warm_key,
                 ))
             })
             .collect();
@@ -1884,7 +1883,7 @@ impl PluginHost {
                 Some(vae_comp.to_owned()),
             );
         }
-        for (slot_name, comp_name, ck, _) in &plugin_companions {
+        for (slot_name, comp_name, ck) in &plugin_companions {
             load_weights.insert_checkpoint(
                 *slot_name,
                 Arc::clone(ck),
@@ -1964,7 +1963,7 @@ impl PluginHost {
                     .map_err(model_error_to_strassen)?;
             }
 
-            let warm_key = if let Some(ref spec_key) = mount_plan.warm_key {
+            let mut warm_key = if let Some(ref spec_key) = mount_plan.warm_key {
                 let primary_sha = spec_key
                     .primary_sha
                     .as_deref()
@@ -2001,13 +2000,6 @@ impl PluginHost {
                     load_ctx.quant_policy.clone(),
                 )
                 .with_flag("variant", bind.variant_name);
-                let mut explicit_companion_shas: BTreeSet<String> = BTreeSet::new();
-                for (slot_name, _, ck, include_in_warm_key) in &plugin_companions {
-                    if *include_in_warm_key {
-                        key = key.with_companion(*slot_name, &ck.id().sha256);
-                        explicit_companion_shas.insert(ck.id().sha256.clone());
-                    }
-                }
                 let mut companion_keys: Vec<(String, String)> = Vec::new();
                 for (slot_name, ck) in bind.active_slots() {
                     let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
@@ -2021,7 +2013,7 @@ impl PluginHost {
                         || vae_source
                             .as_ref()
                             .is_some_and(|v| ck.id().sha256 == v.id().sha256)
-                        || explicit_companion_shas.contains(&ck.id().sha256)
+                        || plugin_companions.iter().any(|(_, _, companion)| ck.id().sha256 == companion.id().sha256)
                         || matches!(leaf, "full" | "model")
                         || (!force_base_companion
                             && crate::server::is_optional_companion_slot(slot_name))
@@ -2041,6 +2033,12 @@ impl PluginHost {
                 }
                 key
             };
+            // One with a slot of its own is mounted onto the loaded model when a request brings it. Another needs a model of its own.
+            for (slot_name, _, ck) in &plugin_companions {
+                if !mount_plan.slots.iter().any(|slot| slot.slot_name == *slot_name) {
+                    warm_key = warm_key.with_companion(*slot_name, &ck.id().sha256);
+                }
+            }
 
             if mount_plan.concurrent_llm_worker {
                 static NEXT_LLM_WORKER_REQ_ID: std::sync::atomic::AtomicU64 =
@@ -2233,14 +2231,15 @@ impl PluginHost {
                         load_ctx.vram_cap_bytes,
                     )?;
                     let store = Arc::new(CheckpointWeightStore::new());
-                    let mut host =
-                        HostAuthorSession::open_for_session(engine, &load_weights, store)
-                            .map_err(model_error_to_strassen)?;
-                    host.mount_plan(&load_weights, &mount_plan)
-                        .map_err(model_error_to_strassen)?;
-                    Ok(WarmEntrypointSession::new(host))
+                    HostAuthorSession::open_for_session(engine, &load_weights, store)
+                        .map(WarmEntrypointSession::new)
+                        .map_err(model_error_to_strassen)
                 },
             )?;
+            if let Err(err) = lease.host.mount_plan(&load_weights, &mount_plan) {
+                lease.discard();
+                return Err(model_error_to_strassen(err));
+            }
 
             // Populate per-invoke adapter metadata & hot-swap LoRAs/DoRAs on the warm session
             // without reloading base weights.
@@ -3456,6 +3455,26 @@ mod tests {
         };
         // The first ten steps are dense, in `aggressive` only the first six.
         assert_eq!([has_sol(Value::Null), has_sol(json!("aggressive"))], [false, true]);
+    }
+
+    #[test]
+    fn a_part_that_only_some_requests_bring_has_a_slot_of_its_own() {
+        let host = PluginHost::default_builtin();
+        let mut parts = Vec::new();
+        for spec in host.registry().packages() {
+            let pkg = host.registry().resolve(spec.id).unwrap();
+            if pkg.companion_slots().is_empty() {
+                continue;
+            }
+            let meta = HostPrepareMeta { application: spec.id, variant_name: spec.id, block_count: 50, ..Default::default() };
+            let call = host.prepare_request(spec.id, "generate", &json!({ "prompt": "a red fox" }), &meta).unwrap();
+            let plan = pkg.build_mount_plan(&strassen_model::WeightSlots::new(), &call.hints).unwrap().unwrap();
+            for part in pkg.companion_slots() {
+                assert!(plan.slots.iter().any(|slot| slot.slot_name == part.slot_name && !slot.required), "{}: {} would cost a second load", spec.id, part.slot_name);
+                parts.push(part.slot_name);
+            }
+        }
+        assert_eq!(parts, ["latent_upscaler"]);
     }
 
     #[test]

@@ -724,6 +724,8 @@ pub struct HostAuthorSession {
     next_request_id: u64,
     text_encode_template: Option<TextEncodeRequest>,
     text_backend_id: String,
+    /// Each slot of the plan with what it was mounted from.
+    mounted: BTreeMap<String, Option<String>>,
 }
 
 impl HostAuthorSession {
@@ -746,6 +748,7 @@ impl HostAuthorSession {
             next_request_id: 1,
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
+            mounted: BTreeMap::new(),
         }
     }
 
@@ -916,21 +919,29 @@ impl HostAuthorSession {
     /// Execute a declarative [`EntrypointMountPlan`] against `weights`, mounting checkpoints,
     /// unified `AutoencoderKLFlux2` VAEs, and native `strassen-llm` text encoders into this
     /// session's single shared [`CheckpointWeightStore`].
+    ///
+    /// On a session that's in use already it mounts only the slots that `weights` have from another checkpoint, or that were
+    /// missing so far, and leaves the others on the GPU. After an error the session may be half mounted and has to go.
     pub fn mount_plan(&mut self, weights: &WeightSlots, plan: &EntrypointMountPlan) -> Result<()> {
+        let mut missing = Vec::new();
+        for slot in &plan.slots {
+            let from = slot.source(weights)?;
+            match self.mounted.get(&slot.slot_name) {
+                Some(held) if from.is_none() || *held == from => {}
+                held => missing.push((slot, held.is_some(), from)),
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
         if !plan.default_slot.is_empty() {
             self.core.default_slot = plan.default_slot.clone();
         }
-        for slot in &plan.slots {
-            let resolve_ckpt = || {
-                weights
-                    .checkpoint(&slot.weight_slot)
-                    .or_else(|| weights.checkpoint_by_leaf(&slot.weight_slot))
-                    .or_else(|| {
-                        slot.fallback_weight_slots.iter().find_map(|s| {
-                            weights.checkpoint(s).or_else(|| weights.checkpoint_by_leaf(s))
-                        })
-                    })
-            };
+        for (slot, again, from) in missing {
+            if again {
+                self.core.store.unmount(&slot.slot_name);
+            }
+            self.mounted.insert(slot.slot_name.clone(), from);
             match &slot.kind {
                 SlotMountKind::CheckpointComponent {
                     align_dense_float_to,
@@ -1025,7 +1036,7 @@ impl HostAuthorSession {
                     fallback_template,
                 } => {
                     let mut mounted_info: Option<MountedNativeLlm> = None;
-                    if let Some(ckpt) = resolve_ckpt() {
+                    if let Some(ckpt) = slot.bound_checkpoint(weights) {
                         if !ckpt.header().is_v2() {
                             return Err(ModelError::Weights(
                                 tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
@@ -3228,88 +3239,152 @@ mod tests {
         assert!(matches!(stage(&staged(&[]), true), Err(ModelError::Cancelled)));
     }
 
+    fn small_checkpoint(
+        tfs: &tensorfs::store::Store,
+        v2: bool,
+        comp_name: &str,
+        arch: &str,
+        entries: &[(&str, tensorfs::format::Dtype, &[f32])],
+    ) -> Arc<tensorfs::store::Checkpoint> {
+        use tensorfs::format::{
+            Body, ClassRef, Component, ComponentV2, Config, Dtype, GROUP_PINNED_SHARED, GroupKind,
+            GroupMeta, Header, Location, Metadata, Tensor,
+        };
+        let align = tensorfs::format::ALIGN as usize;
+        let mut chunk = Vec::new();
+        let mut tensors = Vec::new();
+        for &(key, ref dt, vals) in entries {
+            let rem = chunk.len() % align;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (align - rem), 0);
+            }
+            let offset = chunk.len() as u64;
+            let s_dt = match dt {
+                Dtype::F32 => DType::F32,
+                Dtype::F16 => DType::Fp16,
+                Dtype::BF16 => DType::Bf16,
+                _ => unreachable!(),
+            };
+            let raw = strassen::author::encode_f32_slice(vals, s_dt).unwrap();
+            let len = raw.len() as u64;
+            chunk.extend_from_slice(&raw);
+            tensors.push(Tensor {
+                key: key.into(),
+                dtype: dt.clone(),
+                shape: vec![vals.len() as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset,
+                    length: len,
+                }),
+            });
+        }
+        let rem = chunk.len() % align;
+        if rem != 0 {
+            chunk.resize(chunk.len() + (align - rem), 0);
+        }
+        let obj = tfs.put_bytes(&chunk).unwrap();
+        let n = tensors.len();
+        let comp = Component {
+            name: comp_name.into(),
+            class: ClassRef::default(),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let hdr = if v2 {
+            Header::new_v2(
+                vec![obj.clone()],
+                None,
+                vec![ComponentV2 {
+                    component: comp,
+                    arch: arch.into(),
+                    groups: BTreeMap::from([(
+                        GROUP_PINNED_SHARED,
+                        GroupMeta {
+                            kind: GroupKind::PinnedShared,
+                            aligned_bytes: obj.length,
+                        },
+                    )]),
+                    tensor_groups: vec![GROUP_PINNED_SHARED; n],
+                }],
+                Metadata::new(),
+            )
+            .unwrap()
+        } else {
+            Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap()
+        };
+        let href = tfs.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        Arc::new(tfs.checkpoint(&href).unwrap())
+    }
+
+    #[test]
+    fn a_loaded_session_gets_the_part_it_lacks_and_keeps_the_rest() {
+        use strassen::author::WeightResolver as _;
+        use tensorfs::format::Dtype;
+        use crate::entrypoint_pkg::{EntrypointMountPlan, EntrypointSlotMount, SlotMountKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tfs = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let checkpoint = |key: &str, value: f32| small_checkpoint(&tfs, true, "part", "cozy.test/1", &[(key, Dtype::F32, &[value])]);
+        let (model, first, second) = (checkpoint("a", 1.0), checkpoint("a", 2.0), checkpoint("b", 3.0));
+        let with = |upscaler: Option<&Arc<tensorfs::store::Checkpoint>>| {
+            let mut weights = WeightSlots::new();
+            weights.insert_checkpoint("model", Arc::clone(&model), None);
+            if let Some(ck) = upscaler {
+                weights.insert_checkpoint("upscaler", Arc::clone(ck), None);
+            }
+            weights
+        };
+        let slot = |name: &str, required| EntrypointSlotMount {
+            slot_name: name.into(),
+            weight_slot: name.into(),
+            fallback_weight_slots: Vec::new(),
+            required,
+            kind: SlotMountKind::Custom {
+                mount: Arc::new({
+                    let name = name.to_owned();
+                    move |_, store, weights, _, _| {
+                        if let Some(ck) = weights.checkpoint(&name) {
+                            store.mount(strassen::author::CheckpointMount::new(&name, Arc::clone(ck), "part")).map_err(map_author_error)?;
+                        }
+                        Ok(())
+                    }
+                }),
+            },
+        };
+        let plan = EntrypointMountPlan { default_slot: "model".into(), slots: vec![slot("model", true), slot("upscaler", false)], ..Default::default() };
+        let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
+        let mut host = HostAuthorSession::open_cpu(strassen::Engine::cpu(strassen::SmArch::Sm89), Arc::clone(&store)).unwrap();
+
+        // A video, its upscale and the next video, as one loaded model serves them.
+        host.mount_plan(&with(None), &plan).unwrap();
+        let loaded = store.slot_revisions()["model"];
+        assert!(store.resolve("upscaler", "a").is_err());
+        host.mount_plan(&with(Some(&first)), &plan).unwrap();
+        assert!(store.resolve("upscaler", "a").is_ok());
+        let all = store.revision();
+        host.mount_plan(&with(None), &plan).unwrap();
+        host.mount_plan(&with(Some(&first)), &plan).unwrap();
+        assert_eq!(store.revision(), all, "nothing is mounted twice");
+        // Another upscaler leaves nothing of the first one.
+        host.mount_plan(&with(Some(&second)), &plan).unwrap();
+        assert!(store.resolve("upscaler", "a").is_err() && store.resolve("upscaler", "b").is_ok());
+        assert_eq!(store.slot_revisions()["model"], loaded, "the model stays as it was loaded");
+    }
+
     #[test]
     fn declarative_checkpoint_component_resolves_arch_aligns_per_key_filters_and_refuses_v1() {
         use strassen::author::WeightResolver as _;
         use strassen::exec::graph::WeightEncoding;
-        use tensorfs::format::{
-            Body, ClassRef, Component, ComponentV2, Config, Dtype, GROUP_PINNED_SHARED, GroupKind,
-            GroupMeta, Header, Location, Metadata, Tensor, V2_REQUIRED_ERROR,
-        };
+        use tensorfs::format::{Dtype, V2_REQUIRED_ERROR};
         use crate::entrypoint_pkg::{EntrypointMountPlan, EntrypointSlotMount, SlotMountKind};
 
         let dir = tempfile::tempdir().unwrap();
         let tfs = tensorfs::store::Store::shared(dir.path()).unwrap();
 
-        let make_ckpt = |v2: bool, comp_name: &str, arch: &str, entries: &[(&str, Dtype, &[f32])]| {
-            let align = tensorfs::format::ALIGN as usize;
-            let mut chunk = Vec::new();
-            let mut tensors = Vec::new();
-            for &(key, ref dt, vals) in entries {
-                let rem = chunk.len() % align;
-                if rem != 0 {
-                    chunk.resize(chunk.len() + (align - rem), 0);
-                }
-                let offset = chunk.len() as u64;
-                let s_dt = match dt {
-                    Dtype::F32 => DType::F32,
-                    Dtype::F16 => DType::Fp16,
-                    Dtype::BF16 => DType::Bf16,
-                    _ => unreachable!(),
-                };
-                let raw = strassen::author::encode_f32_slice(vals, s_dt).unwrap();
-                let len = raw.len() as u64;
-                chunk.extend_from_slice(&raw);
-                tensors.push(Tensor {
-                    key: key.into(),
-                    dtype: dt.clone(),
-                    shape: vec![vals.len() as u64],
-                    body: Body::Data(Location {
-                        chunk: 0,
-                        offset,
-                        length: len,
-                    }),
-                });
-            }
-            let rem = chunk.len() % align;
-            if rem != 0 {
-                chunk.resize(chunk.len() + (align - rem), 0);
-            }
-            let obj = tfs.put_bytes(&chunk).unwrap();
-            let n = tensors.len();
-            let comp = Component {
-                name: comp_name.into(),
-                class: ClassRef::default(),
-                config: Config::new(),
-                tensors,
-                assets: BTreeMap::new(),
-                config_file: None,
-            };
-            let hdr = if v2 {
-                Header::new_v2(
-                    vec![obj.clone()],
-                    None,
-                    vec![ComponentV2 {
-                        component: comp,
-                        arch: arch.into(),
-                        groups: BTreeMap::from([(
-                            GROUP_PINNED_SHARED,
-                            GroupMeta {
-                                kind: GroupKind::PinnedShared,
-                                aligned_bytes: obj.length,
-                            },
-                        )]),
-                        tensor_groups: vec![GROUP_PINNED_SHARED; n],
-                    }],
-                    Metadata::new(),
-                )
-                .unwrap()
-            } else {
-                Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap()
-            };
-            let href = tfs.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
-            Arc::new(tfs.checkpoint(&href).unwrap())
-        };
+        let make_ckpt = |v2: bool, comp_name: &str, arch: &str, entries: &[(&str, Dtype, &[f32])]| small_checkpoint(&tfs, v2, comp_name, arch, entries);
 
         let primary_ck = make_ckpt(
             true,

@@ -1263,6 +1263,22 @@ impl CheckpointWeightStore {
         Ok(self)
     }
 
+    /// Takes `slot` out with all its weights, so that another checkpoint mounted there finds nothing of the old one.
+    pub fn unmount(&self, slot: &str) {
+        let cache = {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if !st.slots.remove(slot) {
+                return;
+            }
+            st.entries.retain(|(s, _), _| s != slot);
+            st.overrides.retain(|(s, _), _| s != slot);
+            st.bump_slot_revision(slot);
+            self.revision.fetch_add(1, Ordering::AcqRel);
+            Arc::clone(&st.baked_cache)
+        };
+        cache.invalidate_source(self.source_id);
+    }
+
     /// Convert each dense-float weight of `slot` that `should_convert` to `encoding`, by up to eight threads, and keep it: for
     /// weights that go to the card again and again. A slot that's rarely read takes [`Self::mount_cast_slot`], which converts at
     /// each load and keeps nothing.
