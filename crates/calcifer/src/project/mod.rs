@@ -1858,6 +1858,9 @@ fn walk_under(api: &Arc<Api>, project: &Arc<Project>, walking: &mut bool) {
         let went = std::panic::AssertUnwindSafe(walk.go(&following)).catch_unwind().await.unwrap_or_else(|_| {
             *walk.project.walker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Walker::default();
             walk.project.walker.clear_poison();
+            // Whoever waited there for the walker's, a Render or a rename, has panicked as well by now, and held this one.
+            drop(walk.project.walking.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            walk.project.walking.clear_poison();
             Err(Error::internal("walk_panicked", "Cozy made a mistake of its own and stopped rendering this project.").remedy("Press Render to go on."))
         });
         if let Err(error) = went {
