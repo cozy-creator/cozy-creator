@@ -2283,6 +2283,8 @@ impl AuthorSession {
         let Some(over) = finer::overcounted(room, needed, missing) else { return false };
         let before = self.miscounted.get(&graph.fingerprint).copied().unwrap_or(0);
         self.miscounted.insert(graph.fingerprint, before + over);
+        // What stayed on the card in the failed try, as those plans didn't need it gone, stays in the next one too.
+        let own = StepsOwn { leaving: own.leaving.map(|bytes| if failed.right_for.with_leaving { bytes } else { 0 }), ..own };
         let finer = self.resolve_beside(graph, own).ok().and_then(|(plans, ..)| plans.ladder.least_bytes().ok()).filter(|&needs| needs < needed);
         match finer {
             Some(needs) => tracing::info!(needed_mib = needed >> 20, missing_mib = missing.div_ceil(1 << 20), needs_mib = needs >> 20, "a step found less room than was counted, and goes finer: {err}"),
@@ -3110,9 +3112,11 @@ mod tests {
         assert!(made == whole && away && waits == 0, "away {away}, {waits} bytes wait");
         let (made, away, waits) = run(with_values_in_ram + MIB, None);
         assert!(made == whole && away && waits > 0, "away {away}, {waits} bytes wait");
-        // Groups of heads fit by the count, and the card doesn't have it.
-        let (made, _, waits) = run(in_groups + 2 * MIB, Some(in_groups - 1));
-        assert!(made == whole && waits > 0, "{waits} bytes wait");
+        // Groups of heads fit by the count, once the tensor has left or beside it, and the card doesn't have it.
+        for limit in [in_groups + 2 * MIB, in_groups + 6 * MIB] {
+            let (made, _, waits) = run(limit, Some(in_groups - 1));
+            assert!(made == whole && waits > 0, "{waits} bytes wait with {} MiB", limit / MIB);
+        }
         crate::exec::heads::CUT_FROM.set(None);
     }
 

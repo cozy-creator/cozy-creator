@@ -36,7 +36,7 @@ pub(crate) struct RightFor {
     pub(crate) from: u64,
     pub(crate) below: u64,
     /// `from` is counted with what can leave the card, as these plans only fit once that's gone.
-    with_leaving: bool,
+    pub(crate) with_leaving: bool,
     /// They don't fit, and nobody asked whether values that wait in RAM would help.
     ram_unasked: bool,
 }
