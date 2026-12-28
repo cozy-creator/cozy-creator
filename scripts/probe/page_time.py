@@ -33,7 +33,7 @@ with sync_playwright() as pw:
     page.goto(p.cozy("open", "--json").json()["url"]); ready()
     ask = {"package": "journeys/ends", "version": "0.1.0", "path": str(d / "module.wasm"), "interface_path": str(d / "interface.json")}
     o = page.evaluate("async (ask) => { const r = await fetch('/v1/packages/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ask) }); return [r.status, await r.text()] }", ask); check("the package installs", o[0] < 300, o)
-    o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input='line_1:\n  kind: text\n  journeys/ends/tell:\n    words: "A lighthouse at dusk"\npicture_1:\n  kind: image\n  ideogram-4-6/generate:\n    prompt: "A lighthouse at dusk"\n', text=True, capture_output=True); check("its box", o.returncode == 0, o)
+    o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input='line_1:\n  kind: text\n  journeys/ends/tell:\n    words: "A lighthouse at dusk"\npicture_1:\n  kind: image\n  ideogram-4-6/image:\n    prompt: "A lighthouse at dusk"\n', text=True, capture_output=True); check("its box", o.returncode == 0, o)
     if o.returncode: finish()
     # The machine says what it has once it has started: another function wakes it.
     o = p.cozy("run", "journeys/ends/wake", "words=up"); check("another function wakes the machine", o.code == 0, o)
