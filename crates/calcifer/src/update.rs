@@ -830,8 +830,8 @@ mod tests {
         };
         let (own, build) = (::api::RELEASE, format!("{}+gabc", ::api::RELEASE));
         for (version, peer, versions, is, remedy, next) in [
-            ("0.29.0+gabc", false, format!("0.29.0, and this computer {own}"), "older", "Update it with `cozy machine update pod`", Some("cozy machine update pod")),
-            ("0.29.0+gabc", true, format!("0.29.0, and this computer {own}"), "older", "Run cozy update on pod", None),
+            ("0.0.9+gabc", false, format!("0.0.9, and this computer {own}"), "older", "Update it with `cozy machine update pod`", Some("cozy machine update pod")),
+            ("0.0.9+gabc", true, format!("0.0.9, and this computer {own}"), "older", "Run cozy update on pod", None),
             ("99.0.0", true, format!("99.0.0, and this computer {own}"), "newer", "Update this computer with `cozy update`", Some("cozy update")),
             (build.as_str(), false, format!("{build}, and this computer {}", ::api::VERSION), "of another build", "Update it with `cozy machine update pod`", Some("cozy machine update pod")),
         ] {
