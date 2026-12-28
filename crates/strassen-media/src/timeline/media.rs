@@ -253,8 +253,8 @@ impl AssemblyPlan {
 }
 
 fn check_canvas(meta: &Mp4Probe) -> Result<()> {
-    if meta.width % 2 != 0
-        || meta.height % 2 != 0
+    if !meta.width.is_multiple_of(2)
+        || !meta.height.is_multiple_of(2)
         || matches!(
             meta.color_transfer.as_deref(),
             Some("smpte2084" | "arib-std-b67")

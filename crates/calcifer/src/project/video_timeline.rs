@@ -1142,7 +1142,9 @@ pub(super) fn prepare_shot_inputs(
                     && let Some(up) = timeline.shot(parsed.name)
                 {
                     let cache_key = (up.id.clone(), sel.selector_text());
-                    if !inline_seen.contains_key(&cache_key) {
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        inline_seen.entry(cache_key)
+                    {
                         let png_sha = extract_upstream_frame(&up.id, sel, &mut extra_clips)?;
                         let key = alloc_inline_name("tlref");
                         extra_prompt_refs.push(json!({
@@ -1150,7 +1152,7 @@ pub(super) fn prepare_shot_inputs(
                             "type": "image",
                             "file": png_sha,
                         }));
-                        inline_seen.insert(cache_key, key);
+                        slot.insert(key);
                     }
                 } else if !rewritten_prompt.contains(mention) {
                     // Canvas node mention in the Reference Tray not already written in prompt text:

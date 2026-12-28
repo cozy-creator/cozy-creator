@@ -211,7 +211,8 @@ impl Timeline {
 
         let mut wave: Vec<String> = in_degree
             .iter()
-            .filter_map(|(id, &deg)| (deg == 0).then(|| id.clone()))
+            .filter(|(_, &deg)| deg == 0)
+            .map(|(id, _)| id.clone())
             .collect();
         wave.sort_by(|a, b| sort_keys[a].cmp(&sort_keys[b]));
 
@@ -414,7 +415,13 @@ impl Timeline {
             }
         }
 
-        let mut best: Option<((u8, u8, std::cmp::Reverse<(u32, String)>, std::cmp::Reverse<(u32, String)>), String, String, String)> = None;
+        type BreakRank = (
+            u8,
+            u8,
+            std::cmp::Reverse<(u32, String)>,
+            std::cmp::Reverse<(u32, String)>,
+        );
+        let mut best: Option<(BreakRank, String, String, String)> = None;
 
         for (u, v) in unique_arcs {
             let arc_edges: Vec<&DepEdge> = cycle_edges

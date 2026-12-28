@@ -8639,7 +8639,6 @@ impl Walk {
         let priority = next.take.as_ref().map(|t| t.priority()).unwrap_or_default();
         let required_set: BTreeSet<String> = assembly.required_shots.iter().cloned().collect();
         let mut all_warnings: Vec<String> = prepared_assembly.warnings.clone();
-        let mut updated_takes: BTreeMap<String, strassen_media::timeline::ShotTake> = BTreeMap::new();
         let home = self.host.home();
 
         for wave in &schedule.waves {
@@ -9001,6 +9000,7 @@ impl Walk {
                 });
             }
 
+            let mut wave_takes: BTreeMap<String, strassen_media::timeline::ShotTake> = BTreeMap::new();
             let mut wave_error: Option<Error> = None;
             while let Some(res) = wave_futs.next().await {
                 match res {
@@ -9009,15 +9009,15 @@ impl Walk {
                         if let Some(s) = timeline.shot_mut(&shot_id) {
                             s.record_take(take.clone());
                         }
-                        updated_takes.insert(shot_id, take);
+                        wave_takes.insert(shot_id, take);
                     }
                     Err(err) => {
                         wave_error.get_or_insert(err);
                     }
                 }
             }
-            if !updated_takes.is_empty() {
-                let _ = video_timeline::persist_shot_takes(self.folder(), &name, &updated_takes);
+            if !wave_takes.is_empty() {
+                let _ = video_timeline::persist_shot_takes(self.folder(), &name, &wave_takes);
             }
             if let Some(err) = wave_error {
                 return Err(err);
