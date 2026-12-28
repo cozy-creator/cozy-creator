@@ -1,6 +1,8 @@
 import { expect, type Page, test } from "@playwright/test"
 import { createScratchProject, filed, PageHealthGuard, readInspection, runCozy, StepScreenshots, waitForCanvasReady } from "../harness"
 
+/** The canvas's own, not the one in a message. */
+const undo = (page: Page) => page.locator(".history").getByRole("button", { name: "Undo", exact: true })
 const list = (page: Page) => page.getByRole("dialog", { name: "Recently deleted" })
 
 async function at(page: Page, name: "lamp" | "note") {
@@ -44,7 +46,7 @@ test("UI-8: a deleted box is found under Recently deleted and brought back, what
     await page.mouse.down()
     await page.mouse.move(from.x + 180, from.y + 120, { steps: 12 })
     await page.mouse.up()
-    await expect(page.getByRole("button", { name: "Undo" })).toHaveAttribute("title", /note/)
+    await expect(undo(page)).toHaveAttribute("title", /note/)
 
     // 2. It's listed with its picture, and comes back as it was.
     await page.getByRole("button", { name: "Recently deleted" }).click()
@@ -60,7 +62,7 @@ test("UI-8: a deleted box is found under Recently deleted and brought back, what
 
     // 3. That was an edit: Undo takes it back, and it's listed again.
     await page.keyboard.press("Escape")
-    await page.getByRole("button", { name: "Undo" }).click()
+    await undo(page).click()
     await expect.poll(() => there("lamp")).toBe(false)
     await page.getByRole("button", { name: "Recently deleted" }).click()
     await expect(list(page).getByText("lamp", { exact: true })).toBeVisible()

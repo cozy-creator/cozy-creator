@@ -3,13 +3,16 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import type { DeletedItem } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
 import { useAskedImage } from "../app/media"
-import { ago, leftWords } from "../panels/format"
+import { leftWords, span } from "../panels/format"
 import { Icon } from "../ui/Icon"
 import { POPOVER_TRANSITION } from "../ui/motion"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
 import "./RecentlyDeleted.css"
+
+/** `just now`, `5m ago`, `2h 5m ago`. */
+const since = (ms: number) => (ms < 60_000 ? "just now" : `${span(Math.floor(ms / 60_000) * 60)} ago`)
 
 const called = (item: DeletedItem) => (item.take === undefined || item.take === null ? item.name : `${item.name}, ${item.noun ?? "take"} ${item.take}`)
 
@@ -111,7 +114,7 @@ export function RecentlyDeleted() {
                 <div className="gone-what">
                   <b title={called(item)}>{called(item)}</b>
                   <span>
-                    {[item.take === undefined || item.take === null ? item.takes > 1 && `${item.takes} takes` : false, ago(Date.now() - item.at_ms), item.gone_ms ? leftWords((item.gone_ms - Date.now()) / 1000) : false].filter(Boolean).join(" · ")}
+                    {[item.take === undefined || item.take === null ? item.takes > 1 && `${item.takes} takes` : false, since(Date.now() - item.at_ms), item.gone_ms ? leftWords((item.gone_ms - Date.now()) / 1000) : false].filter(Boolean).join(" · ")}
                   </span>
                 </div>
                 <button type="button" className="gone-back" disabled={busy !== undefined} aria-label={`Bring back ${called(item)}`} onClick={() => restore(item)}>
