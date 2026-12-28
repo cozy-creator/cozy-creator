@@ -255,6 +255,8 @@ still_away() {
 take_published() {
     local built have at out code=0 missing
     have=$("$installed" --version 2> /dev/null) || return 1
+    # A release is newer than every build of its own RC.
+    [[ $have != "cozy $(git symbolic-ref --short HEAD | sed 's#^rc/##')" ]] || return 0
     built=$(published) || return 0
     at=${have##*+g}
     at=$(git rev-parse -q --verify "$at^{commit}") || at=${have##*+g}
