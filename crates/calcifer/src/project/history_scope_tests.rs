@@ -742,3 +742,137 @@ fn normalize_scopes_ignores_undone_box_creations_when_walking_legacy_history() {
     assert_eq!(entries[1].scope, SCOPE_CANVAS);
     assert_eq!(entries[0].scope, "node:id-old", "undone creation must not overwrite id-old in legacy scope inference");
 }
+
+/// An 8x8 PNG as the page uploads one, `n` telling one from another.
+fn picture(api: &Arc<Api>, project: &Project, n: u8) -> String {
+    let png = hex::decode("89504e470d0a1a0a0000000d49484452000000080000000808020000004b6d29dc0000001149444154789c633811a58115310c2d090064a852814d951e860000000049454e44ae426082").unwrap();
+    crate::runs::files::hold_in(api, &project.id, &[png, vec![n]].concat()).unwrap().to_string()
+}
+
+/// The stage with two canvas edits: a note made, and moved from 100 to 260.
+async fn moved_note(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, Page) {
+    let (api, project, _) = plain_tests::stage(root).await;
+    project.folder.update_lock(|lock| lock.asset_mut("Performer", "image").versions[0].created_at_ms = Some(1)).unwrap();
+    let page = Page::of(&api, &project.id).await;
+    let _: AssetMade = page.post_json("assets", json!({ "name": "Note", "tool": "", "fields": { "text": "" }, "at": { "x": 100.0, "y": 50.0, "w": 240.0 } })).await;
+    page.patch_json("canvas", json!({ "cards": { "Note": { "x": 260.0, "y": 50.0, "w": 240.0 } } })).await;
+    (api, project, page)
+}
+
+fn is_there(project: &Project, name: &str) -> bool { project.folder.written().unwrap().get(name).is_some() }
+
+fn note_at(project: &Project) -> Option<f64> { project.folder.canvas().unwrap().get(&name_key("Note")).map(|row| row.card.x) }
+
+fn takes_of(project: &Project, name: &str) -> usize { project.folder.lock().unwrap().asset(name).map_or(0, |held| held.versions.len()) }
+
+/// A take of `name`, rendered now.
+async fn renders(project: &Project, name: &str) {
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    project.folder.update_lock(|lock| {
+        let files = BTreeMap::from([("image".into(), format!("sha256:{}", "a".repeat(64)))]);
+        let number = lock.asset(name).map_or(1, |held| held.versions.len() as u32 + 1);
+        lock.asset_mut(name, "image").list(super::super::folder::Version { id: format!("rendered-{name}"), number, created_at_ms: Some(now_ms()), files, ..Default::default() });
+    }).unwrap();
+}
+
+fn canvas() -> Value { json!({ "scope": SCOPE_CANVAS }) }
+
+/// The two edits of `moved_note` go back, one with each step.
+async fn the_older_ones_go_back(project: &Project, page: &Page) {
+    page.step("undo", canvas()).await;
+    assert_eq!(note_at(project), Some(100.0));
+    page.step("undo", canvas()).await;
+    assert!(!is_there(project, "Note"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canvas_undo_takes_back_a_drop_and_a_copy_with_the_takes_they_came_with() {
+    // One file, several of one drop, and a copy of a box with takes.
+    for (made, by) in [(1, "drop"), (3, "drop"), (1, "copy")] {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, page) = moved_note(root.path()).await;
+        let names: Vec<String> = match by {
+            "drop" => (0..made).map(|n| format!("photo{n}")).collect(),
+            _ => vec!["Performer_2".into()],
+        };
+        if by == "drop" {
+            for (n, name) in names.iter().enumerate() {
+                let body = json!({ "source": picture(&api, &project, n as u8), "name": name, "at": { "x": 500.0, "y": 80.0, "w": 240.0 } });
+                let answer = page.http.post(format!("{}/imports", page.at)).header("cozy-edit", "one-drop").json(&body).send().await.unwrap();
+                assert!(answer.status().is_success(), "{}", answer.text().await.unwrap());
+            }
+        } else {
+            let copied: api::calcifer::project::Copied = page.post_json("copies", json!({ "boxes": [{ "from": "Performer", "at": { "x": 500.0, "y": 80.0, "w": 240.0 } }] })).await;
+            assert_eq!(copied.made[0].name, names[0]);
+        }
+        let there = || names.iter().filter(|name| is_there(&project, name) && takes_of(&project, name) == 1).count();
+        assert_eq!(there(), made, "{by}");
+        page.step("undo", canvas()).await;
+        assert_eq!(names.iter().filter(|name| is_there(&project, name)).count(), 0, "{made} by {by}");
+        page.step("redo", canvas()).await;
+        assert_eq!(there(), made, "{made} by {by}, done again with its take");
+        page.step("undo", canvas()).await;
+        assert_eq!(names.iter().filter(|name| is_there(&project, name)).count(), 0, "{made} by {by}, twice");
+        the_older_ones_go_back(&project, &page).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canvas_undo_refuses_a_dropped_box_with_a_later_take_once_and_then_goes_on() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, page) = moved_note(root.path()).await;
+    let _: api::calcifer::project::Imported = page.post_json("imports", json!({ "source": picture(&api, &project, 0), "name": "photo", "at": { "x": 500.0, "y": 80.0, "w": 240.0 } })).await;
+    renders(&project, "photo").await;
+    let (status, body) = page.step_raw("undo", canvas()).await;
+    assert_eq!((status, body["error"]["message"].as_str()), (reqwest::StatusCode::CONFLICT, Some("photo has changed since. Delete it instead.")));
+    assert!(is_there(&project, "photo") && takes_of(&project, "photo") == 2 && note_at(&project) == Some(260.0));
+    the_older_ones_go_back(&project, &page).await;
+    assert!(is_there(&project, "photo") && takes_of(&project, "photo") == 2);
+    // After something new on the canvas it's said again.
+    let _: AssetMade = page.post_json("assets", json!({ "name": "Later", "tool": "", "fields": { "text": "" }, "at": { "x": 900.0, "y": 50.0, "w": 240.0 } })).await;
+    page.step("undo", canvas()).await;
+    assert!(!is_there(&project, "Later"));
+    assert_eq!(page.step_raw("undo", canvas()).await.0, reqwest::StatusCode::CONFLICT);
+}
+
+/// As "Bring back" does (#6407): a deleted box put back by an edit of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canvas_undo_takes_back_a_box_that_was_brought_back_unless_it_was_worked_on_since() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, page) = moved_note(root.path()).await;
+    page.patch_json("assets/Performer", json!({ "fields": { "description": "an actor" } })).await;
+    let held = project.folder.written().unwrap().get("Performer").unwrap().clone();
+    page.delete("assets/Performer").await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let by = By { via: "page".into(), client: None };
+    EDITING.scope(RefCell::new(Editing { by, edits: vec![], quiet: false }), async {
+        super::super::assets::put_back_box(&project, &project.id, held, None).map_err(|refused| refused.0).unwrap();
+    }).await;
+    assert!(is_there(&project, "Performer") && takes_of(&project, "Performer") == 1);
+    page.step("undo", canvas()).await;
+    assert!(!is_there(&project, "Performer"));
+    page.step("redo", canvas()).await;
+    page.patch_json("assets/Performer", json!({ "fields": { "description": "a dancer" } })).await;
+    assert_eq!(page.step_raw("undo", canvas()).await.0, reqwest::StatusCode::CONFLICT);
+    assert!(is_there(&project, "Performer"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canvas_undo_keeps_a_chats_box_that_got_a_take_since() {
+    for rendered in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, page) = moved_note(root.path()).await;
+        let made = json!({ "name": "Sky", "exact": true, "kind": "image", "tool": "cozy/auto", "fields": { "prompt": "a red sky" } });
+        as_chat("chat", "its-work".into(), async {
+            let _ = super::super::assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.map_err(|refused| refused.0).unwrap();
+        }).await;
+        if rendered { renders(&project, "Sky").await; }
+        assert_eq!(page.step_raw("undo", canvas()).await.0.is_success(), !rendered);
+        assert_eq!(is_there(&project, "Sky"), rendered);
+        // The chat's own Undo names its edit, and takes the box with what it made.
+        if rendered {
+            page.step("undo", json!({ "edit": "its-work" })).await;
+            assert!(!is_there(&project, "Sky"));
+        }
+    }
+}
