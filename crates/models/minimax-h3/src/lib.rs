@@ -1547,12 +1547,12 @@ mod tests {
         steps
     }
 
-    /// 15 s and 5 s by a clip of 15 s (cr-732), in what a card with 7.5 and with 5.5 GiB free leaves the step: that takes the
+    /// 15 s and 5 s by a clip of 15 s (cr-732), in less than a card with 7.5 and with 5.5 GiB free leaves the step: that takes the
     /// attention's results in RAM. Every step is merged with the same others as with all of them on the card.
     #[test]
     fn a_long_clip_fits_on_smaller_cards_with_values_in_ram() {
         use strassen::exec::{heads::{in_groups, sums_by_rows}, waiting::plans_with_values_in_ram};
-        for (frames, room, ram) in [(362, 6_900 << 20, 3_189), (124, 4_900 << 20, 2_213)] {
+        for (frames, room, ram) in [(362, 6_000 << 20, 3_189), (124, 4_200 << 20, 2_213)] {
             for (step, rows, kernel) in steps(frames, 362, 8) {
                 let plans = plans_with_values_in_ram(&step, room, |graph, _| Some(ladder(graph, kernel, true, true, 60 << 30))).unwrap();
                 let (needs, plan) = (plans.least_bytes().unwrap(), plans.primary().unwrap());

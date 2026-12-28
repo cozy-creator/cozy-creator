@@ -44,7 +44,7 @@ pub struct DenoiseGeometry {
 /// with the planner.
 pub const fn least_step_bytes(made: u64, read: u64, width: u64, tables: u64) -> u64 {
     let rows = made.saturating_mul(39).saturating_add(read.saturating_mul(22));
-    (rows.saturating_mul(width) / 6).saturating_add((340 << 20) + 2 * tables)
+    (rows.saturating_mul(width) / 6).saturating_add((230 << 20) + 2 * tables)
 }
 
 impl DenoiseGeometry {
