@@ -94,6 +94,8 @@ import type {
   VaultEvent,
   WorkNow,
   WorkSay,
+  Deleted,
+  Restored,
 } from "./calcifer"
 import { readEvents } from "./events"
 import type { MachineLogName, Rent } from "../types"
@@ -867,6 +869,20 @@ export class Client {
   /** What undo took back, done again. */
   redo(id: string, target: HistoryStep, write: Write = {}): Promise<HistoryStepped> {
     return this.write("POST", `${project(id)}/history/redo`, target, undefined, write)
+  }
+
+  /** What was deleted and can still come back, newest first. */
+  deleted(id: string): Promise<Deleted> {
+    return this.json(`${project(id)}/deleted`)
+  }
+
+  restoreDeleted(id: string, item: string, write: Write = {}): Promise<Restored> {
+    return this.write("POST", `${project(id)}/deleted/${encodeURIComponent(item)}`, {}, undefined, write)
+  }
+
+  /** One of them gone for good now, if it's still as it was listed. */
+  async forgetDeleted(id: string, item: string): Promise<void> {
+    await this.send(`${project(id)}/deleted/${encodeURIComponent(item)}`, { method: "DELETE" })
   }
 
   /** What can be dropped on a canvas: installed tools only (`cozy/edit`, local code, built-in Strassen/LLM packages, and installed `.wasm` packages). */

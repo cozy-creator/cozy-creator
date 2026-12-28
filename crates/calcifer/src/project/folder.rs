@@ -1280,7 +1280,7 @@ impl Lock {
             held.name = key.to_owned();
         }
         held.deleted_ms = Some(super::now_ms());
-        let free = (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key");
+        let free = self.free_row(key);
         self.assets.insert(free, held);
         holds
     }
@@ -1367,6 +1367,27 @@ impl Lock {
         }
     }
 
+    /// Deleted box `id`, `name` until then, is past bringing back, as if deleted at `ended`: the purge takes its files next.
+    pub(crate) fn end(&mut self, name: &str, id: &str, ended: i64) {
+        if let Some(row) = self.buried(name, id, |held| held.id == id).cloned().and_then(|at| self.assets.get_mut(&at)) {
+            row.deleted_ms = Some(ended);
+        }
+    }
+
+    /// Take `number` of `name`, set aside, is past bringing back: on a row of its own that no box finds, for the purge.
+    pub(crate) fn end_take(&mut self, name: &str, number: u32, ended: i64) {
+        let held = self.asset_mut(name, "");
+        let Some(at) = held.discarded.iter().position(|take| take.number == number) else { return };
+        let take = held.discarded.remove(at);
+        let row = self.free_row("");
+        self.assets.insert(row, Asset { versions: vec![take], deleted_ms: Some(ended), ..Asset::default() });
+    }
+
+    /// A free key for a row set aside of what went by `key`.
+    fn free_row(&self, key: &str) -> String {
+        (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key")
+    }
+
     /// The tombstone row a delete of box `id` (else of `name`) set aside, the latest.
     pub(crate) fn deleted_box(&self, name: &str, id: &str) -> Option<&Asset> {
         self.buried(name, id, |_| true).map(|at| &self.assets[at])
@@ -1380,7 +1401,8 @@ impl Lock {
             rows.filter(|((was, _), _, held)| its(was, held) && wanted(held)).max_by_key(|((_, count), ..)| count.parse::<u32>().unwrap_or(0)).map(|(_, at, _)| at)
         };
         let its = if id.is_empty() { None } else { latest(&|_, held| held.id == id) };
-        its.or_else(|| latest(&|was, _| was == key))
+        // A deleted name is free again, so another box's row can have it: it counts only where one of the two has no id.
+        its.or_else(|| latest(&|was, held| was == key && (id.is_empty() || held.id.is_empty())))
     }
 
     /// The row a delete of box `id` set aside under `name`, the latest; none for a box with no id (nothing says it's the same box).

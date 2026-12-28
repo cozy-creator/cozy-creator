@@ -226,6 +226,7 @@ const WRITES = {
   cropAsset: (client, write) => client.cropAsset("p", "hero", {}, write),
   undo: (client, write) => client.undo("p", {}, write),
   redo: (client, write) => client.redo("p", {}, write),
+  restoreDeleted: (client, write) => client.restoreDeleted("p", "e.hero.1", write),
   rename: (client, write) => client.rename("p", "hero", "heroine", write),
   moveCards: (client, write) => client.moveCards("p", {}, {}, write),
 }

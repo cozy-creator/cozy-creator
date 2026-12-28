@@ -1,6 +1,6 @@
 //! Undo and Redo on computers that edit one project apart and sync now and then (cl-1572, cl-1583).
 use super::*;
-use api::calcifer::project::{History, HistoryStepped};
+use api::calcifer::project::{Deleted, History, HistoryStepped};
 use serde_json::{Value, json};
 
 /// A computer: the project open in a Calcifer of its own, its folder, and where it answers.
@@ -316,6 +316,47 @@ async fn a_take_beside_the_emptied_row_of_its_box_is_kept() {
             f.sync(dir).await;
         }
         assert_eq!((numbers(&f.a, "one", true), numbers(&f.b, "one", true)), (vec![1], vec![1]), "on both, round {round}");
+    }
+}
+
+/// B writes in a box that A deletes: brought back from A's list, it says what B wrote. Deleted for good on B, it's gone from A too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_of_what_was_deleted_keeps_to_what_the_other_computer_did() {
+    use crate::project::{now_ms, purge};
+    let f = Fixture::new().await;
+    edit(&f.a, |_, written| written.stamp_vocab());
+    import(&f.a, MEDIA);
+    f.replicas().await;
+    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+    let synced = async |order: [&Computer; 3]| {
+        for of in order {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+    };
+    let listed = async |of: &Computer| serde_json::from_str::<Deleted>(&ask("GET", of, "deleted", Value::Null).await.1).unwrap().items;
+    assert_eq!(ask("PATCH", &b, "assets/one", json!({"fields": {"description": "B's words"}})).await.0, 200);
+    let left = seen(&b);
+    assert_eq!(ask("DELETE", &a, "assets/one", Value::Null).await.0, 200);
+    synced([&a, &b, &a]).await;
+    let item = listed(&a).await.remove(0);
+    let (status, said) = ask("POST", &a, &format!("deleted/{}", item.id), json!({})).await;
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(seen(&a), left);
+
+    assert_eq!(ask("DELETE", &a, "assets/one", Value::Null).await.0, 200);
+    synced([&a, &b, &a]).await;
+    let item = listed(&b).await.remove(0);
+    assert_eq!(ask("DELETE", &b, &format!("deleted/{}", item.id), Value::Null).await.0, 204);
+    synced([&b, &a, &b]).await;
+    for of in [&a, &b] {
+        for _ in 0..2 {
+            purge::purge(&of.0.folder, now_ms(), &[]).unwrap();
+        }
+        assert!(!names::opened(&of.1).lock.assets.values().any(|held| held.holds()));
+        for step in ["redo", "undo", "undo", "redo"] {
+            ask("POST", of, &format!("history/{step}"), json!({})).await;
+            assert!(seen(of).is_empty() && listed(of).await.is_empty(), "{step}");
+        }
     }
 }
 

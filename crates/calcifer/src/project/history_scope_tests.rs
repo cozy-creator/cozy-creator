@@ -365,6 +365,35 @@ fn per_scope_retention_keeps_canvas_entries_when_one_node_exceeds_200_edits() {
     assert_eq!(node_a_count, KEPT_PER_SCOPE, "overflowing node scope caps cleanly at KEPT_PER_SCOPE");
 }
 
+/// What was deleted outstays the limits, of the canvas and in all, only while its box can come back; and the last edit always stays, so that it can be undone.
+#[test]
+fn a_deletion_outstays_the_others_only_while_its_box_can_come_back() {
+    let boxes = (0..11).map(|n| Boxed { id: format!("id-{n}"), name: format!("Box{n}"), fields: vec![], at: None }).collect();
+    let written = Written { head: vec![], boxes };
+    let by = By { via: "page".into(), client: None };
+    let gone = |n: usize| Change::Asset { name: format!("Gone{n}"), before: Some(Boxed { id: format!("gone-{n}"), name: format!("Gone{n}"), fields: vec![], at: None }), after: None };
+    let moved = || Change::Renamed { from: "a".into(), to: "b".into() };
+    let typed = |n: usize| Change::Fields { name: format!("Box{n}"), fields: BTreeMap::from([("prompt".into(), (json!("a"), json!("b")))]) };
+    for (over, stays) in [(false, true), (true, false)] {
+        let mut entries = vec![];
+        let did = |change: Change, entries: &mut Vec<Entry>| drop(add(entries, by.clone(), vec![], vec![change], &written, None));
+        did(gone(0), &mut entries);
+        if over {
+            entries[0].at_ms -= super::super::purge::window_ms() + 1000;
+        }
+        (0..KEPT_PER_SCOPE + 30).for_each(|_| did(moved(), &mut entries));
+        let there = |entries: &[Entry]| entries.iter().any(|entry| entry.changes == [gone(0)]);
+        assert_eq!((there(&entries), entries.len()), (stays, KEPT_PER_SCOPE + usize::from(stays)));
+        (0..11 * KEPT_PER_SCOPE).for_each(|n| did(typed(n % 11), &mut entries));
+        assert_eq!((there(&entries), entries.len()), (stays, KEPT_TOTAL + usize::from(stays)));
+    }
+    // As many deletions as are kept, and one more edit.
+    let mut entries = vec![];
+    (0..KEPT_PER_SCOPE).for_each(|n| drop(add(&mut entries, by.clone(), vec![], vec![gone(n)], &written, None)));
+    drop(add(&mut entries, by.clone(), vec![], vec![moved()], &written, None));
+    assert_eq!((entries.len(), &entries[KEPT_PER_SCOPE].changes[..]), (KEPT_PER_SCOPE + 1, &[moved()][..]));
+}
+
 #[test]
 fn scope_classification_handles_take_metadata_inplace_asset_and_cozy_edit_merges() {
     let box_a = Boxed { id: "id-a".into(), name: "NodeA".into(), fields: vec![], at: None };

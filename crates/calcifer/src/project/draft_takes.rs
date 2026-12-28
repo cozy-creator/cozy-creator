@@ -19,7 +19,7 @@ use axum::{
 };
 use rusqlite::{Connection, Transaction, params};
 
-use super::{Folder, Project, purge, unseen::id_of};
+use super::{Folder, Project, purge, unseen::id_of, written::Boxed};
 use crate::{
     api::{Api, Refusal, parse},
     store,
@@ -144,6 +144,15 @@ pub(super) fn settle(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
         }).map_err(|_| unavailable())?;
     }
     Ok(kept.iter().filter(|(held, _)| !there.contains(held)).map(|(_, gone)| due(gone.unwrap_or(now))).filter(|at| *at > now).min())
+}
+
+/// Box `ended` is gone for good, and its drafts with it.
+pub(super) fn end(project: &Project, ended: &Boxed) {
+    let held = id_of(ended);
+    match project.folder.journal_write(|tx| tx.execute("DELETE FROM project_drafts WHERE box = ?1", [&held]).map(drop).map_err(Into::into)) {
+        Ok(()) => drop(project.draft_takes.lock().expect("drafts lock").remove(&held)),
+        Err(_) => tracing::warn!("a deleted box's drafts stay until its time ends"),
+    }
 }
 
 /// A box of `project` was deleted, or put back.

@@ -193,6 +193,10 @@ export class PageHistory<S> {
       (history) => {
         if (this.retired) return
         this.heads.set(scope, { undo: history.undo ?? undefined, redo: history.redo ?? undefined })
+        // One no longer listed among those of its time was deleted for good ("Delete now"): there's nothing to undo or do again.
+        const listedSince = history.entries.length < LISTED ? 0 : (history.entries.at(-1)?.at_ms ?? 0)
+        for (const was of this.scopedEntries.get(scope) ?? [])
+          if (was.at_ms > listedSince && !history.entries.some((entry) => entry.id === was.id)) this.drop(was, scope)
         this.scopedEntries.set(scope, history.entries)
         for (const entry of history.entries) {
           this.observed.set(entry.id, entry)
@@ -232,6 +236,15 @@ export class PageHistory<S> {
         this.read(scope)
       }
     })
+  }
+
+  private drop(entry: HistoryEntry, scope: string) {
+    const names = (target: Target) => target.entry === entry.id || Boolean(target.edit && entry.edits?.includes(target.edit))
+    this.observed.delete(entry.id)
+    this.steps = this.steps.filter((step) => !names(step))
+    const left = (this.redos.get(scope) ?? []).filter((target) => !names(target))
+    if (left.length) this.redos.set(scope, left)
+    else this.redos.delete(scope)
   }
 
   /** This page did something new in `step.scope`: clears Redo ONLY for `step.scope`. */

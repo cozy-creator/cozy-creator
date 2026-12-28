@@ -444,7 +444,7 @@ impl Used {
         true
     }
 
-    fn uses(&self, held: &super::folder::Asset) -> bool {
+    pub(super) fn uses(&self, held: &super::folder::Asset) -> bool {
         self.any || self.boxes.contains(&held.id) || self.boxes.contains(&graph::name_key(&held.name)) || held.files().any(|file| self.files.contains(file)) || held.on_record().any(|version| version.run.is_some_and(|run| self.runs.contains(&run)))
     }
 }
