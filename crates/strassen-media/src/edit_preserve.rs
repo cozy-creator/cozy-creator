@@ -3,55 +3,63 @@
 //! Mirrors `packages/qwen-image-2/qwen_image_2/keep.py` (`se-153`):
 //! - **Opaque-only & framing guards:** skips transparently when either the source picture or
 //!   decoded canvas has transparency (`mean(alpha < 0.5) > 0.001`), aspect ratio differs by
-//!   `> 0.04` (`KEEP_RATIO_TOLERANCE`), or canvas upscales the source by `> 1.25×`
-//!   (`KEEP_MAX_UPSCALE`).
-//! - **512 px Edge Phase-Correlation Alignment:** 2D power-of-2 zero-padded `f32` real-to-complex
-//!   radix-2 Cooley-Tukey FFT phase correlation on Hann-windowed gradient magnitudes, searching 25
-//!   isotropic scales `1 + step/400` (`step in -12..=12`) followed by per-axis `±15/1000` scale
-//!   refinement in parallel via Rayon, moving the output only when normalized edge correlation
-//!   improves by at least `0.02` (`KEEP_ALIGNED_GAIN`). A result that lies farther off than drift does (`KEEP_MAX_MOVE`)
-//!   was framed anew: it's left as the model made it.
-//! - **CIE76 Lab ΔE Change Mask & Colour Drift Fit:** Gaussian-blurred (`sigma = 2.0`) sRGB->D65
-//!   CIE Lab difference (`STILL = 6.0`, `CHANGED = 10.0`, `MIN_STILL = 0.08`,
-//!   `GLOBAL_FRACTION = 0.85`), per-channel linear gain (`[0.8, 1.25]`) + offset fit on still
-//!   pixels with global relight guard (`GLOBAL_SHIFT = 8.0`).
+//!   `> 0.04` (`KEEP_RATIO_TOLERANCE`).
+//! - **An original much smaller than the result** (`KEEP_MAX_UPSCALE`): scaled down to its own size, what's kept is the original. Only what's finer
+//!   comes from the model, and only where the two agree.
+//! - **Where the original lies in the result** ([`crate::place`]): a few pixels off are drift and taken back. A result that lies farther off
+//!   (`KEEP_MAX_MOVE`), or whose place can't be told, was framed anew or painted over: it's left as the model made it.
+//! - **Drift or wish:** an edit always asks for something. What changed evenly, all over, is a slight change of each channel (Lab), fitted where the
+//!   structure is the same. If nothing in particular has changed beside it (`KEEP_IN_PARTICULAR`), or it's larger than drift gets
+//!   (`KEEP_EVEN_DELTA_E`), it *is* the edit, and the result stays. Else it's drift, and what hasn't changed in particular is the original's.
 //! - **Exact 2D L2 EDT Smoothstep Feather & CIE-Lab Ring Shade-Match (`cr-667`):** replaces square
 //!   box dilation + Gaussian blur with an exact `O(W·H)` Felzenszwalb-Huttenlocher 2D L2 Euclidean
 //!   distance transform + cubic smoothstep feather (`t * t * (3 - 2*t)`) on the measurement grid
 //!   (auto-scaling cleanly from 1 MP → 4 MP → 16 MP at `~3%` of longest side: ~30 px at 1K,
-//!   ~60 px at 2K, ~120 px at 4K), optional CIE-Lab (D65) boundary-ring shade-matching
+//!   ~60 px at 2K, ~120 px at 4K), an optional shade match in CIE-Lab ([`Shade`])
 //!   (eliminating localized exposure/contrast steps at the edit boundary), and an optional
 //!   lightweight 2-band frequency blend that keeps original high-frequency skin/fabric/hair detail
 //!   razor-sharp across the outer feather ring while blending low-frequency tone/shadow smoothly.
 
-use std::f64::consts::PI;
-
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::place::{Pixels, Sums, place_of};
 use crate::{MediaError, Result};
 
 /// Maximum relative aspect-ratio difference before framing counts as changed (`keep.py::RATIO_TOLERANCE`).
 pub const KEEP_RATIO_TOLERANCE: f64 = 0.04;
-/// Maximum sqrt-area upscale factor from source to canvas (`keep.py::MAX_UPSCALE`).
+/// An original that's enlarged more than this many times is softer than what a model paints beside it ([`with_finer_detail`]).
 pub const KEEP_MAX_UPSCALE: f64 = 1.25;
 /// Canonical longest measurement side for alignment and change detection (`keep.py::MEASURE_SIDE`).
 pub const KEEP_MEASURE_SIDE: usize = 512;
-/// Minimum normalized edge-correlation gain before applying alignment warp (`keep.py::ALIGNED_GAIN`).
-pub const KEEP_ALIGNED_GAIN: f64 = 0.02;
 /// How far a result's farthest corner may lie from its original's, each direction as a part of its own side, and still count as drift. Edits whose
-/// framing stays lie within 1.7 %, ones framed anew beyond 2.6 %, most of them beyond 7 % (cr-667: 184 results of all image models).
+/// framing stays lie within 1.3 %, ones framed anew begin at 2.7 % (cr-667: 184 results of all image models, each with its original). Move it only
+/// with new measurements.
 pub const KEEP_MAX_MOVE: f64 = 0.02;
+/// How far the parts of the result may scatter around their common place, as a part of the longer side. Beyond it the place is a guess, as with a
+/// photo made into a painting: 0.21 and 0.33 %, against at most 0.13 % in 150 others (cr-667).
+pub const KEEP_MAX_SCATTER: f64 = 0.0017;
+/// With fewer blocks that have anything to compare, the result is taken to lie where the original did: a blank wall, a calm sea.
+const FEWEST_BLOCKS: usize = 24;
+/// How much of the picture has to have changed in particular for an even change beside it to be drift. Of 44 local edits the least is 0.23 %, a pair
+/// of glasses; wishes for the whole picture that are smaller than [`KEEP_EVEN_DELTA_E`] had none, but those were only two (cr-667).
+pub const KEEP_IN_PARTICULAR: f64 = 0.001;
+/// An even change larger than this, in ΔE (the median), is no drift: the models' own reaches 6.2 in 132 results (cr-667).
+pub const KEEP_EVEN_DELTA_E: f32 = 7.0;
+/// What's kept lies at most this far off the original, in ΔE (the median, without the even change). After 44 local edits it's up to 2.5, in a scene
+/// that became winter 3.6 and 3.7: there the sky and the water only look as if nothing had happened to them (cr-667).
+pub const KEEP_FITS_DELTA_E: f32 = 3.0;
+/// So far, in ΔE, from what the even change makes of the original's, a colour has nothing of it any more. From [`KEEP_CHANGED_DELTA_E`] up to here the
+/// original's light fades out: over less, the glow around a lamp would get a ring.
+const NEW_DELTA_E: f32 = 30.0;
+/// A colour this far, in ΔE, from what the even change makes of the original's is one of its own: something was painted.
+const OWN_COLOUR_DELTA_E: f32 = 16.0;
 /// CIE76 ΔE threshold above which a blurred region counts as edited (`keep.py::CHANGED_DELTA_E`).
 pub const KEEP_CHANGED_DELTA_E: f32 = 10.0;
 /// CIE76 ΔE threshold below which a pixel fits colour-drift correction (`keep.py::STILL_DELTA_E`).
 pub const KEEP_STILL_DELTA_E: f32 = 6.0;
 /// Changed-canvas fraction above which an edit is global and bypassed (`keep.py::GLOBAL_FRACTION`).
 pub const KEEP_GLOBAL_FRACTION: f64 = 0.85;
-/// Minimum still fraction required to fit colour correction (`keep.py::MIN_STILL`).
-pub const KEEP_MIN_STILL: f64 = 0.08;
-/// Mean Lab colour shift (ΔE) above which an edit is a relight and bypassed (`keep.py::GLOBAL_SHIFT`).
-pub const KEEP_GLOBAL_SHIFT: f64 = 8.0;
 /// Fraction of pixels with opacity `< 0.5` above which an image counts as transparent (`keep.py::TRANSPARENT`).
 pub const KEEP_TRANSPARENT_THRESHOLD: f64 = 0.001;
 /// Change-mask half-feather scale as a fraction of longest measurement side (`keep.py::GROW`).
@@ -145,17 +153,18 @@ pub struct KeepUnchangedConfig {
     pub ratio_tolerance: f64,
     pub max_upscale: f64,
     pub measure_side: usize,
-    pub aligned_gain: f64,
     pub max_move: f64,
+    pub max_scatter: f64,
     pub changed_delta_e: f32,
     pub still_delta_e: f32,
     pub global_fraction: f64,
-    pub min_still: f64,
-    pub global_shift: f64,
+    pub in_particular: f64,
+    pub even_delta_e: f32,
+    pub fits_delta_e: f32,
     pub transparent_threshold: f64,
     pub grow_fraction: f64,
     pub blur_sigma: f32,
-    /// Enable CIE-Lab (D65) boundary-ring shade-matching on the transition ring around `core`.
+    /// Put the model's own pixels into the original's light ([`Shade`]).
     pub shade_match: bool,
     /// Enable lightweight 2-band frequency blending (wide low-frequency smoothstep + tight
     /// high-frequency cutover so outer feather bands never soften fine skin/fabric texture).
@@ -168,13 +177,14 @@ impl Default for KeepUnchangedConfig {
             ratio_tolerance: KEEP_RATIO_TOLERANCE,
             max_upscale: KEEP_MAX_UPSCALE,
             measure_side: KEEP_MEASURE_SIDE,
-            aligned_gain: KEEP_ALIGNED_GAIN,
             max_move: KEEP_MAX_MOVE,
+            max_scatter: KEEP_MAX_SCATTER,
             changed_delta_e: KEEP_CHANGED_DELTA_E,
             still_delta_e: KEEP_STILL_DELTA_E,
             global_fraction: KEEP_GLOBAL_FRACTION,
-            min_still: KEEP_MIN_STILL,
-            global_shift: KEEP_GLOBAL_SHIFT,
+            in_particular: KEEP_IN_PARTICULAR,
+            even_delta_e: KEEP_EVEN_DELTA_E,
+            fits_delta_e: KEEP_FITS_DELTA_E,
             transparent_threshold: KEEP_TRANSPARENT_THRESHOLD,
             grow_fraction: KEEP_GROW_FRACTION,
             blur_sigma: KEEP_BLUR_SIGMA,
@@ -186,7 +196,7 @@ impl Default for KeepUnchangedConfig {
 
 impl KeepUnchangedConfig {
     /// Canonical drift-less localized edit snapback configuration (`cr-667`):
-    /// 512 px FFT edge alignment + global/relight/framing/upscale/alpha auto-bypass + exact 2D L2
+    /// alignment + global/even/framing/upscale/alpha auto-bypass + exact 2D L2
     /// EDT smoothstep feather (`~3%` of longest side) + CIE-Lab (D65) boundary-ring shade-matching
     /// + 2-band high-frequency-preserving feather blend.
     pub fn snapback() -> Self {
@@ -248,7 +258,7 @@ enum KeepPlan {
         mask_full: Vec<f32>,
         mask_high_full: Option<Vec<f32>>,
         low_diff_small: Option<(Vec<f32>, usize, usize)>,
-        lab_shift: Option<[f32; 3]>,
+        shade: Option<Shade>,
         scale: f64,
         shift: (f64, f64),
         aligned_identity: bool,
@@ -348,16 +358,6 @@ fn compute_keep_plan(
             shift: (0.0, 0.0),
         });
     }
-    let area_scale =
-        ((width as f64 * height as f64) / (picture.width as f64 * picture.height as f64)).sqrt();
-    if area_scale > cfg.max_upscale {
-        return Ok(KeepPlan::Bypass {
-            reason: "the picture is smaller than the canvas".into(),
-            scale: 1.0,
-            shift: (0.0, 0.0),
-        });
-    }
-
     // 3. Composite source over white -> zero-stretch cover-crop Lanczos-3 resize to (width, height) -> [3, H, W] in [0, 1].
     let src_rgb_orig = composite_over_white_chw(picture);
     let source = if picture.width == width && picture.height == height {
@@ -396,26 +396,40 @@ fn compute_keep_plan(
     };
     let is_valid = |i: usize| -> bool { valid_small.as_deref().is_none_or(|v| v[i]) };
 
-    // 5. Phase-correlation alignment over isotropic & per-axis scale candidates (excluding
-    //    synthetic outpaint margins when `outpaint_mask` is present).
-    let (mut sx, mut sy, mut tx, mut ty, closer) =
-        align_edges_masked(&small_source, &small_output, sh, sw, valid_small.as_deref());
-    if closer < cfg.aligned_gain {
-        sx = 1.0;
-        sy = 1.0;
-        tx = 0.0;
-        ty = 0.0;
+    // 5. Where the original lies in the result. A picture as large as the result, so nothing has to be known of its margins: they don't agree with
+    //    anything, and that does no harm.
+    let bytes = |chw: &[f32]| (0..hw).into_par_iter().flat_map_iter(|i| (0..3).map(move |c| (chw[c * hw + i].clamp(0.0, 1.0) * 255.0).round() as u8)).collect::<Vec<u8>>();
+    let (original, painted) = (bytes(&source), bytes(output));
+    let pixels = |data| Pixels { data, width, height, channels: 3 };
+    let mut place = place_of(pixels(&original), pixels(&painted), [0.0; 2]);
+    let size = [width as f64, height as f64];
+    let px = place.off([width, height], [0.0; 2]);
+    let off = [px[0] / size[0], px[1] / size[1]];
+    let anew = place.blocks >= FEWEST_BLOCKS && (!place.found() || off[0].hypot(off[1]) > cfg.max_move);
+    // An outpaint's original comes back in any case, so where it was put is the best guess.
+    if anew && outpaint_mask.is_some() {
+        place.blocks = 0;
     }
+    let (sx, sy, tx, ty) = if place.blocks < FEWEST_BLOCKS || px[0].max(px[1]) <= 0.5 {
+        (1.0, 1.0, 0.0, 0.0)
+    } else {
+        let [tx, ty] = [0, 1].map(|c| 2.0 * place.shift[c] / size[c] + place.scale[c] - 1.0);
+        (place.scale[0], place.scale[1], tx, ty)
+    };
     let aligned_identity = sx == 1.0 && sy == 1.0 && tx == 0.0 && ty == 0.0;
     let scale = (sx * sy).sqrt();
     let shift = (tx * (width as f64) * 0.5, ty * (height as f64) * 0.5);
-    let corner = (((sx - 1.0).abs() + tx.abs()) * 0.5).hypot(((sy - 1.0).abs() + ty.abs()) * 0.5);
-    if corner > cfg.max_move {
-        return Ok(KeepPlan::Bypass { reason: "the framing changed".into(), scale, shift });
+    let left_alone = |reason: &str| Ok(KeepPlan::Bypass { reason: reason.into(), scale, shift });
+    if place.blocks >= FEWEST_BLOCKS {
+        if anew {
+            return left_alone("the framing changed");
+        }
+        if outpaint_mask.is_none() && place.scatter > cfg.max_scatter * width.max(height) as f64 {
+            return left_alone("the edit changed most of the picture");
+        }
     }
 
-    // 6. CIE76 Lab ΔE on normalized-masked Gaussian-blurred measurement images + channel
-    //    gain/offset fit strictly over valid interior pixels (`mask == 0`).
+    // 6. What changed evenly, and what in particular.
     let lab_source = rgb_to_lab_chw(
         &gaussian_blur_chw_masked(
             &small_source,
@@ -445,134 +459,6 @@ fn compute_keep_plan(
         sw,
     );
 
-    let mut still_indices = Vec::with_capacity(valid_count);
-    for i in 0..shw {
-        if !is_valid(i) {
-            continue;
-        }
-        let dl = lab_moved[i] - lab_source[i];
-        let da = lab_moved[shw + i] - lab_source[shw + i];
-        let db = lab_moved[2 * shw + i] - lab_source[2 * shw + i];
-        let de = (dl * dl + da * da + db * db).sqrt();
-        if de < cfg.still_delta_e {
-            still_indices.push(i);
-        }
-    }
-    if (still_indices.len() as f64 / valid_count as f64) < cfg.min_still {
-        return Ok(KeepPlan::Bypass {
-            reason: "the edit changed most of the picture".into(),
-            scale,
-            shift,
-        });
-    }
-
-    let n_still = still_indices.len() as f64;
-    let mut gain = [1.0_f64; 3];
-    let mut offset = [0.0_f64; 3];
-    for c in 0..3 {
-        let base = c * shw;
-        let mut mx = 0.0_f64;
-        let mut my = 0.0_f64;
-        for &i in &still_indices {
-            mx += f64::from(moved[base + i]);
-            my += f64::from(small_source[base + i]);
-        }
-        mx /= n_still;
-        my /= n_still;
-        let mut cov = 0.0_f64;
-        let mut var_x = 0.0_f64;
-        for &i in &still_indices {
-            let dx = f64::from(moved[base + i]) - mx;
-            let dy = f64::from(small_source[base + i]) - my;
-            cov += dx * dy;
-            var_x += dx * dx;
-        }
-        cov /= n_still;
-        var_x = (var_x / n_still).max(1e-6);
-        let g = (cov / var_x).clamp(0.8, 1.25);
-        gain[c] = g;
-        offset[c] = my - g * mx;
-    }
-
-    let mut corrected = vec![0.0_f32; 3 * shw];
-    let mut mean_moved = [0.0_f64; 3];
-    let mut mean_corr = [0.0_f64; 3];
-    for c in 0..3 {
-        let base = c * shw;
-        let g = gain[c] as f32;
-        let off = offset[c] as f32;
-        for i in 0..shw {
-            let mv = moved[base + i];
-            let cv = (mv * g + off).clamp(0.0, 1.0);
-            corrected[base + i] = cv;
-            if is_valid(i) {
-                mean_moved[c] += f64::from(mv);
-                mean_corr[c] += f64::from(cv);
-            }
-        }
-        mean_moved[c] /= valid_count as f64;
-        mean_corr[c] /= valid_count as f64;
-    }
-
-    let lab_mean_corr = rgb_pixel_to_lab([
-        mean_corr[0] as f32,
-        mean_corr[1] as f32,
-        mean_corr[2] as f32,
-    ]);
-    let lab_mean_moved = rgb_pixel_to_lab([
-        mean_moved[0] as f32,
-        mean_moved[1] as f32,
-        mean_moved[2] as f32,
-    ]);
-    let drift = {
-        let dl = f64::from(lab_mean_corr[0] - lab_mean_moved[0]);
-        let da = f64::from(lab_mean_corr[1] - lab_mean_moved[1]);
-        let db = f64::from(lab_mean_corr[2] - lab_mean_moved[2]);
-        (dl * dl + da * da + db * db).sqrt()
-    };
-    if drift > cfg.global_shift {
-        return Ok(KeepPlan::Bypass {
-            reason: format!("the colour moved by {drift:.0} ΔE, a relight"),
-            scale,
-            shift,
-        });
-    }
-
-    let lab_corr = rgb_to_lab_chw(
-        &gaussian_blur_chw_masked(
-            &corrected,
-            3,
-            sh,
-            sw,
-            cfg.blur_sigma,
-            valid_small.as_deref(),
-        )?,
-        sh,
-        sw,
-    );
-    // Also guard against zero-mean contrast/relight boosts (where mean RGB didn't move, e.g.
-    // opposite pink/cyan rim light or heavy S-curve contrast relight, yet per-pixel corrected
-    // Lab shifted significantly across the valid interior).
-    let mut sum_corr_shift = 0.0_f64;
-    for i in 0..shw {
-        if !is_valid(i) {
-            continue;
-        }
-        let dl = f64::from(lab_corr[i] - lab_moved[i]);
-        let da = f64::from(lab_corr[shw + i] - lab_moved[shw + i]);
-        let db = f64::from(lab_corr[2 * shw + i] - lab_moved[2 * shw + i]);
-        sum_corr_shift += (dl * dl + da * da + db * db).sqrt();
-    }
-    let pixel_drift = sum_corr_shift / valid_count as f64;
-    let effective_drift = drift.max(pixel_drift);
-    if effective_drift > cfg.global_shift {
-        return Ok(KeepPlan::Bypass {
-            reason: format!("the colour moved by {effective_drift:.0} ΔE, a relight"),
-            scale,
-            shift,
-        });
-    }
-
     // What the shift uncovers at an edge has nothing to compare: it goes with the nearest that has.
     let covered = |n: usize, scale: f64, shift: f64| -> Vec<usize> {
         let inside = |i: usize| (-1e-6..=(n - 1) as f64 + 1e-6).contains(&read_at_free(i, n, scale, shift));
@@ -580,22 +466,49 @@ fn compute_keep_plan(
         (0..n).map(|i| i.clamp(first, last)).collect()
     };
     let (rows, columns) = (covered(sh, sy, ty), covered(sw, sx, tx));
+    let nearest = |i: usize| rows[i / sw] * sw + columns[i % sw];
+
+    // Beyond an outpaint's mask everything is new, and that's no difference of the original's rim.
+    let within: Vec<f32> = moved.iter().zip(&small_source).enumerate().map(|(i, (new, own))| if is_valid(i % shw) { *new } else { *own }).collect();
+    let restructured = structure_differs(&small_source, &within, sh, sw);
+    let (even, whole) = even_change(&lab_source, &lab_moved, |i| is_valid(i) && nearest(i) == i && !restructured[i]);
+    let de_corr: Vec<f32> = (0..shw)
+        .map(|i| (0..3).map(|c| nearest(i) + c * shw).enumerate().map(|(c, i)| (lab_moved[i] - even[c][0] * lab_source[i] - even[c][1]).powi(2)).sum::<f32>().sqrt())
+        .collect();
+    let particular = mostly(sh, sw, |i| is_valid(i) && (restructured[nearest(i)] || de_corr[i] > OWN_COLOUR_DELTA_E));
+    let particular = particular.iter().filter(|p| **p).count() as f64 / valid_count as f64;
+    // An outpaint asks for the margin, so nothing within has to have changed.
+    if outpaint_mask.is_none() && (whole > cfg.even_delta_e || particular < cfg.in_particular) {
+        return left_alone("nothing changed but the whole picture evenly");
+    }
+    let restructured = mostly(sh, sw, |i| restructured[nearest(i)]);
+
     let mut core = vec![false; shw];
-    let mut de_corr = vec![0.0_f32; shw];
     let mut changed_count = 0usize;
     for i in 0..shw {
         if !is_valid(i) {
             continue;
         }
-        let at = rows[i / sw] * sw + columns[i % sw];
-        let dl = lab_corr[at] - lab_source[at];
-        let da = lab_corr[shw + at] - lab_source[shw + at];
-        let db = lab_corr[2 * shw + at] - lab_source[2 * shw + at];
-        let de = (dl * dl + da * da + db * db).sqrt();
-        de_corr[i] = de;
-        if de > cfg.changed_delta_e {
+        if restructured[i] || de_corr[i] > cfg.changed_delta_e {
             core[i] = true;
             changed_count += 1;
+        }
+    }
+    // What's kept is an area, not an island: a gap between changed parts that no disc twice as wide as the seam fits into goes with them. Else a new
+    // season would show the old water in round blotches.
+    let disc = ((4.0 * cfg.grow_fraction.max(0.0) * sh.max(sw) as f64) as f32).powi(2);
+    if outpaint_mask.is_none() && changed_count > 0 {
+        let deep: Vec<bool> = euclidean_distance_transform_sq(&core, sw, sh).iter().map(|d| *d >= disc).collect();
+        if !deep.contains(&true) {
+            return left_alone("the edit changed most of the picture");
+        }
+        let to_an_area = euclidean_distance_transform_sq(&deep, sw, sh);
+        core.iter_mut().zip(to_an_area).for_each(|(core, d)| *core |= d > disc);
+        changed_count = core.iter().filter(|c| **c).count();
+        let mut off: Vec<f32> = core.iter().zip(&de_corr).filter(|(core, _)| !**core).map(|(_, off)| *off).collect();
+        let middle = off.len() / 2;
+        if *off.select_nth_unstable_by(middle, f32::total_cmp).1 > cfg.fits_delta_e {
+            return left_alone("the edit changed most of the picture");
         }
     }
     if (changed_count as f64 / valid_count as f64) > cfg.global_fraction {
@@ -649,58 +562,11 @@ fn compute_keep_plan(
         }
     }
 
-    // 8. Optional CIE-Lab (D65) boundary-ring shade-matching (`cr-667`, `cr-709`):
-    //    Measure local `(ΔL*, Δa*, Δb*)` ONLY on genuinely still valid-interior pixels in the
-    //    outer transition ring (`!core && is_valid && core_pad < d <= total_reach && de_corr <
-    //    still_delta_e`). Require at least 16 still pixels (skip cleanly otherwise — never fall
-    //    back to non-still shadow/glow halos) and clamp per-channel shift to
-    //    `[-still_delta_e, still_delta_e]` (`[-6.0, 6.0]` default, matching `ideogram-4-6`).
-    let lab_shift = if cfg.shade_match && total_reach > 0.0 {
-        let outer_r = total_reach.max(1.0);
-        let outer_r_sq = outer_r * outer_r;
-        let inner_r_sq = core_pad * core_pad;
-        let min_ring_px = 16usize;
-        let max_ch_shift = cfg.still_delta_e.max(0.0);
-
-        let mut ring_count = 0usize;
-        let (mut sum_dl, mut sum_da, mut sum_db) = (0.0_f64, 0.0_f64, 0.0_f64);
-        for i in 0..shw {
-            if core[i]
-                || !is_valid(i)
-                || dist_sq[i] <= inner_r_sq
-                || dist_sq[i] > outer_r_sq
-                || de_corr[i] >= cfg.still_delta_e
-            {
-                continue;
-            }
-            let olab = rgb_pixel_to_lab([moved[i], moved[shw + i], moved[2 * shw + i]]);
-            let rlab = rgb_pixel_to_lab([
-                small_source[i],
-                small_source[shw + i],
-                small_source[2 * shw + i],
-            ]);
-            sum_dl += f64::from(rlab[0] - olab[0]);
-            sum_da += f64::from(rlab[1] - olab[1]);
-            sum_db += f64::from(rlab[2] - olab[2]);
-            ring_count += 1;
-        }
-
-        if ring_count >= min_ring_px {
-            let inv = 1.0 / ring_count as f64;
-            let dl = ((sum_dl * inv) as f32).clamp(-max_ch_shift, max_ch_shift);
-            let da = ((sum_da * inv) as f32).clamp(-max_ch_shift, max_ch_shift);
-            let db = ((sum_db * inv) as f32).clamp(-max_ch_shift, max_ch_shift);
-            if dl.abs() >= 0.05 || da.abs() >= 0.05 || db.abs() >= 0.05 {
-                Some([dl, da, db])
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    // 8. What the model painted over what is still the original's goes into the original's light.
+    let shade = cfg.shade_match.then(|| {
+        let still = |i: usize| !core[i] && is_valid(i) && de_corr[i] < cfg.still_delta_e;
+        Shade::of(&lab_source, &lab_moved, even, &de_corr, still, total_reach * 0.5, sh, sw)
+    }).transpose()?;
 
     // 9. Optional 2-band frequency blend inputs (compact 512 px low-pass residual + tight
     //    high-frequency smoothstep mask so outer feather pixels preserve 100% of original
@@ -738,9 +604,8 @@ fn compute_keep_plan(
                 continue;
             }
             let mut mrgb = [moved[i], moved[shw + i], moved[2 * shw + i]];
-            if let Some([dl, da, db]) = lab_shift {
-                let lab = rgb_pixel_to_lab(mrgb);
-                mrgb = lab_pixel_to_rgb([lab[0] + dl, lab[1] + da, lab[2] + db]);
+            if let Some(shade) = &shade {
+                mrgb = shade.without(mrgb, [small_source[i], small_source[shw + i], small_source[2 * shw + i]], [0, 1, 2, 3].map(|c| shade.near[c * shw + i]));
             }
             diff_small[i] = mrgb[0] - small_source[i];
             diff_small[shw + i] = mrgb[1] - small_source[shw + i];
@@ -784,6 +649,14 @@ fn compute_keep_plan(
             WarpMode::Bicubic,
         ))
     };
+    // How often the original has to be enlarged to cover the result.
+    let enlarged = (width as f64 / picture.width as f64).max(height as f64 / picture.height as f64);
+    let source = if enlarged > cfg.max_upscale {
+        let own = [height, width].map(|side| ((side as f64 / enlarged).round() as usize).max(1));
+        with_finer_detail(&source, warped_full.as_deref().unwrap_or(output), [height, width], own)?
+    } else {
+        source
+    };
     let mean_changed: f64 = if let Some(mask) = outpaint_mask {
         mask_full
             .iter()
@@ -801,7 +674,7 @@ fn compute_keep_plan(
         mask_full,
         mask_high_full,
         low_diff_small,
-        lab_shift,
+        shade,
         scale,
         shift,
         aligned_identity,
@@ -910,7 +783,7 @@ pub fn keep_unchanged_with_config(
             mask_full,
             mask_high_full,
             low_diff_small,
-            lab_shift,
+            shade,
             scale,
             shift,
             aligned_identity: _,
@@ -940,7 +813,7 @@ pub fn keep_unchanged_with_config(
                             width,
                             m_low,
                             m_high,
-                            lab_shift,
+                            shade.as_ref(),
                             low_diff_small.as_ref(),
                         )
                     };
@@ -1073,7 +946,7 @@ fn preserve_unchanged_rgb8_inner(
             mask_full,
             mask_high_full,
             low_diff_small,
-            lab_shift,
+            shade,
             scale,
             shift,
             aligned_identity,
@@ -1104,7 +977,7 @@ fn preserve_unchanged_rgb8_inner(
                             Some(mh) => mh[i].clamp(0.0, m_low),
                             None => m_low,
                         };
-                        if m_high >= 1.0 && aligned_identity && lab_shift.is_none() {
+                        if m_high >= 1.0 && aligned_identity && shade.is_none() {
                             dst.copy_from_slice(&output_rgb[i * 3..i * 3 + 3]);
                             continue;
                         }
@@ -1119,7 +992,7 @@ fn preserve_unchanged_rgb8_inner(
                             width,
                             m_low,
                             m_high,
-                            lab_shift,
+                            shade.as_ref(),
                             low_diff_small.as_ref(),
                         );
                         dst[0] = (blended[0] * 255.0).round() as u8;
@@ -1427,7 +1300,7 @@ fn blend_pixel_rgb01(
     width: usize,
     m_low: f32,
     m_high: f32,
-    lab_shift: Option<[f32; 3]>,
+    shade: Option<&Shade>,
     low_diff_small: Option<&(Vec<f32>, usize, usize)>,
 ) -> [f32; 3] {
     let mut wv = [
@@ -1435,9 +1308,9 @@ fn blend_pixel_rgb01(
         warped[hw + i].clamp(0.0, 1.0),
         warped[2 * hw + i].clamp(0.0, 1.0),
     ];
-    if let Some([dl, da, db]) = lab_shift {
-        let lab = rgb_pixel_to_lab(wv);
-        wv = lab_pixel_to_rgb([lab[0] + dl, lab[1] + da, lab[2] + db]);
+    if let Some(shade) = shade {
+        let near = sample_bilinear_chw(&shade.near, shade.h, shade.w, y, x, height, width);
+        wv = shade.without(wv, [source[i], source[hw + i], source[2 * hw + i]], near);
     }
     if m_high >= 1.0 {
         return wv;
@@ -1989,7 +1862,7 @@ pub(crate) fn euclidean_distance_transform_sq(core: &[bool], w: usize, h: usize)
 /// On-the-fly half-pixel bilinear sample of a compact `[3, sh, sw]` plane at full-canvas `(y, x)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn sample_bilinear_chw(
+fn sample_bilinear_chw<const C: usize>(
     planes: &[f32],
     sh: usize,
     sw: usize,
@@ -1997,7 +1870,7 @@ fn sample_bilinear_chw(
     ox: usize,
     out_h: usize,
     out_w: usize,
-) -> [f32; 3] {
+) -> [f32; C] {
     let shw = sh * sw;
     let fy = (((oy as f64 + 0.5) * (sh as f64 / out_h as f64)) - 0.5).clamp(0.0, (sh - 1) as f64);
     let fx = (((ox as f64 + 0.5) * (sw as f64 / out_w as f64)) - 0.5).clamp(0.0, (sw - 1) as f64);
@@ -2011,8 +1884,8 @@ fn sample_bilinear_chw(
     let i01 = y0 * sw + x1;
     let i10 = y1 * sw + x0;
     let i11 = y1 * sw + x1;
-    let mut out = [0.0_f32; 3];
-    for c in 0..3 {
+    let mut out = [0.0_f32; C];
+    for c in 0..C {
         let base = c * shw;
         let top = planes[base + i00] + (planes[base + i01] - planes[base + i00]) * wx;
         let bot = planes[base + i10] + (planes[base + i11] - planes[base + i10]) * wx;
@@ -2085,15 +1958,6 @@ pub(crate) fn edge_map(gray: &[f32], h: usize, w: usize, window: bool, hann_h: &
     e
 }
 
-fn hann_window_periodic(n: usize) -> Vec<f32> {
-    if n <= 1 {
-        return vec![1.0; n];
-    }
-    (0..n)
-        .map(|i| (0.5 * (1.0 - (2.0 * PI * i as f64 / n as f64).cos())) as f32)
-        .collect()
-}
-
 /// Normalized Pearson correlation of two edge maps inside a 4% border margin (`keep.py::_match`).
 pub(crate) fn match_edges(a: &[f32], b: &[f32], h: usize, w: usize) -> f64 {
     let raw_m = ((0.04 * (h.max(w) as f64)).round() as usize).max(1);
@@ -2131,627 +1995,146 @@ pub(crate) fn match_edges(a: &[f32], b: &[f32], h: usize, w: usize) -> f64 {
     dot / denom
 }
 
-/// Phase-correlation alignment over isotropic (`1 + step/400`, `step in -12..=12`) and per-axis
-/// (`±15/1000`) scales (`keep.py::_align`), optionally masked to valid interior pixels so
-/// synthetic outpaint borders (`White` / `EdgeSmear`) never dominate phase correlation (`cr-709`).
-fn align_edges_masked(
-    picture_rgb: &[f32],
-    output_rgb: &[f32],
+/// What the model's drift did to the light, to be taken out of its own pixels: what changed evenly, and near what's kept also the rest of the
+/// difference there. One shift for all wouldn't do: a wall that got lighter would shine around a jacket that didn't. Only what is still the original's
+/// is changed: a new white background stays white.
+struct Shade {
+    even: [[f32; 2]; 3],
+    /// `[4, h, w]`: the rest (Lab), and how much of a place is still the original's.
+    near: Vec<f32>,
     h: usize,
     w: usize,
-    valid: Option<&[bool]>,
-) -> (f64, f64, f64, f64, f64) {
-    let Some(valid) = valid else {
-        return align_edges(picture_rgb, output_rgb, h, w);
-    };
+}
 
-    // Only keep forward-difference edge pixels whose 3-point stencil `(x,y), (x+1,y), (x,y+1)`
-    // lies strictly inside `valid`, guaranteeing zero synthetic border step energy.
-    let hw = h * w;
-    let mut valid_edge = vec![false; hw];
-    let mut valid_edge_count = 0usize;
-    let (mut min_x, mut max_x, mut min_y, mut max_y) = (w, 0usize, h, 0usize);
-    for y in 0..h.saturating_sub(1) {
-        let row = y * w;
-        let next_row = (y + 1) * w;
-        for x in 0..w.saturating_sub(1) {
-            if valid[row + x] && valid[row + x + 1] && valid[next_row + x] {
-                valid_edge[row + x] = true;
-                valid_edge_count += 1;
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
+impl Shade {
+    #[allow(clippy::too_many_arguments)]
+    fn of(source: &[f32], moved: &[f32], even: [[f32; 2]; 3], off: &[f32], still: impl Fn(usize) -> bool, sigma: f32, h: usize, w: usize) -> Result<Self> {
+        /// So little of what's kept around it, and the even change alone counts.
+        const LITTLE: f32 = 0.02;
+        let hw = h * w;
+        let mut planes = vec![0.0_f32; 4 * hw];
+        for i in (0..hw).filter(|&i| still(i)) {
+            for c in 0..3 {
+                planes[c * hw + i] = (source[c * hw + i] - (moved[c * hw + i] - even[c][1]) / even[c][0]).clamp(-KEEP_STILL_DELTA_E, KEEP_STILL_DELTA_E);
             }
+            planes[3 * hw + i] = 1.0;
         }
-    }
-    if valid_edge_count < 16 {
-        return (1.0, 1.0, 0.0, 0.0, 0.0);
+        let mut shade = Self { even, near: gaussian_blur_chw(&planes, 4, h, w, sigma.max(0.5))?, h, w };
+        for i in 0..3 * hw {
+            shade.near[i] /= shade.near[3 * hw + i % hw] + LITTLE;
+        }
+        for i in 0..hw {
+            shade.near[3 * hw + i] = Self::still(off[i]);
+        }
+        Ok(shade)
     }
 
-    let box_h = max_y - min_y + 1;
-    let box_w = max_x - min_x + 1;
-    let hann_h = hann_window_periodic(box_h);
-    let hann_w = hann_window_periodic(box_w);
+    /// 1 for the original's, 0 for what is new.
+    fn still(off: f32) -> f32 {
+        ((NEW_DELTA_E - off) / (NEW_DELTA_E - KEEP_CHANGED_DELTA_E)).clamp(0.0, 1.0)
+    }
 
-    let edge_map_masked = |gray: &[f32], window: bool| -> Vec<f32> {
-        let mut e = vec![0.0_f32; hw];
-        let mut sum = 0.0_f64;
-        for y in min_y..=max_y {
-            let row = y * w;
-            for x in min_x..=max_x {
-                let i = row + x;
-                if !valid_edge[i] {
-                    continue;
-                }
-                let gx = gray[i + 1] - gray[i];
-                let gy = gray[(y + 1) * w + x] - gray[i];
-                let mag = (gx * gx + gy * gy).sqrt();
-                e[i] = mag;
-                sum += f64::from(mag);
-            }
-        }
-        if !window {
-            return e;
-        }
-        let mean = (sum / valid_edge_count as f64) as f32;
-        for y in min_y..=max_y {
-            let row = y * w;
-            let hh = hann_h[y - min_y];
-            for x in min_x..=max_x {
-                let i = row + x;
-                if valid_edge[i] {
-                    e[i] = (e[i] - mean) * hh * hann_w[x - min_x];
-                }
-            }
-        }
-        e
-    };
+    /// `rgb` lies over `source` and has `near` around it. If the place is still the original's or the pixel itself is, it goes into the original's light.
+    fn without(&self, rgb: [f32; 3], source: [f32; 3], near: [f32; 4]) -> [f32; 3] {
+        let (lab, own) = (rgb_pixel_to_lab(rgb), rgb_pixel_to_lab(source));
+        let back: [f32; 3] = std::array::from_fn(|c| (lab[c] - self.even[c][1]) / self.even[c][0] + near[c]);
+        let off = (0..3).map(|c| (back[c] - own[c]).powi(2)).sum::<f32>().sqrt();
+        let part = near[3].max(Self::still(off));
+        if part <= 0.0 { rgb } else { lab_pixel_to_rgb(std::array::from_fn(|c| lab[c] + (back[c] - lab[c]) * part)) }
+    }
+}
 
-    let match_edges_masked = |a: &[f32], b: &[f32]| -> f64 {
-        let mut sum_a = 0.0_f64;
-        let mut sum_b = 0.0_f64;
-        for y in min_y..=max_y {
-            let row = y * w;
-            for x in min_x..=max_x {
-                let i = row + x;
-                if valid_edge[i] {
-                    sum_a += f64::from(a[i]);
-                    sum_b += f64::from(b[i]);
-                }
-            }
-        }
-        let mean_a = sum_a / valid_edge_count as f64;
-        let mean_b = sum_b / valid_edge_count as f64;
-        let mut dot = 0.0_f64;
-        let mut na2 = 0.0_f64;
-        let mut nb2 = 0.0_f64;
-        for y in min_y..=max_y {
-            let row = y * w;
-            for x in min_x..=max_x {
-                let i = row + x;
-                if valid_edge[i] {
-                    let da = f64::from(a[i]) - mean_a;
-                    let db = f64::from(b[i]) - mean_b;
-                    dot += da * db;
-                    na2 += da * da;
-                    nb2 += db * db;
-                }
-            }
-        }
-        let denom = (na2.sqrt() * nb2.sqrt()).max(1e-9);
-        dot / denom
-    };
-
-    let pic_gray = mean_rgb_gray(picture_rgb, h, w);
-    let out_gray = mean_rgb_gray(output_rgb, h, w);
-    let windowed = edge_map_masked(&pic_gray, true);
-    let edges = edge_map_masked(&pic_gray, false);
-
-    let fft2 = Fft2dPlan::new(h, w);
-    let mut init_scratch = Fft2dScratch::new(&fft2);
-    let fft_a = fft2.forward_real(&windowed, &mut init_scratch);
-
-    let eval_stage = |candidates: &[(f64, f64)], best: &mut (f64, f64, f64, f64, f64)| {
-        let results: Vec<(f64, f64, f64, f64, f64)> = candidates
-            .par_iter()
-            .map_init(
-                || Fft2dScratch::new(&fft2),
-                |scratch, &(sx, sy)| {
-                    let w_gray = warp_chw(&out_gray, 1, h, w, sx, sy, 0.0, 0.0, WarpMode::Bilinear);
-                    let b_win = edge_map_masked(&w_gray, true);
-                    let (_peak, dy, dx) = phase_correlate(&fft2, scratch, &fft_a, &b_win);
-                    let tx = -2.0 * dx / (w as f64) * sx;
-                    let ty = -2.0 * dy / (h as f64) * sy;
-                    let aligned_gray =
-                        warp_chw(&out_gray, 1, h, w, sx, sy, tx, ty, WarpMode::Bilinear);
-                    let aligned_edges = edge_map_masked(&aligned_gray, false);
-                    let score = match_edges_masked(&edges, &aligned_edges);
-                    (score, sx, sy, tx, ty)
-                },
-            )
-            .collect();
-        for cand in results {
-            if cand.0 > best.0 {
-                *best = cand;
-            }
-        }
-    };
-
-    let mut best = (f64::NEG_INFINITY, 1.0, 1.0, 0.0, 0.0);
-    let iso_candidates: Vec<(f64, f64)> = (-12..=12)
-        .map(|step| {
-            let scale = 1.0 + (step as f64) / 400.0;
-            (scale, scale)
+/// Where most of the 5 by 5 pixels around one are so. A single one that is stands for nothing.
+fn mostly(h: usize, w: usize, is: impl Fn(usize) -> bool) -> Vec<bool> {
+    let sums = Sums::of(w, h, |i| f64::from(u8::from(is(i))));
+    (0..w * h)
+        .map(|i| {
+            let ([x0, x1], [y0, y1]) = (around(i % w, w, 2), around(i / w, h, 2));
+            sums.within(x0, y0, x1, y1) > 0.6 * ((x1 - x0) * (y1 - y0)) as f64
         })
-        .collect();
-    eval_stage(&iso_candidates, &mut best);
-
-    let (base_x, base_y) = (best.1, best.2);
-    let x_candidates: Vec<(f64, f64)> = (-15..=15)
-        .filter(|&step| step != 0)
-        .map(|step| (base_x + (step as f64) / 1000.0, base_y))
-        .collect();
-    eval_stage(&x_candidates, &mut best);
-
-    let (base_x2, base_y2) = (best.1, best.2);
-    let y_candidates: Vec<(f64, f64)> = (-15..=15)
-        .filter(|&step| step != 0)
-        .map(|step| (base_x2, base_y2 + (step as f64) / 1000.0))
-        .collect();
-    eval_stage(&y_candidates, &mut best);
-
-    let still = match_edges_masked(&edges, &edge_map_masked(&out_gray, false));
-    (best.1, best.2, best.3, best.4, best.0 - still)
+        .collect()
 }
 
-/// Phase-correlation alignment over isotropic (`1 + step/400`, `step in -12..=12`) and per-axis
-/// (`±15/1000`) scales (`keep.py::_align`).
-fn align_edges(picture_rgb: &[f32], output_rgb: &[f32], h: usize, w: usize) -> (f64, f64, f64, f64, f64) {
-    let hann_h = hann_window_periodic(h);
-    let hann_w = hann_window_periodic(w);
-    let pic_gray = mean_rgb_gray(picture_rgb, h, w);
-    let out_gray = mean_rgb_gray(output_rgb, h, w);
-    let windowed = edge_map(&pic_gray, h, w, true, &hann_h, &hann_w);
-    let edges = edge_map(&pic_gray, h, w, false, &hann_h, &hann_w);
+/// The pixels up to `reach` from `at` on a side of `n`, from the first to beyond the last.
+fn around(at: usize, n: usize, reach: usize) -> [usize; 2] {
+    [at.saturating_sub(reach), (at + reach + 1).min(n)]
+}
 
-    let fft2 = Fft2dPlan::new(h, w);
-    let mut init_scratch = Fft2dScratch::new(&fft2);
-    let fft_a = fft2.forward_real(&windowed, &mut init_scratch);
-
-    let eval_stage = |candidates: &[(f64, f64)], best: &mut (f64, f64, f64, f64, f64)| {
-        let results: Vec<(f64, f64, f64, f64, f64)> = candidates
-            .par_iter()
-            .map_init(
-                || Fft2dScratch::new(&fft2),
-                |scratch, &(sx, sy)| {
-                    let w_gray = warp_chw(&out_gray, 1, h, w, sx, sy, 0.0, 0.0, WarpMode::Bilinear);
-                    let b_win = edge_map(&w_gray, h, w, true, &hann_h, &hann_w);
-                    let (_peak, dy, dx) = phase_correlate(&fft2, scratch, &fft_a, &b_win);
-                    let tx = -2.0 * dx / (w as f64) * sx;
-                    let ty = -2.0 * dy / (h as f64) * sy;
-                    let aligned_gray =
-                        warp_chw(&out_gray, 1, h, w, sx, sy, tx, ty, WarpMode::Bilinear);
-                    let aligned_edges = edge_map(&aligned_gray, h, w, false, &hann_h, &hann_w);
-                    let score = match_edges(&edges, &aligned_edges, h, w);
-                    (score, sx, sy, tx, ty)
-                },
-            )
-            .collect();
-        // Deterministic strictly-greater reduction in exact candidate order.
-        for cand in results {
-            if cand.0 > best.0 {
-                *best = cand;
-            }
-        }
-    };
-
-    // 1. Isotropic scale search: 1 + step / 400 for step in -12..=12.
-    let mut best = (f64::NEG_INFINITY, 1.0, 1.0, 0.0, 0.0);
-    let iso_candidates: Vec<(f64, f64)> = (-12..=12)
-        .map(|step| {
-            let scale = 1.0 + (step as f64) / 400.0;
-            (scale, scale)
+/// Around each pixel, up to `reach` away: how much the brighter-structured of two planes varies, and how alike the two run, from -1 to 1, whatever
+/// light they're in.
+fn alike(a: &[f64], b: &[f64], h: usize, w: usize, reach: usize) -> Vec<(f64, f64)> {
+    let sums: Vec<Sums> = (0..5).into_par_iter().map(|k| Sums::of(w, h, |i| match k { 0 => a[i], 1 => b[i], 2 => a[i] * a[i], 3 => b[i] * b[i], _ => a[i] * b[i] })).collect();
+    (0..h * w)
+        .into_par_iter()
+        .map(|i| {
+            let ([x0, x1], [y0, y1]) = (around(i % w, w, reach), around(i / w, h, reach));
+            let mean = |k: usize| sums[k].within(x0, y0, x1, y1) / ((x1 - x0) * (y1 - y0)) as f64;
+            let (of_a, of_b) = (mean(2) - mean(0) * mean(0), mean(3) - mean(1) * mean(1));
+            (of_a.max(of_b), (mean(4) - mean(0) * mean(1)) / (of_a.max(1e-3) * of_b.max(1e-3)).sqrt())
         })
+        .collect()
+}
+
+/// The brightness (L*) of `[3, n]` sRGB.
+fn brightness(rgb: &[f32]) -> Vec<f64> {
+    let n = rgb.len() / 3;
+    (0..n).into_par_iter().map(|i| f64::from(rgb_pixel_to_lab([rgb[i], rgb[n + i], rgb[2 * n + i]])[0])).collect()
+}
+
+/// Where light and dark lie differently in two pictures (`[3, h, w]` sRGB), whatever light or colour each is in. Where neither has any structure, a
+/// wall or a sky, nothing differs.
+fn structure_differs(a: &[f32], b: &[f32], h: usize, w: usize) -> Vec<bool> {
+    /// The least that brightness has to vary to be a structure.
+    const STRUCTURE: f64 = 9.0;
+    const ALIKE: f64 = 0.35;
+    alike(&brightness(a), &brightness(b), h, w, 6).into_iter().map(|(varies, alike)| varies > STRUCTURE && alike < ALIKE).collect()
+}
+
+/// `enlarged` (`[3, h, w]` sRGB) is an original enlarged from the size `own`. Scaled down to that again it stays the original; what's finer comes from
+/// `painted`, as far as the two agree: a model that painted its own letters doesn't get them in.
+fn with_finer_detail(enlarged: &[f32], painted: &[f32], [h, w]: [usize; 2], own: [usize; 2]) -> Result<Vec<f32>> {
+    let down = |v: &[f32]| crate::resize::resize_area_chw_f32(v, 3, h, w, own[0], own[1]);
+    let coarse = down(enlarged)?;
+    let agrees: Vec<f32> = alike(&brightness(&coarse), &brightness(&down(painted)?), own[0], own[1], 2)
+        .into_iter()
+        .map(|(varies, alike)| if varies < 2.5 { 1.0 } else { ((alike - 0.6) / 0.3).clamp(0.0, 1.0) as f32 })
         .collect();
-    eval_stage(&iso_candidates, &mut best);
-
-    // 2. Per-axis X refinement: ±15 / 1000.
-    let base_x = best.1;
-    let base_y = best.2;
-    let x_candidates: Vec<(f64, f64)> = (-15..=15)
-        .filter(|&step| step != 0)
-        .map(|step| (base_x + (step as f64) / 1000.0, base_y))
-        .collect();
-    eval_stage(&x_candidates, &mut best);
-
-    // 3. Per-axis Y refinement: ±15 / 1000.
-    let base_x2 = best.1;
-    let base_y2 = best.2;
-    let y_candidates: Vec<(f64, f64)> = (-15..=15)
-        .filter(|&step| step != 0)
-        .map(|step| (base_x2, base_y2 + (step as f64) / 1000.0))
-        .collect();
-    eval_stage(&y_candidates, &mut best);
-
-    let still = match_edges(&edges, &edge_map(&out_gray, h, w, false, &hann_h, &hann_w), h, w);
-    (best.1, best.2, best.3, best.4, best.0 - still)
+    let mut finer = painted.to_vec();
+    for _ in 0..3 {
+        let missing: Vec<f32> = coarse.iter().zip(down(&finer)?).map(|(is, now)| is - now).collect();
+        let missing = crate::resize::bilinear_interpolate_planes_f32(&missing, 3, own[0], own[1], h, w, false)?;
+        finer.iter_mut().zip(missing).for_each(|(v, by)| *v = (*v + by).clamp(0.0, 1.0));
+    }
+    let agrees = crate::resize::bilinear_interpolate_planes_f32(&agrees, 1, own[0], own[1], h, w, false)?;
+    Ok(enlarged.iter().zip(&finer).enumerate().map(|(i, (own, finer))| own + (finer - own) * agrees[i % (h * w)]).collect())
 }
 
-fn phase_correlate(
-    fft2: &Fft2dPlan,
-    scratch: &mut Fft2dScratch,
-    fft_a: &[Complex32],
-    b: &[f32],
-) -> (f64, f64, f64) {
-    fft2.forward_real_into(b, scratch);
-    for (slot, &a) in scratch.spec.iter_mut().zip(fft_a.iter()) {
-        // cross = A * conj(B)
-        let cross = a.mul(slot.conj());
-        let mag_sq = cross.re * cross.re + cross.im * cross.im;
-        let mag = if mag_sq.is_finite() {
-            mag_sq.sqrt().max(1e-9_f32)
-        } else {
-            cross.re.hypot(cross.im).max(1e-9_f32)
-        };
-        let inv_mag = 1.0_f32 / mag;
-        *slot = Complex32::new(cross.re * inv_mag, cross.im * inv_mag);
-    }
-    fft2.inverse_to_real(scratch);
-
-    let ph = fft2.ph;
-    let pw = fft2.pw;
-    let real_out = &scratch.real_out;
-
-    let mut best_idx = 0usize;
-    let mut best_val = f32::NEG_INFINITY;
-    for (idx, &v) in real_out.iter().enumerate() {
-        if v > best_val {
-            best_val = v;
-            best_idx = idx;
+/// What was done to all of a picture alike (Lab, `[3, n]`), over the pixels that `counts` names: each channel times and plus something. Only a slight
+/// change is one, and what fits it worse counts less: else a marker that went from yellow to blue, the only yellow thing, would be explained by it.
+/// And how far the pixels moved, in ΔE, the median.
+fn even_change(from: &[f32], to: &[f32], counts: impl Fn(usize) -> bool) -> ([[f32; 2]; 3], f32) {
+    /// So far off, in ΔE, a pixel counts half.
+    const HALF: f64 = 4.0;
+    let n = from.len() / 3;
+    let counted: Vec<usize> = (0..n).filter(|&i| counts(i)).collect();
+    let mut line = [[1.0_f32, 0.0]; 3];
+    let off = |line: &[[f32; 2]; 3], i: usize| (0..3).map(|c| (to[c * n + i] - line[c][0] * from[c * n + i] - line[c][1]).powi(2)).sum::<f32>().sqrt();
+    let mut moved: Vec<f32> = counted.iter().map(|&i| off(&line, i)).collect();
+    let middle = moved.len() / 2;
+    let Some(whole) = (!moved.is_empty()).then(|| *moved.select_nth_unstable_by(middle, f32::total_cmp).1) else { return (line, 0.0) };
+    for _ in 0..8 {
+        let weight: Vec<f64> = counted.iter().map(|&i| 1.0 / (1.0 + (f64::from(off(&line, i)) / HALF).powi(2))).collect();
+        let all: f64 = weight.iter().sum();
+        for (c, line) in line.iter_mut().enumerate() {
+            let mean = |v: &dyn Fn(usize) -> f64| counted.iter().zip(&weight).map(|(&i, w)| w * v(c * n + i)).sum::<f64>() / all;
+            let (x, y) = (mean(&|i| f64::from(from[i])), mean(&|i| f64::from(to[i])));
+            let (xy, xx) = (mean(&|i| (f64::from(from[i]) - x) * (f64::from(to[i]) - y)), mean(&|i| (f64::from(from[i]) - x).powi(2)));
+            // The 1.0 keeps a picture of a single brightness at "times one".
+            let times = ((xy + 1.0) / (xx + 1.0)).clamp(0.8, 1.25);
+            *line = [times as f32, (y - times * x) as f32];
         }
     }
-    let y = best_idx / pw;
-    let x = best_idx % pw;
-
-    let vertex = |before: f64, at: f64, after: f64| -> f64 {
-        let bend = before - 2.0 * at + after;
-        if bend >= 0.0 {
-            0.0
-        } else {
-            0.5 * (before - after) / bend
-        }
-    };
-
-    let y_prev = (y + ph - 1) % ph;
-    let y_next = (y + 1) % ph;
-    let x_prev = (x + pw - 1) % pw;
-    let x_next = (x + 1) % pw;
-
-    let mut dy = y as f64
-        + vertex(
-            f64::from(real_out[y_prev * pw + x]),
-            f64::from(real_out[y * pw + x]),
-            f64::from(real_out[y_next * pw + x]),
-        );
-    let mut dx = x as f64
-        + vertex(
-            f64::from(real_out[y * pw + x_prev]),
-            f64::from(real_out[y * pw + x]),
-            f64::from(real_out[y * pw + x_next]),
-        );
-    if dy > (ph as f64) * 0.5 {
-        dy -= ph as f64;
-    }
-    if dx > (pw as f64) * 0.5 {
-        dx -= pw as f64;
-    }
-    (f64::from(best_val), dy, dx)
-}
-
-// ============================================================================
-// Pure-Rust Safe Power-of-2 Zero-Padded f32 2D Real FFT (Cooley-Tukey Radix-2)
-// ============================================================================
-
-#[derive(Clone, Copy, Debug, Default)]
-struct Complex32 {
-    re: f32,
-    im: f32,
-}
-
-impl Complex32 {
-    #[inline]
-    const fn new(re: f32, im: f32) -> Self {
-        Self { re, im }
-    }
-
-    #[inline]
-    fn add(self, o: Self) -> Self {
-        Self::new(self.re + o.re, self.im + o.im)
-    }
-
-    #[inline]
-    fn sub(self, o: Self) -> Self {
-        Self::new(self.re - o.re, self.im - o.im)
-    }
-
-    #[inline]
-    fn mul(self, o: Self) -> Self {
-        Self::new(
-            self.re * o.re - self.im * o.im,
-            self.re * o.im + self.im * o.re,
-        )
-    }
-
-    #[inline]
-    fn conj(self) -> Self {
-        Self::new(self.re, -self.im)
-    }
-}
-
-struct Radix2PlanF32 {
-    n: usize,
-    bit_rev: Vec<usize>,
-    /// Per-stage contiguous twiddles starting at stage `len = 8` (stages 2 and 4 are multiply-free).
-    stage_twiddles_fwd: Vec<Complex32>,
-    stage_twiddles_inv: Vec<Complex32>,
-}
-
-impl Radix2PlanF32 {
-    fn new(n: usize) -> Self {
-        debug_assert!(n.is_power_of_two());
-        let bits = n.trailing_zeros();
-        let bit_rev: Vec<usize> = (0..n)
-            .map(|i| {
-                if bits == 0 {
-                    0
-                } else {
-                    i.reverse_bits() >> (usize::BITS - bits)
-                }
-            })
-            .collect();
-        let mut stage_twiddles_fwd = Vec::with_capacity(n);
-        let mut stage_twiddles_inv = Vec::with_capacity(n);
-        let mut len = 8usize;
-        while len <= n {
-            let half = len / 2;
-            for k in 0..half {
-                let angle = -2.0 * PI * (k as f64) / (len as f64);
-                let (s, c) = angle.sin_cos();
-                stage_twiddles_fwd.push(Complex32::new(c as f32, s as f32));
-                stage_twiddles_inv.push(Complex32::new(c as f32, -s as f32));
-            }
-            len <<= 1;
-        }
-        Self {
-            n,
-            bit_rev,
-            stage_twiddles_fwd,
-            stage_twiddles_inv,
-        }
-    }
-
-    fn execute(&self, data: &mut [Complex32], inverse: bool) {
-        let n = self.n;
-        if n <= 1 {
-            return;
-        }
-        for (i, &rev) in self.bit_rev.iter().enumerate() {
-            if i < rev {
-                data.swap(i, rev);
-            }
-        }
-        // Stage len = 2 (twiddle = 1).
-        for chunk in data.chunks_exact_mut(2) {
-            let u = chunk[0];
-            let v = chunk[1];
-            chunk[0] = u.add(v);
-            chunk[1] = u.sub(v);
-        }
-        // Stage len = 4 (twiddles = 1, ±i).
-        if n >= 4 {
-            let sign = if inverse { 1.0_f32 } else { -1.0_f32 };
-            for chunk in data.chunks_exact_mut(4) {
-                let u0 = chunk[0];
-                let v0 = chunk[2];
-                let u1 = chunk[1];
-                let raw_v1 = chunk[3];
-                let v1 = Complex32::new(-sign * raw_v1.im, sign * raw_v1.re);
-                chunk[0] = u0.add(v0);
-                chunk[2] = u0.sub(v0);
-                chunk[1] = u1.add(v1);
-                chunk[3] = u1.sub(v1);
-            }
-        }
-        // Stages len = 8 ..= n with contiguous per-stage twiddles.
-        let twiddles = if inverse {
-            &self.stage_twiddles_inv
-        } else {
-            &self.stage_twiddles_fwd
-        };
-        let mut tw_offset = 0usize;
-        let mut len = 8usize;
-        while len <= n {
-            let half = len / 2;
-            let stage_tw = &twiddles[tw_offset..tw_offset + half];
-            for chunk in data.chunks_exact_mut(len) {
-                let (lo, hi) = chunk.split_at_mut(half);
-                for ((u_slot, v_slot), &w) in lo.iter_mut().zip(hi.iter_mut()).zip(stage_tw.iter())
-                {
-                    let u = *u_slot;
-                    let v = v_slot.mul(w);
-                    *u_slot = u.add(v);
-                    *v_slot = u.sub(v);
-                }
-            }
-            tw_offset += half;
-            len <<= 1;
-        }
-        if inverse {
-            let inv_n = 1.0_f32 / (n as f32);
-            for c in data.iter_mut() {
-                c.re *= inv_n;
-                c.im *= inv_n;
-            }
-        }
-    }
-}
-
-/// Reusable per-thread scratch buffers for [`Fft2dPlan`].
-struct Fft2dScratch {
-    row_buf: Vec<Complex32>,
-    /// Column-major half-spectrum `[half_w, col_stride]` where only `0..ph` per column is active.
-    spec: Vec<Complex32>,
-    /// Output spatial grid `[ph, pw]` for inverse real FFT.
-    real_out: Vec<f32>,
-}
-
-impl Fft2dScratch {
-    fn new(plan: &Fft2dPlan) -> Self {
-        Self {
-            row_buf: vec![Complex32::default(); plan.pw],
-            spec: vec![Complex32::default(); plan.half_w * plan.col_stride],
-            real_out: vec![0.0_f32; plan.ph * plan.pw],
-        }
-    }
-}
-
-/// Immutable, `Sync` power-of-2 zero-padded `f32` 2D Real FFT plan (`rfft2` / `irfft2`).
-///
-/// Exploits 2-real-rows-per-complex-FFT packing, Hermitian half-spectrum columns (`pw/2 + 1`),
-/// skipped zero-padded forward rows (`h..ph`), and L1-conflict-free column stride (`ph + 4`).
-struct Fft2dPlan {
-    h: usize,
-    w: usize,
-    ph: usize,
-    pw: usize,
-    half_w: usize,
-    col_stride: usize,
-    row_plan: Radix2PlanF32,
-    col_plan: Radix2PlanF32,
-}
-
-impl Fft2dPlan {
-    fn new(h: usize, w: usize) -> Self {
-        let ph = h.next_power_of_two().max(2);
-        let pw = w.next_power_of_two().max(2);
-        let half_w = pw / 2 + 1;
-        // Pad column stride by +4 (32 bytes) to avoid 4 KiB L1 cache-set aliasing across columns.
-        let col_stride = ph + 4;
-        Self {
-            h,
-            w,
-            ph,
-            pw,
-            half_w,
-            col_stride,
-            row_plan: Radix2PlanF32::new(pw),
-            col_plan: Radix2PlanF32::new(ph),
-        }
-    }
-
-    fn forward_real(&self, input: &[f32], scratch: &mut Fft2dScratch) -> Vec<Complex32> {
-        self.forward_real_into(input, scratch);
-        scratch.spec.clone()
-    }
-
-    fn forward_real_into(&self, input: &[f32], scratch: &mut Fft2dScratch) {
-        let (h, w, ph, pw, half_w, col_stride) =
-            (self.h, self.w, self.ph, self.pw, self.half_w, self.col_stride);
-        scratch.spec.fill(Complex32::default());
-
-        // 1. Pack 2 real rows per complex 1D FFT; rows `h..ph` are zero and skipped!
-        let mut y = 0usize;
-        while y < h {
-            let has_second = y + 1 < h;
-            let row0 = &input[y * w..(y + 1) * w];
-            if has_second {
-                let row1 = &input[(y + 1) * w..(y + 2) * w];
-                for x in 0..w {
-                    scratch.row_buf[x] = Complex32::new(row0[x], row1[x]);
-                }
-            } else {
-                for x in 0..w {
-                    scratch.row_buf[x] = Complex32::new(row0[x], 0.0);
-                }
-            }
-            for slot in &mut scratch.row_buf[w..pw] {
-                *slot = Complex32::default();
-            }
-            self.row_plan.execute(&mut scratch.row_buf, false);
-
-            // Unpack Hermitian spectra X0[0..=pw/2] and X1[0..=pw/2] into column-major `spec`.
-            let z0 = scratch.row_buf[0];
-            scratch.spec[y] = Complex32::new(z0.re, 0.0);
-            if has_second {
-                scratch.spec[y + 1] = Complex32::new(z0.im, 0.0);
-            }
-            let half = pw / 2;
-            let z_mid = scratch.row_buf[half];
-            scratch.spec[half * col_stride + y] = Complex32::new(z_mid.re, 0.0);
-            if has_second {
-                scratch.spec[half * col_stride + y + 1] = Complex32::new(z_mid.im, 0.0);
-            }
-            for u in 1..half {
-                let zu = scratch.row_buf[u];
-                let zn = scratch.row_buf[pw - u];
-                let col_base = u * col_stride;
-                scratch.spec[col_base + y] =
-                    Complex32::new(0.5 * (zu.re + zn.re), 0.5 * (zu.im - zn.im));
-                if has_second {
-                    scratch.spec[col_base + y + 1] =
-                        Complex32::new(0.5 * (zu.im + zn.im), 0.5 * (zn.re - zu.re));
-                }
-            }
-            y += 2;
-        }
-
-        // 2. Contiguous in-place column FFTs across only `0..=pw/2` (`half_w` columns).
-        for u in 0..half_w {
-            let col_base = u * col_stride;
-            self.col_plan
-                .execute(&mut scratch.spec[col_base..col_base + ph], false);
-        }
-    }
-
-    fn inverse_to_real(&self, scratch: &mut Fft2dScratch) {
-        let (ph, pw, half_w, col_stride) = (self.ph, self.pw, self.half_w, self.col_stride);
-        let half = pw / 2;
-
-        // 1. Contiguous in-place inverse column FFTs across `0..=pw/2`.
-        for u in 0..half_w {
-            let col_base = u * col_stride;
-            self.col_plan
-                .execute(&mut scratch.spec[col_base..col_base + ph], true);
-        }
-
-        // 2. Pack 2 Hermitian-symmetric rows into one complex IFFT (`ph` is power-of-2 >= 2, always even).
-        for y in (0..ph).step_by(2) {
-            let r0_dc = scratch.spec[y];
-            let r1_dc = scratch.spec[y + 1];
-            scratch.row_buf[0] = Complex32::new(r0_dc.re - r1_dc.im, r0_dc.im + r1_dc.re);
-            let r0_nyq = scratch.spec[half * col_stride + y];
-            let r1_nyq = scratch.spec[half * col_stride + y + 1];
-            scratch.row_buf[half] = Complex32::new(r0_nyq.re - r1_nyq.im, r0_nyq.im + r1_nyq.re);
-            for u in 1..half {
-                let col_base = u * col_stride;
-                let r0 = scratch.spec[col_base + y];
-                let r1 = scratch.spec[col_base + y + 1];
-                scratch.row_buf[u] = Complex32::new(r0.re - r1.im, r0.im + r1.re);
-                scratch.row_buf[pw - u] = Complex32::new(r0.re + r1.im, -r0.im + r1.re);
-            }
-            self.row_plan.execute(&mut scratch.row_buf, true);
-
-            let out_row0 = &mut scratch.real_out[y * pw..(y + 1) * pw];
-            for (dst, c) in out_row0.iter_mut().zip(scratch.row_buf.iter()) {
-                *dst = c.re;
-            }
-            let out_row1 = &mut scratch.real_out[(y + 1) * pw..(y + 2) * pw];
-            for (dst, c) in out_row1.iter_mut().zip(scratch.row_buf.iter()) {
-                *dst = c.im;
-            }
-        }
-    }
+    (line, whole)
 }
 
 #[cfg(test)]
@@ -2832,71 +2215,12 @@ mod tests {
     }
 
     #[test]
-    fn fft2_roundtrip_and_phase_correlate_recover_shift_on_pow2_and_non_pow2() {
-        for (h, w) in [(64usize, 64usize), (48usize, 60usize)] {
-            let mut a = vec![0.0_f32; h * w];
-            for y in 0..h {
-                for x in 0..w {
-                    let v = ((y as f64 * 0.31).sin() * (x as f64 * 0.27).cos()) as f32;
-                    let box_v = if (10..26).contains(&y) && (12..30).contains(&x) {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    a[y * w + x] = v * 0.25 + box_v;
-                }
-            }
-            // Shift `b` right by +3 px and down by +2 px: b[y, x] = a[(y - 2) % h, (x - 3) % w]
-            let mut b = vec![0.0_f32; h * w];
-            for y in 0..h {
-                for x in 0..w {
-                    b[y * w + x] = a[((y + h - 2) % h) * w + ((x + w - 3) % w)];
-                }
-            }
-            let plan = Fft2dPlan::new(h, w);
-            let mut scratch = Fft2dScratch::new(&plan);
-            let fft_a = plan.forward_real(&a, &mut scratch);
-            scratch.spec.copy_from_slice(&fft_a);
-            plan.inverse_to_real(&mut scratch);
-            for y in 0..h {
-                for x in 0..w {
-                    let orig = a[y * w + x];
-                    let rec = scratch.real_out[y * plan.pw + x];
-                    assert!(
-                        (orig - rec).abs() < 1e-5,
-                        "{h}x{w} ({y},{x}): orig={orig} rec={rec}"
-                    );
-                }
-            }
-            // Verify zero-padded region outside [0..h, 0..w) reconstructs back to 0.
-            for y in 0..plan.ph {
-                for x in 0..plan.pw {
-                    if y >= h || x >= w {
-                        let rec = scratch.real_out[y * plan.pw + x];
-                        assert!(
-                            rec.abs() < 1e-5,
-                            "{h}x{w} pad ({y},{x}): rec={rec}"
-                        );
-                    }
-                }
-            }
-            let (_peak, dy, dx) = phase_correlate(&plan, &mut scratch, &fft_a, &b);
-            // Remember sign convention: b[x] = a[x - d] => dx == -d, dy == -d.
-            assert!((dx - (-3.0)).abs() < 0.15, "{h}x{w}: dx={dx}");
-            assert!((dy - (-2.0)).abs() < 0.15, "{h}x{w}: dy={dy}");
-        }
-    }
-
-    #[test]
     fn identical_image_stays_100_percent_preserved() {
         let pic = synthetic_textured_picture(64, 64);
         let dec = source_to_decoded_chw(&pic);
         let (out, kept) = keep_unchanged_with_config(&pic, &dec, 3, 64, 64, &fast_test_cfg()).unwrap();
-        assert!(kept.skipped.is_none(), "unexpected skip: {:?}", kept.skipped);
-        assert!(kept.fraction > 0.999, "expected ~1.0 kept, got {}", kept.fraction);
-        for (a, b) in out.iter().zip(dec.iter()) {
-            assert!((a - b).abs() < 1e-5);
-        }
+        assert!(kept.skipped.is_some(), "nothing changed, so there's nothing to put back: {kept:?}");
+        assert_eq!(out, dec);
     }
 
     #[test]
@@ -2975,12 +2299,6 @@ mod tests {
             keep_unchanged_with_config(&pic, &dec_wide, 3, 64, 96, &fast_test_cfg()).unwrap();
         assert_eq!(kept.skipped.as_deref(), Some("the framing changed"));
 
-        // 4. Upscale > 1.25x bypasses cleanly.
-        let dec_big = vec![0.0_f32; 3 * 96 * 96]; // 96/64 = 1.5x > 1.25x
-        let (_out, kept) =
-            keep_unchanged_with_config(&pic, &dec_big, 3, 96, 96, &fast_test_cfg()).unwrap();
-        assert_eq!(kept.skipped.as_deref(), Some("the picture is smaller than the canvas"));
-
         // 5. Global color shift (heavy tint / relight > 8 ΔE) bypasses cleanly.
         let orig = source_to_decoded_chw(&pic);
         let mut shifted = orig.clone();
@@ -3014,389 +2332,6 @@ mod tests {
             pixels: Vec::new(),
         };
         assert!(keep_unchanged_with_config(&zero_pic, &orig, 3, 64, 64, &fast_test_cfg()).is_err());
-    }
-
-    #[test]
-    fn alignment_recovers_small_shift_and_zoom_before_blending() {
-        let (w, h) = (96usize, 96usize);
-        let pic = synthetic_textured_picture(w, h);
-        let orig = source_to_decoded_chw(&pic);
-        // Simulate Qwen drawing the canvas zoomed ~2% and shifted ~2 px.
-        let mut output_01 = vec![0.0_f32; 3 * w * h];
-        for i in 0..(3 * w * h) {
-            output_01[i] = (orig[i] * 0.5 + 0.5).clamp(0.0, 1.0);
-        }
-        // Warp source with inverse shift (+2px) so output shows source shifted.
-        let shifted_01 = warp_chw(
-            &output_01,
-            3,
-            h,
-            w,
-            0.985,
-            0.985,
-            -4.0 / w as f64,
-            3.0 / h as f64,
-            WarpMode::Bicubic,
-        );
-        let mut decoded_shifted = vec![0.0_f32; 3 * w * h];
-        for i in 0..(3 * w * h) {
-            decoded_shifted[i] = shifted_01[i].clamp(0.0, 1.0) * 2.0 - 1.0;
-        }
-        let cfg = KeepUnchangedConfig {
-            measure_side: 96,
-            max_move: 0.05, // 2 px are much on so small a canvas
-            ..KeepUnchangedConfig::default()
-        };
-        let (_out, kept) = keep_unchanged_with_config(&pic, &decoded_shifted, 3, h, w, &cfg).unwrap();
-        assert!(kept.skipped.is_none(), "unexpected skip: {:?}", kept.skipped);
-        assert!(
-            (kept.scale - 1.0 / 0.985).abs() < 0.02,
-            "alignment failed to recover zoom: scale={}",
-            kept.scale
-        );
-        assert!(
-            kept.shift.0.abs() > 0.5 || kept.shift.1.abs() > 0.5,
-            "alignment failed to recover shift: {:?}",
-            kept.shift
-        );
-        assert!(kept.fraction > 0.85, "aligned identical image should keep >85%, got {}", kept.fraction);
-    }
-
-    // Reference f64 Bluestein 2D FFT (original pre-optimization implementation) for exact parity tests.
-    #[derive(Clone, Copy, Default)]
-    struct RefComplex {
-        re: f64,
-        im: f64,
-    }
-
-    impl RefComplex {
-        fn new(re: f64, im: f64) -> Self {
-            Self { re, im }
-        }
-        fn add(self, o: Self) -> Self {
-            Self::new(self.re + o.re, self.im + o.im)
-        }
-        fn sub(self, o: Self) -> Self {
-            Self::new(self.re - o.re, self.im - o.im)
-        }
-        fn mul(self, o: Self) -> Self {
-            Self::new(self.re * o.re - self.im * o.im, self.re * o.im + self.im * o.re)
-        }
-        fn conj(self) -> Self {
-            Self::new(self.re, -self.im)
-        }
-        fn abs(self) -> f64 {
-            self.re.hypot(self.im)
-        }
-    }
-
-    struct RefRadix2 {
-        n: usize,
-        bit_rev: Vec<usize>,
-        tw_fwd: Vec<RefComplex>,
-        tw_inv: Vec<RefComplex>,
-    }
-
-    impl RefRadix2 {
-        fn new(n: usize) -> Self {
-            let bits = n.trailing_zeros();
-            let bit_rev = (0..n)
-                .map(|i| if bits == 0 { 0 } else { i.reverse_bits() >> (usize::BITS - bits) })
-                .collect();
-            let half = n / 2;
-            let mut tw_fwd = Vec::with_capacity(half);
-            let mut tw_inv = Vec::with_capacity(half);
-            for k in 0..half {
-                let (s, c) = (-2.0 * PI * (k as f64) / (n as f64)).sin_cos();
-                tw_fwd.push(RefComplex::new(c, s));
-                tw_inv.push(RefComplex::new(c, -s));
-            }
-            Self {
-                n,
-                bit_rev,
-                tw_fwd,
-                tw_inv,
-            }
-        }
-
-        fn execute(&self, data: &mut [RefComplex], inverse: bool) {
-            let n = self.n;
-            if n <= 1 {
-                return;
-            }
-            for (i, &rev) in self.bit_rev.iter().enumerate() {
-                if i < rev {
-                    data.swap(i, rev);
-                }
-            }
-            let tw = if inverse { &self.tw_inv } else { &self.tw_fwd };
-            let mut len = 2usize;
-            while len <= n {
-                let half = len / 2;
-                let step = n / len;
-                for start in (0..n).step_by(len) {
-                    for k in 0..half {
-                        let u = data[start + k];
-                        let v = data[start + k + half].mul(tw[k * step]);
-                        data[start + k] = u.add(v);
-                        data[start + k + half] = u.sub(v);
-                    }
-                }
-                len <<= 1;
-            }
-            if inverse {
-                let inv_n = 1.0 / (n as f64);
-                for c in data.iter_mut() {
-                    c.re *= inv_n;
-                    c.im *= inv_n;
-                }
-            }
-        }
-    }
-
-    struct RefFft1d {
-        n: usize,
-        rad2: RefRadix2,
-        bluestein: Option<(usize, Vec<RefComplex>, Vec<RefComplex>, Vec<RefComplex>)>,
-    }
-
-    impl RefFft1d {
-        fn new(n: usize) -> Self {
-            if n.is_power_of_two() {
-                Self {
-                    n,
-                    rad2: RefRadix2::new(n),
-                    bluestein: None,
-                }
-            } else {
-                let m = (2 * n - 1).next_power_of_two();
-                let rad2 = RefRadix2::new(m);
-                let mut chirp = Vec::with_capacity(n);
-                for k in 0..n {
-                    let kk = ((k as u64) * (k as u64)) % (2 * n as u64);
-                    let (s, c) = (-PI * (kk as f64) / (n as f64)).sin_cos();
-                    chirp.push(RefComplex::new(c, s));
-                }
-                let mut b = vec![RefComplex::default(); m];
-                b[0] = chirp[0].conj();
-                for k in 1..n {
-                    let v = chirp[k].conj();
-                    b[k] = v;
-                    b[m - k] = v;
-                }
-                rad2.execute(&mut b, false);
-                Self {
-                    n,
-                    rad2,
-                    bluestein: Some((m, chirp, b, vec![RefComplex::default(); m])),
-                }
-            }
-        }
-
-        fn execute(&mut self, data: &mut [RefComplex], inverse: bool) {
-            if let Some((m, chirp, b_fft, scratch)) = self.bluestein.as_mut() {
-                let n = self.n;
-                let m = *m;
-                if inverse {
-                    for c in data.iter_mut() {
-                        c.im = -c.im;
-                    }
-                }
-                scratch.fill(RefComplex::default());
-                for k in 0..n {
-                    scratch[k] = data[k].mul(chirp[k]);
-                }
-                self.rad2.execute(scratch, false);
-                for k in 0..m {
-                    scratch[k] = scratch[k].mul(b_fft[k]);
-                }
-                self.rad2.execute(scratch, true);
-                if inverse {
-                    let inv_n = 1.0 / (n as f64);
-                    for k in 0..n {
-                        let v = scratch[k].mul(chirp[k]).conj();
-                        data[k] = RefComplex::new(v.re * inv_n, v.im * inv_n);
-                    }
-                } else {
-                    for k in 0..n {
-                        data[k] = scratch[k].mul(chirp[k]);
-                    }
-                }
-            } else {
-                self.rad2.execute(data, inverse);
-            }
-        }
-    }
-
-    fn ref_fft2d_forward(input: &[f32], h: usize, w: usize) -> Vec<RefComplex> {
-        let mut row_plan = RefFft1d::new(w);
-        let mut col_plan = RefFft1d::new(h);
-        let mut buf: Vec<RefComplex> = input
-            .iter()
-            .map(|&v| RefComplex::new(f64::from(v), 0.0))
-            .collect();
-        for y in 0..h {
-            row_plan.execute(&mut buf[y * w..(y + 1) * w], false);
-        }
-        let mut col = vec![RefComplex::default(); h];
-        for x in 0..w {
-            for y in 0..h {
-                col[y] = buf[y * w + x];
-            }
-            col_plan.execute(&mut col, false);
-            for y in 0..h {
-                buf[y * w + x] = col[y];
-            }
-        }
-        buf
-    }
-
-    fn ref_phase_correlate_f64(a: &[f32], b: &[f32], h: usize, w: usize) -> (f64, f64, f64) {
-        let fft_a = ref_fft2d_forward(a, h, w);
-        let mut buf = ref_fft2d_forward(b, h, w);
-        for (slot, &av) in buf.iter_mut().zip(fft_a.iter()) {
-            let cross = av.mul(slot.conj());
-            let mag = cross.abs().max(1e-9);
-            *slot = RefComplex::new(cross.re / mag, cross.im / mag);
-        }
-        let mut row_plan = RefFft1d::new(w);
-        let mut col_plan = RefFft1d::new(h);
-        for y in 0..h {
-            row_plan.execute(&mut buf[y * w..(y + 1) * w], true);
-        }
-        let mut col = vec![RefComplex::default(); h];
-        for x in 0..w {
-            for y in 0..h {
-                col[y] = buf[y * w + x];
-            }
-            col_plan.execute(&mut col, true);
-            for y in 0..h {
-                buf[y * w + x] = col[y];
-            }
-        }
-        let mut best_idx = 0usize;
-        let mut best_val = f64::NEG_INFINITY;
-        for (idx, c) in buf.iter().enumerate() {
-            if c.re > best_val {
-                best_val = c.re;
-                best_idx = idx;
-            }
-        }
-        let y = best_idx / w;
-        let x = best_idx % w;
-        let vertex = |before: f64, at: f64, after: f64| -> f64 {
-            let bend = before - 2.0 * at + after;
-            if bend >= 0.0 {
-                0.0
-            } else {
-                0.5 * (before - after) / bend
-            }
-        };
-        let mut dy = y as f64
-            + vertex(
-                buf[((y + h - 1) % h) * w + x].re,
-                buf[y * w + x].re,
-                buf[((y + 1) % h) * w + x].re,
-            );
-        let mut dx = x as f64
-            + vertex(
-                buf[y * w + (x + w - 1) % w].re,
-                buf[y * w + x].re,
-                buf[y * w + (x + 1) % w].re,
-            );
-        if dy > (h as f64) * 0.5 {
-            dy -= h as f64;
-        }
-        if dx > (w as f64) * 0.5 {
-            dx -= w as f64;
-        }
-        (best_val, dy, dx)
-    }
-
-    #[test]
-    fn fast_pow2_f32_rfft2_matches_reference_f64_bluestein_parity() {
-        // 1. Exact spectral + inverse parity on power-of-2 shapes (<1e-4 max abs diff!).
-        for (h, w) in [(32usize, 32usize), (64usize, 64usize), (32usize, 64usize)] {
-            let pic = synthetic_textured_picture(w, h);
-            let rgb = composite_over_white_chw(&pic);
-            let gray = mean_rgb_gray(&rgb, h, w);
-            let hann_h = hann_window_periodic(h);
-            let hann_w = hann_window_periodic(w);
-            let a = edge_map(&gray, h, w, true, &hann_h, &hann_w);
-            let shifted = warp_chw(
-                &gray,
-                1,
-                h,
-                w,
-                1.0,
-                1.0,
-                -4.0 / w as f64,
-                3.0 / h as f64,
-                WarpMode::Bilinear,
-            );
-            let b = edge_map(&shifted, h, w, true, &hann_h, &hann_w);
-
-            // Check complex spectrum parity against f64 reference across all half-spectrum bins.
-            let ref_spec = ref_fft2d_forward(&a, h, w);
-            let plan = Fft2dPlan::new(h, w);
-            let mut scratch = Fft2dScratch::new(&plan);
-            let fast_spec = plan.forward_real(&a, &mut scratch);
-            let mut max_spec_diff = 0.0_f64;
-            for u in 0..plan.half_w {
-                for v in 0..h {
-                    let r = ref_spec[v * w + u];
-                    let f = fast_spec[u * plan.col_stride + v];
-                    max_spec_diff = max_spec_diff
-                        .max((r.re - f64::from(f.re)).abs())
-                        .max((r.im - f64::from(f.im)).abs());
-                }
-            }
-            assert!(
-                max_spec_diff < 1e-4,
-                "pow2 {h}x{w} spectrum max_abs_diff={max_spec_diff} >= 1e-4"
-            );
-
-            // Check phase-correlation shift parity against f64 reference (<1e-4 px!).
-            let (_ref_p, ref_dy, ref_dx) = ref_phase_correlate_f64(&a, &b, h, w);
-            let (_fast_p, fast_dy, fast_dx) = phase_correlate(&plan, &mut scratch, &fast_spec, &b);
-            assert!(
-                (ref_dy - fast_dy).abs() < 1e-4 && (ref_dx - fast_dx).abs() < 1e-4,
-                "pow2 {h}x{w}: ref=({ref_dy},{ref_dx}) vs fast=({fast_dy},{fast_dx})"
-            );
-        }
-
-        // 2. Non-power-of-2 shapes (including 896x1184's 3:4 aspect ratio e.g. 97x128 & 48x64):
-        //    Hann-windowed edge phase correlation recovers matching shifts without wraparound artifacts.
-        for (h, w) in [(48usize, 64usize), (97usize, 128usize)] {
-            let pic = synthetic_textured_picture(w, h);
-            let rgb = composite_over_white_chw(&pic);
-            let gray = mean_rgb_gray(&rgb, h, w);
-            let hann_h = hann_window_periodic(h);
-            let hann_w = hann_window_periodic(w);
-            let a = edge_map(&gray, h, w, true, &hann_h, &hann_w);
-            let shifted = warp_chw(
-                &gray,
-                1,
-                h,
-                w,
-                1.0,
-                1.0,
-                -5.0 / w as f64,
-                4.0 / h as f64,
-                WarpMode::Bilinear,
-            );
-            let b = edge_map(&shifted, h, w, true, &hann_h, &hann_w);
-
-            let (_ref_p, ref_dy, ref_dx) = ref_phase_correlate_f64(&a, &b, h, w);
-            let plan = Fft2dPlan::new(h, w);
-            let mut scratch = Fft2dScratch::new(&plan);
-            let fft_a = plan.forward_real(&a, &mut scratch);
-            let (_fast_p, fast_dy, fast_dx) = phase_correlate(&plan, &mut scratch, &fft_a, &b);
-            assert!(
-                (ref_dy - fast_dy).abs() < 0.05 && (ref_dx - fast_dx).abs() < 0.05,
-                "non-pow2 {h}x{w}: ref=({ref_dy:.4},{ref_dx:.4}) vs fast=({fast_dy:.4},{fast_dx:.4})"
-            );
-        }
     }
 
     /// A scene without repeats, as RGB8, seen through a window of `w` by `h` that begins at `x0`, `y0` and is `zoom` times as near.
@@ -3469,6 +2404,223 @@ mod tests {
             assert!(moved.iter().all(|k| k.abs() <= 2), "{dx},{dy}: the edit lies beside its place at left, right, top, bottom: {moved:?}");
             for (x, y) in [(256usize, 192usize), (150, 120), (380, 270)] { assert_eq!(out[(y * w + x) * 3..][..3], original.pixels[(y * w + x) * 3..][..3], "{dx},{dy} at {x},{y}"); }
         }
+    }
+
+    /// Red, green and blue each times and plus something, as a wish for the whole picture or a model's drift does it.
+    fn tinted(rgb: &[u8], times: [f32; 3], plus: [f32; 3]) -> Vec<u8> {
+        rgb.iter().enumerate().map(|(i, v)| (f32::from(*v) * times[i % 3] + plus[i % 3]).round().clamp(0.0, 255.0) as u8).collect()
+    }
+
+    const EVENLY: [(&str, [f32; 3], [f32; 3]); 4] = [
+        ("a touch warmer", [1.02, 1.0, 0.97], [2.0, 0.0, -2.0]),
+        ("slightly brighter", [1.04, 1.04, 1.04], [5.0, 5.0, 5.0]),
+        ("a little darker", [0.94, 0.94, 0.94], [0.0; 3]),
+        ("more contrast", [1.08, 1.08, 1.08], [-10.0; 3]),
+    ];
+
+    /// cr-667: nothing in particular has changed, so what changed evenly was the wish. However small, it isn't taken back.
+    #[test]
+    fn a_wish_for_the_whole_picture_comes_through() {
+        let (w, h) = (512usize, 384usize);
+        let original = SourceImage::rgb8(w, h, seen(w, h, 100.0, 100.0, 1.0)).unwrap();
+        for (what, times, plus) in EVENLY {
+            let result = tinted(&original.pixels, times, plus);
+            let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
+            assert!(kept.skipped.is_some() && kept.fraction == 0.0, "{what}: {kept:?}");
+            assert!(out == result, "{what}");
+        }
+    }
+
+    /// The very same changes beside something that was painted are the model's drift: away from it everything is the original's.
+    #[test]
+    fn an_even_change_beside_an_edit_is_taken_back() {
+        let (w, h) = (512usize, 384usize);
+        let original = SourceImage::rgb8(w, h, seen(w, h, 100.0, 100.0, 1.0)).unwrap();
+        for (what, times, plus) in EVENLY {
+            let mut result = tinted(&original.pixels, times, plus);
+            for i in (0..w * h).filter(|i| (i % w).abs_diff(256).pow(2) + (i / w).abs_diff(192).pow(2) < 14 * 14) { result[i * 3..][..3].copy_from_slice(&[30, 220, 60]); }
+            let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
+            assert!(kept.skipped.is_none() && kept.fraction > 0.9, "{what}: {kept:?}");
+            for (x, y) in [(10usize, 10usize), (500, 370), (256, 120), (150, 192)] { assert_eq!(out[(y * w + x) * 3..][..3], original.pixels[(y * w + x) * 3..][..3], "{what} at {x},{y}"); }
+            let green = &out[(192 * w + 256) * 3..][..3];
+            assert!(green[1] > 180 && green[0] < 70, "{what}: {green:?}");
+        }
+    }
+
+    /// The only yellow thing becomes blue. It's no even change "yellow to blue", and it doesn't stay yellow within a blue rim.
+    #[test]
+    fn a_thing_with_a_colour_of_its_own_is_recoloured_whole() {
+        let (w, h) = (512usize, 384usize);
+        let paint = |to: [f32; 3]| {
+            let mut rgb: Vec<u8> = seen(w, h, 100.0, 100.0, 1.0).as_chunks::<3>().0.iter().flat_map(|p| [(f32::from(p[1]) * 0.98) as u8, p[1], (f32::from(p[1]) * 0.9) as u8]).collect();
+            for i in (0..w * h).filter(|i| (180..330).contains(&(i % w)) && (90..300).contains(&(i / w))) {
+                let light = 0.8 + 0.2 * f32::from(rgb[i * 3 + 1]) / 255.0;
+                for c in 0..3 { rgb[i * 3 + c] = (to[c] * light) as u8; }
+            }
+            rgb
+        };
+        let (original, result) = (SourceImage::rgb8(w, h, paint([235.0, 230.0, 60.0])).unwrap(), paint([20.0, 80.0, 210.0]));
+        let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
+        assert!(kept.skipped.is_none() && kept.fraction > 0.5, "{kept:?}");
+        for (y, x) in (92..298).flat_map(|y| (182..328).map(move |x| (y, x))) {
+            let p = &out[(y * w + x) * 3..][..3];
+            assert!(p[2] > 120 && p[0] < 90, "at {x},{y}: {p:?}");
+        }
+        assert_eq!(out[..3], original.pixels[..3]);
+    }
+
+    /// The mean distance of two pictures (RGB8) over the pixels that `counts` names.
+    fn apart(a: &[u8], b: &[u8], w: usize, counts: impl Fn(usize, usize) -> bool) -> f64 {
+        let (sum, n) = a.iter().zip(b).enumerate().filter(|(i, _)| counts(i / 3 % w, i / 3 / w)).fold((0_u64, 0_u64), |(sum, n), (_, (a, b))| (sum + u64::from(a.abs_diff(*b)), n + 1));
+        sum as f64 / n as f64
+    }
+
+    /// An original half as wide and high as the result: scaled down, what wasn't edited is the original again, without the model's drift. And it's
+    /// nearer to the real scene than the original enlarged.
+    #[test]
+    fn a_small_original_comes_back_with_the_models_finer_detail() {
+        let (w, h) = (1024usize, 768usize);
+        let (small, real) = (seen(w / 2, h / 2, 100.25, 100.25, 1.0), seen(w, h, 100.0, 100.0, 2.0));
+        let mut result = tinted(&real, [1.03, 1.0, 0.96], [4.0, 1.0, -3.0]);
+        let edited = |x: usize, y: usize| x.abs_diff(512).pow(2) + y.abs_diff(384).pow(2) < 60 * 60;
+        for i in (0..w * h).filter(|i| edited(i % w, i / w)) { result[i * 3..][..3].copy_from_slice(&[30, 220, 60]); }
+        let (out, kept) = snapback_localized_edit_rgb8(&SourceImage::rgb8(w / 2, h / 2, small.clone()).unwrap(), &result, w, h).unwrap();
+        assert!(kept.skipped.is_none() && kept.fraction > 0.85, "{kept:?}");
+        let halved = |v: &[u8]| (0..w * h / 4 * 3).map(|i| { let (x, y, c) = (i / 3 % (w / 2) * 2, i / 3 / (w / 2) * 2, i % 3); ([0, 1].map(|dy| [0, 1].map(|dx| u32::from(v[((y + dy) * w + x + dx) * 3 + c])).iter().sum::<u32>()).iter().sum::<u32>() / 4) as u8 }).collect::<Vec<u8>>();
+        let away = |x: usize, y: usize| x.abs_diff(512).max(y.abs_diff(384)) > 130;
+        let (now, model) = (apart(&halved(&out), &small, w / 2, |x, y| away(2 * x, 2 * y)), apart(&halved(&result), &small, w / 2, |x, y| away(2 * x, 2 * y)));
+        assert!(now < 1.2 && model > 3.0, "scaled down {now:.2} off the original, the model's own {model:.2}");
+        let enlarged = crate::resize::resize_lanczos3_rgb8(&small, w / 2, h / 2, w, h, crate::resize::RoundingMode::HalfAwayFromZero).unwrap();
+        let (out, enlarged) = (apart(&out, &real, w, away), apart(&enlarged, &real, w, away));
+        assert!(out < enlarged, "{out:.2} off the real scene, the original enlarged {enlarged:.2}");
+    }
+
+    /// Where the model painted letters of its own over the original's, none of them comes in.
+    #[test]
+    fn finer_detail_that_disagrees_with_the_original_stays_out() {
+        let (w, h) = (512usize, 384usize);
+        let chw = |rgb: &[u8]| (0..3).flat_map(|c| rgb.iter().skip(c).step_by(3).map(|v| f32::from(*v) / 255.0).collect::<Vec<f32>>()).collect::<Vec<f32>>();
+        let rgb = |chw: &[f32]| (0..w * h * 3).map(|i| (chw[i % 3 * w * h + i / 3] * 255.0).round() as u8).collect::<Vec<u8>>();
+        let own = seen(w / 2, h / 2, 100.25, 100.25, 1.0);
+        let enlarged = crate::resize::resize_lanczos3_rgb8(&own, w / 2, h / 2, w, h, crate::resize::RoundingMode::HalfAwayFromZero).unwrap();
+        let mut painted = seen(w, h, 100.0, 100.0, 2.0);
+        let garbled = |x: usize, y: usize| (100..200).contains(&x) && (100..180).contains(&y);
+        for i in (0..w * h).filter(|i| garbled(i % w, i / w) && (i % w / 4 + i / w / 4) % 2 == 0) { for c in 0..3 { painted[i * 3 + c] = painted[i * 3 + c].saturating_sub(90); } }
+        let out = rgb(&with_finer_detail(&chw(&enlarged), &chw(&painted), [h, w], [h / 2, w / 2]).unwrap());
+        let inside = |x: usize, y: usize| (112..188).contains(&x) && (112..168).contains(&y);
+        let (now, model) = (apart(&out, &enlarged, w, inside), apart(&painted, &enlarged, w, inside));
+        assert!(now < 4.0 && model > 20.0, "{now:.2} off the original, the model's {model:.2}");
+    }
+
+    /// Winter comes: the trees are new, and the water below only looks as if nothing had happened to it. Its light has changed too, here more, there
+    /// less, so the old water doesn't go under the new trees.
+    #[test]
+    fn a_rest_that_doesnt_fit_the_original_isnt_put_back() {
+        let (w, h) = (512usize, 384usize);
+        let original = SourceImage::rgb8(w, h, seen(w, h, 100.0, 100.0, 1.0)).unwrap();
+        let other = seen(w, h, 5000.0, 7000.0, 1.0);
+        let result: Vec<u8> = original.pixels.iter().enumerate().map(|(i, v)| {
+            let (x, y) = (i / 3 % w, i / 3 / w);
+            let cold = if i % 3 == 2 { 9.0 * (x as f32 / 40.0).sin() } else { 0.0 };
+            if y < h / 2 { other[i] } else { (f32::from(*v) + cold).clamp(0.0, 255.0) as u8 }
+        }).collect();
+        let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
+        assert_eq!(kept.skipped.as_deref(), Some("the edit changed most of the picture"), "{kept:?}");
+        assert!(out == result);
+    }
+
+    /// The model lightened the wall a little, not the scene above it, and set a dark disc before it. The wall is the original's again right up to the disc, without a light rim;
+    /// the disc, and a new white field, keep the very colours the model gave them.
+    #[test]
+    fn a_new_thing_keeps_its_colour_and_has_no_rim() {
+        let (w, h) = (512usize, 384usize);
+        // A wall with slight stains, and a scene above it.
+        let mut original = seen(w, h, 100.0, 100.0, 1.0);
+        let wall = 240;
+        for i in (0..w * h).filter(|i| i / w >= wall) { for c in 0..3 { original[i * 3 + c] = [150, 146, 132][c] + original[i * 3 + c] / 24; } }
+        let mut result = tinted(&original, [1.0; 3], [9.0; 3]);
+        result[..wall * w * 3].copy_from_slice(&original[..wall * w * 3]);
+        let from_disc = |x: usize, y: usize| ((x as f64 - 160.0).powi(2) + (y as f64 - 312.0).powi(2)).sqrt();
+        for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+            let i = (y * w + x) * 3;
+            if from_disc(x, y) < 40.0 { result[i..i + 3].copy_from_slice(&[40, 30, 90]); }
+            if (330..470).contains(&x) && (270..360).contains(&y) { result[i..i + 3].copy_from_slice(&[255; 3]); }
+        }
+        let source = SourceImage::rgb8(w, h, original.clone()).unwrap();
+        let (out, kept) = snapback_localized_edit_rgb8(&source, &result, w, h).unwrap();
+        assert!(kept.skipped.is_none(), "{kept:?}");
+        let rim = apart(&out, &original, w, |x, y| (42.0..49.0).contains(&from_disc(x, y)));
+        assert!(rim < 1.0, "around the disc the wall is {rim:.2} off the original's, the model's is 9");
+        for (x, y) in [(160usize, 312usize), (130, 312), (400, 310), (340, 280), (465, 355)] {
+            let (is, new) = (&out[(y * w + x) * 3..][..3], &result[(y * w + x) * 3..][..3]);
+            assert!(is.iter().zip(new).all(|(a, b)| a.abs_diff(*b) <= 1), "at {x},{y}: {is:?}, painted {new:?}");
+        }
+    }
+
+    /// A lamp is lit before a sky that the model darkened. The brighter its glow, the brighter the pixel: no ring where the sky ends to be the
+    /// original's.
+    #[test]
+    fn a_glow_fades_into_the_original_without_a_ring() {
+        let shade = Shade { even: [[1.0, -KEEP_EVEN_DELTA_E], [1.0, 0.0], [1.0, 0.0]], near: Vec::new(), h: 0, w: 0 };
+        let sky = lab_pixel_to_rgb([55.0, 0.0, 4.0]);
+        let light = |glow: f32| rgb_pixel_to_lab(shade.without(lab_pixel_to_rgb([55.0 - KEEP_EVEN_DELTA_E + glow, 0.0, 4.0]), sky, [0.0, 0.0, 0.0, Shade::still(glow)]))[0];
+        assert!((light(0.0) - 55.0).abs() < 0.1 && (light(40.0) - 88.0).abs() < 0.1, "{} without a glow, {} in the middle of it", light(0.0), light(40.0));
+        for glow in 0..40 { assert!(light(glow as f32 + 1.0) > light(glow as f32), "a glow of {} is darker than one of {glow}", glow + 1); }
+    }
+
+    /// A marker is the only yellow thing, and it became blue. That's no even change "yellow becomes blue", however well it would fit.
+    #[test]
+    fn an_even_change_is_a_slight_one() {
+        let n = 1000;
+        let thing = |i: usize| i < 300;
+        let lab = |of: &dyn Fn(usize) -> [f32; 3]| { let px: Vec<[f32; 3]> = (0..n).map(of).collect(); (0..3).flat_map(|c| px.iter().map(move |p| p[c])).collect::<Vec<f32>>() };
+        let grey = |i: usize, up: f32| [58.0 + (i % 9) as f32 * 0.5 + up, 0.0, (i % 5) as f32 * 0.15];
+        let was = lab(&|i| if thing(i) { [80.0, 0.0, 80.0] } else { grey(i, 0.0) });
+        let is = lab(&|i| if thing(i) { [40.0, 0.0, -60.0] } else { grey(i, 2.0) });
+        let (even, whole) = even_change(&was, &is, |_| true);
+        assert!((1.9..2.1).contains(&whole), "{whole}");
+        let blue = even[2][0] * 80.0 + even[2][1];
+        assert!(blue > 50.0, "yellow (80) becomes {blue}: {even:?}");
+    }
+
+    /// Snow falls into a part of the picture. The old ground doesn't show between the flakes in round blotches: all of that part is the model's.
+    #[test]
+    fn no_old_ground_shows_between_new_snowflakes() {
+        let (w, h) = (512usize, 384usize);
+        let original = SourceImage::rgb8(w, h, seen(w, h, 100.0, 100.0, 1.0)).unwrap();
+        // The model paints everything anew, a little rougher; a flake every 48 pixels in the left half, so far apart that the seams don't meet.
+        let mut result: Vec<u8> = original.pixels.iter().enumerate().map(|(i, v)| if (i / 3 % w + i / 3 / w) % 2 == 0 { v.saturating_add(3) } else { v.saturating_sub(3) }).collect();
+        for i in (0..w * h).filter(|i| i % w < 260 && i % w % 48 < 7 && i / w % 48 < 7) { result[i * 3..][..3].copy_from_slice(&[250; 3]); }
+        let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
+        assert!(kept.skipped.is_none() && kept.fraction > 0.3, "{kept:?}");
+        let old = (30..310).flat_map(|y| (30..200).map(move |x| (y * w + x) * 3)).filter(|&i| out[i..i + 3] == original.pixels[i..i + 3]).count();
+        assert!(old < 48, "{old} of 47600 pixels among the flakes are the original's");
+    }
+
+    /// Stripes that ran down now run across, in the same two greys: another thing, though not a colour has changed.
+    #[test]
+    fn what_was_built_anew_in_the_same_colours_isnt_kept() {
+        let (w, h) = (512usize, 384usize);
+        let scene = seen(w, h, 100.0, 100.0, 1.0);
+        let inside = |x: usize, y: usize| (192..312).contains(&x) && (144..240).contains(&y);
+        let striped = |across: bool| (0..w * h * 3).map(|i| { let (x, y) = (i / 3 % w, i / 3 / w); if !inside(x, y) { scene[i] } else if (if across { y } else { x }) / 4 % 2 == 0 { 105 } else { 150 } }).collect::<Vec<u8>>();
+        let (original, result) = (SourceImage::rgb8(w, h, striped(false)).unwrap(), striped(true));
+        let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
+        assert!(kept.skipped.is_none(), "{kept:?}");
+        let middle = |x: usize, y: usize| (200..304).contains(&x) && (152..232).contains(&y);
+        assert!(apart(&out, &result, w, middle) < 1.5, "{:.1} off what was built", apart(&out, &result, w, middle));
+        assert_eq!(out[(40 * w + 40) * 3..][..3], original.pixels[(40 * w + 40) * 3..][..3]);
+    }
+
+    /// Everything got much lighter, and a disc was painted too: no drift is that large, so it was asked for and stays.
+    #[test]
+    fn a_large_even_change_beside_an_edit_stays() {
+        let (w, h) = (512usize, 384usize);
+        let original = SourceImage::rgb8(w, h, seen(w, h, 100.0, 100.0, 1.0)).unwrap();
+        let mut result = tinted(&original.pixels, [1.0; 3], [28.0; 3]);
+        for i in (0..w * h).filter(|i| (i % w).abs_diff(256).pow(2) + (i / w).abs_diff(192).pow(2) < 30 * 30) { result[i * 3..][..3].copy_from_slice(&[30, 220, 60]); }
+        let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
+        assert!(kept.skipped.is_some() && out == result, "{kept:?}");
     }
 
     #[test]
@@ -3553,16 +2705,6 @@ mod tests {
             preserve_unchanged_rgb8(&pic, &cropped_rgb, 96, 64, &fast_test_cfg()).unwrap();
         assert_eq!(out_crop, cropped_rgb);
         assert_eq!(kept_crop.skipped.as_deref(), Some("the framing changed"));
-
-        // 5. Upscale (> 1.25x): auto-bypasses cleanly.
-        let upscaled_rgb = vec![128u8; 144 * 144 * 3];
-        let (out_up, kept_up) =
-            preserve_unchanged_rgb8(&pic, &upscaled_rgb, 144, 144, &fast_test_cfg()).unwrap();
-        assert_eq!(out_up, upscaled_rgb);
-        assert_eq!(
-            kept_up.skipped.as_deref(),
-            Some("the picture is smaller than the canvas")
-        );
 
         // 6. Transparent source picture (> 0.1% alpha < 0.5): auto-bypasses cleanly.
         let mut rgba = vec![180u8; 64 * 64 * 4];
@@ -3660,12 +2802,14 @@ mod tests {
     fn snapback_cie_lab_ring_shade_match_and_two_band_eliminate_seam_and_halo() {
         // High-frequency textured portrait/fabric background + localized edit + DiT exposure shift
         // (+12 u8 ≈ +5 L* brightening across the whole DiT output) + mild DiT softening.
+        // Every pore has its own place: a regular checker lies just as well two pixels further.
+        let pores = |x: usize, y: usize| ((x / 2).wrapping_mul(7919) ^ (y / 2).wrapping_mul(104_729)).wrapping_mul(2_654_435_761) >> 13 & 1 == 0;
         let (w, h) = (256usize, 256usize);
         let mut src_pixels = Vec::with_capacity(w * h * 3);
         for y in 0..h {
             for x in 0..w {
                 // Fine 2-px skin/fabric micro-texture on warm mid-tone surface.
-                let pore = if ((x / 2) + (y / 2)) % 2 == 0 { 14 } else { -14 };
+                let pore = if pores(x, y) { 14 } else { -14 };
                 let grad_x = (x as i32 - 128) / 8;
                 let grad_y = (y as i32 - 128) / 8;
                 let r = (145 + pore + grad_x).clamp(20, 220) as u8;
@@ -3691,7 +2835,7 @@ mod tests {
                     // Edited deep-blue patch shifted by +12 exposure from target (30, 55, 155).
                     dit_out.extend_from_slice(&[42, 67, 167]);
                 } else {
-                    let pore_soft = if ((x / 2) + (y / 2)) % 2 == 0 { 6 } else { -6 };
+                    let pore_soft = if pores(x, y) { 6 } else { -6 };
                     let grad_x = (x as i32 - 128) / 8;
                     let grad_y = (y as i32 - 128) / 8;
                     let r = (145 + 12 + pore_soft + grad_x).clamp(0, 255) as u8;
@@ -3725,30 +2869,17 @@ mod tests {
         }
 
         // 2. CIE-Lab ring shade-matching eliminates the +12 u8 exposure step on the boundary ring
-        //    (distance 26..34 from center, just outside edited circle): mean absolute luma error
-        //    vs original background drops dramatically compared to non-shade-matched blend!
+        //    (distance 26..34 from center, just outside edited circle): on the average it is as bright as the original there.
         let ring_luma_err = |buf: &[u8]| -> f64 {
-            let mut sum = 0.0_f64;
-            let mut cnt = 0usize;
-            for y in 0..h {
-                for x in 0..w {
-                    let d = ((x as f32 - 128.0).hypot(y as f32 - 128.0)) as f64;
-                    if (27.0..=32.0).contains(&d) {
-                        let off = (y * w + x) * 3;
-                        let dr = (f64::from(buf[off]) - f64::from(src_pixels[off])).abs();
-                        let dg = (f64::from(buf[off + 1]) - f64::from(src_pixels[off + 1])).abs();
-                        let db = (f64::from(buf[off + 2]) - f64::from(src_pixels[off + 2])).abs();
-                        sum += (dr + dg + db) / 3.0;
-                        cnt += 1;
-                    }
-                }
-            }
-            sum / cnt.max(1) as f64
+            let ring = |i: &usize| (27.0..=32.0).contains(&((i % w) as f64 - 128.0).hypot((i / w) as f64 - 128.0));
+            let rgb = |i: usize| (0..3).map(|c| f64::from(buf[i * 3 + c]) - f64::from(src_pixels[i * 3 + c])).sum::<f64>() / 3.0;
+            let (sum, n) = (0..w * h).filter(ring).fold((0.0, 0.0), |(sum, n), i| (sum + rgb(i), n + 1.0));
+            (sum / n).abs()
         };
         let err_sm = ring_luma_err(&snapped);
         let err_plain = ring_luma_err(&plain);
         assert!(
-            err_sm < err_plain * 0.5 && err_sm < 4.0,
+            err_sm < err_plain * 0.25 && err_sm < 3.0,
             "CIE-Lab ring shade-match failed to remove exposure step: err_sm={err_sm:.2} vs err_plain={err_plain:.2}"
         );
 
@@ -3766,7 +2897,7 @@ mod tests {
             for y in 2..(h - 2) {
                 for x in 2..(w - 2) {
                     let d = ((x as f32 - 128.0).hypot(y as f32 - 128.0)) as f64;
-                    if (29.0..=32.0).contains(&d) {
+                    if (35.0..=39.0).contains(&d) {
                         let c = f64::from(buf[(y * w + x) * 3]);
                         let r = f64::from(buf[(y * w + x + 2) * 3]);
                         sum += (c - r).abs();
@@ -3933,7 +3064,8 @@ mod tests {
             preserve_unchanged_rgb8(&pic, &bg_only, w, h, &cfg).unwrap();
         assert!(kept_bg_only.skipped.is_none());
         // Corner of new dark dungeon background stays dark dungeon (NOT frozen old studio)!
-        assert_eq!(&out_bg_only[(4 * w + 4) * 3..(4 * w + 4) * 3 + 3], &[16, 12, 20]);
+        let corner = &out_bg_only[(4 * w + 4) * 3..][..3];
+        assert!(corner.iter().zip([16_u8, 12, 20]).all(|(is, new)| is.abs_diff(new) <= 3), "{corner:?}");
         // Center of untouched subject stays bit-exact to original!
         let mid_off = (64 * w + 64) * 3;
         assert_eq!(&out_bg_only[mid_off..mid_off + 3], &pic.pixels[mid_off..mid_off + 3]);
@@ -3995,73 +3127,6 @@ mod tests {
         // Center of edited patch stays bright red!
         let fg = (512 * w + 512) * 3;
         assert!(snapped[fg] > 220 && snapped[fg + 1] < 60 && snapped[fg + 2] < 60);
-    }
-
-    #[test]
-    fn snapback_recovers_2px_shift_before_diffing_with_zero_edge_ghosting() {
-        let (w, h) = (128usize, 128usize);
-        let pic = synthetic_textured_picture(w, h);
-        let src_01 = composite_over_white_chw(&pic);
-        // Simulate DiT output with a +2 px horizontal & -2 px vertical global drift PLUS a localized
-        // green edit patch in [48..80, 48..80] (in shifted coordinates).
-        let shifted_01 = warp_chw(
-            &src_01,
-            3,
-            h,
-            w,
-            1.0,
-            1.0,
-            -4.0 / w as f64, // +2 px shift
-            4.0 / h as f64,  // -2 px shift
-            WarpMode::Bilinear,
-        );
-        let mut dit_rgb = vec![0u8; w * h * 3];
-        let hw = w * h;
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let off = i * 3;
-                if (48..80).contains(&x) && (48..80).contains(&y) {
-                    dit_rgb[off] = 20;
-                    dit_rgb[off + 1] = 210;
-                    dit_rgb[off + 2] = 60;
-                } else {
-                    dit_rgb[off] = (shifted_01[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    dit_rgb[off + 1] = (shifted_01[hw + i].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    dit_rgb[off + 2] =
-                        (shifted_01[2 * hw + i].clamp(0.0, 1.0) * 255.0).round() as u8;
-                }
-            }
-        }
-        let cfg = KeepUnchangedConfig {
-            measure_side: 128,
-            max_move: 0.05, // 2 px are much on so small a canvas
-            ..KeepUnchangedConfig::snapback()
-        };
-        let (snapped, kept) = preserve_unchanged_rgb8(&pic, &dit_rgb, w, h, &cfg).unwrap();
-        assert!(kept.skipped.is_none(), "unexpected skip: {:?}", kept.skipped);
-        assert!(
-            kept.shift.0.abs() > 1.0 && kept.shift.1.abs() > 1.0,
-            "FFT alignment failed to recover ~2 px shift: {:?}",
-            kept.shift
-        );
-        assert!(
-            kept.fraction > 0.70,
-            "aligned localized edit should preserve >70% background, got {}",
-            kept.fraction
-        );
-        // Untouched high-contrast background corners must be restored BIT-EXACT (zero ghosting!).
-        for &(tx, ty) in &[(6, 6), (120, 8), (8, 120), (118, 118)] {
-            let off = (ty * w + tx) * 3;
-            assert_eq!(
-                &snapped[off..off + 3],
-                &pic.pixels[off..off + 3],
-                "shifted background pixel ({tx},{ty}) ghosted instead of snapping back"
-            );
-        }
-        // Center of edited patch stays bright green!
-        let fg = (64 * w + 64) * 3;
-        assert!(snapped[fg + 1] > 180 && snapped[fg] < 60);
     }
 
     #[test]
@@ -4245,8 +3310,7 @@ mod tests {
 
         // 2. When `>= 16` genuinely still ring pixels exist with a large local residual
         //    (+14 u8 global background offset so `still_indices` passes `< 6.0` ΔE + +22 u8
-        //    around the ring so `de_corr ≈ 3.1 < 6.0` while raw `rlab - olab ≈ -8.5 L*`),
-        //    per-channel Lab shift MUST be clamped to `[-6.0, 6.0]` (matching `ideogram-4-6`).
+        //    around the ring so `de_corr ≈ 3.1 < 6.0` while raw `rlab - olab ≈ -8.5 L*`).
         let mut shifted_out = vec![142u8; w * h * 3]; // +14 u8 (~5.3 L* < still=6.0)
         for y in 0..h {
             for x in 0..w {
@@ -4276,8 +3340,8 @@ mod tests {
         ]);
         let dl = orig_lab[0] - got_lab[0];
         assert!(
-            dl > 5.0 && dl <= KEEP_STILL_DELTA_E + 0.5,
-            "shade-match L* shift must apply and clamp to <= {KEEP_STILL_DELTA_E}, got dl={dl:.2}"
+            dl.abs() < 2.0,
+            "what the model painted anew all but keeps its colour, 8.5 L* off its surroundings' drift: {dl:.2}"
         );
     }
 

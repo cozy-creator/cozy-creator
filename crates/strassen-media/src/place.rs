@@ -29,8 +29,8 @@ pub struct Place {
 }
 
 impl Place {
-    /// Below it nothing of the picture is there. Of 256 pairs all with the same framing had 0.46 and more, and four of 72 with nothing in
-    /// common up to 0.43.
+    /// Below it nothing of the picture is there. All pairs with the same framing have 0.39 and more. But so has a third of 72 with nothing in
+    /// common, up to 0.66, and unrelated fences and walls up to 0.81: all of those lie far off (cr-667).
     pub const FITS: f64 = 1.0 / 3.0;
 
     /// Whether the picture was found at all. It may be anywhere: whoever expects it at a place also asks how far it's [`Self::off`].
@@ -247,13 +247,13 @@ impl Field {
 }
 
 /// The sum over any rectangle at once.
-struct Sums {
+pub(crate) struct Sums {
     w: usize,
     v: Vec<f64>,
 }
 
 impl Sums {
-    fn of(w: usize, h: usize, value: impl Fn(usize) -> f64) -> Self {
+    pub(crate) fn of(w: usize, h: usize, value: impl Fn(usize) -> f64) -> Self {
         let mut v = vec![0.0; (w + 1) * (h + 1)];
         for y in 0..h {
             let mut line = 0.0;
@@ -265,7 +265,7 @@ impl Sums {
         Self { w: w + 1, v }
     }
 
-    fn within(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> f64 {
+    pub(crate) fn within(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> f64 {
         self.v[y1 * self.w + x1] - self.v[y0 * self.w + x1] - self.v[y1 * self.w + x0] + self.v[y0 * self.w + x0]
     }
 }
