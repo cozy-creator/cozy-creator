@@ -64,7 +64,11 @@ export function PinFrameMenu({
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) onToggle(false)
     }
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") onToggle(false)
+      if (e.key === "Escape") {
+        e.preventDefault()
+        e.stopPropagation()
+        onToggle(false)
+      }
     }
     document.addEventListener("pointerdown", onPointerDown)
     document.addEventListener("keydown", onKeyDown)

@@ -327,4 +327,72 @@ describe("timelineGraph: Option 2 hover/select curved SVG dependency arcs", () =
     assert.equal(idleArcs.length, 2)
     assert.ok(idleArcs.every((a) => a.role === "cycle"))
   })
+
+  it("tracks and unlinks role-prefixed <first-frame:seg1:7.2s> mentions in prompt, refs & keyframes", () => {
+    const cyclic = makePlan(
+      [
+        {
+          id: "seg1",
+          frames: 240,
+          prompt: "Match <first-frame:seg2:1.5s> pose",
+        },
+        {
+          id: "seg2",
+          frames: 240,
+          prompt: "Follow up",
+          refs: [{ kind: "mention", mention: "<first-frame:seg1:7.2s>" }],
+        },
+      ],
+      [
+        { id: "c1", shot_id: "seg1", track: "V1", at: 0, in: 0, out: 240 },
+        { id: "c2", shot_id: "seg2", track: "V1", at: 240, in: 0, out: 240 },
+      ],
+      480,
+    )
+
+    const graph = buildDependencyGraph(cyclic)
+    assert.equal(graph.edges.length, 2)
+    const cycle = findCycles(cyclic, graph)
+    assert.ok(cycle)
+    const promptEdge = cycle.participatingEdges.find((e) => e.sourceKind === "prompt")
+    assert.ok(promptEdge)
+    const unlinked = removeDependencyEdge(cyclic, promptEdge)
+    assert.equal(findCycles(unlinked), null)
+    assert.equal(unlinked.shots[0].prompt, "Match pose")
+  })
+
+  it("enforces Edit Source boundaries and clears edit_mode on V2 lift or drag off Edit Source", () => {
+    const sha = `sha256:${"a".repeat(64)}`
+    const plan = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 360,
+      shots: [
+        { id: "seg1", label: "Edit 1", frames: 120, prompt: "Edit coat", edit_mode: "vfx_edit" },
+        { id: "seg2", label: "Gen 2", frames: 120, prompt: "Follow", keyframes: [{ image: "<Hero>", at_s: 1.0 }] },
+      ],
+      clips: [
+        { id: "c1", shot_id: "seg1", track: "V1", at: 0, in: 0, out: 120 },
+        { id: "c2", shot_id: "seg2", track: "V1", at: 120, in: 0, out: 120 },
+      ],
+      edit_sources: [{ id: "es1", at: 0, in: 0, out: 120, sha256: sha }],
+    }
+
+    // Lifting Edit Shot onto V2 clears `edit_mode` (no `edit_shot_on_v2` / `edit_mode_without_edit_source`)
+    const lifted = reorderClipWithSeamRepair(plan, "c1", 24, "V2")
+    assert.equal(lifted.plan.shots.find((s) => s.id === "seg1")?.edit_mode, null)
+    assert.equal(lifted.plan.clips.find((c) => c.id === "c1")?.track, "V2")
+    assert.ok(lifted.clearedSeams.some((c) => /Edit Source lock/.test(c.reason)))
+
+    // Dragging Edit Shot past its Edit Source on V1 clears `edit_mode` and never crosses [0, 120)
+    const movedOff = reorderClipWithSeamRepair(plan, "c1", 240, "V1")
+    const movedC1 = movedOff.plan.clips.find((c) => c.id === "c1")
+    assert.ok(movedC1 && movedC1.at >= 120)
+    assert.equal(movedOff.plan.shots.find((s) => s.id === "seg1")?.edit_mode, null)
+
+    // Dragging keyframed Generate Shot to at: 40 (crossing Edit Source [0, 120)) pushes it cleanly >= 120
+    const pushed = reorderClipWithSeamRepair(plan, "c2", 40, "V1")
+    const pushedC2 = pushed.plan.clips.find((c) => c.id === "c2")
+    assert.ok(pushedC2 && pushedC2.at >= 120, `expected keyframed clip to stay outside edit_source [0,120), got at=${pushedC2?.at}`)
+  })
 })

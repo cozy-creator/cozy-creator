@@ -1,15 +1,16 @@
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import type { CanvasStore } from "../CanvasStore"
 import { MentionText, type ExtraMentionOption } from "../MentionText"
-import { baseOf, formatFramePoint, framePointOf, framePointToken } from "../ranges"
+import { baseOf, formatFramePoint, framePointOf, framePointToken, stripRolePrefix } from "../ranges"
 import { Thumb } from "../Media"
-import { frameRefThumbUrl } from "./directorClient"
 import { ReferenceTray } from "./ReferenceTray"
 import { downstreamShots, type DependencyGraph } from "./timelineGraph"
 import {
   adjoiningSeams,
+  allShotTakes,
   clipsForShot,
   editSourcesUnder,
+  isEditShot,
   MAX_KEYFRAMES_PER_SHOT,
   MIN_RECOMMENDED_SHOT_FRAMES,
   parseShotFrameRef,
@@ -113,12 +114,19 @@ export function ShotInspector({
 }: ShotInspectorProps) {
   const [editingLabel, setEditingLabel] = useState(false)
   const [labelDraft, setLabelDraft] = useState(shotDisplayLabel(shot))
+  const editingShotIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    editingShotIdRef.current = null
+    setEditingLabel(false)
+    setLabelDraft(shotDisplayLabel(shot))
+  }, [shot.id])
   const fps = rateOf(plan)
   const durationS = shot.frames / fps
   const isShort = shot.frames < MIN_RECOMMENDED_SHOT_FRAMES
   const colorIdx = shotColorIndex(plan, shot.id)
   const siblings = useMemo(() => clipsForShot(plan, shot.id), [plan, shot.id])
   const editSources = useMemo(() => editSourcesUnder(plan, clip), [plan, clip])
+  const editLocked = useMemo(() => isEditShot(plan, shot.id), [plan, shot.id])
   const leadingSeam = useMemo(
     () => adjoiningSeams(plan).find((s) => s.next.id === clip.id) ?? null,
     [plan, clip.id],
@@ -170,7 +178,7 @@ export function ShotInspector({
     return out
   }, [plan, shot.id, currentFrame, fps])
 
-  const takes = shot.take_history ?? (shot.take ? [shot.take] : [])
+  const takes = useMemo(() => allShotTakes(shot), [shot])
   const keyframes = shot.keyframes ?? []
 
   return (
@@ -191,16 +199,22 @@ export function ShotInspector({
               autoFocus
               onChange={(e) => setLabelDraft(e.target.value)}
               onBlur={() => {
+                const targetId = editingShotIdRef.current
+                editingShotIdRef.current = null
                 setEditingLabel(false)
-                if (labelDraft.trim()) onRenameLabel(labelDraft.trim())
+                if (targetId === shot.id && labelDraft.trim()) onRenameLabel(labelDraft.trim())
               }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault()
+                  const targetId = editingShotIdRef.current
+                  editingShotIdRef.current = null
                   setEditingLabel(false)
-                  if (labelDraft.trim()) onRenameLabel(labelDraft.trim())
+                  if (targetId === shot.id && labelDraft.trim()) onRenameLabel(labelDraft.trim())
                 } else if (e.key === "Escape") {
                   e.preventDefault()
+                  e.stopPropagation()
+                  editingShotIdRef.current = null
                   setEditingLabel(false)
                   setLabelDraft(shotDisplayLabel(shot))
                 }
@@ -212,6 +226,7 @@ export function ShotInspector({
               className="shot-label-btn"
               title="Click to rename shot"
               onClick={() => {
+                editingShotIdRef.current = shot.id
                 setLabelDraft(shotDisplayLabel(shot))
                 setEditingLabel(true)
               }}
@@ -407,18 +422,14 @@ export function ShotInspector({
             const inner = kf.image.trim().replace(/^<|>$/g, "")
             const fp = framePointOf(inner)
             const file = !seg && !fp ? store.fileOf(inner, assetName) : null
-            const thumbUrl = seg
-              ? frameRefThumbUrl(store.projectId, assetName, seg.shot.id, seg.selector, 96)
-              : fp
-                ? frameRefThumbUrl(store.projectId, assetName, fp.base, fp.selector, 96)
-                : null
             const isFirst = Math.round(kf.at_s * fps) === 0
             const isLast = Math.round(kf.at_s * fps) >= shot.frames - 1
             const sourceLabel = seg
               ? `${shotDisplayLabel(seg.shot)} · ${formatFramePoint(seg.selector)}`
               : fp
-                ? `${fp.base} · ${formatFramePoint(fp.selector)}`
+                ? `${stripRolePrefix(fp.base)} · ${formatFramePoint(fp.selector)}`
                 : baseOf(inner)
+            const frameBadge = seg ? formatFramePoint(seg.selector) : fp ? formatFramePoint(fp.selector) : "KF"
             return (
               <div
                 key={`${kf.image}:${idx}`}
@@ -428,10 +439,15 @@ export function ShotInspector({
                 <span className="ref-chip-thumb" aria-hidden>
                   {file?.sha256 ? (
                     <Thumb sha256={file.sha256} cardWidth={48} />
-                  ) : thumbUrl ? (
-                    <img src={thumbUrl} alt="" loading="lazy" />
                   ) : (
-                    <span className="kf-thumb-fallback">KF</span>
+                    <span
+                      className="kf-thumb-fallback"
+                      style={
+                        seg ? { borderBottom: `2px solid var(--shot-${shotColorIndex(plan, seg.shot.id)})` } : undefined
+                      }
+                    >
+                      {frameBadge}
+                    </span>
                   )}
                 </span>
                 <input
@@ -465,7 +481,7 @@ export function ShotInspector({
               </div>
             )
           })}
-          {keyframes.length < MAX_KEYFRAMES_PER_SHOT && (
+          {keyframes.length < MAX_KEYFRAMES_PER_SHOT && !editLocked && (
             <button type="button" className="tb shot-kf-add" onClick={onPinKeyframePrompt}>
               + Pin
             </button>

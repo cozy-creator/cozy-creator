@@ -3,6 +3,7 @@ import {
   type DragEvent,
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
   type WheelEvent,
   useCallback,
   useEffect,
@@ -21,6 +22,7 @@ import { LET_GO, type LetGo } from "../carry"
 import { useCanvasStore } from "../context"
 import { deepEqualDraftValue } from "../draftTakes"
 import { FocusFrame } from "../FocusFrame"
+import { useFullScreen } from "../FullScreen"
 import { Thumb } from "../Media"
 import { MentionText } from "../MentionText"
 import { onlyHere } from "../pageFiles"
@@ -29,7 +31,6 @@ import { orbitOf, shownOf, takingOf, valueIn, viewedFailedVersion } from "../sho
 import { isRenderAsked } from "../state"
 import { mentionsIn } from "../text"
 import { DependencyArcs } from "./DependencyArcs"
-import { frameRefThumbUrl } from "./directorClient"
 import { KeyframeMarkers } from "./KeyframeMarkers"
 import { lay, marks, type Layout, timecode } from "./model"
 import { Monitor, Strip } from "./Monitor"
@@ -39,7 +40,7 @@ import {
   type ActivePinFrame,
   type DraggedTimelineFrame,
 } from "./PinFrameMenu"
-import { Playhead, Ruler, Transport, type Playback } from "./Player"
+import { Playhead, Ruler, Transport, type Playback, type VideoPlayback } from "./Player"
 import { Preview } from "./Preview"
 import { ShotInspector } from "./ShotInspector"
 import {
@@ -56,6 +57,8 @@ import {
   type DepEdge,
 } from "./timelineGraph"
 import {
+  addAudioTrackDrop,
+  addEditSourceDrop,
   addShotAndClip,
   addShotRef,
   adjoiningSeams,
@@ -67,10 +70,11 @@ import {
   DEFAULT_SHOT_FRAMES,
   digestOf,
   ensurePlanV2,
+  findFirstUncoveredGap,
   findSnapFrame,
+  isEditShot,
   makeIndependentShot,
   MAX_DRAWN_SHOT_FRAMES,
-  MAX_SHOT_FRAMES,
   MIN_RECOMMENDED_SHOT_FRAMES,
   moveKeyframe,
   pinKeyframe,
@@ -82,11 +86,12 @@ import {
   removeShotRef,
   resolveSelectorFrame,
   RULER_HEIGHT,
+  selectShotTake,
   shotById,
   shotColorIndex,
   shotDisplayLabel,
   shotNameKey,
-  type AudioTrackClip,
+  trimClip,
   type EditSourceClip,
   type FrameSelector,
   type ShotBuildStatus,
@@ -252,14 +257,41 @@ function buildPreviewLayout(plan: VideoPlanV2, available: readonly SourceTake[],
 
 type View = NonNullable<ReturnType<typeof videoView>>
 
+/** Direct-take Transport mounted inside `<FocusFrame>` so `useFullScreen(true)` and live `playback.length` stay active. */
+function DirectTransport({
+  playback,
+  frames,
+  fps,
+  pinFrame,
+}: {
+  readonly playback: VideoPlayback
+  readonly frames: number
+  readonly fps: number
+  readonly pinFrame: ReactNode
+}) {
+  const length = useSignal(playback.length)
+  const full = Boolean(useFullScreen()?.full)
+  useEffect(() => {
+    playback.full.set(full)
+    return () => playback.full.set(false)
+  }, [playback, full])
+  return <Transport playback={playback} frames={frames || length} fps={fps} pinFrame={pinFrame} />
+}
+
 export function VideoTimeline({
   view,
   mode,
   onInspectSource,
+  directMedia,
+  frameAspect,
+  framePixels,
 }: {
   readonly view: NodeRecord
   readonly mode: View
   readonly onInspectSource: (open: boolean) => void
+  readonly directMedia?: ReactNode
+  readonly frameAspect?: number
+  readonly framePixels?: { width: number; height: number }
 }) {
   if (mode.invalid) {
     return (
@@ -270,7 +302,16 @@ export function VideoTimeline({
       </div>
     )
   }
-  return <TimelineWorkspace view={view} {...mode} onInspectSource={onInspectSource} />
+  return (
+    <TimelineWorkspace
+      view={view}
+      {...mode}
+      onInspectSource={onInspectSource}
+      directMedia={directMedia}
+      frameAspect={frameAspect}
+      framePixels={framePixels}
+    />
+  )
 }
 
 function TimelineWorkspace({
@@ -281,6 +322,9 @@ function TimelineWorkspace({
   differsFromSource,
   showingTake,
   onInspectSource,
+  directMedia,
+  frameAspect,
+  framePixels,
 }: {
   readonly view: NodeRecord
   readonly plan: VideoPlanV2
@@ -289,6 +333,9 @@ function TimelineWorkspace({
   readonly differsFromSource: boolean
   readonly showingTake: boolean
   readonly onInspectSource: (open: boolean) => void
+  readonly directMedia?: ReactNode
+  readonly frameAspect?: number
+  readonly framePixels?: { width: number; height: number }
 }) {
   const store = useCanvasStore()
   const { client } = useConnection()
@@ -406,9 +453,10 @@ function TimelineWorkspace({
     }
   }, [preview, player, direct, fps, displayPlan.frames, previewLayout])
 
-  const minScale = room / Math.max(displayPlan.frames, 360)
+  const visualFrames = Math.max(displayPlan.frames, Math.round(fps * 15))
+  const minScale = room / Math.max(visualFrames, 1)
   const scale = zoom === null ? minScale : Math.max(minScale, Math.min(MAX_PX_PER_FRAME, zoom))
-  const trackWidth = Math.max(room, Math.ceil(displayPlan.frames * scale))
+  const trackWidth = Math.max(room, Math.ceil(visualFrames * scale))
 
   const laneLayout = useMemo(
     () => computeLaneLayout(displayPlan, { draggingToV2: Boolean(dragClip?.liftingToV2) }),
@@ -477,12 +525,11 @@ function TimelineWorkspace({
     }
     for (const a of displayPlan.audio_tracks ?? []) {
       targets.push(a.at, a.at + Math.round((a.out_s - a.in_s) * fps))
-      for (const beat of a.beats_s ?? []) targets.push(a.at + Math.round((beat - a.in_s) * fps))
     }
     const { major } = marks(scale, fps)
-    for (let f = 0; f <= displayPlan.frames; f += major) targets.push(f)
+    for (let f = 0; f <= visualFrames; f += major) targets.push(f)
     return targets
-  }, [currentFrame, displayPlan, fps, scale])
+  }, [currentFrame, displayPlan, fps, scale, visualFrames])
 
   const saved = valueIn(view, FIELD)
   const commitPlan = useCallback(
@@ -493,8 +540,17 @@ function TimelineWorkspace({
         say("This timeline has changed. Review the latest version before editing.")
         return false
       }
-      if (draft) store.setDraft(current.localName, FIELD, next)
-      else void store.setField(current.localName, FIELD, next)
+      const isEmptyPayload = Boolean(
+        next &&
+          next.frames === 0 &&
+          next.shots.length === 0 &&
+          next.clips.length === 0 &&
+          !(next.edit_sources?.length) &&
+          !(next.audio_tracks?.length),
+      )
+      const persisted = isEmptyPayload ? null : next
+      if (draft) store.setDraft(current.localName, FIELD, persisted)
+      else void store.setField(current.localName, FIELD, persisted)
       return true
     },
     [store, view.id, saved],
@@ -515,26 +571,11 @@ function TimelineWorkspace({
       const kind = dropped.asset.fields?.character ? "character" : dropped.asset.kind
       if (kind === "video") {
         const len = Math.max(1, framesIn(file, fps))
-        const editLen = Math.min(MAX_DRAWN_SHOT_FRAMES, len)
-        const es: EditSourceClip = {
-          id: `edit-src-${(plan.edit_sources?.length ?? 0) + 1}`,
-          at: 0,
-          in: 0,
-          out: len,
+        const added = addEditSourceDrop(plan, {
           sha256: digestOf(file),
-          source_mention: `<Edit:${dropped.localName}>`,
-          retain_audio: true,
-        }
-        const withEs: VideoPlanV2 = {
-          ...plan,
-          frames: Math.max(plan.frames, len),
-          edit_sources: [...(plan.edit_sources ?? []), es],
-        }
-        const added = addShotAndClip(withEs, {
-          at: 0,
-          frames: editLen,
+          frames: len,
+          sourceMention: `<Edit:${dropped.localName}>`,
           prompt: `Edit <Edit:${dropped.localName}>`,
-          editMode: "vfx_edit",
         })
         if (commitPlan(added.plan)) {
           setSelectedClipId(added.clipId)
@@ -542,23 +583,18 @@ function TimelineWorkspace({
         }
       } else if (kind === "audio") {
         const durS = file.duration_ms ? file.duration_ms / 1000 : 15
-        const durFrames = Math.max(1, Math.round(durS * fps))
-        const audioClip: AudioTrackClip = {
-          id: `audio-${(plan.audio_tracks?.length ?? 0) + 1}`,
-          lane: 0,
-          at: 0,
-          in_s: 0,
-          out_s: durS,
+        const res = addAudioTrackDrop(plan, {
           sha256: digestOf(file),
-          source_mention: `<${dropped.localName}>`,
-          feed_to_model: true,
+          durationS: durS,
+          sourceMention: `<${dropped.localName}>`,
+        })
+        if (!res.ok) {
+          say(res.reason)
+          return
         }
-        const next: VideoPlanV2 = {
-          ...plan,
-          frames: Math.max(plan.frames, durFrames),
-          audio_tracks: [...(plan.audio_tracks ?? []), audioClip],
+        if (commitPlan(res.plan)) {
+          say(`Added ${dropped.localName} to Audio lane ${res.lane + 1}`)
         }
-        if (commitPlan(next)) say(`Added ${dropped.localName} to Audio track`)
       } else if (kind === "image" || kind === "character") {
         if (selectedShot) {
           if (kind === "character") {
@@ -587,7 +623,7 @@ function TimelineWorkspace({
     return () => el.removeEventListener(LET_GO, onLetGo)
   }, [store, plan, fps, selectedShot, commitPlan])
 
-  // Compute active Scrub-and-Pin frame under playhead
+  // Compute active Scrub-and-Pin frame under playhead (typed frame ref; zero non-existent `/frame-ref` URLs)
   const activePinFrame = useMemo<ActivePinFrame | null>(() => {
     const v2Hit = displayPlan.clips.find(
       (c) => (c.track ?? "V1") === "V2" && currentFrame >= c.at && currentFrame < c.at + (c.out - c.in),
@@ -607,7 +643,6 @@ function TimelineWorkspace({
           sourceBase: shot.id,
           label: shotDisplayLabel(shot),
           selector,
-          thumbUrl: frameRefThumbUrl(store.projectId, name, shot.id, selector, 160),
         }
       }
     }
@@ -618,11 +653,10 @@ function TimelineWorkspace({
         sourceBase: take.number !== undefined ? `${name}.${take.number}` : name,
         label: take.number !== undefined ? `${name} v${take.number}` : name,
         selector,
-        thumbUrl: frameRefThumbUrl(store.projectId, name, name, selector, 160),
       }
     }
     return null
-  }, [displayPlan, currentFrame, fps, store.projectId, name, take])
+  }, [displayPlan, currentFrame, fps, name, take])
 
   const exportCurrentPngToCanvas = useCallback(() => {
     const project = store.projectId
@@ -664,6 +698,11 @@ function TimelineWorkspace({
   }
 
   const handleRazorSplit = (clipId: string, splitFrame: number) => {
+    const clip = clipById(plan, clipId)
+    if (clip && isEditShot(plan, clip.shot_id)) {
+      say("Edit Source shots stay frame-locked 1:1 to their source clip and cannot be razor-split.")
+      return
+    }
     const res = razorSplitClip(plan, clipId, splitFrame)
     if (!res) return
     if (commitPlan(res.plan)) {
@@ -673,6 +712,13 @@ function TimelineWorkspace({
   }
 
   const handleSplitAtPlayhead = () => {
+    const hit = plan.clips.find(
+      (c) => currentFrame > c.at && currentFrame < c.at + (c.out - c.in),
+    )
+    if (hit && isEditShot(plan, hit.shot_id)) {
+      say("Edit Source shots stay frame-locked 1:1 to their source clip and cannot be razor-split.")
+      return
+    }
     const res = razorSplitAtFrame(plan, currentFrame)
     if (!res) {
       say("Move the playhead inside a clip to split it.")
@@ -760,22 +806,60 @@ function TimelineWorkspace({
     playback.seek(first.at)
   }
 
+  const uncoveredGap = useMemo(() => findFirstUncoveredGap(displayPlan), [displayPlan])
+  const missingShotPrompt = useMemo(
+    () => displayPlan.shots.some((s) => !s.prompt.trim()),
+    [displayPlan.shots],
+  )
+  const hasTimelineContent = displayPlan.shots.length > 0 || (displayPlan.edit_sources?.length ?? 0) > 0
+  const canRenderVideo = !blockedNode && !cycle && !uncoveredGap && !missingShotPrompt && hasTimelineContent
+  const renderVideoTitle = cycle
+    ? "Resolve the red dependency cycle before rendering"
+    : uncoveredGap
+      ? `Fill uncovered gap (${timecode(uncoveredGap[0], fps)}–${timecode(uncoveredGap[1], fps)}) before rendering`
+      : !hasTimelineContent
+        ? "Add a shot or Edit Source to render video"
+        : missingShotPrompt
+          ? "Add a script to every shot before rendering video"
+          : blockedNode
+            ? "Render in progress"
+            : "Render all shots and assemble full video"
+
+  const handleRenderVideo = () => {
+    if (cycle) {
+      say("Resolve the red dependency cycle before rendering.")
+      return
+    }
+    if (uncoveredGap) {
+      say(`Fill uncovered gap (${timecode(uncoveredGap[0], fps)}–${timecode(uncoveredGap[1], fps)}) before rendering video.`)
+      return
+    }
+    if (missingShotPrompt) {
+      say("Add a script to every shot before rendering video.")
+      return
+    }
+    if (!hasTimelineContent) {
+      say("Add at least one shot before rendering video.")
+      return
+    }
+    store.run(name)
+  }
+
   const handleRenderShot = (shotId: string) => {
     if (cycle) {
       say("Resolve the red dependency cycle before rendering.")
+      return
+    }
+    if (uncoveredGap) {
+      say(`Fill uncovered gap (${timecode(uncoveredGap[0], fps)}–${timecode(uncoveredGap[1], fps)}) before rendering.`)
       return
     }
     store.run(name, { videoShot: shotId })
   }
 
   const handleSelectShotTake = (shotId: string, takeId: string) => {
-    const target = shotById(plan, shotId)
-    const chosen = target?.take_history?.find((t) => t.take_id === takeId)
-    if (!target || !chosen) return
-    commitPlan({
-      ...plan,
-      shots: plan.shots.map((s) => (s.id === target.id ? { ...s, take: chosen } : s)),
-    })
+    const next = selectShotTake(plan, shotId, takeId)
+    if (next !== plan) commitPlan(next)
   }
 
   // Coordinate helpers
@@ -959,58 +1043,8 @@ function TimelineWorkspace({
   const moveClipTrim = (e: ReactPointerEvent) => {
     const t = trimRef.current
     if (!t || t.pointerId !== e.pointerId) return
-    const orig = clipById(t.base, t.clipId)
-    if (!orig) return
-    const shot = shotById(t.base, orig.shot_id)
-    if (!shot) return
-    const siblings = clipsForShot(t.base, shot.id)
-    const isSingleFullClip = siblings.length === 1 && orig.in === 0 && orig.out === shot.frames
-    const carried = shot.continue_from?.carried_frames ?? 0
-    const maxShotLen = shot.continue_from ? MAX_SHOT_FRAMES - carried : MAX_DRAWN_SHOT_FRAMES
-
     const delta = Math.round((e.clientX - t.startX) / scale)
-    const sameTrackOthers = t.base.clips
-      .filter((c) => c.id !== orig.id && (c.track ?? "V1") === (orig.track ?? "V1"))
-      .sort((a, b) => a.at - b.at)
-    const prevClip = [...sameTrackOthers].reverse().find((c) => c.at + (c.out - c.in) <= orig.at)
-    const nextClip = sameTrackOthers.find((c) => c.at >= orig.at + (orig.out - orig.in))
-    const prevEnd = prevClip ? prevClip.at + (prevClip.out - prevClip.in) : 0
-    const nextStart = nextClip ? nextClip.at : Number.MAX_SAFE_INTEGER
-
-    let nextClipObj = orig
-    let nextShotObj = shot
-    let edgeFrame = t.side === "start" ? orig.at : orig.at + (orig.out - orig.in)
-
-    if (t.side === "end") {
-      const maxLen = Math.min(isSingleFullClip ? maxShotLen : shot.frames - orig.in, nextStart - orig.at)
-      const newLen = Math.max(1, Math.min(maxLen, orig.out - orig.in + delta))
-      nextClipObj = { ...orig, out: orig.in + newLen }
-      if (isSingleFullClip) nextShotObj = { ...shot, frames: newLen }
-      edgeFrame = orig.at + newLen
-    } else {
-      const origEnd = orig.at + (orig.out - orig.in)
-      if (isSingleFullClip) {
-        const minAt = Math.max(prevEnd, origEnd - maxShotLen)
-        const newAt = Math.max(minAt, Math.min(origEnd - 1, orig.at + delta))
-        const newLen = origEnd - newAt
-        nextClipObj = { ...orig, at: newAt, in: 0, out: newLen }
-        nextShotObj = { ...shot, frames: newLen }
-        edgeFrame = newAt
-      } else {
-        const minAt = Math.max(prevEnd, orig.at - orig.in)
-        const newAt = Math.max(minAt, Math.min(origEnd - 1, orig.at + delta))
-        const shift = newAt - orig.at
-        nextClipObj = { ...orig, at: newAt, in: orig.in + shift }
-        edgeFrame = newAt
-      }
-    }
-
-    const candidate: VideoPlanV2 = {
-      ...t.base,
-      frames: Math.max(t.base.frames, nextClipObj.at + (nextClipObj.out - nextClipObj.in)),
-      shots: t.base.shots.map((s) => (s.id === nextShotObj.id ? nextShotObj : s)),
-      clips: t.base.clips.map((c) => (c.id === nextClipObj.id ? nextClipObj : c)),
-    }
+    const { plan: candidate, edgeFrame } = trimClip(t.base, t.clipId, t.side, delta)
     t.candidate = candidate
     t.edgeFrame = edgeFrame
     playback.seek(Math.max(0, t.side === "start" ? edgeFrame : edgeFrame - 1))
@@ -1350,7 +1384,25 @@ function TimelineWorkspace({
       aria-labelledby="tab-video"
       className="video-workspace"
     >
-      {!direct && (
+      {direct ? (
+        <FocusFrame
+          aspect={frameAspect ?? aspect}
+          pixels={framePixels ?? pixels}
+          fitted
+          zooms
+          full
+          under={
+            <DirectTransport
+              playback={player}
+              frames={take?.file && (take.file.frames || take.file.duration_ms) ? framesIn(take.file, take.file.fps ?? FPS) : 0}
+              fps={take?.file.fps ?? fps}
+              pinFrame={pinFrameSlot}
+            />
+          }
+        >
+          {directMedia}
+        </FocusFrame>
+      ) : (
         <FocusFrame
           aspect={aspect}
           pixels={pixels}
@@ -1379,12 +1431,6 @@ function TimelineWorkspace({
         </FocusFrame>
       )}
 
-      {direct && (
-        <div className="tl-direct-transport">
-          <Transport playback={player} frames={take?.file.frames ?? displayPlan.frames} fps={fps} pinFrame={pinFrameSlot} />
-        </div>
-      )}
-
       <div
         className="tl canvas-control video-plan"
         aria-label="Video timeline"
@@ -1394,7 +1440,17 @@ function TimelineWorkspace({
         onKeyDown={handleKeyDown}
       >
         <div className="tl-bar" role="toolbar" aria-label="Timeline tools">
-          <button type="button" className="tb primary" onClick={() => handleAddShot()}>
+          <button
+            type="button"
+            className="tb primary tl-render-video"
+            disabled={!canRenderVideo}
+            title={renderVideoTitle}
+            onClick={handleRenderVideo}
+          >
+            <Icon name="play" />
+            Render video
+          </button>
+          <button type="button" className="tb" onClick={() => handleAddShot()}>
             <Icon name="plus" />
             Add shot
           </button>
@@ -1556,14 +1612,7 @@ function TimelineWorkspace({
               {/* 1. Ruler (30px) */}
               <div className="tl-rail" style={{ height: RULER_HEIGHT }} onPointerDown={seekAtPointer}>
                 {scale > 0 && fps <= 1000 && (
-                  <Ruler frames={displayPlan.frames} scale={scale} width={trackWidth} fps={fps} from={0} to={trackWidth} />
-                )}
-                {(displayPlan.audio_tracks ?? []).flatMap((a) =>
-                  (a.beats_s ?? []).map((beat, idx) => {
-                    const f = a.at + (beat - a.in_s) * fps
-                    if (f < 0 || f > displayPlan.frames) return null
-                    return <span key={`beat:${a.id}:${idx}`} className="tl-beat-tick" style={{ left: f * scale }} />
-                  }),
+                  <Ruler frames={visualFrames} scale={scale} width={trackWidth} fps={fps} from={0} to={trackWidth} />
                 )}
               </div>
 
@@ -1726,11 +1775,6 @@ function TimelineWorkspace({
                           <Thumb sha256={a.sha256} cardWidth={1024} wave exact />
                         </div>
                         <span className="tl-audio-label">{a.source_mention || a.id}</span>
-                        {(a.beats_s ?? []).map((beat, i) => {
-                          const offsetPx = (beat - a.in_s) * fps * scale
-                          if (offsetPx < 0 || offsetPx > w) return null
-                          return <span key={i} className="tl-audio-beat" style={{ left: offsetPx }} />
-                        })}
                       </div>
                     )
                   })}
@@ -1823,6 +1867,7 @@ function TimelineWorkspace({
           </div>
         ) : selectedClip && selectedShot ? (
           <ShotInspector
+            key={selectedShot.id}
             plan={displayPlan}
             shot={selectedShot}
             clip={selectedClip}

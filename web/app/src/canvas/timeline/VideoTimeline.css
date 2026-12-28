@@ -130,7 +130,21 @@
   min-height: 0;
 }
 
+/* Defensive guard: if a sibling `.focus-viewer` occupies row 1 (e.g. invalid/direct fallback), never overlap it. */
+.focus-card.planning:has(> .focus-viewer) > .video-workspace {
+  grid-row: 2;
+}
+
 .focus-card.planning.has-refs > .video-workspace {
+  grid-column: 2;
+}
+
+.focus-card.planning > .video-plan {
+  grid-column: 1;
+  grid-row: 2;
+}
+
+.focus-card.planning.has-refs > .video-plan {
   grid-column: 2;
 }
 
@@ -186,12 +200,6 @@
   color: var(--check2);
   opacity: 0.82;
   font: 400 15px / 1.45 var(--sans);
-}
-
-.tl-direct-transport {
-  display: flex;
-  justify-content: center;
-  flex: none;
 }
 
 .video-plan {

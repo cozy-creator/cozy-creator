@@ -1,5 +1,5 @@
 import type { MainFile } from "../../api/calcifer"
-import { FPS, framePointOf, framePointToken, framesIn } from "../ranges"
+import { FPS, framePointOf, framePointToken, framesIn, rolePrefixOf, stripRolePrefix } from "../ranges"
 import { hexOf } from "../shown"
 
 /** Canonical frame rate `{ num, den }`. */
@@ -124,7 +124,6 @@ export interface AudioTrackClip {
   feed_to_model?: boolean
   gain_db?: number
   muted?: boolean
-  beats_s?: number[]
 }
 
 /** Canonical `video_timeline` v2 document (`cl-1845`). */
@@ -156,6 +155,8 @@ export const MAX_DRAWN_SHOT_FRAMES = 360
 export const MIN_RECOMMENDED_SHOT_FRAMES = 120
 export const DEFAULT_SHOT_FRAMES = 120
 export const MAX_KEYFRAMES_PER_SHOT = 16
+export const MAX_TAKE_HISTORY = 16
+export const MAX_AUDIO_LANES = 4
 export const SHOT_PALETTE_SIZE = 8
 
 export const RULER_HEIGHT = 30
@@ -631,16 +632,58 @@ export function initialPlan(take: SourceTake | undefined, seconds: number): Vide
   return { version: 1, fps, frames, source, generate: [] }
 }
 
-/** Canonical empty v2 draft for immediate Timeline entry (never written until the user edits). */
-export function initialPlanV2(take?: SourceTake, seconds = 15): VideoPlanV2 {
+/** Tight timeline extent in frames matching actual covered clips / edit sources (0 when empty). */
+export function timelineExtentFrames(
+  plan: Pick<VideoPlanV2, "fps" | "clips" | "edit_sources" | "audio_tracks">,
+): number {
+  let videoEnd = 0
+  for (const c of plan.clips) {
+    videoEnd = Math.max(videoEnd, c.at + (c.out - c.in))
+  }
+  for (const es of plan.edit_sources ?? []) {
+    videoEnd = Math.max(videoEnd, es.at + (es.out - es.in))
+  }
+  if (videoEnd > 0) return videoEnd
+  const fps = rateOf(plan)
+  let audioEnd = 0
+  for (const a of plan.audio_tracks ?? []) {
+    audioEnd = Math.max(audioEnd, a.at + Math.max(1, Math.ceil((a.out_s - a.in_s) * fps)))
+  }
+  return audioEnd
+}
+
+/** Return the first uncovered `[start, end)` video gap inside `[0, plan.frames)` or `null` if fully covered. */
+export function findFirstUncoveredGap(plan: VideoPlanV2): readonly [number, number] | null {
+  if (plan.frames <= 0) return null
+  const cuts = new Set<number>([0, plan.frames])
+  for (const c of plan.clips) {
+    cuts.add(Math.max(0, Math.min(plan.frames, c.at)))
+    cuts.add(Math.max(0, Math.min(plan.frames, c.at + (c.out - c.in))))
+  }
+  for (const es of plan.edit_sources ?? []) {
+    cuts.add(Math.max(0, Math.min(plan.frames, es.at)))
+    cuts.add(Math.max(0, Math.min(plan.frames, es.at + (es.out - es.in))))
+  }
+  const points = [...cuts].sort((a, b) => a - b)
+  for (let i = 0; i + 1 < points.length; i++) {
+    const a = points[i]!
+    const b = points[i + 1]!
+    if (a >= b) continue
+    const coveredByClip = plan.clips.some((c) => c.at <= a && c.at + (c.out - c.in) >= b)
+    const coveredByEs = (plan.edit_sources ?? []).some((es) => es.at <= a && es.at + (es.out - es.in) >= b)
+    if (!coveredByClip && !coveredByEs) return [a, b]
+  }
+  return null
+}
+
+/** Canonical empty v2 draft for immediate Timeline entry (`frames: 0`, never written until the user edits). */
+export function initialPlanV2(take?: SourceTake, _seconds = 15): VideoPlanV2 {
   const file = take?.file
   const fps = frameRate(file?.fps)
-  const measured = sourceFrames(take, seconds)
-  const frames = Math.max(measured, Math.round(rateOf({ fps }) * Math.max(15, seconds)))
   return {
     version: 2,
     fps,
-    frames,
+    frames: 0,
     shots: [],
     clips: [],
   }
@@ -758,7 +801,7 @@ export function shotFrameMention(shotId: string, selector: FrameSelector): strin
   return `<${framePointToken(shotId, selector)}>`
 }
 
-/** Parse `<shot_id:selector>` (with or without outer angle brackets) against `plan.shots`. */
+/** Parse `<shot_id:selector>` or `<role:shot_id:selector>` (with or without outer angle brackets) against `plan.shots`. */
 export function parseShotFrameRef(
   plan: VideoPlanV2,
   raw: string,
@@ -767,9 +810,63 @@ export function parseShotFrameRef(
   const inner = trimmed.startsWith("<") && trimmed.endsWith(">") ? trimmed.slice(1, -1) : trimmed
   const fp = framePointOf(inner)
   if (!fp) return null
-  const shot = shotById(plan, fp.base)
+  const shot = shotById(plan, stripRolePrefix(fp.base))
   if (!shot) return null
   return { shot, selector: fp.selector }
+}
+
+/** Whether `shotId` is an Edit Shot (has `edit_mode` set or a V1 clip overlapping an `EditSourceClip`). */
+export function isEditShot(plan: VideoPlanV2, shotId: string): boolean {
+  const shot = shotById(plan, shotId)
+  if (!shot) return false
+  if (shot.edit_mode != null) return true
+  return clipsForShot(plan, shot.id).some(
+    (c) => (c.track ?? "V1") === "V1" && editSourcesUnder(plan, c).length > 0,
+  )
+}
+
+/** Return active `shot.take` + prior `shot.take_history` (newest prior first), deduplicated by `take_id` / `video_sha256`. */
+export function allShotTakes(shot: Shot): ShotTake[] {
+  const out: ShotTake[] = []
+  const seenIds = new Set<string>()
+  const seenShas = new Set<string>()
+  const push = (t: ShotTake | null | undefined) => {
+    if (!t) return
+    if (seenIds.has(t.take_id) || seenShas.has(t.video_sha256)) return
+    seenIds.add(t.take_id)
+    seenShas.add(t.video_sha256)
+    out.push(t)
+  }
+  push(shot.take)
+  for (let i = (shot.take_history?.length ?? 0) - 1; i >= 0; i--) {
+    push(shot.take_history![i])
+  }
+  return out
+}
+
+/** Losslessly switch `shot.take` to `takeId`, moving the displaced active take into `take_history`. */
+export function selectShotTake(plan: VideoPlanV2, shotId: string, takeId: string): VideoPlanV2 {
+  const target = shotById(plan, shotId)
+  if (!target || target.take?.take_id === takeId) return plan
+  const history = target.take_history ?? []
+  const chosen = history.find((t) => t.take_id === takeId)
+  if (!chosen) return plan
+  const nextHistory = history.filter((t) => t.take_id !== chosen.take_id)
+  if (
+    target.take &&
+    !nextHistory.some((t) => t.take_id === target.take!.take_id || t.video_sha256 === target.take!.video_sha256)
+  ) {
+    nextHistory.push(target.take)
+  }
+  const capped = nextHistory.length > MAX_TAKE_HISTORY ? nextHistory.slice(nextHistory.length - MAX_TAKE_HISTORY) : nextHistory
+  return {
+    ...plan,
+    shots: plan.shots.map((s) =>
+      s.id === target.id
+        ? { ...s, take: chosen, take_history: capped.length ? capped : undefined }
+        : s,
+    ),
+  }
 }
 
 /** Compute the strict 1:1 time-aligned multi-track lane stack (`cl-1847` §2.2). */
@@ -898,13 +995,19 @@ export function addShotAndClip(
     in: 0,
     out: frames,
   }
-  const neededFrames = Math.max(plan.frames, at + frames)
+  const nextClips = [...plan.clips, clip]
+  const neededFrames = timelineExtentFrames({
+    fps: plan.fps,
+    clips: nextClips,
+    edit_sources: plan.edit_sources,
+    audio_tracks: plan.audio_tracks,
+  })
   return {
     plan: {
       ...plan,
       frames: neededFrames,
       shots: [...plan.shots, shot],
-      clips: [...plan.clips, clip],
+      clips: nextClips,
     },
     shotId,
     clipId,
@@ -914,6 +1017,7 @@ export function addShotAndClip(
 /**
  * Razor-split a placed `clip` at timeline frame `splitFrame` into two linked slices pointing to the
  * exact same `shot_id` (zero re-render, shared color, label, prompt, refs, keyframes, and takes).
+ * Refuses Edit Source shots to preserve Rust `Timeline::validate_detailed()` 1:1 frame-lock invariants.
  */
 export function razorSplitClip(
   plan: VideoPlanV2,
@@ -922,6 +1026,7 @@ export function razorSplitClip(
 ): { readonly plan: VideoPlanV2; readonly leftClipId: string; readonly rightClipId: string } | null {
   const target = clipById(plan, clipId)
   if (!target) return null
+  if (isEditShot(plan, target.shot_id)) return null
   const len = target.out - target.in
   const offset = Math.round(splitFrame) - target.at
   if (offset <= 0 || offset >= len) return null
@@ -961,10 +1066,19 @@ export function razorSplitAtFrame(
   return null
 }
 
+/** Floor `(frameCount - 1) / fps` to 3 decimals so `Math.round(at_s * fps) < frameCount` strictly matches Rust `timeline.rs`. */
+function maxKeyframeSeconds(frameCount: number, fps: number): number {
+  const maxFrame = Math.max(0, frameCount - 1)
+  const raw = maxFrame / fps
+  const floored = Math.floor(raw * 1000) / 1000
+  return Math.round(floored * fps) <= maxFrame ? floored : Math.max(0, Math.floor((raw - 1e-4) * 1000) / 1000)
+}
+
 /**
  * Detach one split slice (`clipId`) from a shared `Shot` into a brand-new independent `Shot`:
  * clones prompt/refs/settings with fresh `shot_id` + distinct color, sets `frames = clip.out - clip.in`,
- * keeps only keyframes inside `[clip.in, clip.out]` shifted by `-clip.in / fps`, and rebinds only `clipId`.
+ * keeps only keyframes inside `[clip.in, clip.out]` shifted by `-clip.in / fps` (clamped strictly to `(sliceFrames - 1) / fps`),
+ * clears `edit_mode` on detached slices, and rebinds only `clipId`.
  */
 export function makeIndependentShot(
   plan: VideoPlanV2,
@@ -981,7 +1095,7 @@ export function makeIndependentShot(
   const sliceFrames = target.out - target.in
   const sliceInS = target.in / fps
   const sliceOutS = target.out / fps
-  const sliceDurationS = sliceFrames / fps
+  const maxAtS = maxKeyframeSeconds(sliceFrames, fps)
   const newShotId = nextShotId(plan)
   const parentColor = shotColorIndex(plan, parent.id)
   let newColor = nextShotColor(plan)
@@ -990,23 +1104,24 @@ export function makeIndependentShot(
   const remappedKeyframes: ShotKeyframe[] = (parent.keyframes ?? [])
     .filter((kf) => kf.at_s >= sliceInS - 1e-6 && kf.at_s <= sliceOutS + 1e-6)
     .map((kf) => {
-      const shifted = Math.max(0, Math.min(sliceDurationS, Math.round((kf.at_s - sliceInS) * 1000) / 1000))
+      const shifted = Math.max(0, Math.min(maxAtS, Math.round((kf.at_s - sliceInS) * 1000) / 1000))
       return { image: kf.image, at_s: shifted }
     })
 
-  // Ensure shifted keyframes stay within [0, sliceFrames - 1] without colliding on the same frame
+  // Ensure shifted keyframes stay strictly within [0, sliceFrames - 1] without colliding on the same frame
   const dedupedKeyframes: ShotKeyframe[] = []
   const usedFrames = new Set<number>()
   for (const kf of remappedKeyframes.sort((a, b) => a.at_s - b.at_s)) {
-    const qf = Math.min(sliceFrames - 1, Math.round(kf.at_s * fps))
-    if (usedFrames.has(qf)) continue
+    const qf = Math.round(kf.at_s * fps)
+    if (qf < 0 || qf >= sliceFrames || usedFrames.has(qf)) continue
     usedFrames.add(qf)
     dedupedKeyframes.push(kf)
   }
 
   const baseLabel = shotDisplayLabel(parent)
+  const { edit_mode: _droppedEditMode, ...parentRest } = parent
   const newShot: Shot = {
-    ...parent,
+    ...parentRest,
     id: newShotId,
     label: `${baseLabel} (copy)`,
     color: newColor,
@@ -1035,7 +1150,7 @@ export function makeIndependentShot(
   }
 }
 
-/** Insert a pinned keyframe (`cr-757`) on `shotId` enforcing cap <= 16, bounds, continuation frame-0 rule, and distinct quantized frames. */
+/** Insert a pinned keyframe (`cr-757`) on `shotId` enforcing Edit Source exclusion, cap <= 16, bounds, continuation frame-0 rule, and distinct quantized frames. */
 export function pinKeyframe(
   plan: VideoPlanV2,
   shotId: string,
@@ -1043,17 +1158,23 @@ export function pinKeyframe(
 ): { readonly ok: true; readonly plan: VideoPlanV2 } | { readonly ok: false; readonly reason: string } {
   const shot = shotById(plan, shotId)
   if (!shot) return { ok: false, reason: `Shot ${shotId} not found.` }
+  if (isEditShot(plan, shot.id)) {
+    return { ok: false, reason: "Edit Source shots follow the source plate directly and cannot use pinned keyframes." }
+  }
   const existing = shot.keyframes ?? []
   if (existing.length >= MAX_KEYFRAMES_PER_SHOT) {
     return { ok: false, reason: `A shot can have at most ${MAX_KEYFRAMES_PER_SHOT} pinned keyframes.` }
   }
   const fps = rateOf(plan)
-  const maxAtS = (shot.frames - 1) / fps
+  const maxAtS = maxKeyframeSeconds(shot.frames, fps)
   if (!Number.isFinite(keyframe.at_s) || keyframe.at_s < 0 || keyframe.at_s > shot.frames / fps + 1e-6) {
     return { ok: false, reason: `Keyframe timestamp ${keyframe.at_s}s is outside this shot (0–${(shot.frames / fps).toFixed(2)}s).` }
   }
-  const clampedAtS = Math.round(Math.min(maxAtS, Math.max(0, keyframe.at_s)) * 1000) / 1000
-  const quantized = Math.min(shot.frames - 1, Math.round(clampedAtS * fps))
+  const clampedAtS = Math.min(maxAtS, Math.max(0, Math.round(keyframe.at_s * 1000) / 1000))
+  const quantized = Math.round(clampedAtS * fps)
+  if (quantized >= shot.frames) {
+    return { ok: false, reason: `Keyframe timestamp ${keyframe.at_s}s exceeds shot length.` }
+  }
   if (shot.continue_from && quantized === 0) {
     return { ok: false, reason: "Frame 0 is owned by Continue motion; pin keyframes at > 0.0s or switch to Hard Cut." }
   }
@@ -1221,22 +1342,423 @@ export function audioSlicesUnder(
   return out
 }
 
-/** Delete a clip (and optionally remove its parent shot if no other clips reference it). */
+/** Clamp a `FrameSelector` against `maxFrames` so `resolve_editorial_frame` stays within `[0, maxFrames - 1]`. */
+function clampSelectorToFrames(selector: FrameSelector, maxFrames: number, fps: number): FrameSelector {
+  if (selector.by === "last") return selector
+  const last = Math.max(0, maxFrames - 1)
+  if (selector.by === "frame") {
+    return selector.frame <= last ? selector : { by: "frame", frame: last }
+  }
+  if (Math.round(selector.at_s * fps) <= last) return selector
+  return { by: "seconds", at_s: maxKeyframeSeconds(maxFrames, fps) }
+}
+
+/** Rewrite any `<shot:selector>` or `<role:shot:selector>` token targeting `shotKey` so its selector stays within `maxFrames`. */
+function clampMentionToShotFrames(mention: string, shotKey: string, maxFrames: number, fps: number): string {
+  const trimmed = mention.trim()
+  const bracketed = trimmed.startsWith("<") && trimmed.endsWith(">")
+  const inner = bracketed ? trimmed.slice(1, -1) : trimmed
+  const fp = framePointOf(inner)
+  if (!fp) return mention
+  const unprefixed = stripRolePrefix(fp.base)
+  if (shotNameKey(unprefixed) !== shotKey) return mention
+  const clamped = clampSelectorToFrames(fp.selector, maxFrames, fps)
+  if (clamped === fp.selector) return mention
+  const prefix = rolePrefixOf(fp.base)
+  const rebuilt = `${prefix}${framePointToken(unprefixed, clamped)}`
+  return bracketed ? `<${rebuilt}>` : rebuilt
+}
+
+/**
+ * Trim a clip's start or end edge by `deltaFrames`, preserving ALL Rust `Timeline::validate_detailed()` invariants:
+ * - V1 Edit Shots stay strictly inside their `EditSourceClip` 1:1; Generate Shots never cross Edit Source boundaries.
+ * - Shrinking `shot.frames` prunes out-of-range `keyframes`, repairs/clears downstream `continue_from`, and clamps
+ *   downstream cross-shot `<segN:t>` refs across `refs`, `keyframes`, and `prompt`.
+ * - Extending `shot.frames` drops any `take` / `take_history` shorter than `newLen` (`short_shot_take`).
+ * - Recomputes `plan.frames` tightly to actual timeline extent.
+ */
+export function trimClip(
+  plan: VideoPlanV2,
+  clipId: string,
+  side: "start" | "end",
+  deltaFrames: number,
+): { readonly plan: VideoPlanV2; readonly edgeFrame: number } {
+  const orig = clipById(plan, clipId)
+  if (!orig) return { plan, edgeFrame: 0 }
+  const shot = shotById(plan, orig.shot_id)
+  if (!shot) return { plan, edgeFrame: side === "start" ? orig.at : orig.at + (orig.out - orig.in) }
+
+  const fps = rateOf(plan)
+  const track: VideoTrack = orig.track ?? "V1"
+  const siblings = clipsForShot(plan, shot.id)
+  const isSingleFullClip = siblings.length === 1 && orig.in === 0 && orig.out === shot.frames
+  const carried = shot.continue_from?.carried_frames ?? 0
+  const maxShotLen = shot.continue_from ? MAX_SHOT_FRAMES - carried : MAX_DRAWN_SHOT_FRAMES
+  const origEnd = orig.at + (orig.out - orig.in)
+
+  const sameTrackOthers = plan.clips
+    .filter((c) => c.id !== orig.id && (c.track ?? "V1") === track)
+    .sort((a, b) => a.at - b.at)
+  const prevClip = [...sameTrackOthers].reverse().find((c) => c.at + (c.out - c.in) <= orig.at)
+  const nextClip = sameTrackOthers.find((c) => c.at >= origEnd)
+  let minBound = prevClip ? prevClip.at + (prevClip.out - prevClip.in) : 0
+  let maxBound = nextClip ? nextClip.at : Number.MAX_SAFE_INTEGER
+
+  // Enforce V1 Edit Source boundaries (never cross an EditSourceClip edge)
+  if (track === "V1" && (plan.edit_sources?.length ?? 0) > 0) {
+    const overlappingEs = editSourcesUnder(plan, orig)
+    if (overlappingEs.length > 0) {
+      const es = overlappingEs[0]!
+      minBound = Math.max(minBound, es.at)
+      maxBound = Math.min(maxBound, es.at + (es.out - es.in))
+    } else {
+      for (const es of plan.edit_sources ?? []) {
+        const esEnd = es.at + (es.out - es.in)
+        if (esEnd <= orig.at) minBound = Math.max(minBound, esEnd)
+        if (es.at >= origEnd) maxBound = Math.min(maxBound, es.at)
+      }
+    }
+  }
+
+  let nextClipObj = orig
+  let nextShotObj = shot
+  let edgeFrame = side === "start" ? orig.at : origEnd
+
+  if (side === "end") {
+    const maxLen = Math.min(isSingleFullClip ? maxShotLen : shot.frames - orig.in, maxBound - orig.at)
+    const newLen = Math.max(1, Math.min(maxLen, orig.out - orig.in + deltaFrames))
+    nextClipObj = { ...orig, out: orig.in + newLen }
+    if (isSingleFullClip) nextShotObj = { ...shot, frames: newLen }
+    edgeFrame = orig.at + newLen
+  } else {
+    if (isSingleFullClip) {
+      const minAt = Math.max(minBound, origEnd - maxShotLen)
+      const newAt = Math.max(minAt, Math.min(origEnd - 1, orig.at + deltaFrames))
+      const newLen = origEnd - newAt
+      nextClipObj = { ...orig, at: newAt, in: 0, out: newLen }
+      nextShotObj = { ...shot, frames: newLen }
+      edgeFrame = newAt
+    } else {
+      const minAt = Math.max(minBound, orig.at - orig.in)
+      const newAt = Math.max(minAt, Math.min(origEnd - 1, orig.at + deltaFrames))
+      const shift = newAt - orig.at
+      nextClipObj = { ...orig, at: newAt, in: orig.in + shift }
+      edgeFrame = newAt
+    }
+  }
+
+  const targetKey = shotNameKey(shot.id)
+  const newFrames = nextShotObj.frames
+  if (isSingleFullClip && newFrames !== shot.frames) {
+    // Prune keyframes past new shot duration (`keyframe_out_of_range`)
+    if (nextShotObj.keyframes?.length) {
+      const keptKfs = nextShotObj.keyframes.filter((kf) => Math.round(kf.at_s * fps) < newFrames)
+      nextShotObj = { ...nextShotObj, keyframes: keptKfs.length ? keptKfs : undefined }
+    }
+    // Drop takes shorter than extended shot frames (`short_shot_take`)
+    if (nextShotObj.take && nextShotObj.take.model_frames < newFrames) {
+      nextShotObj = { ...nextShotObj, take: null }
+    }
+    if (nextShotObj.take_history?.length) {
+      const keptHist = nextShotObj.take_history.filter((t) => t.model_frames >= newFrames)
+      nextShotObj = { ...nextShotObj, take_history: keptHist.length ? keptHist : undefined }
+    }
+  }
+
+  const nextShots = plan.shots.map((s) => {
+    if (s.id === nextShotObj.id) return nextShotObj
+    if (!isSingleFullClip || newFrames >= shot.frames) return s
+
+    let updated = s
+    // Repair downstream `continue_from` (`invalid_continue_out_frame`)
+    if (updated.continue_from && shotNameKey(updated.continue_from.shot_id) === targetKey) {
+      const cFrames = updated.continue_from.carried_frames ?? 22
+      if (newFrames < cFrames) {
+        updated = { ...updated, continue_from: null }
+      } else if (updated.continue_from.out_frame != null && updated.continue_from.out_frame > newFrames) {
+        updated = { ...updated, continue_from: { ...updated.continue_from, out_frame: newFrames } }
+      }
+    }
+    // Clamp downstream `refs` targeting this shot (`shot_frame_out_of_bounds`)
+    if (updated.refs?.length) {
+      let refsChanged = false
+      const nextRefs = updated.refs.map((r) => {
+        if (r.kind === "shot_frame" && shotNameKey(r.shot_id) === targetKey) {
+          const clamped = clampSelectorToFrames(r.selector, newFrames, fps)
+          if (clamped !== r.selector) {
+            refsChanged = true
+            return { ...r, selector: clamped }
+          }
+        } else if (r.kind === "mention") {
+          const rewritten = clampMentionToShotFrames(r.mention, targetKey, newFrames, fps)
+          if (rewritten !== r.mention) {
+            refsChanged = true
+            return { ...r, mention: rewritten }
+          }
+        }
+        return r
+      })
+      if (refsChanged) updated = { ...updated, refs: nextRefs }
+    }
+    // Clamp downstream `keyframes` targeting this shot
+    if (updated.keyframes?.length) {
+      let kfChanged = false
+      const nextKfs = updated.keyframes.map((kf) => {
+        const rewritten = clampMentionToShotFrames(kf.image, targetKey, newFrames, fps)
+        if (rewritten !== kf.image) {
+          kfChanged = true
+          return { ...kf, image: rewritten }
+        }
+        return kf
+      })
+      if (kfChanged) updated = { ...updated, keyframes: nextKfs }
+    }
+    // Clamp inline `<segN:t>` mentions inside downstream `prompt`
+    const nextPrompt = updated.prompt.replace(/<([^<>\s]+)>/g, (full) =>
+      clampMentionToShotFrames(full, targetKey, newFrames, fps),
+    )
+    if (nextPrompt !== updated.prompt) {
+      updated = { ...updated, prompt: nextPrompt }
+    }
+    return updated
+  })
+
+  const nextClips = plan.clips.map((c) => (c.id === nextClipObj.id ? nextClipObj : c))
+  const nextFrames = timelineExtentFrames({
+    fps: plan.fps,
+    clips: nextClips,
+    edit_sources: plan.edit_sources,
+    audio_tracks: plan.audio_tracks,
+  })
+  return {
+    plan: {
+      ...plan,
+      frames: nextFrames,
+      shots: nextShots,
+      clips: nextClips,
+    },
+    edgeFrame,
+  }
+}
+
+/** Place a dropped video asset as a non-overlapping `EditSourceClip` + matching 1:1 V1 Edit Shot. */
+export function addEditSourceDrop(
+  plan: VideoPlanV2,
+  opts: {
+    readonly sha256: string
+    readonly frames: number
+    readonly sourceMention: string
+    readonly takeId?: string
+    readonly prompt?: string
+  },
+): { readonly plan: VideoPlanV2; readonly editSourceId: string; readonly shotId: string; readonly clipId: string } {
+  const len = Math.max(1, Math.round(opts.frames))
+  const editLen = Math.min(MAX_DRAWN_SHOT_FRAMES, len)
+  const esEnd = (plan.edit_sources ?? []).reduce((m, e) => Math.max(m, e.at + (e.out - e.in)), 0)
+  const v1End = plan.clips
+    .filter((c) => (c.track ?? "V1") === "V1")
+    .reduce((m, c) => Math.max(m, c.at + (c.out - c.in)), 0)
+  const at = Math.max(esEnd, v1End)
+
+  const usedEsIds = new Set((plan.edit_sources ?? []).map((e) => e.id))
+  let editSourceId = "edit-src-1"
+  for (let n = 1; ; n++) {
+    const candidate = `edit-src-${n}`
+    if (!usedEsIds.has(candidate)) {
+      editSourceId = candidate
+      break
+    }
+  }
+  const es: EditSourceClip = {
+    id: editSourceId,
+    at,
+    in: 0,
+    out: len,
+    ...(opts.takeId ? { take_id: opts.takeId } : {}),
+    sha256: opts.sha256,
+    source_mention: opts.sourceMention,
+    retain_audio: true,
+  }
+  const withEs: VideoPlanV2 = {
+    ...plan,
+    edit_sources: [...(plan.edit_sources ?? []), es],
+  }
+  const added = addShotAndClip(withEs, {
+    at,
+    frames: editLen,
+    prompt: opts.prompt ?? `Edit ${opts.sourceMention}`,
+    editMode: "vfx_edit",
+  })
+  return {
+    plan: added.plan,
+    editSourceId,
+    shotId: added.shotId,
+    clipId: added.clipId,
+  }
+}
+
+/** Place a dropped audio asset on the first non-overlapping audio lane (`0..3`), preventing `overlapping_audio_clips`. */
+export function addAudioTrackDrop(
+  plan: VideoPlanV2,
+  opts: {
+    readonly sha256: string
+    readonly durationS: number
+    readonly sourceMention?: string
+    readonly takeId?: string
+  },
+): { readonly ok: true; readonly plan: VideoPlanV2; readonly audioId: string; readonly lane: number; readonly at: number } | { readonly ok: false; readonly reason: string } {
+  const fps = rateOf(plan)
+  const durS = Number.isFinite(opts.durationS) && opts.durationS > 0 ? opts.durationS : 15
+  const existing = plan.audio_tracks ?? []
+
+  // First try placing at `at = 0` on the lowest unoccupied lane `0..3`
+  let chosenLane = -1
+  let chosenAt = 0
+  for (let lane = 0; lane < MAX_AUDIO_LANES; lane++) {
+    const laneClips = existing.filter((a) => (a.lane ?? 0) === lane)
+    if (laneClips.length === 0) {
+      chosenLane = lane
+      chosenAt = 0
+      break
+    }
+  }
+
+  // If all 4 lanes already have audio, append after the earliest-ending lane that starts before `plan.frames`
+  if (chosenLane < 0) {
+    let bestAt = Number.MAX_SAFE_INTEGER
+    let bestLane = -1
+    for (let lane = 0; lane < MAX_AUDIO_LANES; lane++) {
+      const laneEnd = existing
+        .filter((a) => (a.lane ?? 0) === lane)
+        .reduce((m, a) => Math.max(m, a.at + Math.max(1, Math.ceil((a.out_s - a.in_s) * fps))), 0)
+      if (laneEnd < bestAt) {
+        bestAt = laneEnd
+        bestLane = lane
+      }
+    }
+    const videoExtent = timelineExtentFrames({ fps: plan.fps, clips: plan.clips, edit_sources: plan.edit_sources, audio_tracks: [] })
+    if (bestLane < 0 || (videoExtent > 0 && bestAt >= videoExtent)) {
+      return {
+        ok: false,
+        reason: `All ${MAX_AUDIO_LANES} audio lanes are occupied across the current timeline.`,
+      }
+    }
+    chosenLane = bestLane
+    chosenAt = bestAt
+  }
+
+  const usedIds = new Set(existing.map((a) => a.id))
+  let audioId = "audio-1"
+  for (let n = 1; ; n++) {
+    const candidate = `audio-${n}`
+    if (!usedIds.has(candidate)) {
+      audioId = candidate
+      break
+    }
+  }
+  const audioClip: AudioTrackClip = {
+    id: audioId,
+    lane: chosenLane,
+    at: chosenAt,
+    in_s: 0,
+    out_s: durS,
+    ...(opts.takeId ? { take_id: opts.takeId } : {}),
+    sha256: opts.sha256,
+    ...(opts.sourceMention ? { source_mention: opts.sourceMention } : {}),
+    feed_to_model: true,
+  }
+  const nextTracks = [...existing, audioClip]
+  const nextFrames = timelineExtentFrames({
+    fps: plan.fps,
+    clips: plan.clips,
+    edit_sources: plan.edit_sources,
+    audio_tracks: nextTracks,
+  })
+  return {
+    ok: true,
+    audioId,
+    lane: chosenLane,
+    at: chosenAt,
+    plan: {
+      ...plan,
+      frames: nextFrames,
+      audio_tracks: nextTracks,
+    },
+  }
+}
+
+/** Delete a clip (removing its parent shot and cleaning all dangling refs/keyframes/mentions if last clip) and tighten `plan.frames`. */
 export function removeClip(plan: VideoPlanV2, clipId: string): VideoPlanV2 {
   const target = clipById(plan, clipId)
   if (!target) return plan
   const remainingClips = plan.clips.filter((c) => c.id !== clipId)
   const stillUsed = remainingClips.some((c) => shotNameKey(c.shot_id) === shotNameKey(target.shot_id))
   if (stillUsed) {
-    return { ...plan, clips: remainingClips }
+    return {
+      ...plan,
+      frames: timelineExtentFrames({
+        fps: plan.fps,
+        clips: remainingClips,
+        edit_sources: plan.edit_sources,
+        audio_tracks: plan.audio_tracks,
+      }),
+      clips: remainingClips,
+    }
   }
   const goneKey = shotNameKey(target.shot_id)
+  const pointsToGone = (raw: string): boolean => {
+    const trimmed = raw.trim()
+    const inner = trimmed.startsWith("<") && trimmed.endsWith(">") ? trimmed.slice(1, -1) : trimmed
+    const fp = framePointOf(inner)
+    if (fp && shotNameKey(stripRolePrefix(fp.base)) === goneKey) return true
+    return shotNameKey(stripRolePrefix(inner)) === goneKey
+  }
   const remainingShots = plan.shots
     .filter((s) => shotNameKey(s.id) !== goneKey)
-    .map((s) =>
-      s.continue_from && shotNameKey(s.continue_from.shot_id) === goneKey
-        ? { ...s, continue_from: null }
-        : s,
-    )
-  return { ...plan, shots: remainingShots, clips: remainingClips }
+    .map((s) => {
+      let next = s
+      if (next.continue_from && shotNameKey(next.continue_from.shot_id) === goneKey) {
+        next = { ...next, continue_from: null }
+      }
+      if (next.refs?.length) {
+        const keptRefs = next.refs.filter((r) => {
+          if (r.kind === "shot_frame") return shotNameKey(r.shot_id) !== goneKey
+          if (r.kind === "mention") return !pointsToGone(r.mention)
+          return true
+        })
+        if (keptRefs.length !== next.refs.length) {
+          next = { ...next, refs: keptRefs.length ? keptRefs : undefined }
+        }
+      }
+      if (next.keyframes?.length) {
+        const keptKfs = next.keyframes.filter((kf) => !pointsToGone(kf.image))
+        if (keptKfs.length !== next.keyframes.length) {
+          next = { ...next, keyframes: keptKfs.length ? keptKfs : undefined }
+        }
+      }
+      const cleanedPrompt = next.prompt
+        .replace(/<([^<>\s]+)>/g, (full, inner: string) => {
+          const fp = framePointOf(inner)
+          if (fp && shotNameKey(stripRolePrefix(fp.base)) === goneKey) return ""
+          return full
+        })
+        .replace(/[ \t]{2,}/g, " ")
+        .trim()
+      if (cleanedPrompt !== next.prompt) {
+        next = { ...next, prompt: cleanedPrompt }
+      }
+      return next
+    })
+  const nextFrames = timelineExtentFrames({
+    fps: plan.fps,
+    clips: remainingClips,
+    edit_sources: plan.edit_sources,
+    audio_tracks: plan.audio_tracks,
+  })
+  return {
+    ...plan,
+    frames: nextFrames,
+    shots: remainingShots,
+    clips: remainingClips,
+  }
 }

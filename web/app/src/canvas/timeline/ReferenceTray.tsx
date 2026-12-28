@@ -2,9 +2,8 @@ import { type CSSProperties, type DragEvent, useState } from "react"
 import { useSignal } from "../../ui/signal"
 import type { CanvasStore } from "../CanvasStore"
 import { Thumb } from "../Media"
-import { baseOf, formatFramePoint, framePointOf } from "../ranges"
+import { baseOf, formatFramePoint, framePointOf, stripRolePrefix } from "../ranges"
 import { shownOf } from "../shown"
-import { frameRefThumbUrl } from "./directorClient"
 import { DRAG_FRAME_MIME, type DraggedTimelineFrame } from "./PinFrameMenu"
 import { wouldCreateCycle } from "./timelineGraph"
 import {
@@ -33,7 +32,6 @@ interface ResolvedChip {
   readonly badge: "Char" | "Img" | "Ref" | "Frame" | "Anchor" | "Audio"
   readonly label: string
   readonly sha256?: string
-  readonly thumbUrl?: string
   readonly shotColor?: number
   readonly jump?: { readonly shotId: string; readonly selector: FrameSelector }
 }
@@ -45,7 +43,6 @@ function resolveRefChip(plan: VideoPlanV2, assetName: string, store: CanvasStore
     return {
       badge: ref.subject ? "Anchor" : "Frame",
       label: ref.label || `${targetLabel} · ${formatFramePoint(ref.selector)}`,
-      thumbUrl: frameRefThumbUrl(store.projectId, assetName, ref.shot_id, ref.selector, 120) ?? undefined,
       shotColor: target ? shotColorIndex(plan, target.id) : 0,
       jump: { shotId: target?.id ?? ref.shot_id, selector: ref.selector },
     }
@@ -63,7 +60,6 @@ function resolveRefChip(plan: VideoPlanV2, assetName: string, store: CanvasStore
     return {
       badge: "Frame",
       label: ref.label || `${shotDisplayLabel(seg.shot)} · ${formatFramePoint(seg.selector)}`,
-      thumbUrl: frameRefThumbUrl(store.projectId, assetName, seg.shot.id, seg.selector, 120) ?? undefined,
       shotColor: shotColorIndex(plan, seg.shot.id),
       jump: { shotId: seg.shot.id, selector: seg.selector },
     }
@@ -72,8 +68,7 @@ function resolveRefChip(plan: VideoPlanV2, assetName: string, store: CanvasStore
   if (fp) {
     return {
       badge: "Frame",
-      label: ref.label || `${fp.base} · ${formatFramePoint(fp.selector)}`,
-      thumbUrl: frameRefThumbUrl(store.projectId, assetName, fp.base, fp.selector, 120) ?? undefined,
+      label: ref.label || `${stripRolePrefix(fp.base)} · ${formatFramePoint(fp.selector)}`,
     }
   }
   const nodeName = baseOf(inner)
@@ -185,9 +180,9 @@ export function ReferenceTray({
                 }}
               >
                 {chip.shotColor !== undefined && <span className="ref-chip-dot" aria-hidden />}
-                {(chip.sha256 || chip.thumbUrl) && (
+                {chip.sha256 && (
                   <span className="ref-chip-thumb" aria-hidden>
-                    {chip.sha256 ? <Thumb sha256={chip.sha256} cardWidth={48} /> : <img src={chip.thumbUrl} alt="" loading="lazy" />}
+                    <Thumb sha256={chip.sha256} cardWidth={48} />
                   </span>
                 )}
                 <span className="ref-chip-name">{chip.label}</span>

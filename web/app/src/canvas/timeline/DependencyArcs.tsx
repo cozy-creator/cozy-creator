@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useId, useState } from "react"
 import { ARC_LANE_HEIGHT, shotById, shotDisplayLabel, type VideoPlanV2 } from "./videoPlan"
 import type { ArcGeometry, CycleDiagnostics, DepEdge } from "./timelineGraph"
 
@@ -50,6 +50,10 @@ export function DependencyArcs({
 }: DependencyArcsProps) {
   const [hoveredArcId, setHoveredArcId] = useState<string | null>(null)
   const [cycleMenuOpen, setCycleMenuOpen] = useState(false)
+  const markerUid = useId()
+  const upstreamMarkerId = `${markerUid}-upstream`
+  const downstreamMarkerId = `${markerUid}-downstream`
+  const cycleMarkerId = `${markerUid}-cycle`
 
   const cycleArc = arcs.find((a) => a.role === "cycle")
 
@@ -69,7 +73,7 @@ export function DependencyArcs({
       >
         <defs>
           <marker
-            id="dep-arrow-upstream"
+            id={upstreamMarkerId}
             viewBox="0 0 8 8"
             refX="7"
             refY="4"
@@ -80,7 +84,7 @@ export function DependencyArcs({
             <path d="M 1 1 L 7 4 L 1 7 Z" fill="var(--dep-upstream)" />
           </marker>
           <marker
-            id="dep-arrow-downstream"
+            id={downstreamMarkerId}
             viewBox="0 0 8 8"
             refX="7"
             refY="4"
@@ -91,7 +95,7 @@ export function DependencyArcs({
             <path d="M 1.5 1.5 L 6.5 4 L 1.5 6.5" fill="none" stroke="var(--dep-downstream)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
           </marker>
           <marker
-            id="dep-arrow-cycle"
+            id={cycleMarkerId}
             viewBox="0 0 8 8"
             refX="7"
             refY="4"
@@ -123,11 +127,11 @@ export function DependencyArcs({
                 ? "3 3"
                 : undefined
           const markerEnd = isCycle
-            ? "url(#dep-arrow-cycle)"
+            ? `url(#${cycleMarkerId})`
             : isUpstream
-              ? "url(#dep-arrow-upstream)"
+              ? `url(#${upstreamMarkerId})`
               : isDownstream
-                ? "url(#dep-arrow-downstream)"
+                ? `url(#${downstreamMarkerId})`
                 : undefined
           const opacity = arc.role === "downstream_transitive" ? 0.65 : 1
 

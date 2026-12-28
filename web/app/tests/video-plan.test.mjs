@@ -7,6 +7,9 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 
 import ts from "typescript"
 
+globalThis.document ??= { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
+globalThis.window ??= globalThis.document
+
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
@@ -45,33 +48,49 @@ registerHooks({
 })
 
 const {
+  addAudioTrackDrop,
+  addEditSourceDrop,
   addShotAndClip,
+  allShotTakes,
   classifySavedPlan,
   clipsForShot,
   computeLaneLayout,
   digestOf,
   ensurePlanV2,
+  findFirstUncoveredGap,
   findSnapFrame,
   initialPlan,
   initialPlanV2,
+  isEditShot,
   makeIndependentShot,
   moveKeyframe,
+  parseShotFrameRef,
   pinKeyframe,
   planAsV1View,
   rateOf,
   razorSplitAtFrame,
   razorSplitClip,
+  removeClip,
   removeKeyframe,
+  selectShotTake,
   sourceFrames,
   spanAt,
   splitAt,
+  timelineExtentFrames,
+  trimClip,
   upgradePlan,
   validPlan,
   validPlanV1,
   validPlanV2,
 } = await import("../src/canvas/timeline/videoPlan.ts")
 const {
+  createDirectorClient,
+  directorEditKey,
+  directorEndpoint,
+} = await import("../src/canvas/timeline/directorClient.ts")
+const {
   angleOf,
+  baseOf,
   formatFramePoint,
   framePointOf,
   framePointToken,
@@ -425,5 +444,362 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
     assert.ok(rangeOf("Video1:48-120"))
     assert.equal(framePointOf("orbit:90deg"), null)
     assert.ok(angleOf("orbit:90deg"))
+
+    // Rust timeline.rs parity: reject all-digit bases (16:9, 3:00, 0:07), leading-zero frames, and URLs
+    assert.equal(framePointOf("16:9"), null)
+    assert.equal(framePointOf("3:00"), null)
+    assert.equal(framePointOf("0:07"), null)
+    assert.equal(framePointOf("123.1:5s"), null)
+    assert.equal(framePointOf("seg1:07"), null)
+    assert.equal(framePointOf("seg1:00"), null)
+    assert.equal(framePointOf("https://example.com:8080"), null)
+    assert.deepEqual(framePointOf("seg1:0"), {
+      base: "seg1",
+      selector: { by: "frame", frame: 0 },
+      rawSelector: "0",
+    })
+
+    // Rust timeline.rs parity: `<first-frame:last>` and `<last-frame:last>` are known media slot prefixes
+    assert.deepEqual(splitRolePrefix("first-frame:last"), {
+      role: { kind: "slot", raw: "first-frame", key: "first_frame" },
+      rest: "last",
+    })
+    assert.deepEqual(splitRolePrefix("last-frame:last"), {
+      role: { kind: "slot", raw: "last-frame", key: "last_frame" },
+      rest: "last",
+    })
+    assert.equal(framePointOf("first-frame:last"), null)
+    assert.equal(framePointOf("last-frame:last"), null)
+
+    // Role-prefixed shot frame mentions parse cleanly and resolve against plan.shots
+    assert.deepEqual(framePointOf("first-frame:seg1:7.2s"), {
+      base: "first-frame:seg1",
+      selector: { by: "seconds", at_s: 7.2 },
+      rawSelector: "7.2s",
+    })
+    assert.equal(baseOf("first-frame:seg1:7.2s"), "seg1")
+    const { plan: pRole } = addShotAndClip(initialPlanV2(), { frames: 240, prompt: "A" })
+    const parsedRole = parseShotFrameRef(pRole, "<first-frame:seg1:7.2s>")
+    assert.ok(parsedRole)
+    assert.equal(parsedRole.shot.id, "seg1")
+    assert.deepEqual(parsedRole.selector, { by: "seconds", at_s: 7.2 })
+  })
+
+  it("maintains tight plan.frames on brand-new video happy path (no uncovered [120, 360) gap) and detects real gaps", () => {
+    const empty = initialPlanV2()
+    assert.equal(empty.frames, 0)
+    assert.equal(empty.shots.length, 0)
+    assert.equal(findFirstUncoveredGap(empty), null)
+
+    const { plan: one, clipId: c1 } = addShotAndClip(empty, { frames: 120, prompt: "Opening shot" })
+    assert.equal(one.frames, 120)
+    assert.equal(validPlanV2(one), true)
+    assert.equal(findFirstUncoveredGap(one), null)
+
+    const { plan: two, clipId: c2 } = addShotAndClip(one, { frames: 120, prompt: "Second shot" })
+    assert.equal(two.frames, 240)
+    assert.equal(findFirstUncoveredGap(two), null)
+
+    // Removing trailing clip shrinks plan.frames back to 120; removing last clip returns frames: 0
+    const backToOne = removeClip(two, c2)
+    assert.equal(backToOne.frames, 120)
+    assert.equal(findFirstUncoveredGap(backToOne), null)
+    const backToEmpty = removeClip(backToOne, c1)
+    assert.equal(backToEmpty.frames, 0)
+    assert.equal(backToEmpty.shots.length, 0)
+
+    // Interior gap is detected
+    const gapped = {
+      ...two,
+      clips: [
+        { id: "c1", shot_id: "seg1", track: "V1", at: 0, in: 0, out: 120 },
+        { id: "c2", shot_id: "seg2", track: "V1", at: 180, in: 0, out: 120 },
+      ],
+      frames: 300,
+    }
+    assert.deepEqual(findFirstUncoveredGap(gapped), [120, 180])
+  })
+
+  it("lists both active take and take_history (deduplicated) and switches takes losslessly", () => {
+    const t1 = { take_id: "t1", video_sha256: `sha256:${"1".repeat(64)}`, model_frames: 122, input_digest: `sha256:${SHA1}` }
+    const t2 = { take_id: "t2", video_sha256: `sha256:${"2".repeat(64)}`, model_frames: 122, input_digest: `sha256:${SHA1}` }
+    const t3 = { take_id: "t3", video_sha256: `sha256:${"3".repeat(64)}`, model_frames: 122, input_digest: `sha256:${SHA1}` }
+
+    const { plan: base, shotId } = addShotAndClip(initialPlanV2(), { frames: 120, prompt: "Hero" })
+    const twoTakePlan = {
+      ...base,
+      shots: [{ ...base.shots[0], take: t2, take_history: [t1] }],
+    }
+    assert.deepEqual(
+      allShotTakes(twoTakePlan.shots[0]).map((t) => t.take_id),
+      ["t2", "t1"],
+    )
+
+    // Lossless switch T2 -> T1 -> T2
+    const switchedTo1 = selectShotTake(twoTakePlan, shotId, "t1")
+    assert.equal(switchedTo1.shots[0].take?.take_id, "t1")
+    assert.deepEqual(
+      switchedTo1.shots[0].take_history?.map((t) => t.take_id),
+      ["t2"],
+    )
+    const switchedBackTo2 = selectShotTake(switchedTo1, shotId, "t2")
+    assert.equal(switchedBackTo2.shots[0].take?.take_id, "t2")
+    assert.deepEqual(
+      switchedBackTo2.shots[0].take_history?.map((t) => t.take_id),
+      ["t1"],
+    )
+
+    // 3-take shot deduplicates if active take was also repeated in history
+    const threeTakeShot = { ...base.shots[0], take: t3, take_history: [t1, t2, t3] }
+    assert.deepEqual(
+      allShotTakes(threeTakeShot).map((t) => t.take_id),
+      ["t3", "t2", "t1"],
+    )
+  })
+
+  it("enforces Calcifer Timeline::validate_detailed() invariants on removeClip, makeIndependentShot, trimClip & media drops", () => {
+    // 1. removeClip cleans dangling ShotFrame, Mention, keyframe, prompt mention, and continue_from refs
+    const s1 = addShotAndClip(initialPlanV2(), { frames: 120, prompt: "Shot 1" })
+    const s2 = addShotAndClip(s1.plan, {
+      frames: 120,
+      prompt: "Match <first-frame:seg1:2.0s> and <seg1:last> lighting",
+      continueFrom: { shot_id: "seg1", carried_frames: 22 },
+      refs: [
+        { kind: "shot_frame", shot_id: "seg1", selector: { by: "last" } },
+        { kind: "mention", mention: "<first-frame:seg1:1.0s>" },
+        { kind: "mention", mention: "<Hero>" },
+      ],
+      keyframes: [
+        { image: "<seg1:2.0s>", at_s: 1.0 },
+        { image: "<Hero>", at_s: 2.0 },
+      ],
+    })
+    const afterDelete = removeClip(s2.plan, s1.clipId)
+    assert.equal(afterDelete.shots.length, 1)
+    assert.equal(afterDelete.shots[0].continue_from, null)
+    assert.deepEqual(afterDelete.shots[0].refs, [{ kind: "mention", mention: "<Hero>" }])
+    assert.deepEqual(afterDelete.shots[0].keyframes, [{ image: "<Hero>", at_s: 2.0 }])
+    assert.equal(afterDelete.shots[0].prompt, "Match and lighting")
+
+    // 2. makeIndependentShot clamps shifted keyframes strictly < sliceFrames and drops edit_mode
+    const kfEndPlan = addShotAndClip(initialPlanV2(), {
+      frames: 240,
+      prompt: "Long shot",
+      keyframes: [{ image: "<AtBoundary>", at_s: 10.0 }], // right on sliceOutS of [120, 240)
+    })
+    const split = razorSplitClip(kfEndPlan.plan, kfEndPlan.clipId, 120)
+    assert.ok(split)
+    // Simulate a legacy edit_mode field on parent to verify makeIndependentShot never copies it
+    const withStaleEditMode = {
+      ...split.plan,
+      shots: split.plan.shots.map((s) => ({ ...s, edit_mode: "vfx_edit" })),
+    }
+    const detached = makeIndependentShot(withStaleEditMode, split.rightClipId)
+    assert.ok(detached)
+    const detachedShot = detached.plan.shots.find((s) => s.id === detached.newShotId)
+    assert.ok(detachedShot)
+    assert.equal(detachedShot.edit_mode, undefined)
+    assert.equal(detachedShot.keyframes?.length, 1)
+    assert.ok(
+      Math.round(detachedShot.keyframes[0].at_s * 24) < detachedShot.frames,
+      `quantized frame must be < ${detachedShot.frames}`,
+    )
+
+    // 3. trimClip shrinks keyframes, repairs downstream continue_from & cross-shot refs, and drops short takes on extend
+    const take120 = { take_id: "t120", video_sha256: `sha256:${"4".repeat(64)}`, model_frames: 120, input_digest: `sha256:${SHA1}` }
+    const baseTrim = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 240,
+      shots: [
+        {
+          id: "seg1",
+          frames: 120,
+          prompt: "A",
+          keyframes: [
+            { image: "<Start>", at_s: 0 },
+            { image: "<Late>", at_s: 4.5 },
+          ],
+          take: take120,
+        },
+        {
+          id: "seg2",
+          frames: 120,
+          prompt: "Ref <seg1:4.5s> and <first-frame:seg1:110>",
+          continue_from: { shot_id: "seg1", carried_frames: 22, out_frame: 110 },
+          refs: [{ kind: "shot_frame", shot_id: "seg1", selector: { by: "frame", frame: 115 } }],
+          keyframes: [{ image: "<seg1:4.5s>", at_s: 1.0 }],
+        },
+      ],
+      clips: [
+        { id: "c1", shot_id: "seg1", track: "V1", at: 0, in: 0, out: 120 },
+        { id: "c2", shot_id: "seg2", track: "V1", at: 120, in: 0, out: 120 },
+      ],
+    }
+    // Shrink seg1 from 120 -> 48 frames (2.0s)
+    const shrunk = trimClip(baseTrim, "c1", "end", -72)
+    assert.equal(shrunk.plan.shots[0].frames, 48)
+    assert.deepEqual(shrunk.plan.shots[0].keyframes, [{ image: "<Start>", at_s: 0 }])
+    assert.equal(shrunk.plan.shots[1].continue_from?.out_frame, 48)
+    assert.deepEqual(shrunk.plan.shots[1].refs?.[0], {
+      kind: "shot_frame",
+      shot_id: "seg1",
+      selector: { by: "frame", frame: 47 },
+    })
+    assert.ok(shrunk.plan.shots[1].prompt.includes("<first-frame:seg1:47>"))
+    assert.ok(!shrunk.plan.shots[1].prompt.includes("4.5s"))
+    assert.equal(validPlanV2(shrunk.plan), true)
+
+    // Shrink seg1 below carried_frames (22) -> clears downstream continue_from cleanly
+    const tooShort = trimClip(baseTrim, "c1", "end", -104)
+    assert.equal(tooShort.plan.shots[0].frames, 16)
+    assert.equal(tooShort.plan.shots[1].continue_from, null)
+
+    // Extending seg1 beyond take.model_frames clears short take (`short_shot_take`)
+    const standalone = {
+      ...baseTrim,
+      frames: 120,
+      shots: [baseTrim.shots[0]],
+      clips: [baseTrim.clips[0]],
+    }
+    const extended = trimClip(standalone, "c1", "end", 24)
+    assert.equal(extended.plan.shots[0].frames, 144)
+    assert.equal(extended.plan.shots[0].take, null)
+    assert.equal(extended.plan.frames, 144)
+
+    // 4. Edit Source 1:1 invariants: razorSplitClip + pinKeyframe blocked; 2nd video/audio drops never collide
+    const drop1 = addEditSourceDrop(initialPlanV2(), {
+      sha256: `sha256:${SHA1}`,
+      frames: 120,
+      sourceMention: "<Edit:ClipA>",
+    })
+    assert.equal(validPlanV2(drop1.plan), true)
+    assert.equal(isEditShot(drop1.plan, drop1.shotId), true)
+    assert.equal(razorSplitClip(drop1.plan, drop1.clipId, 60), null)
+    assert.equal(pinKeyframe(drop1.plan, drop1.shotId, { image: "<Ref>", at_s: 1.0 }).ok, false)
+
+    const drop2 = addEditSourceDrop(drop1.plan, {
+      sha256: `sha256:${"b".repeat(64)}`,
+      frames: 120,
+      sourceMention: "<Edit:ClipB>",
+    })
+    assert.equal(validPlanV2(drop2.plan), true)
+    assert.equal(drop2.plan.edit_sources?.length, 2)
+    assert.equal(drop2.plan.edit_sources?.[1].at, 120)
+    assert.equal(drop2.plan.frames, 240)
+    assert.equal(timelineExtentFrames(drop2.plan), 240)
+
+    // Audio drops allocate free lanes 0..3 cleanly and reject overflow without overlapping_audio_clips
+    let audioPlan = drop2.plan
+    for (let lane = 0; lane < 4; lane++) {
+      const res = addAudioTrackDrop(audioPlan, {
+        sha256: `sha256:${String(lane + 1).repeat(64)}`,
+        durationS: 10,
+        sourceMention: `<Stem${lane}>`,
+      })
+      assert.equal(res.ok, true)
+      assert.equal(res.lane, lane)
+      assert.equal(res.at, 0)
+      assert.equal("beats_s" in res.plan.audio_tracks[lane], false)
+      audioPlan = res.plan
+    }
+    assert.equal(validPlanV2(audioPlan), true)
+    const overflow = addAudioTrackDrop(audioPlan, {
+      sha256: `sha256:${"9".repeat(64)}`,
+      durationS: 10,
+      sourceMention: "<Stem5>",
+    })
+    assert.equal(overflow.ok, false)
+  })
+
+  it("wires directorClient to exact cl-1846 GET/POST/DELETE .../director routes, wire types & edit keys", async () => {
+    assert.equal(directorEndpoint("proj-1", "Scene 1"), "/v1/projects/proj-1/assets/Scene%201/director")
+    assert.equal(directorEditKey({ turn_id: "t-42", timeline_committed: true }), "director_chat:t-42")
+    assert.equal(directorEditKey({ turn_id: "t-42", timeline_committed: false }), undefined)
+
+    const calls = []
+    const mockClient = {
+      transport: {
+        async fetch(path, init) {
+          calls.push({ path, method: init?.method ?? "GET", body: init?.body ? JSON.parse(init.body) : null })
+          if ((init?.method ?? "GET") === "GET") {
+            return new Response(
+              JSON.stringify({
+                box_id: "b1",
+                box_name: "Scene 1",
+                turns: [
+                  {
+                    turn_id: "t-1",
+                    ord: 1,
+                    at_ms: 1000,
+                    user_text: "Make 2 shots",
+                    answer_text: "Done",
+                    timeline_committed: true,
+                  },
+                ],
+                running: false,
+                timeline_etag: "etag-1",
+              }),
+              { status: 200 },
+            )
+          }
+          if (init?.method === "POST") {
+            return new Response(
+              JSON.stringify({
+                box_id: "b1",
+                box_name: "Scene 1",
+                turn: {
+                  turn_id: "t-2",
+                  ord: 2,
+                  at_ms: 2000,
+                  user_text: "Add rain",
+                  answer_text: "Updated shot 1",
+                  timeline_committed: true,
+                },
+                turns_added: [],
+                timeline_committed: true,
+                retry_exhausted: false,
+                timeline_etag: "etag-2",
+                sync_cursor: { last_seen_op_id: 2, last_seen_etag: "etag-2" },
+              }),
+              { status: 200 },
+            )
+          }
+          return new Response(JSON.stringify({ box_id: "b1", cleared: 2 }), { status: 200 })
+        },
+      },
+    }
+
+    const dc = createDirectorClient(mockClient)
+    const thread = await dc.readThread("proj-1", "Scene 1")
+    assert.equal(thread?.turns[0].user_text, "Make 2 shots")
+    assert.equal(thread?.turns[0].timeline_committed, true)
+
+    const reply = await dc.sendMessage("proj-1", "Scene 1", {
+      message: "Add rain",
+      on: ["local"],
+      hub: "",
+    })
+    assert.equal(reply?.timeline_committed, true)
+    assert.equal(reply?.turn.turn_id, "t-2")
+
+    const cleared = await dc.clearThread("proj-1", "Scene 1")
+    assert.equal(cleared?.cleared, 2)
+
+    assert.deepEqual(
+      calls.map((c) => [c.method, c.path]),
+      [
+        ["GET", "/v1/projects/proj-1/assets/Scene%201/director"],
+        ["POST", "/v1/projects/proj-1/assets/Scene%201/director"],
+        ["DELETE", "/v1/projects/proj-1/assets/Scene%201/director"],
+      ],
+    )
+    assert.deepEqual(calls[1].body, { message: "Add rain", on: ["local"], hub: "" })
+
+    // 404 degrades gracefully to null
+    const unavailable = createDirectorClient({
+      transport: { async fetch() { return new Response("", { status: 404 }) } },
+    })
+    assert.equal(await unavailable.readThread("p", "v"), null)
   })
 })

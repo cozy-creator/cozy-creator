@@ -204,7 +204,11 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
       status={<Status view={ctx.view} name={ctx.name} />}
     />
   ),
-  video_timeline: (_mode, ctx) => renderMediaInFrame(ctx, { full: true }),
+  video_timeline: (mode, ctx) =>
+    renderMediaInFrame(ctx, {
+      full: true,
+      under: !mode.isWatching && ctx.vm.plays ? <VideoTransport name={ctx.name} view={ctx.view} /> : undefined,
+    }),
   video_playing: (mode, ctx) =>
     renderMediaInFrame(ctx, {
       full: mode.plays,
@@ -420,10 +424,28 @@ const CardBody = memo(function CardBody({
       {isDirectorChat ? (
         renderCardSurface(vm.surface, surfaceCtx)
       ) : timeline ? (
-        <>
-          {(timeline.invalid || timeline.direct) && renderCardSurface(vm.surface, surfaceCtx)}
-          <VideoTimeline view={view} mode={timeline} onInspectSource={setInspectSource} />
-        </>
+        timeline.invalid ? (
+          <>
+            {renderCardSurface(vm.surface, surfaceCtx)}
+            <VideoTimeline view={view} mode={timeline} onInspectSource={setInspectSource} />
+          </>
+        ) : (
+          <VideoTimeline
+            view={view}
+            mode={timeline}
+            onInspectSource={setInspectSource}
+            frameAspect={vm.frameAspect}
+            framePixels={vm.framePixels}
+            directMedia={
+              <Media
+                view={view}
+                name={name}
+                cardWidth={vm.here ? HERE_THUMB : bodyWidth(view, width)}
+                restWidth={width}
+              />
+            }
+          />
+        )
       ) : (
         <>
           {renderCardSurface(vm.surface, surfaceCtx)}

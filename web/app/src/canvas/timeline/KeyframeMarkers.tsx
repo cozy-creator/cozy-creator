@@ -1,9 +1,8 @@
 import { type KeyboardEvent, type PointerEvent, useRef, useState } from "react"
-import { baseOf, formatFramePoint, framePointOf } from "../ranges"
+import { baseOf, formatFramePoint, framePointOf, stripRolePrefix } from "../ranges"
 import type { CanvasStore } from "../CanvasStore"
 import { Thumb } from "../Media"
-import { frameRefThumbUrl } from "./directorClient"
-import { findSnapFrame, parseShotFrameRef, type Shot, type TimelineClip, type VideoPlanV2 } from "./videoPlan"
+import { findSnapFrame, parseShotFrameRef, shotColorIndex, type Shot, type TimelineClip, type VideoPlanV2 } from "./videoPlan"
 
 export interface KeyframeMarkersProps {
   readonly plan: VideoPlanV2
@@ -70,21 +69,22 @@ export function KeyframeMarkers({
   const minAtS = shot.continue_from ? 1 / fps : 0
   const maxAtS = Math.max(minAtS, (shot.frames - 1) / fps)
 
-  const resolveThumb = (image: string): { sha256?: string; url?: string; label: string } => {
+  const resolveThumb = (image: string): { sha256?: string; badge?: string; shotColor?: number; label: string } => {
     const trimmed = image.trim()
     const inner = trimmed.startsWith("<") && trimmed.endsWith(">") ? trimmed.slice(1, -1) : trimmed
     const segRef = parseShotFrameRef(plan, trimmed)
     if (segRef) {
       return {
-        url: frameRefThumbUrl(store.projectId, assetName, segRef.shot.id, segRef.selector, 96) ?? undefined,
+        badge: formatFramePoint(segRef.selector),
+        shotColor: shotColorIndex(plan, segRef.shot.id),
         label: `${segRef.shot.label || segRef.shot.id} · ${formatFramePoint(segRef.selector)}`,
       }
     }
     const fp = framePointOf(inner)
     if (fp) {
       return {
-        url: frameRefThumbUrl(store.projectId, assetName, fp.base, fp.selector, 96) ?? undefined,
-        label: `${fp.base} · ${formatFramePoint(fp.selector)}`,
+        badge: formatFramePoint(fp.selector),
+        label: `${stripRolePrefix(fp.base)} · ${formatFramePoint(fp.selector)}`,
       }
     }
     if (/^sha256:[a-f0-9]{64}$/i.test(trimmed)) {
@@ -211,10 +211,17 @@ export function KeyframeMarkers({
               <span className="kf-thumb-chip" aria-hidden>
                 {thumb.sha256 ? (
                   <Thumb sha256={thumb.sha256} cardWidth={64} />
-                ) : thumb.url ? (
-                  <img src={thumb.url} alt="" loading="lazy" />
                 ) : (
-                  <span className="kf-thumb-fallback">KF</span>
+                  <span
+                    className="kf-thumb-fallback"
+                    style={
+                      thumb.shotColor !== undefined
+                        ? { borderBottom: `2px solid var(--shot-${thumb.shotColor})` }
+                        : undefined
+                    }
+                  >
+                    {thumb.badge ?? "KF"}
+                  </span>
                 )}
               </span>
             )}

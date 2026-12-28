@@ -5,7 +5,6 @@ import { Markdown } from "../../ui/Markdown"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
-import { Asks } from "../ChatWork"
 import { MentionText, type ExtraMentionOption } from "../MentionText"
 import { framePointToken } from "../ranges"
 import { valueIn } from "../shown"
@@ -13,8 +12,8 @@ import type { NodeRecord } from "../state"
 import {
   computeTimelineDiffChips,
   createDirectorClient,
-  type AutonomousLoopStatus,
-  type DirectorTurnRecord,
+  directorEditKey,
+  type DirectorTurnView,
   type TimelineDiffChip,
 } from "./directorClient"
 import {
@@ -28,6 +27,13 @@ import {
 
 const FIELD = "video_timeline"
 
+interface DisplayDirectorTurn extends DirectorTurnView {
+  readonly status: "pending" | "done" | "failed"
+  readonly error?: string
+  readonly diffs?: readonly TimelineDiffChip[]
+  readonly fallbackLocal?: boolean
+}
+
 function formatDuration(seconds: number): string {
   const safe = Math.max(0, seconds)
   const mins = Math.floor(safe / 60)
@@ -35,11 +41,19 @@ function formatDuration(seconds: number): string {
   return `${mins}:${rem.toFixed(1).padStart(4, "0")}`
 }
 
+function fromWireTurn(turn: DirectorTurnView, diffs?: readonly TimelineDiffChip[]): DisplayDirectorTurn {
+  return {
+    ...turn,
+    status: "done",
+    ...(diffs?.length ? { diffs } : {}),
+  }
+}
+
 /**
  * Node-Scoped Qwen-4 Director `Chat` Tab (`cl-1847` §5 & `cl-1846`).
- * Bound strictly to `node:<box_id>`: shows timeline summary, Scene Continuity Ledger drawer,
- * autonomous loop status + Stop button, clickable Timeline Diff Chips, inline Undo/Redo,
- * clarifying question quick replies, and seamless `directorDraft` handoff from the Video tab.
+ * Bound strictly to `GET/POST/DELETE /v1/projects/{id}/assets/{name}/director`:
+ * displays persisted `DirectorTurnView` history, clickable Timeline Diff Chips, inline Undo/Redo
+ * bound to `director_chat:${turn_id}`, tool call badges, and seamless `directorDraft` handoff.
  */
 export function VideoDirectorChat({
   name,
@@ -58,14 +72,11 @@ export function VideoDirectorChat({
   useSignal(history.moved)
   useSignal(history.entries)
 
-  const [turns, setTurns] = useState<DirectorTurnRecord[]>([])
-  const [autonomous, setAutonomous] = useState<AutonomousLoopStatus | null>(null)
-  const [ledgerOpen, setLedgerOpen] = useState(false)
-  const [ledgerText, setLedgerText] = useState("")
-  const [ledgerDirty, setLedgerDirty] = useState(false)
+  const [turns, setTurns] = useState<DisplayDirectorTurn[]>([])
   const [backendReady, setBackendReady] = useState<boolean | null>(null)
   const [sending, setSending] = useState(false)
-  const [stopping, setStopping] = useState(false)
+  const [clearing, setClearing] = useState(false)
+  const sendAbortRef = useRef<AbortController | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
 
@@ -76,32 +87,29 @@ export function VideoDirectorChat({
   const draft = view.ui.directorDraft ?? ""
   const setDraft = (next: string) => store.setDirectorDraft(name, next)
 
-  // Load persisted node-scoped `director_turns` (degrading gracefully if cl-1846 backend isn't running yet)
+  // Load persisted node-scoped `DirectorThread` from `GET .../director`
   useEffect(() => {
     const projectId = store.projectId
     if (!projectId) return
     const abort = new AbortController()
     director
-      .listTurns(projectId, store.servedName(name), abort.signal)
-      .then((res) => {
+      .readThread(projectId, store.servedName(name), abort.signal)
+      .then((thread) => {
         if (abort.signal.aborted) return
-        if (!res) {
+        if (!thread) {
           setBackendReady(false)
           return
         }
         setBackendReady(true)
-        setTurns([...res.turns])
-        setAutonomous(res.autonomous ?? null)
-        if (res.ledger !== undefined) {
-          setLedgerText(res.ledger)
-          setLedgerDirty(false)
-        }
+        setTurns(thread.turns.map((t) => fromWireTurn(t)))
       })
       .catch(() => {
         if (!abort.signal.aborted) setBackendReady(false)
       })
     return () => abort.abort()
   }, [director, store, name, store.projectId])
+
+  useEffect(() => () => sendAbortRef.current?.abort(), [])
 
   useEffect(() => {
     if (!entering) {
@@ -112,7 +120,7 @@ export function VideoDirectorChat({
   useEffect(() => {
     const el = listRef.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [turns, autonomous])
+  }, [turns])
 
   const fps = plan ? rateOf(plan) : 24
   const shotCount = plan?.shots.length ?? 0
@@ -148,33 +156,48 @@ export function VideoDirectorChat({
       {
         turn_id: optimisticId,
         ord: prev.length + 1,
-        asked_text: text,
-        status: "streaming",
+        at_ms: Date.now(),
+        user_text: text,
+        answer_text: "",
+        timeline_committed: false,
+        status: "pending",
       },
     ])
     setSending(true)
     store.setTabBadge(name, { chat: "working" })
+    const abort = new AbortController()
+    sendAbortRef.current = abort
 
     try {
       const reply = projectId
-        ? await director.sendTurn(projectId, store.servedName(name), { text })
+        ? await director.sendMessage(
+            projectId,
+            store.servedName(name),
+            {
+              message: text,
+              on: store.ports.machines(),
+              hub: "",
+            },
+            abort.signal,
+          )
         : null
       if (reply) {
         setBackendReady(true)
         const afterSaved = valueIn(store.getById(view.id) ?? view, FIELD)
         const afterParsed = ensurePlanV2(afterSaved)
         const derivedDiffs: TimelineDiffChip[] | undefined =
-          reply.diffs && reply.diffs.length > 0
-            ? [...reply.diffs]
-            : !afterParsed.invalid && beforePlan
-              ? computeTimelineDiffChips(beforePlan, afterParsed.plan)
-              : undefined
-        setTurns((prev) =>
-          prev.map((t) =>
-            t.turn_id === optimisticId ? { ...reply, diffs: derivedDiffs } : t,
-          ),
+          !afterParsed.invalid && beforePlan
+            ? computeTimelineDiffChips(beforePlan, afterParsed.plan)
+            : undefined
+        const added = reply.turns_added.length > 0 ? reply.turns_added : [reply.turn]
+        const mapped: DisplayDirectorTurn[] = added.map((t, idx) =>
+          fromWireTurn(t, idx === added.length - 1 ? derivedDiffs : undefined),
         )
-        if (derivedDiffs?.length && store.get(name)?.ui.focusTab === "chat") {
+        setTurns((prev) => {
+          const withoutOptimistic = prev.filter((t) => t.turn_id !== optimisticId)
+          return [...withoutOptimistic, ...mapped]
+        })
+        if ((reply.timeline_committed || derivedDiffs?.length) && store.get(name)?.ui.focusTab === "chat") {
           store.setTabBadge(name, { video: "updated" })
         }
       } else {
@@ -185,6 +208,7 @@ export function VideoDirectorChat({
               ? {
                   ...t,
                   status: "done",
+                  fallbackLocal: true,
                   answer_text:
                     "Node-scoped Qwen-4 Director endpoints (`cl-1846`) are not active on this Calcifer instance yet. You can add this beat directly onto the timeline below, or refine shots on the **Video** tab.",
                 }
@@ -193,15 +217,42 @@ export function VideoDirectorChat({
         )
       }
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error)
-      setTurns((prev) =>
-        prev.map((t) =>
-          t.turn_id === optimisticId ? { ...t, status: "failed", error: msg } : t,
-        ),
-      )
+      if (abort.signal.aborted) {
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.turn_id === optimisticId ? { ...t, status: "done", ended: "Stopped" } : t,
+          ),
+        )
+      } else {
+        const msg = error instanceof Error ? error.message : String(error)
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.turn_id === optimisticId ? { ...t, status: "failed", error: msg } : t,
+          ),
+        )
+      }
     } finally {
+      if (sendAbortRef.current === abort) sendAbortRef.current = null
       setSending(false)
       store.setTabBadge(name, { chat: undefined })
+    }
+  }
+
+  const stopDirector = () => {
+    sendAbortRef.current?.abort()
+  }
+
+  const clearThread = async () => {
+    if (!store.projectId || clearing || sending) return
+    setClearing(true)
+    try {
+      const res = await director.clearThread(store.projectId, store.servedName(name))
+      setTurns([])
+      if (res) say("Director thread cleared")
+    } catch (error) {
+      say("Couldn't clear Director thread", error)
+    } finally {
+      setClearing(false)
     }
   }
 
@@ -210,29 +261,6 @@ export function VideoDirectorChat({
     const result = addShotAndClip(plan, { prompt: promptText, frames: Math.round(fps * 5) })
     void store.setField(name, FIELD, result.plan)
     store.setFocusTab(name, "video", result.shotId)
-  }
-
-  const stopDirector = async () => {
-    if (!store.projectId || stopping) return
-    setStopping(true)
-    try {
-      await director.stop(store.projectId, store.servedName(name))
-      setAutonomous(null)
-    } finally {
-      setStopping(false)
-    }
-  }
-
-  const saveLedger = async () => {
-    if (!store.projectId) return
-    const ok = await director.updateLedger(store.projectId, store.servedName(name), ledgerText)
-    if (ok) {
-      setLedgerDirty(false)
-      say("Scene Continuity Ledger saved")
-    } else {
-      say("Scene Continuity Ledger will sync once the Director backend (cl-1846) is active.")
-      setLedgerDirty(false)
-    }
   }
 
   return (
@@ -251,54 +279,21 @@ export function VideoDirectorChat({
           </span>
         </div>
         <div className="director-bar-actions">
-          <button
-            type="button"
-            className="tb"
-            aria-expanded={ledgerOpen}
-            onClick={() => setLedgerOpen((o) => !o)}
-          >
-            Scene Ledger
-          </button>
+          {turns.length > 0 && (
+            <button
+              type="button"
+              className="tb"
+              disabled={clearing || sending}
+              onClick={() => void clearThread()}
+            >
+              Clear chat
+            </button>
+          )}
           <button type="button" className="tb primary" onClick={() => jumpToShot()}>
             View on Timeline →
           </button>
         </div>
       </div>
-
-      {autonomous?.active && (
-        <div className="director-autonomous-banner" role="status">
-          <span>
-            <strong>Autonomous loop:</strong>{" "}
-            {autonomous.summary ||
-              `${autonomous.phase === "watching" ? "Watching" : autonomous.phase === "revising" ? "Revising" : "Rendering"} ${autonomous.shot_id ?? "shot"}${autonomous.attempt ? ` · Attempt ${autonomous.attempt}/${autonomous.max_attempts ?? 3}` : ""}`}
-          </span>
-          <button type="button" className="tb" disabled={stopping} onClick={() => void stopDirector()}>
-            <Icon name="stop" />
-            Stop loop
-          </button>
-        </div>
-      )}
-
-      {ledgerOpen && (
-        <div className="director-ledger">
-          <div className="director-ledger-head">
-            <span>Scene Continuity Ledger (spatial blocking, props, wardrobe, lighting)</span>
-            <button type="button" className="tb" disabled={!ledgerDirty} onClick={() => void saveLedger()}>
-              Save ledger
-            </button>
-          </div>
-          <textarea
-            className="director-ledger-input"
-            rows={4}
-            placeholder="Qwen-4 records observed scene continuity here as shots render; edit freely to lock blocking, props, or wardrobe."
-            value={ledgerText}
-            onChange={(e) => {
-              setLedgerText(e.target.value)
-              setLedgerDirty(true)
-            }}
-          />
-        </div>
-      )}
 
       {backendReady === false && turns.length === 0 && (
         <div className="director-status-banner">
@@ -318,26 +313,39 @@ export function VideoDirectorChat({
           </div>
         )}
         {turns.map((turn) => {
-          const editKey = turn.edit_id ? `director_chat:${turn.turn_id}` : undefined
+          const editKey = directorEditKey(turn)
           const historyEntry = editKey ? history.entryOf(editKey) : undefined
+          const hasDiffsOrUndo = Boolean((turn.diffs && turn.diffs.length > 0) || (historyEntry && editKey))
           return (
             <article key={turn.turn_id} className="director-turn" data-status={turn.status}>
-              <div className="director-asked">
-                <p>{turn.asked_text}</p>
-              </div>
+              {turn.user_text && (
+                <div className="director-asked">
+                  <p>{turn.user_text}</p>
+                </div>
+              )}
               <div className="director-answer">
-                {turn.status === "streaming" && !turn.answer_text && (
+                {turn.status === "pending" && !turn.answer_text && (
                   <p className="director-note">Planning timeline with Qwen-4…</p>
                 )}
+                {turn.calls && turn.calls.length > 0 && (
+                  <div className="director-diffs" aria-label="Director tool calls">
+                    {turn.calls.map((call) => (
+                      <span key={call.id} className="director-diff-chip diff-updated">
+                        {call.name}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {turn.answer_text && <Markdown text={turn.answer_text} />}
+                {turn.ended && <p className="director-note">{turn.ended}</p>}
                 {turn.error && (
                   <p className="director-error" role="alert">
                     {turn.error}
                   </p>
                 )}
-                {turn.diffs && turn.diffs.length > 0 && (
+                {hasDiffsOrUndo && (
                   <div className="director-diffs" role="group" aria-label="Timeline changes">
-                    {turn.diffs.map((chip) => (
+                    {(turn.diffs ?? []).map((chip) => (
                       <button
                         key={chip.id}
                         type="button"
@@ -347,6 +355,15 @@ export function VideoDirectorChat({
                         {chip.label}
                       </button>
                     ))}
+                    {turn.timeline_committed && (!turn.diffs || turn.diffs.length === 0) && (
+                      <button
+                        type="button"
+                        className="director-diff-chip diff-updated"
+                        onClick={() => jumpToShot()}
+                      >
+                        Timeline updated →
+                      </button>
+                    )}
                     {historyEntry && editKey && (
                       <button
                         type="button"
@@ -362,35 +379,12 @@ export function VideoDirectorChat({
                     )}
                   </div>
                 )}
-                {turn.asks && (
-                  <Asks
-                    name={name}
-                    answer={turn.turn_id}
-                    asks={turn.asks}
-                    saying={false}
-                    changed={false}
-                  />
-                )}
-                {turn.choices && turn.choices.length > 0 && (
-                  <div className="director-choices">
-                    {turn.choices.map((choice) => (
-                      <button
-                        key={choice.label}
-                        type="button"
-                        className="tb director-choice-pill"
-                        onClick={() => void sendMessage(choice.reply)}
-                      >
-                        {choice.label}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                {backendReady === false && turn.status === "done" && (
+                {turn.fallbackLocal && turn.user_text && (
                   <div className="director-fallback-actions">
                     <button
                       type="button"
                       className="tb"
-                      onClick={() => addDraftAsShotLocally(turn.asked_text)}
+                      onClick={() => addDraftAsShotLocally(turn.user_text)}
                     >
                       + Add as Shot on V1
                     </button>
@@ -421,7 +415,7 @@ export function VideoDirectorChat({
             onSubmit={() => void sendMessage()}
           />
           {sending ? (
-            <button type="button" className="run director-send" disabled={stopping} onClick={() => void stopDirector()}>
+            <button type="button" className="run director-send" onClick={stopDirector}>
               <Icon name="stop" />
               Stop
             </button>

@@ -1,6 +1,6 @@
 // Pure dependency DAG, topological generation schedule, DFS/Kahn cycle detection,
 // drag-reorder seam repair, and Option 2 SVG Bezier arc geometry (`cl-1847` §2.6 & §4).
-import { formatFramePoint, framePointOf } from "../ranges"
+import { formatFramePoint, framePointOf, stripRolePrefix } from "../ranges"
 import { mentionsIn } from "../text"
 import {
   ARC_LANE_HEIGHT,
@@ -13,6 +13,7 @@ import {
   shotById,
   shotDisplayLabel,
   shotNameKey,
+  timelineExtentFrames,
   type ContinueFrom,
   type FrameSelector,
   type Shot,
@@ -203,7 +204,7 @@ export function buildDependencyGraph(plan: VideoPlanV2): DependencyGraph {
     for (const mention of mentionsIn(shot.prompt)) {
       const fp = framePointOf(mention)
       if (!fp) continue
-      const fromShot = canonicalByKey.get(shotNameKey(fp.base))
+      const fromShot = canonicalByKey.get(shotNameKey(stripRolePrefix(fp.base)))
       if (!fromShot) continue
       const dedupeKey = `${fromShot}:${fp.rawSelector}`
       if (promptSeen.has(dedupeKey)) continue
@@ -290,7 +291,7 @@ export function topoSchedule(plan: VideoPlanV2, prebuilt?: DependencyGraph): Sch
     wave = nextWave
   }
 
-  if (order.length === graph.shotIds.length) {
+  if (order.length === inDegree.size) {
     return { ok: true, waves, order, edges: graph.edges }
   }
 
@@ -317,7 +318,6 @@ export function topoSchedule(plan: VideoPlanV2, prebuilt?: DependencyGraph): Sch
     if (!prev) break
     const pos = stack.indexOf(prev)
     if (pos >= 0) {
-      cycleShots = [...stack.slice(pos).reverse(), stack[pos]!]
       // Fix forward order: stack walked backwards (to -> from), so reversing gives `from -> to -> ... -> from`.
       const forward = stack.slice(pos).reverse()
       cycleShots = [...forward, forward[0]!]
@@ -521,33 +521,48 @@ export function toggleSeamContinuity(
   const carried = 22 as const
   const maxFrames = MAX_SHOT_FRAMES - carried
   const clampedFrames = Math.min(nextShot.frames, maxFrames)
+  const fps = rateOf(plan)
   const continueFrom: ContinueFrom = { shot_id: prevShot.id, carried_frames: carried }
+  const nextClips = plan.clips.map((c) =>
+    shotNameKey(c.shot_id) === shotNameKey(nextShot.id) && c.out > clampedFrames
+      ? { ...c, out: clampedFrames }
+      : c,
+  )
   const nextPlan: VideoPlanV2 = {
     ...plan,
-    shots: plan.shots.map((s) =>
-      s.id === nextShot.id
-        ? {
-            ...s,
-            frames: clampedFrames,
-            continue_from: continueFrom,
-            // Drop any keyframe pinned at frame 0 since frame 0 is owned by carried latents
-            keyframes: s.keyframes?.filter((kf) => Math.round(kf.at_s * rateOf(plan)) > 0),
-          }
-        : s,
-    ),
-    clips: plan.clips.map((c) =>
-      shotNameKey(c.shot_id) === shotNameKey(nextShot.id) && c.out > clampedFrames
-        ? { ...c, out: clampedFrames }
-        : c,
-    ),
+    frames: timelineExtentFrames({
+      fps: plan.fps,
+      clips: nextClips,
+      edit_sources: plan.edit_sources,
+      audio_tracks: plan.audio_tracks,
+    }),
+    shots: plan.shots.map((s) => {
+      if (s.id !== nextShot.id) return s
+      const keptKfs = s.keyframes?.filter((kf) => {
+        const qf = Math.round(kf.at_s * fps)
+        return qf > 0 && qf < clampedFrames
+      })
+      return {
+        ...s,
+        frames: clampedFrames,
+        continue_from: continueFrom,
+        keyframes: keptKfs?.length ? keptKfs : undefined,
+      }
+    }),
+    clips: nextClips,
   }
   return { ok: true, enabled: true, plan: nextPlan }
 }
 
 /**
- * Reorder/move `clipId` to `(targetAt, targetTrack)` without overlaps:
+ * Reorder/move `clipId` to `(targetAt, targetTrack)` without overlaps, preserving ALL Calcifer
+ * `Timeline::validate_detailed()` invariants:
+ * - Enforces Edit Source boundary containment on V1 (never lets a V1 clip cross an `EditSourceClip`,
+ *   never places a shot with `continue_from`/keyframes/split-slices inside an `EditSourceClip`, and
+ *   clears `edit_mode` whenever an Edit Shot moves off its `EditSourceClip` or onto `V2`).
  * - Auto-clears `continue_from` on any shot whose previously adjoining `(A -> B)` pair is separated.
  * - If a cycle involves a `continue_from` seam, auto-clears that seam to Hard Cut and reports it for toast + Undo.
+ * - Recomputes `plan.frames` tightly to the actual timeline extent.
  */
 export function reorderClipWithSeamRepair(
   plan: VideoPlanV2,
@@ -564,6 +579,59 @@ export function reorderClipWithSeamRepair(
 
   const movingLen = moving.out - moving.in
   const clampedAt = Math.max(0, Math.round(targetAt))
+  const sortedEditSources = [...(plan.edit_sources ?? [])].sort((a, b) => a.at - b.at)
+
+  // Whether `clip` is legally allowed to sit completely inside an EditSourceClip on V1
+  const canSitInsideEditSource = (clip: TimelineClip): boolean => {
+    const shot = shotById(plan, clip.shot_id)
+    if (!shot) return false
+    const siblings = clipsForShot(plan, shot.id)
+    return (
+      siblings.length === 1 &&
+      clip.in === 0 &&
+      clip.out === shot.frames &&
+      !shot.continue_from &&
+      !(shot.keyframes?.length)
+    )
+  }
+
+  // Adjust a V1 placement `[at, at + len)` so it NEVER crosses an EditSourceClip boundary
+  // (and never places an ineligible Generate shot inside an EditSourceClip).
+  const snapValidV1At = (clip: TimelineClip, desiredAt: number, minAt: number, isMovingClip: boolean): number => {
+    const len = clip.out - clip.in
+    let at = Math.max(minAt, desiredAt)
+    if (sortedEditSources.length === 0) return at
+    const allowedInside = canSitInsideEditSource(clip)
+    const shot = shotById(plan, clip.shot_id)
+    const wantsEditLock = isMovingClip && Boolean(shot?.edit_mode)
+
+    for (let guard = 0; guard <= sortedEditSources.length * 2; guard++) {
+      let adjusted = false
+      for (const es of sortedEditSources) {
+        const esStart = es.at
+        const esEnd = es.at + (es.out - es.in)
+        const cEnd = at + len
+        if (cEnd <= esStart || at >= esEnd) continue
+        const fullyInside = at >= esStart && cEnd <= esEnd
+        if (fullyInside && allowedInside) break
+        if (allowedInside && wantsEditLock && len <= esEnd - esStart && at >= minAt) {
+          // Keep an Edit Shot snapped cleanly inside the Edit Source it overlaps
+          const clampedInside = Math.max(esStart, Math.min(esEnd - len, at))
+          if (clampedInside >= minAt) {
+            at = clampedInside
+            adjusted = false
+            break
+          }
+        }
+        // Otherwise push past this Edit Source so we never cross its boundary
+        at = Math.max(at, esEnd)
+        adjusted = true
+        break
+      }
+      if (!adjusted) break
+    }
+    return at
+  }
 
   // Reposition clips on `targetTrack` cleanly without overlaps:
   // Any clip starting at or overlapping the drop point shifts right to keep editorial timeline non-overlapping.
@@ -585,47 +653,81 @@ export function reorderClipWithSeamRepair(
   let cursor = 0
   const placedOnTarget: TimelineClip[] = []
   for (const c of before) {
-    const at = Math.max(cursor, c.at)
+    const at = targetTrack === "V1" ? snapValidV1At(c, c.at, cursor, false) : Math.max(cursor, c.at)
     placedOnTarget.push({ ...c, at })
     cursor = at + (c.out - c.in)
   }
-  const movedAt = Math.max(cursor, clampedAt)
+  const movedAt =
+    targetTrack === "V1"
+      ? snapValidV1At(moving, clampedAt, cursor, true)
+      : Math.max(cursor, clampedAt)
   const placedMoving: TimelineClip = { ...moving, track: targetTrack, at: movedAt }
   placedOnTarget.push(placedMoving)
   cursor = movedAt + movingLen
   for (const c of after) {
-    const at = Math.max(cursor, c.at)
+    const at = targetTrack === "V1" ? snapValidV1At(c, c.at, cursor, false) : Math.max(cursor, c.at)
     placedOnTarget.push({ ...c, at })
     cursor = at + (c.out - c.in)
   }
 
   const otherTrackClips = plan.clips.filter((c) => c.id !== clipId && (c.track ?? "V1") !== targetTrack)
   const nextClips = [...otherTrackClips, ...placedOnTarget]
-  const maxEnd = nextClips.reduce((m, c) => Math.max(m, c.at + (c.out - c.in)), 0)
+  const nextFrames = timelineExtentFrames({
+    fps: plan.fps,
+    clips: nextClips,
+    edit_sources: plan.edit_sources,
+    audio_tracks: plan.audio_tracks,
+  })
   let nextPlan: VideoPlanV2 = {
     ...plan,
-    frames: Math.max(plan.frames, maxEnd),
+    frames: nextFrames,
     clips: nextClips,
   }
 
   const clearedSeams: Array<{ shotId: string; prevShotId: string; reason: string }> = []
   const nextShots: Shot[] = nextPlan.shots.map((shot) => {
-    if (!shot.continue_from) return shot
-    const prevId = shot.continue_from.shot_id
+    let updated = shot
+
+    // Enforce `edit_mode_without_edit_source` and `edit_shot_on_v2`:
+    // Clear `edit_mode` if this shot is no longer exclusively on V1 inside an Edit Source.
+    if (updated.edit_mode != null) {
+      const slices = clipsForShot(nextPlan, updated.id)
+      const hasV2 = slices.some((c) => (c.track ?? "V1") === "V2")
+      const allV1InsideEs =
+        slices.length === 1 &&
+        !hasV2 &&
+        slices.every((c) =>
+          sortedEditSources.some((es) => c.at >= es.at && c.at + (c.out - c.in) <= es.at + (es.out - es.in)),
+        )
+      if (!allV1InsideEs) {
+        clearedSeams.push({
+          shotId: updated.id,
+          prevShotId: updated.id,
+          reason: `Cleared Edit Source lock on ${shotDisplayLabel(updated)} after moving it ${hasV2 ? "to V2" : "off its Edit Source"}.`,
+        })
+        updated = { ...updated, edit_mode: null }
+      }
+    }
+
+    if (!updated.continue_from) return updated
+    const prevId = updated.continue_from.shot_id
     const prevShot = shotById(nextPlan, prevId)
-    const stillAdjoining = areAdjoiningOnSameTrack(nextPlan, prevId, shot.id)
-    const onV2Only = clipsForShot(nextPlan, shot.id).every((c) => (c.track ?? "V1") === "V2")
-    if (!stillAdjoining || onV2Only) {
+    const stillAdjoining = areAdjoiningOnSameTrack(nextPlan, prevId, updated.id)
+    const onV2Only = clipsForShot(nextPlan, updated.id).every((c) => (c.track ?? "V1") === "V2")
+    const onEditSource = clipsForShot(nextPlan, updated.id).some(
+      (c) => (c.track ?? "V1") === "V1" && editSourcesUnder(nextPlan, c).length > 0,
+    )
+    if (!stillAdjoining || onV2Only || onEditSource) {
       const prevLabel = prevShot ? shotDisplayLabel(prevShot) : prevId
-      const curLabel = shotDisplayLabel(shot)
+      const curLabel = shotDisplayLabel(updated)
       clearedSeams.push({
-        shotId: shot.id,
+        shotId: updated.id,
         prevShotId: prevId,
         reason: `Cleared 'Continue from ${prevLabel}' on ${curLabel} after moving it.`,
       })
-      return { ...shot, continue_from: null }
+      return { ...updated, continue_from: null }
     }
-    return shot
+    return updated
   })
   nextPlan = { ...nextPlan, shots: nextShots }
 
@@ -650,7 +752,7 @@ export function reorderClipWithSeamRepair(
   return { plan: nextPlan, clearedSeams, remainingCycle: cycle }
 }
 
-/** Remove one concrete dependency edge (`continue_from`, `refs[i]`, `keyframes[i]`, or `<shot:t>` prompt mention). */
+/** Remove one concrete dependency edge (`continue_from`, `refs[i]`, `keyframes[i]`, or `<shot:t>` / `<role:shot:t>` prompt mention). */
 export function removeDependencyEdge(plan: VideoPlanV2, edge: DepEdge): VideoPlanV2 {
   const fromKey = shotNameKey(edge.fromShot)
   const toKey = shotNameKey(edge.toShot)
@@ -673,7 +775,7 @@ export function removeDependencyEdge(plan: VideoPlanV2, edge: DepEdge): VideoPla
         const cleaned = shot.prompt
           .replace(/<([^<>\s]+)>/g, (full, inner: string) => {
             const fp = framePointOf(inner)
-            if (fp && shotNameKey(fp.base) === fromKey) return ""
+            if (fp && shotNameKey(stripRolePrefix(fp.base)) === fromKey) return ""
             return full
           })
           .replace(/[ \t]{2,}/g, " ")

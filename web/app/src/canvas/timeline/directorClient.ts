@@ -1,8 +1,8 @@
-// Typed node-scoped Qwen-4 Director API client (`cl-1846` compatible) + graceful fallback
-// when director routes are not yet served by the active Calcifer build.
-import type { WorkAsks } from "../../api/calcifer"
+// Typed node-scoped Qwen-4 Director API client aligned 100% with `cl-1846` (#6406)
+// HTTP routes (`GET/POST/DELETE /v1/projects/{id}/assets/{name}/director`) and wire types,
+// degrading gracefully on 404/405/501 when `cl-1846` routes are not yet active.
+import type { Agreed, Called, JsonValue, On } from "../../api/calcifer"
 import { ApiError, type Client } from "../../api/client"
-import { framePointToken, type FramePointSelector } from "../ranges"
 import { rateOf, shotById, shotDisplayLabel, type VideoPlanV2 } from "./videoPlan"
 
 export type TimelineDiffKind = "added" | "updated" | "split" | "moved" | "removed" | "seam"
@@ -14,85 +14,87 @@ export interface TimelineDiffChip {
   readonly label: string
 }
 
-export interface DirectorClarifyingChoice {
-  readonly label: string
-  readonly reply: string
+/** Exact `cl-1846` wire struct (`crates/api/src/calcifer/project.rs`). */
+export interface TimelineSyncCursor {
+  readonly last_seen_op_id: number
+  readonly last_seen_undone_uids?: Record<string, number>
+  readonly last_seen_timeline?: JsonValue | null
+  readonly last_seen_etag: string
 }
 
-export interface DirectorTurnRecord {
+/** Exact `cl-1846` wire struct (`DirectorTurnView`). */
+export interface DirectorTurnView {
   readonly turn_id: string
   readonly ord: number
-  readonly asked_text: string
-  readonly answer_text?: string
-  readonly thinking?: string
-  readonly status: "streaming" | "working" | "done" | "failed" | "stopped"
-  readonly error?: string
-  readonly edit_id?: string
-  readonly edit_summary?: string
-  readonly diffs?: readonly TimelineDiffChip[]
-  readonly choices?: readonly DirectorClarifyingChoice[]
-  readonly asks?: WorkAsks | null
+  readonly after_id?: string | null
+  readonly at_ms: number
+  readonly user_text: string
+  readonly answer_text: string
+  readonly calls?: readonly Called[]
+  readonly ended?: string
+  readonly timeline_committed: boolean
 }
 
-export interface AutonomousLoopStatus {
-  readonly active: boolean
-  readonly shot_id?: string
-  readonly phase?: "rendering" | "watching" | "revising"
-  readonly attempt?: number
-  readonly max_attempts?: number
-  readonly summary?: string
-}
-
-export interface SceneLedgerEntry {
-  readonly category: "blocking" | "props" | "wardrobe" | "lighting" | "state"
-  readonly note: string
-}
-
-export interface DirectorThreadResponse {
+/** Exact `cl-1846` wire struct (`DirectorThread` from `GET .../director`). */
+export interface DirectorThread {
   readonly box_id: string
-  readonly turns: readonly DirectorTurnRecord[]
-  readonly autonomous?: AutonomousLoopStatus | null
-  readonly ledger?: string
-  readonly ledger_entries?: readonly SceneLedgerEntry[]
+  readonly box_name: string
+  readonly turns: readonly DirectorTurnView[]
+  readonly sync_cursor?: TimelineSyncCursor | null
+  readonly running: boolean
+  readonly timeline_etag: string
 }
 
-export interface SendDirectorTurnRequest {
-  readonly text: string
-  readonly mode?: "plan" | "autonomous"
+/** Exact `cl-1846` wire struct (`DirectorSend` for `POST .../director`). */
+export interface DirectorSend {
+  readonly message: string
+  readonly pasted?: Array<[number, number]>
+  readonly on: On[]
+  readonly hub: string
+  readonly agreed?: Agreed | null
+}
+
+/** Exact `cl-1846` wire struct (`DirectorSendReply` from `POST .../director`). */
+export interface DirectorSendReply {
+  readonly box_id: string
+  readonly box_name: string
+  readonly turn: DirectorTurnView
+  readonly turns_added: readonly DirectorTurnView[]
+  readonly timeline_committed: boolean
+  readonly retry_exhausted: boolean
+  readonly timeline_etag: string
+  readonly sync_cursor: TimelineSyncCursor
+}
+
+/** Exact `cl-1846` wire struct (`DirectorCleared` from `DELETE .../director`). */
+export interface DirectorCleared {
+  readonly box_id: string
+  readonly cleared: number
 }
 
 export interface DirectorClient {
-  listTurns(projectId: string, assetName: string, signal?: AbortSignal): Promise<DirectorThreadResponse | null>
-  sendTurn(
+  readThread(projectId: string, assetName: string, signal?: AbortSignal): Promise<DirectorThread | null>
+  sendMessage(
     projectId: string,
     assetName: string,
-    body: SendDirectorTurnRequest,
+    body: DirectorSend,
     signal?: AbortSignal,
-  ): Promise<DirectorTurnRecord | null>
-  stop(projectId: string, assetName: string): Promise<boolean>
-  updateLedger(projectId: string, assetName: string, ledger: string): Promise<boolean>
+  ): Promise<DirectorSendReply | null>
+  clearThread(projectId: string, assetName: string, signal?: AbortSignal): Promise<DirectorCleared | null>
 }
 
 const isUnavailableRoute = (status: number) => status === 404 || status === 405 || status === 501
 
-function directorBase(projectId: string, assetName: string): string {
+export function directorEndpoint(projectId: string, assetName: string): string {
   return `/v1/projects/${encodeURIComponent(projectId)}/assets/${encodeURIComponent(assetName)}/director`
 }
 
-/** Frame-ref micro-thumbnail URL served by Calcifer (`cl-1844`/`cl-1845` zero-stray-PNG frame extractor). */
-export function frameRefThumbUrl(
-  projectId: string | null | undefined,
-  assetName: string,
-  targetBase: string,
-  selector: FramePointSelector,
-  width = 160,
-): string | null {
-  if (!projectId) return null
-  const token = `<${framePointToken(targetBase, selector)}>`
-  return `/v1/projects/${encodeURIComponent(projectId)}/assets/${encodeURIComponent(assetName)}/frame-ref?ref=${encodeURIComponent(token)}&w=${width}`
+/** Canonical Calcifer Project History edit key recorded by `cl-1846` `history::as_director`. */
+export function directorEditKey(turn: Pick<DirectorTurnView, "turn_id" | "timeline_committed">): string | undefined {
+  return turn.timeline_committed ? `director_chat:${turn.turn_id}` : undefined
 }
 
-/** Create a typed Director client backed by `Client.transport.fetch` that degrades gracefully on 404/501. */
+/** Create a typed Director client backed by `Client.transport.fetch` (preserving auth headers) that degrades gracefully on 404/405/501. */
 export function createDirectorClient(client: Client): DirectorClient {
   async function requestJson<T>(path: string, init?: RequestInit): Promise<T | null> {
     const res = await client.transport.fetch(path, init)
@@ -112,30 +114,25 @@ export function createDirectorClient(client: Client): DirectorClient {
   }
 
   return {
-    async listTurns(projectId, assetName, signal) {
-      return requestJson<DirectorThreadResponse>(`${directorBase(projectId, assetName)}/turns`, { signal })
+    async readThread(projectId, assetName, signal) {
+      return requestJson<DirectorThread>(directorEndpoint(projectId, assetName), {
+        method: "GET",
+        signal,
+      })
     },
-    async sendTurn(projectId, assetName, body, signal) {
-      return requestJson<DirectorTurnRecord>(`${directorBase(projectId, assetName)}/turns`, {
+    async sendMessage(projectId, assetName, body, signal) {
+      return requestJson<DirectorSendReply>(directorEndpoint(projectId, assetName), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
         signal,
       })
     },
-    async stop(projectId, assetName) {
-      const res = await client.transport.fetch(`${directorBase(projectId, assetName)}/stop`, { method: "POST" })
-      if (isUnavailableRoute(res.status)) return false
-      return res.ok
-    },
-    async updateLedger(projectId, assetName, ledger) {
-      const res = await client.transport.fetch(`${directorBase(projectId, assetName)}/ledger`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ledger }),
+    async clearThread(projectId, assetName, signal) {
+      return requestJson<DirectorCleared>(directorEndpoint(projectId, assetName), {
+        method: "DELETE",
+        signal,
       })
-      if (isUnavailableRoute(res.status)) return false
-      return res.ok
     },
   }
 }

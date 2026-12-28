@@ -10,6 +10,7 @@ import { isFocusedRenameShortcut } from "../focusedRename"
 import { inMemory } from "../pageFiles"
 import type { Placer } from "../place"
 import { isDraftMode, shownOf, takeScope, viewedFailedVersion } from "../shown"
+import { isVideoTimelineNode } from "../timeline/VideoTimeline"
 
 export interface UseCanvasShortcutsOptions {
   active: boolean
@@ -98,27 +99,11 @@ const SHORTCUTS: readonly ShortcutEntry[] = [
     id: "video-focus-tab-mod",
     allowWhileTyping: true,
     // Mod+` flips Video <-> Chat even when typing inside a shot script or director composer (`cl-1847` §1.1).
+    // Plain Tab is intentionally NOT hijacked globally so standard keyboard focus navigation stays intact.
     match: (ctx) => {
       if (!ctx.here || !ctx.command || ctx.event.altKey) return false
       if (ctx.event.code !== "Backquote" && ctx.event.key !== "`") return false
-      const asset = ctx.store.get(ctx.here)?.asset
-      return Boolean(asset?.kind === "video" && !asset.timeline)
-    },
-    run: (ctx) => {
-      const rec = ctx.store.get(ctx.here!)
-      if (!rec) return false
-      ctx.event.preventDefault()
-      const nextTab = (rec.ui.focusTab ?? "video") === "video" ? "chat" : "video"
-      ctx.store.setFocusTab(ctx.here!, nextTab)
-    },
-  },
-  {
-    id: "video-focus-tab-plain",
-    // Tab (outside form controls/text inputs) flips Video <-> Chat on focused video nodes (`cl-1847` §1.1).
-    match: (ctx) => {
-      if (!ctx.here || ctx.command || ctx.event.altKey || ctx.event.shiftKey || ctx.event.key !== "Tab") return false
-      const asset = ctx.store.get(ctx.here)?.asset
-      return Boolean(asset?.kind === "video" && !asset.timeline)
+      return isVideoTimelineNode(ctx.store.get(ctx.here))
     },
     run: (ctx) => {
       const rec = ctx.store.get(ctx.here!)
