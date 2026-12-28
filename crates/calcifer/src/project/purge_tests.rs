@@ -52,3 +52,59 @@ async fn a_file_that_comes_after_undo_ended_goes_too() {
         assert!(!file.exists(), "listed first: {listed_first}");
     }
 }
+
+/// Boat waits to be made. It mentions Lamp and one certain take of Buoy, and a file of Crane's take is on its way. Ship has nothing to do with
+/// any of it, nor has Buoy_2, a copy of Buoy with the same file. All are deleted, and Undo's time is over: Ship and the copy go at once, the
+/// others as nothing uses them any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_box_waits_only_for_a_render_that_uses_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let folder = &project.folder;
+    let boxes = [("Buoy", "Buoy", 41), ("Lamp", "Lamp", 44), ("Crane", "Crane", 42), ("Ship", "Ship", 43), ("Buoy_2", "Buoy", 41)];
+    let mut files = vec![];
+    for (name, shows, run) in boxes {
+        make(&api, &project, json!({"name": name, "kind": "image", "exact": true})).await;
+        let picture = root.path().join(format!("{name}.png"));
+        std::fs::write(&picture, shows).unwrap();
+        let sha256 = folder.keep(&picture).unwrap();
+        folder.update_lock(|lock| {
+            let version = folder::Version { id: super::new_key(), number: 1, run: Some(run), files: folder::Files::from([("image".to_owned(), sha256.clone())]), ..Default::default() };
+            lock.asset_mut(name, "image").list(version);
+        }).unwrap();
+        files.push(folder.path(&folder.lock().unwrap().files[&sha256].path).unwrap());
+    }
+    let copy = files.pop().unwrap();
+    assert_eq!(files[0], copy);
+    make(&api, &project, json!({"name": "Boat", "exact": true, "tool": "p-h3-image/generate", "fields": {"prompt": "A boat beside <Buoy.1> with <Lamp>."}})).await;
+    let (digest, snapshot) = folder.written().unwrap().snapshot();
+    let take = folder::Take { key: super::new_key(), asset: "Boat".into(), number: 1, ..Default::default() };
+    folder.act(|| {
+        folder.keep_snapshot(&digest, &snapshot)?;
+        folder.update_walk(|walk| {
+            walk.walk.asks.push(folder::Ask { id: "waits".into(), digest: digest.clone(), takes: vec![take.clone()], ..Default::default() });
+            walk.walk.runs.insert(42, None);
+        })
+    }).unwrap();
+    for (name, ..) in boxes {
+        assets::deleted(&api, &project, &project.id, name).map_err(|refused| refused.0).unwrap();
+    }
+    let here = || files.iter().map(|file| file.exists()).collect::<Vec<_>>();
+    let holds = |name: &str| folder.lock().unwrap().deleted_box(name, "").unwrap().holds();
+    let late = now_ms() + purge::window_ms() + 1;
+    let next = purge::purge(folder, late, &[]).unwrap();
+    assert_eq!(here(), [true, true, true, false]);
+    assert_eq!(boxes.map(|(name, ..)| holds(name)), [true, true, true, false, false]);
+    // Looked at again, but not at once.
+    assert!(next.is_some_and(|next| next > late), "{next:?}");
+    folder.update_walk(|walk| walk.walk.runs.clear()).unwrap();
+    purge::purge(folder, late, &[]).unwrap();
+    assert_eq!(here(), [true, true, false, false]);
+    // What it was asked with can't be read: it may be any box.
+    folder.update_walk(|walk| walk.walk.asks[0].digest = "gone".into()).unwrap();
+    purge::purge(folder, late, &[]).unwrap();
+    assert_eq!(here(), [true, true, false, false]);
+    folder.update_walk(|walk| walk.walk.asks.clear()).unwrap();
+    assert_eq!(purge::purge(folder, late, &[]).unwrap(), None);
+    assert_eq!(here(), [false; 4]);
+}
