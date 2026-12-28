@@ -53,11 +53,11 @@ def render(name, seed):
 def words(o): return re.sub(r"\s+", " ", (o.stdout + o.stderr))[-900:]
 # The models come first, and count for neither. Then both in turns, each time started anew, each seed once for each: a kept result is no speed.
 side("rc"); say("  the models come:"); render("sea", 100); render("wide", 100); stop(); seen = {"rc": {}, "mine": {}}
-for turn in (1, 2):
+for turn in (1, 2, 3, 4):
     for which in ("rc", "mine"):
         side(which, turn == 1 and which == "mine")
-        for name, seed in (("sea", 1), ("sea", 2), ("wide", 1), ("wide", 2), ("sea", 3)): seen[which][name, seed + 10 * turn] = render(name, seed + 10 * turn)[1:]
-        if (which, turn) != ("mine", 2): stop()
+        for name, seed in (("sea", 1), ("wide", 1), ("sea", 2), ("sea", 3)): seen[which][name, seed + 10 * turn] = render(name, seed + 10 * turn)[1:]
+        if (which, turn) != ("mine", 4): stop()
 for of, a in seen["rc"].items():
     b = seen["mine"][of]; say(f"A. {of[0]} {of[1]}: rc {a[0]:.1f} s, mine {b[0]:.1f} s,", "the same picture" if a[1] == b[1] and a[1] != "-" else f"ANOTHER picture {a[1]} {b[1]}")
 for name in ("sea", "wide"):
