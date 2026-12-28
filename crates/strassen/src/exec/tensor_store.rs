@@ -798,14 +798,15 @@ impl DeviceTensorStore {
         self.is_copied(tensor) && copies_ahead::has((self.store_id, tensor.id))
     }
 
-    /// Makes one, in the place of the last one or where RAM is free; with `takes_place`, others' make way. Says whether there is one now.
+    /// Makes one, in the place of the last one or of an old one, or where RAM is free; with `takes_place`, others' make way. Says whether there is one now.
     pub(crate) fn copy_ahead(&mut self, engine: &Engine, tensor: &DeviceTensorId, takes_place: bool) -> bool {
         let of = (self.store_id, tensor.id);
-        let Some(entry) = self.entries.get_mut(&tensor.id).filter(|entry| entry.is_idle()) else { return false };
-        let len = entry.byte_len as usize;
-        let last = copies_ahead::take(of).filter(|last| last.len() == len);
-        let Some(mut copy) = last.or_else(|| InRam::zeros(engine, entry.desc.clone(), len, &self.host_ram_budget, takes_place)) else { return false };
-        let Some(to) = Arc::get_mut(&mut copy.bytes) else { return false };
+        let Some(entry) = self.entries.get(&tensor.id).filter(|entry| entry.is_idle()) else { return false };
+        let (len, desc) = (entry.byte_len as usize, entry.desc.clone());
+        let last = copies_ahead::take(of).filter(|last| last.len() == len).or_else(|| self.take_old_copy(Some(len)));
+        let Some(mut copy) = last.or_else(|| InRam::zeros(engine, desc.clone(), len, &self.host_ram_budget, takes_place)) else { return false };
+        copy.desc = desc;
+        let (Some(to), Some(entry)) = (Arc::get_mut(&mut copy.bytes), self.entries.get_mut(&tensor.id)) else { return false };
         entry.copied = match &entry.backing {
             #[cfg(feature = "cuda")]
             TensorBacking::CudaDevice(buf) => {
@@ -845,14 +846,29 @@ impl DeviceTensorStore {
         std::mem::take(&mut entry.copied).then(|| copies_ahead::take((self.store_id, tensor.id)))?
     }
 
-    /// Lets go of the copies of tensors that aren't here any more, or that only earlier points of a chat have by now.
-    pub(crate) fn drop_old_copies(&mut self) {
-        for id in &self.earlier_points {
-            if let Some(entry) = self.entries.get_mut(id) {
-                entry.copied = false;
-            }
+    /// A copy of a tensor that isn't here any more, or that only earlier points of a chat have by now.
+    fn take_old_copy(&mut self, len: Option<usize>) -> Option<InRam> {
+        let (tensor, copy) = copies_ahead::take_old(self.store_id, len, |tensor| !self.entries.contains_key(&tensor) || self.is_earlier_point(tensor))?;
+        if let Some(entry) = self.entries.get_mut(&tensor) {
+            entry.copied = false;
         }
-        copies_ahead::keep_only(self.store_id, |tensor| self.entries.contains_key(&tensor) && !self.is_earlier_point(tensor));
+        Some(copy)
+    }
+
+    /// Lets go of one of these. Not of all at once: unlocking takes 0.15 s a GB, and somebody may come meanwhile. Says whether there was one.
+    pub(crate) fn drop_an_old_copy(&mut self) -> bool {
+        self.take_old_copy(None).is_some()
+    }
+
+    /// As [`Self::release_saved`], for a chat that is saved anew. The RAM it had goes to the next copy, so a question that's being read needn't
+    /// wait until it is unlocked.
+    pub(crate) fn release_replaced(&mut self, handle: &DeviceTensorId) -> Result<(), ExecError> {
+        self.validate_handle(handle, None, None, "release_replaced")?;
+        if self.entries[&handle.id].refcount == 1 && self.host_ram_budget.can_give_way() && let Some(ram) = self.take_from_ram(handle) {
+            copies_ahead::keep((self.store_id, handle.id), ram);
+            return Ok(());
+        }
+        self.release_saved(handle).map(drop)
     }
 
     #[inline]

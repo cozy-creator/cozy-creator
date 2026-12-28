@@ -2820,6 +2820,49 @@ fn copies_of_a_chat_that_grew_make_way_for_the_new_ones() {
     }
 }
 
+/// A chat that came back with its model goes on from what lies in RAM. Once later points replace that, its RAM is kept for the next copy, as
+/// unlocking it holds up the question that is being read.
+#[test]
+fn the_ram_of_a_replaced_point_goes_to_the_next_copy() {
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let store = loaded(dir.path(), 7.0);
+    let asks = |session: &mut AuthorSession, ids: &mut Vec<u32>| {
+        let mut prompt = Tokens::from_ids(ids);
+        prompt.turn_boundaries = vec![ids.len() - 2];
+        let mut host = host_of(session, &store, &names).with_authority_scope(Some("project:replaced:chat".into()));
+        let said = with_request(&mut host, |req| {
+            let mut chat = req.session("m").reusable();
+            say(&AVERAGE, req, &mut chat, Prompt(prompt.clone()), 2, DraftPolicy::Off).unwrap()
+        });
+        ids.extend(said.tokens);
+        ids.extend([7, 3]);
+        said.usage.cached
+    };
+    for engine in engines() {
+        let mut ids = vec![2, 9, 4, 11, 6, 13, 8, 15, 10];
+        asks(&mut session_with(Arc::clone(&engine), &store), &mut ids);
+        assert!(saved_chats_bytes() > 0);
+        let mut session = session_with(Arc::clone(&engine), &store);
+        assert!(asks(&mut session, &mut ids) >= 7);
+        assert_eq!(saved_chats_bytes(), 0, "all are back");
+        assert!(asks(&mut session, &mut ids) >= 7);
+        assert!(saved_chats_bytes() > 0, "the first point is replaced");
+        while session.copy_chats_ahead() {}
+        let earlier = session.llm_prefix_cache.only_in_earlier_points(&[]);
+        let states = session.llm_prefix_cache.latest_first().into_iter().flat_map(|entry| entry.state.values());
+        let on_device = |tensor: &DeviceTensorId| session.tensor_store().idle_bytes_on_device(tensor).expect("only the saved chat has it");
+        let latest: BTreeMap<_, _> = states.filter(|tensor| !earlier.contains(&tensor.id())).map(|tensor| (tensor.id(), on_device(tensor))).collect();
+        assert!(latest.values().any(|&bytes| bytes > 0));
+        assert_eq!(saved_chats_bytes(), latest.values().sum::<u64>(), "each has its copy, and nothing of an old one is left");
+        session.forget_llm_prefix_scope("replaced");
+        assert_eq!(saved_chats_bytes(), 0);
+        drop(session);
+        forget_saved_chats("replaced");
+    }
+}
+
 /// A message was stopped while it was read, so the point it went on from is still the chat's last: its copy stays, and it leaves as one.
 #[test]
 fn a_stopped_message_leaves_no_earlier_point() {

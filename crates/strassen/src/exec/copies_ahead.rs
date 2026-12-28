@@ -27,9 +27,17 @@ pub(crate) fn has(of: (u64, u64)) -> bool {
     copies().contains_key(&of)
 }
 
-/// Drops those of the store's tensors that it hasn't any more.
-pub(crate) fn keep_only(store: u64, has: impl Fn(u64) -> bool) {
-    copies().retain(|&(of, tensor), _| of != store || has(tensor));
+/// One of the store's that is `old`, of `len` bytes if that's said, and whose it was.
+pub(crate) fn take_old(store: u64, len: Option<usize>, old: impl Fn(u64) -> bool) -> Option<(u64, InRam)> {
+    let mut copies = copies();
+    let fits = |copy: &InRam| len.is_none_or(|len| copy.len() == len);
+    let of = copies.iter().find(|&(&(of, tensor), copy)| of == store && old(tensor) && fits(copy)).map(|(&of, _)| of)?;
+    Some((of.1, copies.remove(&of)?))
+}
+
+/// Drops all of a store's.
+pub(crate) fn drop_all_of(store: u64) {
+    copies().retain(|&(of, _), _| of != store);
 }
 
 pub(crate) fn bytes() -> usize {

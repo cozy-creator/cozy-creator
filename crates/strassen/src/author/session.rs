@@ -1690,14 +1690,15 @@ impl AuthorSession {
             return false;
         }
         self.forget_ended_messages();
-        // Those of a chat that has gone on since aren't worth their room any more, and the new ones need it.
-        self.backend.tensor_store_mut().drop_old_copies();
         let store = self.backend.tensor_store();
         let entries = self.llm_prefix_cache.latest_first().into_iter().filter(|entry| !saved_chats::is_gone(entry));
         let next = entries.flat_map(|entry| entry.state.values().map(move |tensor| (entry, tensor))).find(|(_, tensor)| store.wants_copy(tensor));
-        let Some((entry, tensor)) = next.map(|(entry, tensor)| (entry, tensor.clone())) else { return false };
+        let Some((entry, tensor)) = next.map(|(entry, tensor)| (entry, tensor.clone())) else {
+            return self.backend.tensor_store_mut().drop_an_old_copy();
+        };
         saved_chats::make_way();
-        let copied = self.backend.copy_ahead(&tensor);
+        // Those of a chat that has gone on since aren't worth their room any more, and the new ones may need it.
+        let copied = self.backend.copy_ahead(&tensor) || self.backend.tensor_store_mut().drop_an_old_copy();
         if copied && saved_chats::is_gone(entry) {
             // Its project was locked meanwhile.
             copies_ahead::free(usize::MAX);
@@ -1744,7 +1745,13 @@ impl AuthorSession {
         let budget = self.backend.engine().vram_budget_bytes();
         let max_bytes = if budget > 0 { budget / 2 } else { u64::MAX };
         let evicted = self.llm_prefix_cache.insert(entry, max_bytes);
-        self.release_saved(&evicted);
+        if self.backend.process_group().is_some() {
+            self.release_saved(&evicted);
+        } else {
+            for replaced in &evicted {
+                let _ = self.backend.release_replaced(replaced);
+            }
+        }
         self.note_earlier_points();
     }
 
@@ -1798,6 +1805,7 @@ impl AuthorSession {
         drop(evicted_reusable);
         let (removed, evicted) = self.llm_prefix_cache.forget_scope(project);
         self.release_saved(&evicted);
+        while self.backend.tensor_store_mut().drop_an_old_copy() {}
         removed
     }
 
@@ -2758,7 +2766,7 @@ impl Drop for AuthorSession {
         self.leave_saved_chats(u64::MAX);
         self.clear_llm_prefix_cache();
         self.clear_reusable_cache();
-        copies_ahead::keep_only(self.tensor_store().store_id(), |_| false);
+        copies_ahead::drop_all_of(self.tensor_store().store_id());
     }
 }
 
