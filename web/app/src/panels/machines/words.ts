@@ -13,13 +13,20 @@ export const handle = (machine: Machine) => (machine.placeholder ? (machine.rent
 /** What it's called in a route that must survive a rename: its rental id, else its name. */
 export const stableName = (machine: Machine) => machine.rental_id ?? machine.name
 
+/** `gpus` cards `sku` as people read them, counted from two on: `RTX A4000`, `2× RTX 4090`. */
+export const cards = (sku: string, gpus?: number | null) => `${(gpus ?? 1) > 1 ? `${gpus}× ` : ""}${sku.replaceAll(/[-_]/g, " ").toUpperCase()}`
+
 export const gpusWords = (machine: Machine) => {
   const gpus = machine.status?.gpus
-  if (gpus?.length) return `${gpus.length}× ${gpus[0].name}${gpus[0].memory_bytes ? ` · ${bytes(gpus[0].memory_bytes)}` : ""}`
+  const many = (count: number) => (count > 1 ? `${count}× ` : "")
+  if (gpus?.length) return `${many(gpus.length)}${gpus[0].name}${gpus[0].memory_bytes ? ` · ${bytes(gpus[0].memory_bytes)}` : ""}`
   const rental = machine.rental
   if (!rental || !rental.gpus || rental.accelerator.toLowerCase() === "cpu") return rental ? "CPU" : ""
-  return `${rental.gpus}× ${rental.accelerator}`
+  return `${many(rental.gpus)}${rental.accelerator}`
 }
+
+/** Whether `machine` downloads something to start with, whose row says how far that is. */
+export const fetchesToStart = (machine: Machine) => (machine.operations ?? []).some((operation) => operation.kind === "download")
 
 /** Its state in a word or two, with why where that's known: `Ready`, `Starting up (pulling the image)`, `Ending (vast stopped
  *  it)`. A rental is up, ending or ended, never offline in between (Paul 11-17). */
@@ -28,7 +35,7 @@ export function stateWords(machine: Machine, now: number): string {
   const unverified = machine.unverified ? " (may be out of date)" : ""
   switch (machine.state) {
     case "booting":
-      return `Starting up${machine.boot ? ` (${machine.boot})` : ""}${unverified}`
+      return `Starting up${machine.boot && !fetchesToStart(machine) ? ` (${machine.boot})` : ""}${unverified}`
     case "ready": {
       const since = machine.rental?.unreachable_since_ms
       if (since) return `The Hub hasn't reached it for ${span((now - since) / 1000)}${unverified}`
@@ -45,6 +52,14 @@ export function stateWords(machine: Machine, now: number): string {
       return "State unknown"
   }
 }
+
+/** What a rental that's ending waits for, and that it still costs money. */
+export const endingWords = (machine: Machine) =>
+  machine.end_unconfirmed
+    ? `The Hub hasn't confirmed it has ended: ${machine.end_unconfirmed}`
+    : machine.ending
+      ? `Ending once this finishes: ${machine.ending}`
+      : "Costs money until the Hub confirms it has ended"
 
 /** Why nothing runs on it, and what becomes of it (cl-977). */
 export function brokenWords(machine: Machine): string {

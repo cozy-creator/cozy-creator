@@ -590,6 +590,168 @@ pub fn align_checkpoint_tensors_on_store(
     Ok(total)
 }
 
+/// Permute a 5D channels-last Conv3d weight `[C_out, kT, kH, kW, C_in]` (as stored by TensorFS
+/// `int8.convrot` conv checkpoints) into channels-first `[C_out, C_in, kT, kH, kW]` for `ops.conv3d`.
+pub fn permute_5d_conv3d_cl_to_cf(
+    bytes: Vec<u8>,
+    src_shape: [usize; 5],
+    elem_bytes: usize,
+) -> (Vec<usize>, Vec<u8>) {
+    let [c_out, kt, kh, kw, c_in] = src_shape;
+    let dst_shape = vec![c_out, c_in, kt, kh, kw];
+    let k_prod = kt * kh * kw;
+    if c_out == 0 || c_in <= 1 || k_prod <= 1 || elem_bytes == 0 {
+        return (dst_shape, bytes);
+    }
+    let expected = c_out * c_in * k_prod * elem_bytes;
+    if bytes.len() != expected {
+        return (dst_shape, bytes);
+    }
+    let mut out = vec![0u8; expected];
+    let slice_elems = c_in * k_prod;
+    for o in 0..c_out {
+        let o_base = o * slice_elems;
+        for k in 0..k_prod {
+            let src_k = o_base + k * c_in;
+            for i in 0..c_in {
+                let src_off = (src_k + i) * elem_bytes;
+                let dst_off = (o_base + i * k_prod + k) * elem_bytes;
+                out[dst_off..dst_off + elem_bytes]
+                    .copy_from_slice(&bytes[src_off..src_off + elem_bytes]);
+            }
+        }
+    }
+    (dst_shape, out)
+}
+
+/// Returns `true` when an encoded 5D Conv3d tensor shape `[C_out, kT, kH, kW, C_in]` is stored
+/// channels-last and needs permutation to channels-first `[C_out, C_in, kT, kH, kW]`.
+#[inline]
+pub fn should_permute_5d_conv3d_cl_to_cf(shape: &[u64], expected_in_ch: usize) -> bool {
+    shape.len() == 5
+        && (shape[4] as usize) == expected_in_ch
+        && matches!((shape[1], shape[2], shape[3]), (1, 1, 1) | (3, 3, 3))
+}
+
+/// Mount `comp_name` from `checkpoint` onto `store` under `slot`, handling non-2D `Body::Encoded`
+/// tensors (such as 5D `int8.convrot` Conv3d weights) by decoding them in parallel via
+/// `checkpoint.read` and permuting channels-last `[C_out, kT, kH, kW, C_in]` weights into
+/// channels-first `[C_out, C_in, kT, kH, kW]` whenever `expected_conv3d_in_ch(key)` matches.
+pub fn mount_encoded_conv3d_on_store(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    checkpoint: Arc<Checkpoint>,
+    comp_name: &str,
+    expected_conv3d_in_ch: impl Fn(&str) -> Option<usize> + Sync,
+) -> strassen::Result<usize> {
+    use std::collections::HashSet;
+    use strassen::author::CheckpointMount;
+    use strassen::exec::WeightEncoding;
+
+    let comp = checkpoint
+        .component(comp_name)
+        .map_err(|e| strassen::Error::Weights(format!("missing `{comp_name}` component: {e}")))?;
+
+    let encoded_non_2d: HashSet<String> = comp
+        .tensors
+        .iter()
+        .filter(|t| {
+            matches!(t.body, tensorfs::format::Body::Encoded { .. }) && t.shape.len() != 2
+        })
+        .map(|t| t.key.clone())
+        .collect();
+
+    if encoded_non_2d.is_empty() {
+        store
+            .mount_checkpoint(slot, checkpoint, comp_name)
+            .map_err(|e| strassen::Error::Weights(e.to_string()))?;
+        return Ok(0);
+    }
+
+    let skip = encoded_non_2d.clone();
+    let mount = CheckpointMount::new(slot, Arc::clone(&checkpoint), comp_name)
+        .with_key_filter(move |k| !skip.contains(k));
+    store
+        .mount(mount)
+        .map_err(|e| strassen::Error::Weights(e.to_string()))?;
+
+    let to_decode: Vec<&tensorfs::format::Tensor> = comp
+        .tensors
+        .iter()
+        .filter(|t| encoded_non_2d.contains(&t.key))
+        .collect();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(to_decode.len().max(1));
+    let chunk_size = to_decode.len().div_ceil(workers);
+    let ck_ref = checkpoint.as_ref();
+    let exp_fn = &expected_conv3d_in_ch;
+    let decoded: Vec<(String, Vec<usize>, WeightEncoding, Vec<u8>)> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in to_decode.chunks(chunk_size) {
+                handles.push(scope.spawn(move || -> strassen::Result<Vec<_>> {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for t in chunk {
+                        let bytes = ck_ref.read(comp_name, &t.key).map_err(|e| {
+                            strassen::Error::Weights(format!(
+                                "decode encoded {comp_name}.{}: {e}",
+                                t.key
+                            ))
+                        })?;
+                        let (enc, elem_bytes) = match t.dtype.name() {
+                            "BF16" => (WeightEncoding::Bf16, 2usize),
+                            "F16" => (WeightEncoding::F16, 2usize),
+                            "F32" => (WeightEncoding::F32, 4usize),
+                            other => {
+                                return Err(strassen::Error::Weights(format!(
+                                    "unsupported decoded dtype {other} for {comp_name}.{}",
+                                    t.key
+                                )));
+                            }
+                        };
+                        let (shape, bytes) = if let Some(in_ch) = exp_fn(&t.key)
+                            && should_permute_5d_conv3d_cl_to_cf(&t.shape, in_ch)
+                        {
+                            permute_5d_conv3d_cl_to_cf(
+                                bytes,
+                                [
+                                    t.shape[0] as usize,
+                                    t.shape[1] as usize,
+                                    t.shape[2] as usize,
+                                    t.shape[3] as usize,
+                                    t.shape[4] as usize,
+                                ],
+                                elem_bytes,
+                            )
+                        } else {
+                            (t.shape.iter().map(|&d| d as usize).collect(), bytes)
+                        };
+                        out.push((t.key.clone(), shape, enc, bytes));
+                    }
+                    Ok(out)
+                }));
+            }
+            let mut all = Vec::with_capacity(to_decode.len());
+            for h in handles {
+                let part = h.join().map_err(|_| {
+                    strassen::Error::Weights("encoded Conv3d decode worker panicked".into())
+                })??;
+                all.extend(part);
+            }
+            Ok::<_, strassen::Error>(all)
+        })?;
+    let count = decoded.len();
+    for (key, shape, enc, bytes) in decoded {
+        store
+            .insert_bytes(slot, &key, shape, enc, bytes)
+            .map_err(|e| strassen::Error::Weights(e.to_string()))?;
+    }
+    Ok(count)
+}
+
 /// Default maximum number of host-backed encoded latents retained by [`HostLatentMemo`].
 pub const HOST_LATENT_MEMO_MAX_ENTRIES: usize = 128;
 /// Default maximum host-RAM footprint (512 MiB; 0 bytes GPU VRAM) for [`HostLatentMemo`].
@@ -796,6 +958,42 @@ impl<K: Eq + Hash + Clone, S: Clone> HostLatentMemo<K, S> {
         guard.insert(key, shape.clone(), latents.clone());
         Ok((shape, latents))
     }
+}
+
+/// Inspect `{prefix}.{i}.attn.{norm}.weight` via [`strassen::author::CheckpointWeightStore::read_f32`]
+/// and [`strassen::adapter::has_outlier_key_gain`] across `0..num_layers`, returning sorted layer
+/// indices whose Q/K RMSNorm gain carries an outlier channel.
+///
+/// When `always_include_zero` is `true` and `num_layers > 0`, layer `0` is always included
+/// without reading its norm weights.
+pub fn detect_outlier_qk_norm_layers(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    prefix: &str,
+    num_layers: usize,
+    norm_names: &[&str],
+    always_include_zero: bool,
+) -> Vec<usize> {
+    let mut layers = Vec::new();
+    let start = if always_include_zero && num_layers > 0 {
+        layers.push(0);
+        1
+    } else {
+        0
+    };
+    for i in start..num_layers {
+        let is_outlier = norm_names.iter().any(|norm| {
+            let key = format!("{prefix}.{i}.attn.{norm}.weight");
+            store
+                .read_f32(slot, &key)
+                .ok()
+                .is_some_and(|vals| strassen::adapter::has_outlier_key_gain(&vals))
+        });
+        if is_outlier {
+            layers.push(i);
+        }
+    }
+    layers
 }
 
 #[cfg(test)]
@@ -1069,5 +1267,163 @@ mod tests {
             repo_files: Default::default(),
         };
         prefetch_checkpoint_needs(&ck, &needs).unwrap();
+    }
+
+    #[test]
+    fn detect_outlier_qk_norm_layers_flags_q_and_k_crests_and_optional_layer_zero() {
+        let store = CheckpointWeightStore::new();
+        for layer in 0..4 {
+            let mut nq = vec![1.0_f32; 32];
+            let mut nk = vec![1.0_f32; 32];
+            if layer == 1 {
+                nq[3] = 5.0;
+            }
+            if layer == 3 {
+                nk[7] = 5.0;
+            }
+            store.insert_bf16("model", format!("blocks.{layer}.attn.norm_q.weight"), [32], &nq).unwrap();
+            store.insert_bf16("model", format!("blocks.{layer}.attn.norm_k.weight"), [32], &nk).unwrap();
+        }
+        assert_eq!(
+            detect_outlier_qk_norm_layers(&store, "model", "blocks", 4, &["norm_q", "norm_k"], true),
+            vec![0, 1, 3]
+        );
+        assert_eq!(
+            detect_outlier_qk_norm_layers(&store, "model", "blocks", 4, &["norm_k"], false),
+            vec![3]
+        );
+        assert!(detect_outlier_qk_norm_layers(&store, "model", "blocks", 0, &["norm_k"], true).is_empty());
+    }
+
+    #[test]
+    fn permute_5d_conv3d_cl_to_cf_and_mount_encoded_conv3d_preserve_layout() {
+        let src_shape = [2, 3, 3, 3, 4]; // [O=2, Kt=3, Kh=3, Kw=3, I=4]
+        let mut raw = Vec::with_capacity(2 * 27 * 4 * 2);
+        for o in 0..2u16 {
+            for k in 0..27u16 {
+                for i in 0..4u16 {
+                    let tag: u16 = o * 1000 + i * 100 + k;
+                    raw.extend_from_slice(&tag.to_le_bytes());
+                }
+            }
+        }
+        let (dst_shape, out) = permute_5d_conv3d_cl_to_cf(raw, src_shape, 2);
+        assert_eq!(dst_shape, vec![2, 4, 3, 3, 3]);
+        for o in 0..2usize {
+            for i in 0..4usize {
+                for k in 0..27usize {
+                    let idx = ((o * 4 + i) * 27 + k) * 2;
+                    let got = u16::from_le_bytes([out[idx], out[idx + 1]]);
+                    let exp = (o as u16) * 1000 + (i as u16) * 100 + (k as u16);
+                    assert_eq!(got, exp, "mismatch at o={o} i={i} k={k}");
+                }
+            }
+        }
+
+        // 1x1x1 pointwise: bytes unchanged, shape transposed to [O, I, 1, 1, 1].
+        let pw_raw: Vec<u8> = (0u8..16).collect();
+        let (pw_shape, pw_out) = permute_5d_conv3d_cl_to_cf(pw_raw.clone(), [2, 1, 1, 1, 4], 2);
+        assert_eq!(pw_shape, vec![2, 4, 1, 1, 1]);
+        assert_eq!(pw_out, pw_raw);
+
+        // `conv_in` vs internal channels-last detection (`cr-669`).
+        assert!(should_permute_5d_conv3d_cl_to_cf(&[512, 3, 3, 3, 24], 24));
+        assert!(!should_permute_5d_conv3d_cl_to_cf(&[512, 24, 3, 3, 3], 24));
+        assert!(should_permute_5d_conv3d_cl_to_cf(&[512, 3, 3, 3, 512], 512));
+        assert!(should_permute_5d_conv3d_cl_to_cf(&[24, 3, 3, 3, 512], 512));
+        assert!(!should_permute_5d_conv3d_cl_to_cf(&[512, 512, 3, 3, 3], 512));
+
+        // End-to-end 5D `Body::Encoded` `int8.convrot` Conv3d mount + CL->CF permutation.
+        let dir = tempfile::tempdir().unwrap();
+        let tfs = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let w_bytes = vec![8i8 as u8; 2 * 3 * 3 * 3 * 4];
+        let s_bytes: Vec<u8> = (0..(2 * 3 * 3 * 3))
+            .flat_map(|i| (if i < 27 { 0.25_f32 } else { 0.5_f32 }).to_le_bytes())
+            .collect();
+        let b_bytes: Vec<u8> = [1.0_f32, -1.0_f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut chunk = vec![0u8; 4096 * 3];
+        chunk[..w_bytes.len()].copy_from_slice(&w_bytes);
+        chunk[4096..4096 + s_bytes.len()].copy_from_slice(&s_bytes);
+        chunk[8192..8192 + b_bytes.len()].copy_from_slice(&b_bytes);
+        let obj = tfs.put_bytes(&chunk).unwrap();
+        let comp = Component {
+            name: "upscaler".into(),
+            class: ClassRef::new("test", "1", "LatentResizer3D"),
+            config: Config::new(),
+            tensors: vec![
+                Tensor {
+                    key: "conv_in.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![2, 3, 3, 3, 4],
+                    body: Body::Encoded {
+                        encoding: tensorfs::format::Encoding::int8_convrot(4),
+                        parts: vec![
+                            tensorfs::format::Part {
+                                role: "weight".into(),
+                                dtype: Dtype::I8,
+                                shape: vec![2, 3, 3, 3, 4],
+                                chunk: 0,
+                                offset: 0,
+                                length: w_bytes.len() as u64,
+                            },
+                            tensorfs::format::Part {
+                                role: "scale".into(),
+                                dtype: Dtype::F32,
+                                shape: vec![2, 3, 3, 3],
+                                chunk: 0,
+                                offset: 4096,
+                                length: s_bytes.len() as u64,
+                            },
+                        ],
+                    },
+                },
+                Tensor {
+                    key: "conv_in.bias".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![2],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 8192,
+                        length: b_bytes.len() as u64,
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+        let groups = BTreeMap::from([(
+            tensorfs::format::GROUP_PINNED_SHARED,
+            tensorfs::format::GroupMeta {
+                kind: tensorfs::format::GroupKind::PinnedShared,
+                aligned_bytes: obj.length,
+            },
+        )]);
+        let header = Header::new_v2(
+            vec![obj],
+            None,
+            vec![tensorfs::format::ComponentV2 {
+                component: comp,
+                arch: "cozy.minimax_h3.latent_upscaler/1".into(),
+                groups,
+                tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED; 2],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let id = tfs.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(tfs.checkpoint_by_digest(&id.sha256).unwrap());
+
+        let ws = CheckpointWeightStore::new();
+        let decoded = mount_encoded_conv3d_on_store(&ws, "up", ck, "upscaler", |k| {
+            (k == "conv_in.weight").then_some(4)
+        })
+        .unwrap();
+        assert_eq!(decoded, 1);
+        let w_meta = ws.resolve("up", "conv_in.weight").unwrap();
+        assert_eq!(w_meta.encoding, WeightEncoding::Bf16);
+        assert_eq!(w_meta.shape.as_deref(), Some(&[2, 4, 3, 3, 3][..]));
+        assert_eq!(ws.read_f32("up", "conv_in.bias").unwrap(), vec![1.0, -1.0]);
     }
 }

@@ -146,11 +146,17 @@ pub enum MemoryPhase {
     PreDenoise { rows: usize, ffn_dim: usize },
     /// Release finished ephemeral activation arenas while preserving warm pinned weights.
     ReleaseEphemera,
-    /// Preparing for (or retrying after typed OOM in) tiled VAE decode, or [`Request::place_kv_cache`], with desired headroom.
+    /// Preparing for (or retrying after typed OOM in) tiled VAE decode with desired headroom.
     PreDecode {
         min_free_bytes: u64,
         aggressive: bool,
     },
+    /// So many bytes of RAM are needed from here on. If the machine hasn't as many, weights with a LoRA worked in go for them as far as
+    /// it takes, those first that nobody has read for longest. No step reads them while the caller holds its bytes, or makes them again.
+    NeedsRam { bytes: u64 },
+    /// Whether steps from here on may go in parts of the picture's rows where they don't fit whole ([`crate::exec::parts`]).
+    /// For a caller with nothing smaller of its own to try. One that has, such as a decoder with tiles, is refused and tries that.
+    MayGoInParts(bool),
 }
 
 /// Host memory snapshot returned by [`Request::memory_phase`].
@@ -162,17 +168,6 @@ pub struct MemorySnapshot {
     pub free_vram_bytes: u64,
     /// Planner-recommended FFN row stripes (`>= 1`; computed for [`MemoryPhase::PreDenoise`], else `1`).
     pub ffn_row_stripes: usize,
-}
-
-/// The bytes there's room for beside a computation that has all its weights on the card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RoomBeside {
-    /// By the card's capacity: the same each time, and 0 if the computation alone is too large.
-    pub on_card: u64,
-    /// Of `on_card`, what is free now.
-    pub now: u64,
-    /// By the most that this machine may pin of its RAM: the same each time.
-    pub in_ram: u64,
 }
 
 pub(crate) trait RequestHost {
@@ -187,9 +182,6 @@ pub(crate) trait RequestHost {
     fn default_weight_slot(&self) -> &str;
     fn ulysses_rank(&self) -> UlyssesRankConfig;
     fn weight_resolver(&self) -> &dyn WeightResolver;
-    /// The room there is beside `graph` with all its weights on the card. If the card could have `wanted` bytes as well, models that nobody
-    /// uses at the moment leave for them, once. Nothing runs. A host that knows no card has room for everything.
-    fn room_beside(&mut self, graph: &OpGraph, wanted: u64) -> AuthorResult<RoomBeside>;
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,
@@ -222,11 +214,14 @@ pub(crate) trait RequestHost {
     /// `None`: this host has none.
     fn model_ceiling_bytes(&self) -> Option<u64>;
     /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there and
-    /// those of the model's draft `head`, but only the fewest experts, and with as few weights at a
-    /// time as it can run with.
-    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>) -> AuthorResult<(u64, u64)>;
+    /// those of the model's draft `head`, but only the fewest experts if `ram` bytes can hold the
+    /// others, and with as few weights at a time as it can run with. Last, the first with RAM for all
+    /// of the others.
+    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>, ram: u64) -> AuthorResult<[u64; 3]>;
+    /// The RAM that a mixture's experts can have now.
+    fn most_ram_for_experts(&self) -> u64;
     /// How many tokens a conversation can have here, by the model that reads it: worked out once.
-    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>>;
+    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, (usize, bool)>>;
     /// Returns `true` when `handle_id` has been spilled off-device to host RAM (on CUDA hosts,
     /// `!self.is_handle_cuda_resident(handle_id)`; on CPU hosts, `false` unless simulated).
     fn is_handle_host_spilled(&self, handle_id: u64) -> bool;
@@ -419,6 +414,9 @@ pub(crate) trait RequestHost {
         &mut self,
         query: &LlmPrefixQuery,
     ) -> AuthorResult<Option<(usize, ModelState<HandleRecord>)>>;
+    /// Says that a message which went on from a saved prefix will be saved at `end` tokens itself. As long as somebody has the
+    /// result, the prefixes before that are the first to go where RAM is short, once the message no longer reads them.
+    fn llm_prefix_saved_at(&mut self, message: LlmPrefixQuery, end: usize) -> Arc<()>;
     fn llm_prefix_store(
         &mut self,
         prefixes: Vec<(CachedPrefixEntry, ModelState<u64>)>,

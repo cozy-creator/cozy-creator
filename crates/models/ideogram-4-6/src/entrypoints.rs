@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use strassen::adapter::has_outlier_key_gain;
 use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
-use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::vae::autoencoder_kl_net::{
     AutoencoderKlConfig, decode_autoencoder_kl_nchw_adaptive, encode_autoencoder_kl_nchw_adaptive,
     mount_autoencoder_kl_slot,
@@ -692,11 +691,9 @@ async fn run_ideogram_entrypoint<'r>(
         .await?;
     drop((final_latent, shift_dev, scale_dev));
 
-    let rgb_dev =
+    let rgb_host =
         decode_autoencoder_kl_nchw_adaptive(req, &raw_latent_nchw, VAE_SLOT, &vae_cfg).await?;
     drop(raw_latent_nchw);
-    let rgb_host = req.readback(&rgb_dev).await?;
-    drop(rgb_dev);
     let decoded = decoded_host_tensor_to_rgba8(
         &rgb_host,
         vae_cfg.out_channels,
@@ -966,7 +963,7 @@ fn build_ideogram_layout(
         guidance_scale: Some(default_guidance()),
         denoise: 1.0,
         upscale_denoise: None,
-        text_tokens: DEFAULT_TEXT_TOKEN_BUDGET,
+        text_tokens: 512,
         edit_preserve,
         single_ref_crop_box: None,
     };

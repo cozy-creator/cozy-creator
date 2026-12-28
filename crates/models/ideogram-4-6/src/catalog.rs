@@ -1,7 +1,7 @@
 // Metadata only. Compiled by cozy-model-catalog, independent of the execution crate.
 
 use cozy_plugin_spec::{
-    AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput,
+    AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, OutputKind, PromptInput,
     PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec,
     entrypoint_spec,
 };
@@ -77,15 +77,28 @@ const SLOTS: &[SlotSpec] = &[
     },
 ];
 
+/// A step takes `t * (1 + 0.0585 * t)` of its thousands of tokens `t`, attention being the quadratic part: fitted on an RTX PRO 4500 at
+/// 9.9, 18.4 and 58.5 thousand (1.13, 2.78 and 18.7 s). A token is 16 x 16 pixels of the canvas or 32 x 32 of a reference; an edit that
+/// names no size has its source's.
+const GENERATE_SIZE: &[(&str, &str)] = &[
+    ("steps", "has(request.steps) && request.steps != null ? double(request.steps) : 12.0"),
+    ("work", "sum([(request.megapixels != null ? 4.096 * min(double(request.megapixels), 16.0) : (request.aspect_ratio == null && request.edit_frame == null && request.prompt.references.exists(r, has(r.role) && r.role == \"edit\") ? 3.906 * min(megapixels(request.prompt.references.filter(r, has(r.role) && r.role == \"edit\")[0].file), 16.777) : 16.384)) + 0.977 * sum(request.prompt.references.map(r, min(megapixels(r.file), 16.777)))].map(t, t * (1.0 + 0.0585 * t)))"),
+];
+const IMAGE_SIZE: &[(&str, &str)] = &[
+    ("work", "sum([4.096 * double(request.megapixels) + 0.977 * sum(request.prompt.references.map(r, min(megapixels(r.file), 16.777)))].map(t, t * (1.0 + 0.0585 * t)))"),
+];
+
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<GenerateInput>(OutputKind::Image)
         .with_slots(SLOTS)
+        .with_estimate(EstimateSpec { size: GENERATE_SIZE, ms: "" })
         .with_module("ideogram_4_6")
         .with_memoize(true, &["seed"])
         .with_step_yieldable(true)
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<ImageInput>(OutputKind::Image)
         .with_slots(SLOTS)
+        .with_estimate(EstimateSpec { size: IMAGE_SIZE, ms: "" })
         .with_module("ideogram_4_6")
         .with_memoize(true, &["seed"])
         .with_step_yieldable(true)

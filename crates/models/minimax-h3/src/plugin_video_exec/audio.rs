@@ -8,7 +8,7 @@ use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_media::mux::{Mp4Reader, mux_video_with_source_audio};
 use strassen_media::video::{
-    decode_audio_file_stereo_f32_max_seconds, extract_stereo_audio_window,
+    decode_audio_file_stereo_f32_range, extract_stereo_audio_window,
     extract_stereo_audio_window_at_frame,
 };
 
@@ -21,7 +21,7 @@ use crate::audio_vae::{
 };
 use crate::continuation::AVContext;
 use crate::plugin_video_req::{MediaSource, PickupRequest};
-use crate::{H3_AUDIO_SAMPLING_RATE, H3_FPS, H3_MAX_DURATION_S};
+use crate::{H3_AUDIO_SAMPLING_RATE, H3_FPS, H3_MAX_DURATION_S, H3_MAX_FRAMES};
 
 /// Upstream causal lead-in duration (`_SOUND_LEAD_S = 5` seconds, `packages/minimax-h3/minimax_h3/official.py:142`)
 /// encoded before pickup/retake seams so the AudioVAE causal Transformer `pre_block` enters the
@@ -30,8 +30,57 @@ const H3_AUDIO_CARRIED_LEAD_IN_S: usize = 5;
 /// Canonical MiniMax-H3 AudioVAE hop length (`2 * 4 * 4 * 5 * 5 = 800` samples = 25 ms at 32 kHz).
 pub(super) const H3_AUDIO_DEFAULT_HOP: usize = 800;
 
-pub(super) fn decode_audio_source(src: &MediaSource) -> Result<(Vec<f32>, Vec<f32>)> {
-    let max_seconds = f64::from(H3_MAX_DURATION_S);
+/// Default maximum audio decode span (`15.18 s`, covering a full 362-frame `15.083 s` segment
+/// without truncating the final 2 frames).
+pub(super) fn default_audio_max_seconds() -> f64 {
+    (f64::from(H3_MAX_FRAMES) / f64::from(H3_FPS) + 0.1).max(f64::from(H3_MAX_DURATION_S))
+}
+
+/// Start time in seconds inside a locked `<Audio 1>` soundtrack for the delivered output clip
+/// (`with_source_sound`), accounting for the 1-frame splice overlap when `pickup.joined` keeps
+/// `head - 1` (`cr-710`). `goes_on_at`: `MinimaxH3Request::sound_goes_on_at`.
+pub(super) fn locked_audio_deliver_offset_s(
+    goes_on_at: Option<f64>,
+    carried_head_frames: usize,
+    deliver_start_frame: usize,
+) -> f64 {
+    let pre_frames = carried_head_frames.saturating_sub(deliver_start_frame);
+    goes_on_at.map_or(0.0, |at| (at - pre_frames as f64 / f64::from(H3_FPS)).max(0.0))
+}
+
+/// Start time in seconds (`decode_start_s >= 0.0`) and leading zero-sample pad
+/// (`leading_silence_samples`) required to lock an `<Audio 1>` that goes on at `goes_on_at`
+/// continuously across all sampled frames `[0 .. effective_num_frames)` of a pickup segment, which
+/// starts `head / 24.0` before that (`cr-710`).
+pub(super) fn locked_audio_clip_window(
+    goes_on_at: f64,
+    carried_head_frames: usize,
+) -> (f64, usize) {
+    let clip_start_s = goes_on_at - (carried_head_frames as f64) / f64::from(H3_FPS);
+    if clip_start_s >= 0.0 {
+        (clip_start_s, 0)
+    } else {
+        let pad = ((-clip_start_s) * f64::from(H3_AUDIO_SAMPLING_RATE)).round() as usize;
+        (0.0, pad)
+    }
+}
+
+/// Decode stereo 32 kHz PCM from `src` starting at `start_s` for at most `max_seconds` (`cr-710`).
+pub(super) fn decode_audio_source_range(
+    src: &MediaSource,
+    start_s: f64,
+    max_seconds: f64,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let start_s = if start_s.is_finite() && start_s > 0.0 {
+        start_s
+    } else {
+        0.0
+    };
+    let max_seconds = if max_seconds.is_finite() && max_seconds > 0.0 {
+        max_seconds
+    } else {
+        default_audio_max_seconds()
+    };
     let (left, right) = match src {
         MediaSource::InlineAudio {
             left,
@@ -43,21 +92,55 @@ pub(super) fn decode_audio_source(src: &MediaSource) -> Result<(Vec<f32>, Vec<f3
                     "inline audio reference sample_rate ({sample_rate} Hz) must match MiniMax-H3 audio sample rate ({H3_AUDIO_SAMPLING_RATE} Hz)"
                 )));
             }
-            let max_samples = (H3_MAX_DURATION_S as usize) * (H3_AUDIO_SAMPLING_RATE as usize);
-            let len = left.len().min(right.len()).min(max_samples);
-            (left[..len].to_vec(), right[..len].to_vec())
+            let total = left.len().min(right.len());
+            if total == 0 {
+                return Err(Error::Config(
+                    "audio reference decoded 0 audio samples".into(),
+                ));
+            }
+            let start_sample = (start_s * f64::from(*sample_rate)).round() as usize;
+            let max_samples = (max_seconds * f64::from(*sample_rate)).round() as usize;
+            if start_sample >= total {
+                // Track ended before this segment's window; emit 1 hop of silence instead of crashing.
+                return Ok((
+                    vec![0.0_f32; H3_AUDIO_DEFAULT_HOP],
+                    vec![0.0_f32; H3_AUDIO_DEFAULT_HOP],
+                ));
+            }
+            let end = start_sample.saturating_add(max_samples).min(total);
+            (left[start_sample..end].to_vec(), right[start_sample..end].to_vec())
         }
         MediaSource::Ref { field, value } => {
             return Err(Error::Config(format!(
                 "input_not_staged: field `{field}` reference `{value}` was not staged"
             )));
         }
-        MediaSource::Staged(path) => decode_audio_file_stereo_f32_max_seconds(
-            path,
-            H3_AUDIO_SAMPLING_RATE,
-            Some(max_seconds),
-        )
-        .map_err(|e| Error::Config(e.to_string()))?,
+        MediaSource::Staged(path) => {
+            let (l, r) = decode_audio_file_stereo_f32_range(
+                path,
+                H3_AUDIO_SAMPLING_RATE,
+                (start_s > 0.0).then_some(start_s),
+                Some(max_seconds),
+            )
+            .map_err(|e| Error::Config(e.to_string()))?;
+            if (l.is_empty() || r.is_empty()) && start_s > 0.0 {
+                // Distinguish a shorter audio file that ended before `start_s` from an invalid/silent file.
+                let head = decode_audio_file_stereo_f32_range(
+                    path,
+                    H3_AUDIO_SAMPLING_RATE,
+                    None,
+                    Some(0.1),
+                )
+                .map_err(|e| Error::Config(e.to_string()))?;
+                if !head.0.is_empty() && !head.1.is_empty() {
+                    return Ok((
+                        vec![0.0_f32; H3_AUDIO_DEFAULT_HOP],
+                        vec![0.0_f32; H3_AUDIO_DEFAULT_HOP],
+                    ));
+                }
+            }
+            (l, r)
+        }
         _ => {
             return Err(Error::Config(
                 "audio reference must be an audio file path or inline stereo PCM".into(),
@@ -250,17 +333,29 @@ pub(super) fn extract_h3_audio_window_at_frame(
     })
 }
 
-/// The finished video with the first `seconds` of the source's sound, or as it is, with a warning, if that can't be added.
+/// Said of a part whose sound goes on from its take, and has ended before it.
+pub(super) const SOUND_OVER: &str = "the take's own sound goes on here, but it's over before this part begins, so the part is silent";
+
+/// Whether the sound of `source` is over by `start_s`, or as good as.
+fn over_by(source: &Path, start_s: f64) -> bool {
+    const LEFT_S: f64 = 0.1;
+    start_s > 0.0 && decode_audio_file_stereo_f32_range(source, H3_AUDIO_SAMPLING_RATE, Some(start_s), Some(LEFT_S))
+        .is_ok_and(|(left, _)| (left.len() as f64) < LEFT_S * 0.9 * f64::from(H3_AUDIO_SAMPLING_RATE))
+}
+
+/// The finished video with `seconds` of the source's sound starting at `start_s`, or as it is,
+/// with a warning, if that can't be added or the sound is over by then (`cr-710`).
 pub(super) fn with_source_sound(
     video: PathBuf,
     source: &Path,
+    start_s: f64,
     seconds: f64,
     lossless: bool,
     metadata: &BTreeMap<String, String>,
 ) -> (PathBuf, Option<String>) {
     let out = video.with_file_name("minimax-h3-original-audio.mp4");
-    match mux_video_with_source_audio(&video, source, &out, 0.0, seconds, lossless, metadata) {
-        Ok(true) => (out, None),
+    match mux_video_with_source_audio(&video, source, &out, start_s, seconds, lossless, metadata) {
+        Ok(true) => (out, over_by(source, start_s).then(|| SOUND_OVER.into())),
         Ok(false) => (video, None),
         Err(err) => {
             // A log line names no file of a project.

@@ -383,10 +383,7 @@ pub(crate) struct RunRow {
 impl RunRow {
     /// The id its machine knows it by: its own, then `<id>~<attempt>` for each time it is sent again (moved, retried).
     pub(crate) fn sent_id(&self) -> Sent {
-        Sent(match self.attempt {
-            0 | 1 => self.id.to_string(),
-            attempt => format!("{}~{attempt}", self.id),
-        })
+        Sent::of(self.id.as_str(), self.attempt)
     }
 
     /// The built-in it runs, its machine's own; none for any other code.
@@ -409,6 +406,18 @@ impl Sent {
         &self.0
     }
 
+    /// One noted before.
+    pub(crate) fn kept(id: String) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn of(id: &str, attempt: u32) -> Self {
+        Self(match attempt {
+            0 | 1 => id.to_owned(),
+            attempt => format!("{id}~{attempt}"),
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(id: impl Into<String>) -> Self {
         Self(id.into())
@@ -426,14 +435,16 @@ pub(crate) fn calcifer_id(sent: &str) -> &str {
     sent.rsplit_once('~').filter(|(_, n)| n.parse::<u32>().is_ok()).map_or(sent, |(id, _)| id)
 }
 
-/// How many times a run is sent in all when its machine's GPU fails under it (cl-935).
+/// How many times a run is sent in all when its machine's GPU fails under it (cl-935), or other programs take its RAM.
 const ATTEMPTS: u32 = 3;
 
-/// A failure that is the machine's GPU's, not the run's: a driver fault on its GPU, or its GPU's
-/// memory lost to a killed process stuck in the kernel. It is sent again; a model or package
-/// failure never is.
+/// Its machine stopped the run, as other programs needed the RAM. It starts none again before there is some.
+const RAM_TAKEN: &str = "ram_taken";
+
+/// A failure that is the machine's, not the run's: a driver fault on its GPU, its GPU's memory lost to a killed process stuck in the
+/// kernel, or its RAM taken by other programs. It is sent again; a model or package failure never is.
 fn machine_failure(outcome: &v1::Outcome) -> bool {
-    outcome.status == "failed" && outcome.reason.as_ref().is_some_and(|r| matches!(r.code.as_str(), "gpu_fault" | "gpu_lost"))
+    outcome.status == "failed" && outcome.reason.as_ref().is_some_and(|r| matches!(r.code.as_str(), "gpu_fault" | "gpu_lost" | RAM_TAKEN))
 }
 
 /// Which runs a listing answers, newest first.
@@ -866,25 +877,17 @@ pub(crate) trait RunJournal {
     fn journal_served(&self, tx: &Transaction<'_>, name: &str) -> Result<bool>;
 
     /// Unsettled function runs by machine, how busy its GPUs are (Paul 11-11, cl-889): how many it accepted, and how many wait to
-    /// be sent or accepted. An install, a download, an update or a removal is no job; neither is a copied run.
-    fn machine_load(&self) -> Result<std::collections::HashMap<String, (u32, u32)>> {
+    /// be sent or accepted. An install, a download, an update or a removal is no job; neither is a copied run. `stays`: without those that
+    /// are just being stopped.
+    fn machine_load(&self, stays: bool) -> Result<std::collections::HashMap<String, (u32, u32)>> {
         self.journal_read(|conn| {
             let mut statement = conn.prepare(
                 "SELECT machine, SUM(state = 'accepted'), SUM(state <> 'accepted') FROM runs
-                 WHERE state <> 'settled' AND machine IS NOT NULL AND kind = 'call' AND (?1 IS NULL OR owner=?1) GROUP BY machine",
+                 WHERE state <> 'settled' AND machine IS NOT NULL AND kind = 'call' AND (?1 IS NULL OR owner=?1)
+                 AND NOT (?2 AND cancel_requested <> 0) GROUP BY machine",
             )?;
-            let rows = statement.query_map([self.journal_owner_id()], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+            let rows = statement.query_map(params![self.journal_owner_id(), stays], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-    }
-    /// How many of the function runs `machine` accepted are being stopped.
-    fn stopping(&self, machine: &str) -> Result<u32> {
-        self.journal_read(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM runs WHERE machine = ?1 AND state = 'accepted' AND cancel_requested <> 0 AND kind = 'call' AND (?2 IS NULL OR owner=?2)",
-                params![machine, self.journal_owner_id()],
-                |r| r.get(0),
-            )?)
         })
     }
     /// How many runs `machine` has been sent and hasn't settled, an update's aside: its work going.
@@ -1618,6 +1621,10 @@ pub(crate) trait RunJournal {
                 let rental = match row.machine.as_deref() { Some(name) => self.journal_rental(tx, name)?, None => false };
                 let reason = outcome.reason.clone().unwrap_or_default();
                 let machine = row.machine.clone().unwrap_or_default();
+                if reason.code == RAM_TAKEN {
+                    let why = format!("other programs needed {machine}'s RAM");
+                    return again(tx, &row, false, &format!("stopped, as {why}: it starts again once some is free"), &why);
+                }
                 // A run asked on its machine (`--on`) is sent again there only, never placed elsewhere (cl-1316).
                 let elsewhere = reason.code == "gpu_lost" && rental && !row.pinned;
                 let whither = match elsewhere {
@@ -1967,6 +1974,16 @@ pub(crate) trait RunJournal {
         self.journal_read(|conn| {
             let mut statement = conn.prepare(&format!(
                 "SELECT {OUTPUT_COLUMNS} FROM outputs WHERE run = ?1 AND {OWED} ORDER BY created_seq"
+            ))?;
+            Ok(statement.query_map([run], output_row)?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The run's outputs that are `KEPT` on its machine.
+    fn outputs_kept_there(&self, run: &str) -> Result<Vec<OutputRow>> {
+        self.journal_read(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {OUTPUT_COLUMNS} FROM outputs WHERE run = ?1 AND {KEPT}"
             ))?;
             Ok(statement.query_map([run], output_row)?.collect::<rusqlite::Result<_>>()?)
         })
@@ -3005,6 +3022,10 @@ pub(super) const OWED: &str = "outputs.exported_rev IS NOT outputs.rev AND outpu
     AND NOT EXISTS (SELECT 1 FROM runs held, json_each(held.stays) WHERE held.id = outputs.run
         AND (json_each.value = outputs.name OR json_each.value = '*')
         AND held.machine IS NOT 'local')";
+
+/// An output that its machine keeps because its tool does so (latents), not because somebody asked for it, and that isn't here.
+pub(super) const KEPT: &str = "outputs.done AND outputs.exported_rev IS NOT outputs.rev AND outputs.failed_rev IS NOT outputs.rev AND outputs.checkpoint IS NULL
+    AND EXISTS (SELECT 1 FROM runs held, json_each(held.stays) WHERE held.id = outputs.run AND json_each.value = outputs.name)";
 
 const OUTPUT_COLUMNS: &str = "name, idx, rev, length, digest, media_type, done, path, exported_rev,
     CASE WHEN failed_rev = rev THEN export_error END, checkpoint, run, cozy_project_root()";
@@ -4154,7 +4175,8 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
     })
 }
 
-fn outcome_gpu_width(outcome: &v1::Outcome) -> Option<u32> {
+/// How many GPUs the run that ended so had; none: none, or unknown.
+pub(crate) fn outcome_gpu_width(outcome: &v1::Outcome) -> Option<u32> {
     outcome.gpu_width.filter(|&w| w > 0).or_else(|| {
         let measured: serde_json::Value =
             serde_json::from_str(outcome.measurements.as_ref()?.get()).ok()?;

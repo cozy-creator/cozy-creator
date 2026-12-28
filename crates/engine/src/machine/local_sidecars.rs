@@ -272,8 +272,45 @@ impl ActiveSidecarCache {
     }
 }
 
-/// Told, in words a person reads, what is downloaded for the graphics card, how far that is and why; None once it's over.
-pub(crate) type Downloads = Arc<dyn Fn(Option<String>) + Send + Sync>;
+/// What is downloaded for the graphics card, and how far that is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForTheCard {
+    pub part: CardPart,
+    pub done: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CardPart {
+    /// Cozy's own code for this card.
+    Kernels,
+    /// NVIDIA's libraries, and why they're downloaded.
+    Libraries { why: &'static str },
+}
+
+impl ForTheCard {
+    /// Its row's name, and what it's for, as a person reads them (cl-1761): nobody knows what a kernel is.
+    pub fn said(&self) -> (&'static str, &'static str) {
+        match self.part {
+            CardPart::Kernels => ("Cozy's code for this graphics card", "needed so that this version of Cozy can use this computer's graphics card"),
+            CardPart::Libraries { .. } => ("NVIDIA's libraries", "needed once so that this computer's graphics card can be used"),
+        }
+    }
+}
+
+/// In one line, as `cozy machine ls` and a waiting box say it.
+impl fmt::Display for ForTheCard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let moved = megabytes(self.done, self.total);
+        match &self.part {
+            CardPart::Kernels => write!(f, "downloading Cozy's kernels, {moved}"),
+            CardPart::Libraries { why } => write!(f, "downloading NVIDIA's libraries, {moved}, because {why}"),
+        }
+    }
+}
+
+/// Told what is downloaded for the graphics card as it moves; None once it's over.
+pub(crate) type Downloads = Arc<dyn Fn(Option<ForTheCard>) + Send + Sync>;
 
 /// Abstraction over HTTP fetching for deterministic offline unit tests.
 pub(crate) trait Transport {
@@ -284,7 +321,7 @@ pub(crate) trait Transport {
 /// Production HTTP transport: `tensorfs::fetch` on Engine's tokio runtime handle.
 struct HttpTransport<'a> {
     runtime: tokio::runtime::Handle,
-    /// Told the bytes that are here, of how many, each twentieth of them.
+    /// Told the bytes that are here, of how many, each hundredth of them.
     moved: &'a (dyn Fn(u64, u64) + Sync),
 }
 
@@ -344,7 +381,7 @@ impl Transport for HttpTransport<'_> {
                 return Err(ProvisionError::new("download_too_large", format!("{url}: {total} of at most {MAX_DOWNLOAD_BYTES} bytes")));
             }
             room(dest, total)?;
-            let (step, mut told) = (total.div_ceil(20).max(1), None);
+            let (step, mut told) = (total.div_ceil(100).max(1), None);
             let (file, sha256) = tensorfs::fetch::get_pinned_into(url, dest, &mut |at| {
                 if told.replace(at / step) != Some(at / step) {
                     moved(at, total);
@@ -1465,7 +1502,7 @@ pub(crate) fn ensure_on_boot(
     if !initial.missing_sm_arches.is_empty() {
         let transport = HttpTransport {
             runtime: runtime.clone(),
-            moved: &|done, total| downloads(Some(format!("downloading Cozy's kernels, {}", megabytes(done, total)))),
+            moved: &|done, total| downloads(Some(ForTheCard { part: CardPart::Kernels, done, total })),
         };
         match provision_pinned_kernels_with(
             release::TARGET,
@@ -1507,7 +1544,7 @@ pub(crate) fn ensure_on_boot(
         let transport = HttpTransport {
             runtime: runtime.clone(),
             moved: &|done, total| {
-                downloads(Some(format!("downloading NVIDIA's libraries, {}, because {why}", megabytes(done, total))));
+                downloads(Some(ForTheCard { part: CardPart::Libraries { why }, done, total }));
             },
         };
         match provision_cuda_runtime(

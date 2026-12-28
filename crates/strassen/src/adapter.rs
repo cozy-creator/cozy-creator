@@ -1230,32 +1230,6 @@ impl AttentionPolicy {
     }
 }
 
-/// Rounding mode for native CUDA quantized-lane LoRA/LoKr baking (`strassen_lora_bake.cu`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum QuantBakeRounding {
-    /// Deterministic round-to-nearest-even.
-    Nearest,
-    /// Deterministic error-feedback rounding (32-column runs for `fp8.rowwise`/`int8.convrot`,
-    /// 16-element blocks for `nvfp4`) — preserves small sub-half-ULP LoRA updates deterministically.
-    #[default]
-    Feedback,
-    /// Counter-based Philox stochastic rounding (deterministic per `(seed, element_index)`).
-    Stochastic,
-}
-
-impl QuantBakeRounding {
-    #[inline]
-    pub const fn to_abi(self) -> i32 {
-        match self {
-            Self::Nearest => 0,
-            Self::Feedback => 1,
-            Self::Stochastic => 2,
-        }
-    }
-}
-
 /// Scale-grid update policy for native CUDA quantized-lane LoRA/LoKr baking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

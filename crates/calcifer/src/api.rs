@@ -311,6 +311,7 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/appearance", get(appearance).put(set_appearance))
         .route("/v1/activity", get(activity))
         .route("/v1/machines", get(machines::list).post(machines::create))
+        .route("/v1/operations/{id}", delete(crate::doing::stop))
         .route("/v1/machines/share", post(machines::share))
         .route("/v1/machines/join", post(machines::join))
         .route("/v1/machines/local/peers/{name}", delete(machines::unshare))

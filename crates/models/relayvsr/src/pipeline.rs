@@ -565,7 +565,7 @@ where
 
     let crop_h = src_h * 4;
     let crop_w = src_w * 4;
-    let emit_mode = if fitted.0 >= crop_w {
+    let emit_mode = if fitted.0 >= crop_w && fitted.1 >= crop_h {
         FlashDecodeOutputMode::CropBicubicHwc {
             crop_h,
             crop_w,

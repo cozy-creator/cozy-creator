@@ -6,7 +6,46 @@
 //!   `AutoencoderKLQwenImage` (194-tensor RGB 8× `z = 16`).
 
 pub mod autoencoder_kl_net;
+mod channels_last;
 pub mod qwen_image_net;
+
+use strassen::exec::WeightEncoding;
+use strassen::prelude::{AuthorError, AuthorResult, Request};
+
+/// The slot that holds an FP16 VAE's weights in BF16, for [`in_fp16_or_bf16`].
+#[inline]
+pub fn vae_bf16_fallback_slot(slot: &str) -> String {
+    format!("{slot}_bf16")
+}
+
+/// What `run` makes on `slot`, a VAE. An FP16 one whose values outgrow the type, or that has a convolution cuDNN doesn't take in it,
+/// runs again on its BF16 slot. `run` says beside its result whether it's finite.
+pub(crate) async fn in_fp16_or_bf16<'r, T>(
+    req: &mut Request<'r>,
+    slot: &str,
+    probe_key: &str,
+    what: &str,
+    run: impl AsyncFn(&mut Request<'r>, &str) -> AuthorResult<(T, bool)>,
+) -> AuthorResult<T> {
+    let not_finite = || AuthorError::InvalidOp { op: what.to_owned(), detail: "it produced values that aren't finite".into() };
+    let failed = match run(req, slot).await {
+        Ok((made, true)) => return Ok(made),
+        Ok((_, false)) => not_finite(),
+        Err(err) if err.is_declined() => err,
+        Err(err) => return Err(err),
+    };
+    let fallback = vae_bf16_fallback_slot(slot);
+    if req.weight_encoding(Some(slot), probe_key) != Some(WeightEncoding::F16)
+        || req.weight_encoding(Some(&fallback), probe_key) != Some(WeightEncoding::Bf16)
+    {
+        return Err(failed);
+    }
+    tracing::warn!(slot, fallback = %fallback, "{what} in FP16: {failed}; it runs again in BF16");
+    match run(req, &fallback).await? {
+        (made, true) => Ok(made),
+        (_, false) => Err(not_finite()),
+    }
+}
 
 pub use autoencoder_kl_net::{
     AutoencoderKlConfig, VaeConfig, VaeVariant, autoencoder_kl_decode_ops,
@@ -19,7 +58,7 @@ pub use qwen_image_net::{
     DecodedImage, PixelFormat, QWEN_IMAGE_RGB_LATENTS_MEAN, QWEN_IMAGE_RGB_LATENTS_STD,
     QWEN2_VAE_ALPHA_NOISE_BAND, QWEN2_VAE_LATENTS_MEAN, QWEN2_VAE_LATENTS_STD,
     QWEN2_VAE_RMS_NORM_EPS, QWEN2_VAE_SCALE_FACTOR, QWEN2_VAE_TRANSPARENT_FRACTION_THRESHOLD,
-    QwenImage21VaeConfig, QwenImageVaeConfig, QwenImageVaeVariant, mount_qwen_image_vae_bf16,
+    QwenImage21VaeConfig, QwenImageVaeConfig, QwenImageVaeVariant, mount_qwen_image_vae_fp16,
     postprocess_decoded_nchw_f32, qwen_image_vae_decode,
     qwen_image_vae_decode_packed_on_request, qwen_image_vae_decode_raw, qwen_image_vae_encode,
     qwen_image_vae_encode_moments, qwen_image_vae_encode_packed_on_request,
@@ -56,8 +95,11 @@ mod tests {
             .collect()
     }
 
-    /// `bf16` weights in the shapes `graph`, recorded without a checkpoint, asks for.
-    pub(super) fn sized_weights(graph: &OpGraph) -> MemoryWeightResolver {
+    /// Weights in `enc` matching the exact shapes `graph` asks for.
+    pub(super) fn sized_weights_with(
+        graph: &OpGraph,
+        enc: strassen::exec::WeightEncoding,
+    ) -> MemoryWeightResolver {
         let mut r = MemoryWeightResolver::new();
         for w in derive_manifest_from_graph(graph, |_| false).unwrap().weights {
             let mut shape = w.shape.to_vec();
@@ -65,9 +107,24 @@ mod tests {
             if w.key.ends_with(".gamma") {
                 shape.resize(if w.key.ends_with(".norm.gamma") { 3 } else { 4 }, 1);
             }
-            r.insert_bf16("model", w.key, shape).unwrap();
+            r.insert_shaped("model", w.key, shape, enc).unwrap();
         }
         r
+    }
+
+    /// `bf16` weights in the shapes `graph`, recorded without a checkpoint, asks for.
+    pub(super) fn sized_weights(graph: &OpGraph) -> MemoryWeightResolver {
+        sized_weights_with(graph, strassen::exec::WeightEncoding::Bf16)
+    }
+
+    /// Drive an immediately-ready CPU `strassen::author` future or `Pending` handle to completion in tests.
+    pub(super) fn block_on_ready<F: std::future::IntoFuture>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut.into_future());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(v) => v,
+            std::task::Poll::Pending => panic!("expected CPU strassen future to resolve synchronously"),
+        }
     }
 
     /// Tensors one network reads, recorded without a checkpoint.

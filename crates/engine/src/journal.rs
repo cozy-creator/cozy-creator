@@ -327,6 +327,9 @@ pub(crate) struct Execution {
     /// under (`timed`) and its measurements say. None: it declares none, and its input is guessed (`JobSize::of`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<api::machine::JobSize>,
+    /// `JobSize::declared` of that size, which isn't written with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sized: bool,
     #[serde(default)]
     pub executor: Option<ExecutorFacts>,
     pub result: Option<ResultRecord>,
@@ -753,6 +756,8 @@ pub(crate) struct PurgedExecution {
     pub execution_ids: Vec<String>,
     pub candidate_objects: Vec<tensorfs::format::ObjectRef>,
     pub owned_uses: Vec<String>,
+    /// What was held for reuse and went too, by signer and computation.
+    pub memos: Vec<(String, String)>,
     pub purged: bool,
 }
 
@@ -1123,6 +1128,7 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE INDEX IF NOT EXISTS artifact_leases_expires ON artifact_leases(expires_at_ms);
             CREATE TABLE IF NOT EXISTS saved_outputs(actor TEXT NOT NULL,sha256 TEXT NOT NULL,run_id TEXT NOT NULL DEFAULT '',output TEXT NOT NULL DEFAULT '',saved_at_ms INTEGER NOT NULL,PRIMARY KEY(actor,sha256));
             CREATE INDEX IF NOT EXISTS saved_outputs_sha256 ON saved_outputs(sha256);
+            CREATE TABLE IF NOT EXISTS purges_owed(name TEXT PRIMARY KEY,length INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_request ON executions(actor,request_id) WHERE actor IS NOT NULL;
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_submission ON executions(actor,submission_id) WHERE actor IS NOT NULL;
             CREATE INDEX IF NOT EXISTS executions_actor_order ON executions(actor,id) WHERE actor IS NOT NULL; COMMIT;").map_err(db_error)?;
@@ -1374,14 +1380,15 @@ impl Journal {
             .map_err(db_error)?;
         let mut count = 0usize;
         for (sha256, run_id, output) in marks {
-            tx.execute(
+            // A run that was deleted meanwhile leaves none.
+            let stored = stored_id(crate::private_io::current().as_ref(), run_id);
+            count += tx.execute(
                 "INSERT INTO saved_outputs(actor,sha256,run_id,output,saved_at_ms) \
-                 VALUES(?1,?2,?3,?4,?5) \
+                 SELECT ?1,?2,?3,?4,?5 WHERE ?3='' OR EXISTS(SELECT 1 FROM executions WHERE actor IS NOT NULL AND request_id=?6) \
                  ON CONFLICT(actor,sha256) DO UPDATE SET run_id=excluded.run_id, output=excluded.output, saved_at_ms=excluded.saved_at_ms",
-                params![actor, sha256, run_id, output, now_ms],
+                params![actor, sha256, run_id, output, now_ms, stored],
             )
             .map_err(db_error)?;
-            count += 1;
         }
         commit(tx)?;
         Ok(count)
@@ -2104,6 +2111,32 @@ impl Journal {
         rows.collect::<Result<_, _>>().map_err(db_error)
     }
 
+    /// What purges have to take from the store yet, as a stop or a reader came in between: files that nothing here names, and the uses
+    /// that their runs had.
+    pub(crate) fn purges_owed(&self) -> io::Result<(Vec<tensorfs::format::ObjectRef>, Vec<String>)> {
+        let mut statement = self.connection.prepare("SELECT name,length FROM purges_owed WHERE length IS NULL OR NOT (
+            EXISTS(SELECT 1 FROM objects WHERE sha256=name) OR EXISTS(SELECT 1 FROM run_objects WHERE sha256=name)
+            OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=name) OR EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=name))").map_err(db_error)?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))).map_err(db_error)?;
+        let (mut objects, mut uses) = (vec![], vec![]);
+        for row in rows {
+            let (name, length) = row.map_err(db_error)?;
+            uses.push(name.clone());
+            objects.extend(length.map(|length| tensorfs::format::ObjectRef { sha256: name, length: length as u64 }));
+        }
+        Ok((objects, uses))
+    }
+
+    /// Purges have nothing more to take but `retained`.
+    pub(crate) fn purges_took(&mut self, retained: &[tensorfs::format::ObjectRef]) -> io::Result<()> {
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+        tx.execute("DELETE FROM purges_owed", []).map_err(db_error)?;
+        for object in retained {
+            tx.execute("INSERT OR IGNORE INTO purges_owed(name,length) VALUES(?1,?2)", params![object.sha256, object.length as i64]).map_err(db_error)?;
+        }
+        commit(tx)
+    }
+
     /// Every retained output's record (`bind_native_output`).
     pub(crate) fn native_outputs(&self) -> io::Result<Vec<Vec<u8>>> {
         let mut statement = self.connection.prepare("SELECT actor,owner,source FROM native_outputs").map_err(db_error)?;
@@ -2268,16 +2301,13 @@ impl Journal {
     /// `public_terminals`, `run_products`, `run_logs`, `run_calls`, `triage`, `run_objects`,
     /// `native_outputs`, etc.) from the journal. Used to keep RAM bounded in zero-trace mode and
     /// immediately purge artifacts once Calcifer confirms retrieval.
-    pub(crate) fn purge_execution(&mut self, request_id: &str) -> io::Result<PurgedExecution> {
-        self.purge_execution_for_actor(None, request_id)
-    }
-
-    /// Actor-scoped variant of [`Self::purge_execution`]. When `actor` is `Some`, only a run owned
-    /// by that actor with matching `request_id` is purged.
-    pub(crate) fn purge_execution_for_actor(
+    /// When `actor` is `Some`, only a run owned by that actor with matching `request_id` is purged. `wholly`: what's held of it for
+    /// reuse and the leases on its outputs go too.
+    pub(crate) fn purge_execution(
         &mut self,
         actor: Option<&str>,
         request_id: &str,
+        wholly: bool,
     ) -> io::Result<PurgedExecution> {
         let tx = self
             .connection
@@ -2333,7 +2363,7 @@ impl Journal {
                 all_ids.push((cid, cactor));
             }
         }
-        let purged = purge_execution_ids(&tx, &all_ids)?;
+        let purged = purge_execution_ids(&tx, &all_ids, wholly)?;
         commit(tx)?;
         Ok(purged)
     }
@@ -3050,8 +3080,10 @@ fn delete_execution(tx: &rusqlite::Transaction<'_>, id: i64) -> io::Result<()> {
 fn purge_execution_ids(
     tx: &rusqlite::Transaction<'_>,
     ids: &[(i64, Option<String>)],
+    wholly: bool,
 ) -> io::Result<PurgedExecution> {
     let mut candidates = std::collections::BTreeMap::<String, u64>::new();
+    let (mut memos, mut saved) = (Vec::new(), Vec::new());
     let mut owned_uses = std::collections::BTreeSet::<String>::new();
     let mut actors = std::collections::BTreeSet::<String>::new();
     let mut execution_ids = Vec::with_capacity(ids.len());
@@ -3071,6 +3103,22 @@ fn purge_execution_ids(
                 let (sha256, length) = row.map_err(db_error)?;
                 if let Ok(length) = u64::try_from(length) {
                     candidates.insert(sha256, length);
+                }
+            }
+        }
+        if wholly {
+            let (actor, computation, request): (Option<String>, Option<String>, Option<String>) = tx
+                .query_row(
+                    "SELECT json_extract(record,'$.submission.actor'), json_extract(record,'$.memo.computation'), request_id FROM executions WHERE id=?1",
+                    [exec_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(db_error)?;
+            if let Some(actor) = actor.map(|actor| crate::private_io::resource_key(&actor)) {
+                saved.extend(request.map(|request| (actor.clone(), request)));
+                if let Some(computation) = computation {
+                    candidates.extend(crate::project_objects::drop_memo(tx, &actor, &computation)?);
+                    memos.push((actor, computation));
                 }
             }
         }
@@ -3112,8 +3160,30 @@ fn purge_execution_ids(
         }
         delete_execution(tx, *exec_id)?;
     }
+    // That its outputs were saved is noted of another run that made the same, or not at all.
+    for (actor, run) in &saved {
+        tx.execute(
+            "UPDATE saved_outputs SET run_id=named.run FROM (SELECT o.sha256, e.request_id AS run FROM run_objects o \
+               JOIN executions e ON e.id=o.execution WHERE e.actor=?1 AND e.request_id IS NOT NULL) named \
+             WHERE actor=?1 AND run_id=?2 AND saved_outputs.sha256=named.sha256",
+            params![actor, run],
+        )
+        .map_err(db_error)?;
+        tx.execute("DELETE FROM saved_outputs WHERE actor=?1 AND run_id=?2", params![actor, run]).map_err(db_error)?;
+    }
     let mut candidate_objects = Vec::new();
     for (sha256, length) in candidates {
+        if wholly {
+            // A lease keeps a run's output here. A run that's left names it too.
+            for actor in &actors {
+                tx.execute(
+                    "DELETE FROM artifact_leases WHERE actor=?1 AND sha256=?2 AND id LIKE 'lease-%' \
+                     AND NOT EXISTS(SELECT 1 FROM run_objects WHERE sha256=?2)",
+                    params![actor, &sha256],
+                )
+                .map_err(db_error)?;
+            }
+        }
         let still_referenced: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1) \
@@ -3148,10 +3218,20 @@ fn purge_execution_ids(
             }
         }
     }
+    // Noted until they're gone from the store. A project's own go with its folder.
+    if crate::private_io::current().is_none() {
+        for object in &candidate_objects {
+            tx.execute("INSERT OR REPLACE INTO purges_owed(name,length) VALUES(?1,?2)", params![object.sha256, object.length as i64]).map_err(db_error)?;
+        }
+        for name in &owned_uses {
+            tx.execute("INSERT OR IGNORE INTO purges_owed(name) VALUES(?1)", [name]).map_err(db_error)?;
+        }
+    }
     Ok(PurgedExecution {
         execution_ids,
         candidate_objects,
         owned_uses: owned_uses.into_iter().collect(),
+        memos,
         purged: true,
     })
 }
@@ -3291,6 +3371,7 @@ fn release_unleased_objects(
             execution_ids: Vec::new(),
             candidate_objects,
             owned_uses: owned_uses.into_iter().collect(),
+            memos: Vec::new(),
             purged,
         },
         native_candidates,
@@ -3446,6 +3527,7 @@ fn insert(
         needs: None,
         needs_vram: None,
         size: None,
+        sized: false,
         executor: None,
         result: None,
         pending_completion: None,
@@ -4313,7 +4395,7 @@ impl Journal {
             if record.state.terminal() || record.size.is_some() {
                 return Ok(false);
             }
-            record.size = Some(size);
+            (record.sized, record.size) = (size.declared, Some(size));
             Ok(true)
         })
         .map(drop)
@@ -4763,6 +4845,49 @@ mod tests {
         assert!(!holds(dir.path(), "qz7sunflower"));
     }
 
+    /// A run that another computer asks to delete takes along what's held of it for reuse, with the file this names, and an output that a
+    /// lease kept, unless another run made the same. Purged after a run of this computer's own, all of it stays.
+    #[test]
+    fn a_whole_purge_takes_what_is_held_for_reuse() {
+        for wholly in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut journal = Journal::open(dir.path()).unwrap();
+            let run = Accepting { id: "qz7run", digest: "sha256:1", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+            let id = journal.accept_runs("actor", vec![run]).unwrap().remove(0).unwrap().0.id;
+            let computation = "sha256:a-caption";
+            let memo = CallMemo { computation: computation.into(), ..Default::default() };
+            journal.bind_prepared(&id, Invocation::default(), "qz7run", memo, None).unwrap();
+            let file = tensorfs::format::ObjectRef::of(b"a cut-out");
+            journal.bind_object("actor", &file).unwrap();
+            let held = HeldMemo { actor: "actor".into(), computation: computation.into(), record: b"a caption of a qz7sunflower".to_vec(), objects: vec![file.sha256.clone()] };
+            let tx = journal.connection.transaction().unwrap();
+            hold_memo(&tx, None, &held).unwrap();
+            tx.commit().unwrap();
+            let other = Accepting { id: "another", digest: "sha256:2", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+            let other = journal.accept_runs("actor", vec![other]).unwrap().remove(0).unwrap().0.id;
+            let leased = ["lease-1", "lease-2"].map(|lease| (lease, tensorfs::format::ObjectRef::of(lease.as_bytes())));
+            for (lease, latents) in &leased {
+                journal.adopt_object("actor", &id, latents).unwrap();
+                journal.create_artifact_lease(lease, "actor", latents, i64::MAX, 0).unwrap();
+            }
+            journal.adopt_object("actor", &other, &leased[1].1).unwrap();
+            let marks = leased.each_ref().map(|(_, latents)| (latents.sha256.clone(), "qz7run".to_owned(), "latents".to_owned()));
+            assert_eq!(journal.mark_outputs_saved("actor", &marks, 0).unwrap(), 2);
+            journal.cancel_observed(&id, "actor", None).unwrap();
+
+            let purged = journal.purge_execution(Some("actor"), "qz7run", wholly).unwrap();
+            assert!(purged.purged);
+            let files: std::collections::BTreeSet<&str> = purged.candidate_objects.iter().map(|object| &*object.sha256).collect();
+            assert_eq!(files, if wholly { [&*file.sha256, &*leased[0].1.sha256].into() } else { [].into() });
+            assert_eq!(leased.each_ref().map(|(lease, _)| journal.get_artifact_lease(lease).unwrap().is_some()), [!wholly, true]);
+            assert_eq!(leased.each_ref().map(|(_, latents)| journal.is_output_saved(&latents.sha256).unwrap()), [!wholly, true]);
+            assert_eq!(journal.mark_outputs_saved("actor", &marks, 0).unwrap(), 0, "it came too late");
+            assert_eq!(journal.held_memo("actor", computation).unwrap().is_some(), !wholly);
+            drop(journal);
+            assert_eq!(["qz7sunflower", "qz7run"].map(|text| holds(dir.path(), text)), [!wholly; 2]);
+        }
+    }
+
     /// An earlier build's plans go once, but for those a run that isn't over or a warm set still needs. What the Hub answered of a model that's here stays.
     #[test]
     fn an_earlier_builds_plans_are_made_anew_once() {
@@ -5171,6 +5296,7 @@ mod tests {
             needs: None,
             needs_vram: None,
             size: None,
+            sized: false,
             executor: Some(ExecutorFacts::observed(1, "1".into(), "1".into()).with_memory_limit(cap)),
             result: None,
             pending_completion: None,
@@ -5251,6 +5377,7 @@ mod tests {
             needs: None,
             needs_vram: None,
             size: None,
+            sized: false,
             executor: None,
             result: None,
             pending_completion: None,

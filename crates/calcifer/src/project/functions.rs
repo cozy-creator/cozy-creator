@@ -410,6 +410,22 @@ impl Takes {
     pub(super) fn said(&self) -> String {
         format!("{} the box {} ({})", self.does, self.name, self.kind)
     }
+
+    /// How things stand as it wasn't done. Another call of the same answer may have changed the box all the same.
+    pub(super) fn stands(&self) -> String {
+        match &*self.does {
+            "delete" => format!("Not deleted: the box {} is still there.", self.name),
+            _ => format!("Not done: the box {} wasn't changed by this.", self.name),
+        }
+    }
+}
+
+/// What a model reads of call `name` that failed by `error`: first that nothing came of it, if it was to change something.
+pub(super) fn failed(name: &str, error: &Error) -> String {
+    match name {
+        "write_box" | "delete_box" => format!("Not done: this call changed nothing. {}", error.message),
+        _ => error.message.to_string(),
+    }
 }
 
 /// The boxes a call was given, by `name` or `names`.
@@ -417,6 +433,18 @@ pub(super) fn boxes_given(arguments: &Value) -> Vec<String> {
     let given = object(arguments).unwrap_or_default();
     let names = given.get("name").into_iter().chain(given.get("names").and_then(Value::as_array).into_iter().flatten());
     names.filter_map(Value::as_str).map(|name| plainly(name).to_owned()).collect()
+}
+
+/// Those of the boxes `named` that there are now, each once, by the name it has.
+pub(super) fn still_there(project: &Project, named: impl Iterator<Item = String>) -> Result<Vec<String>, Error> {
+    let read = project.folder.node_snapshot()?;
+    let mut there: Vec<String> = vec![];
+    for held in named.filter_map(|name| read.written.get(&name)) {
+        if !there.contains(&held.name) {
+            there.push(held.name.clone());
+        }
+    }
+    Ok(there)
 }
 
 /// What a call of `name` with `arguments` by a chat would take from a person, for its model to judge: a box deleted, or words in one written

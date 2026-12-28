@@ -399,15 +399,13 @@ pub(crate) struct Offer {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Roomless {
     pub total: u64,
-    /// Free, with what Cozy clears by itself for a download.
-    pub free: u64,
-    /// What Cozy leaves free there: 50 GB on a person's own computer.
-    pub leaves: u64,
+    /// Cozy clears old models by itself on a person's own computer, and leaves 50 GB free there.
+    pub disk: room::Disk,
     /// What the job's weights take, and those of what goes before it.
     pub needs: u64,
     /// It would fit but for the downloads under way.
     pub waits: bool,
-    /// Least recently used first.
+    /// Least recently used first, and last those Cozy never removes by itself (`api::builtins::stays`).
     pub models: Vec<Removable>,
     /// Those here that aren't offered as the job needs them itself, by their labels.
     pub own: Vec<String>,
@@ -424,19 +422,22 @@ impl Roomless {
     /// like.
     fn of(frame: &v1::StatusFrame, reads: &[v1::ModelRef], needs: u64, short: u64) -> Option<Roomless> {
         let disk = frame.disk.as_ref().filter(|disk| disk.reserve_bytes > 0)?;
+        let alone = disk.lacks(needs);
         let mut held = Roomless {
-            total: disk.total_bytes, free: disk.free_bytes + disk.reclaimable_bytes, leaves: disk.reserve_bytes, needs,
-            waits: disk.lacks(needs) == 0, models: vec![], own: vec![], rewriter: None, kept: None, divider: None,
+            total: disk.total_bytes,
+            disk: room::Disk { free: disk.free_bytes, clears: disk.reclaimable_bytes, taken: short.saturating_sub(alone), leaves: disk.reserve_bytes },
+            needs, waits: alone == 0, models: vec![], own: vec![], rewriter: None, kept: None, divider: None,
         };
         if held.never() {
             return Some(held);
         }
-        // One that frees less than a twentieth of what's lacking, often only its header, helps nobody.
-        let goes = |model: &&v1::Model| model.unique_bytes > short / 20 && !model.model.starts_with("local/");
+        // One that frees less than a twentieth of what's lacking, often only its header, helps nobody; one that's just coming is wanted.
+        let coming = |name: &str| frame.activity.iter().any(|one| one.kind == "download" && one.subject.eq_ignore_ascii_case(name));
+        let goes = |model: &&v1::Model| model.unique_bytes > short / 20 && !model.model.starts_with("local/") && !coming(&model.model);
         held.models = frame.models.iter().filter(goes)
             .map(|model| Removable { model: model.model.clone(), label: crate::display_label::human_model_label("", &model.model, None), bytes: model.unique_bytes, size: room::bytes(model.unique_bytes), used_ms: model.used_ms })
             .collect();
-        held.models.sort_by_key(|model| (model.used_ms, std::cmp::Reverse(model.bytes)));
+        held.models.sort_by_key(|model| (api::builtins::stays(&model.model), model.used_ms, std::cmp::Reverse(model.bytes)));
         // Two of one name go by their repositories': FLUX.3 Klein, and the one it was distilled from.
         let labels: Vec<String> = held.models.iter().map(|model| model.label.clone()).collect();
         for model in held.models.iter_mut().filter(|model| labels.iter().filter(|label| **label == model.label).count() > 1) {
@@ -462,7 +463,7 @@ impl Roomless {
 
     /// Even empty it couldn't hold them.
     fn never(&self) -> bool {
-        self.total < self.leaves.saturating_add(self.needs)
+        self.total < self.disk.leaves.saturating_add(self.needs)
     }
 }
 
@@ -547,7 +548,7 @@ impl Offer {
 
     pub(crate) fn quoted(&self) -> crate::eta::Quoted {
         let at = |ms: Option<i64>| ms.map(|ms| ms as f64);
-        crate::eta::Quoted { start_at: at(self.start_at_ms), finish_at: at(self.finish_at_ms), basis: self.basis }
+        crate::eta::Quoted { start_at: at(self.start_at_ms), finish_at: at(self.finish_at_ms), basis: self.basis, size: self.size.clone() }
     }
 }
 
@@ -1190,9 +1191,9 @@ pub(crate) fn no_room_why(offer: &Offer) -> (String, String) {
         _ => room::models(disk.needs),
     };
     let (why, detail) = match (disk.never(), disk.waits) {
-        (true, _) => room::never(&needed, &here, disk.total, disk.leaves),
-        (_, true) => room::waits(&needed, disk.free, disk.leaves),
-        _ => room::lacks(&needed, &here, disk.free, disk.leaves),
+        (true, _) => room::never(&needed, &here, disk.total, disk.disk.leaves),
+        (_, true) => disk.disk.waits(&needed),
+        _ => disk.disk.lacks(&needed, &here),
     };
     let undivided = disk.divider.as_deref().map(|divider| format!(" {}", room::undivided(divider))).unwrap_or_default();
     (why, detail + &undivided)
@@ -1399,8 +1400,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// What a render without room says, and what it offers to remove: least recently used first, none it reads or that's only there; and
-    /// a disk that could never hold its models, once and clearly (cl-1762).
+    /// What a render without room says, and what it offers to remove: least recently used first, those that stay last, none it
+    /// reads or that's only there; and a disk that could never hold its models, once and clearly (cl-1762).
     #[test]
     fn a_render_without_room_says_what_can_go() {
         const GB: u64 = 1_000_000_000;
@@ -1419,13 +1420,13 @@ pub(crate) mod tests {
             let spared = offer.roomless.iter().find_map(|disk| disk.spared());
             (format!("{}{}", no_room_line(&offer, "render"), ways_out(&offer, 30 * DAY)), models.join(" "), spared)
         };
-        let here = [model("org/new", 40, 30 * DAY), model("org/base", 60, DAY), model("local/mine", 60, DAY), model("org/old", 30, 9 * DAY), model("org/older", 5, 2 * DAY)];
+        let here = [model("org/new", 40, 30 * DAY), model("org/base", 60, DAY), model("local/mine", 60, DAY), model("org/old", 30, 9 * DAY), model("org/older", 5, 2 * DAY), model("openuncensored/qwen4-35b-a3b-uncensored", 37, DAY)];
         assert_eq!(said(500, 22, &[], &here), (
             "This needs 22 GB of models, and this computer has no more room. 34 GB is free, and Cozy leaves 50 GB free. Free 38 GB more \
              and it renders here, or render it on a new rental. To free some: `cozy model uninstall org/older` (5 GB, unused for 28 days), \
              `cozy model uninstall org/old` (30 GB, unused for 21 days), `cozy model uninstall org/new` (40 GB, used within the last two \
              hours). To rent a machine for it: `cozy machine rent`.".into(),
-            "org/older org/old org/new".into(),
+            "org/older org/old org/new openuncensored/qwen4-35b-a3b-uncensored".into(),
             None,
         ));
         assert_eq!(said(500, 22, &["org/new".into()], &here).2, None, "others can go first");
@@ -1448,6 +1449,15 @@ pub(crate) mod tests {
         let offer = Offer { short_bytes: 33 * GB, roomless: Roomless::of(&ahead, &[], 36 * GB, 33 * GB).map(Arc::new), ..offer("local") };
         assert_eq!(no_room_line(&offer, "render"), "This needs 36 GB of models, and other downloads are taking the space. 90 GB is free, and Cozy \
              leaves 50 GB free. It goes on after them if there's enough left, or render it on a new rental.");
+        // It wouldn't fit after them either, and what is just coming isn't offered.
+        let disk = v1::Disk { total_bytes: 500 * GB, free_bytes: 68 * GB, reclaimable_bytes: 3 * GB, reserve_bytes: 50 * GB, ..Default::default() };
+        let coming = v1::Operation { kind: "download".into(), subject: "org/old".into(), ..Default::default() };
+        let both = v1::StatusFrame { disk: Some(disk), models: here.to_vec(), activity: vec![coming], ..Default::default() };
+        let roomless = Roomless::of(&both, &[], 24 * GB, 8 * GB).unwrap();
+        assert!(roomless.models.iter().all(|model| model.model != "org/old"));
+        let offer = Offer { short_bytes: 8 * GB, roomless: Some(Arc::new(roomless)), ..offer };
+        assert_eq!(no_room_why(&offer), ("This needs 24 GB of models, and this computer has room for 16 GB.".into(), "68 GB is free, 3 GB more can \
+             be cleared, other downloads take 5 GB, and Cozy leaves 50 GB free.".into()));
     }
 
     /// A fast machine in a ten-minute video against a slow idle one (cl-1607).

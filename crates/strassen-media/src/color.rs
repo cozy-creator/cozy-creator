@@ -8,6 +8,12 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+/// The least alpha that counts as the subject, so the faint fringe a cut-out leaves doesn't pull its colors. 1 where nothing reaches it.
+fn least_alpha(mask: &[u8]) -> u8 {
+    const SUBJECT: u8 = 16;
+    if mask.iter().any(|&a| a >= SUBJECT) { SUBJECT } else { 1 }
+}
+
 /// Color correction method matching upstream `Correction`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,7 +104,8 @@ fn wavelet_frame_masked(
     let hw = h * w;
     let mut out = vec![0.0_f32; 3 * hw];
     if let Some(mask) = alpha_mask {
-        let m_f32: Vec<f32> = mask.iter().map(|&a| if a > 0 { 1.0 } else { 0.0 }).collect();
+        let least = least_alpha(mask);
+        let m_f32: Vec<f32> = mask.iter().map(|&a| if a >= least { 1.0 } else { 0.0 }).collect();
         let m_low = low_pass_channel(&m_f32, h, w);
         out.par_chunks_mut(hw).enumerate().for_each(|(c, dst)| {
             let r_ch = &restored[c * hw..(c + 1) * hw];
@@ -108,7 +115,7 @@ fn wavelet_frame_masked(
             let r_low = low_pass_channel(&r_m, h, w);
             let s_low = low_pass_channel(&s_m, h, w);
             for i in 0..hw {
-                if mask[i] > 0 {
+                if mask[i] >= least {
                     let denom = m_low[i].max(1e-6);
                     let rl = r_low[i] / denom;
                     let sl = s_low[i] / denom;
@@ -497,7 +504,7 @@ pub fn correct_frame_chw_f32(
 
 /// Apply `method` color matching to planar `[3, H, W]` `f32` frames in `[-1.0, 1.0]`, computing
 /// global distribution statistics (Lab quantiles, AdaIN mean/variance, HSV hue-bin saturation)
-/// strictly over `alpha_mask[i] > 0` pixels when an RGBA alpha plane is provided.
+/// strictly over the subject's pixels (`least_alpha`) when an RGBA alpha plane is provided.
 pub fn correct_frame_chw_f32_masked(
     restored: &[f32],
     source: &[f32],
@@ -516,10 +523,11 @@ pub fn correct_frame_chw_f32_masked(
         if mask.len() != hw {
             return None;
         }
+        let least = least_alpha(mask);
         let idxs: Vec<usize> = mask
             .iter()
             .enumerate()
-            .filter_map(|(i, &a)| (a > 0).then_some(i))
+            .filter_map(|(i, &a)| (a >= least).then_some(i))
             .collect();
         if idxs.is_empty() || idxs.len() == hw {
             None
@@ -718,6 +726,40 @@ mod tests {
         assert!(
             (masked_lab_g - src_g).abs() < (unmasked_lab_g - src_g).abs(),
             "masked Lab ({masked_lab_g}) should stay closer to source fg ({src_g}) than unmasked Lab ({unmasked_lab_g})"
+        );
+    }
+
+    #[test]
+    fn masked_color_correction_excludes_low_alpha_ringing_fringe() {
+        let (h, w) = (16usize, 16usize);
+        let hw = h * w;
+        let mut mask = vec![0u8; hw];
+        let mut source = vec![0.0_f32; 3 * hw];
+        let mut restored = vec![0.0_f32; 3 * hw];
+        for i in 0..hw {
+            if i < hw / 4 {
+                // True opaque foreground (warm positive values).
+                mask[i] = 255;
+                for c in 0..3 {
+                    source[c * hw + i] = 0.5;
+                    restored[c * hw + i] = 0.4;
+                }
+            } else {
+                // Low-alpha ringing fringe (`a == 6 < 16`) with mismatched dark colors.
+                mask[i] = 6;
+                for c in 0..3 {
+                    source[c * hw + i] = -1.0;
+                    restored[c * hw + i] = 0.9;
+                }
+            }
+        }
+        let adain =
+            correct_frame_chw_f32_masked(&restored, &source, h, w, ColorCorrection::Adain, Some(&mask));
+        // Foreground pixels must match foreground source mean (0.5), unaffected by `a == 6` fringe.
+        assert!(
+            (adain[0] - 0.5).abs() < 1e-4,
+            "a==6 ringing fringe contaminated masked AdaIN: got {} vs 0.5",
+            adain[0]
         );
     }
 }

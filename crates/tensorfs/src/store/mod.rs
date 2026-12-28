@@ -333,6 +333,7 @@ pub(crate) fn unregister_owner(real: &Path, id: u64) {
 #[derive(Debug)]
 struct Sharing {
     leaves: u64,
+    old: std::time::Duration,
     stays: fn(&str) -> bool,
 }
 
@@ -551,9 +552,9 @@ impl Store {
 
     /// This store's models share its disk with what else is there (cl-1762): each one fetched leaves `leaves` bytes free, whatever the
     /// reserve of other writes is (`Store::partial_of_model`), and none makes way for anything but at a person's word. Only
-    /// what a guess brought and nothing has read yet does, for another model, unless it `stays`. Set once.
-    pub fn share_disk(&self, leaves: u64, stays: fn(&str) -> bool) {
-        let _ = self.models.sharing.set(Sharing { leaves, stays });
+    /// what nothing used for `old` does, for another model, and what a guess brought and nothing has read yet, unless it `stays`. Set once.
+    pub fn share_disk(&self, leaves: u64, old: std::time::Duration, stays: fn(&str) -> bool) {
+        let _ = self.models.sharing.set(Sharing { leaves, old, stays });
     }
 
     /// What a model fetched here leaves free (`share_disk`); 0: no more than any write.
@@ -561,12 +562,20 @@ impl Store {
         self.models.sharing.get().map_or(0, |sharing| sharing.leaves)
     }
 
-    /// Whether what's called `names` (`org/name@release lane`; none: a run's files), a `guess` or not, goes by itself for `room_for`.
-    fn goes(&self, names: &BTreeSet<String>, guess: bool, room_for: gc::For) -> bool {
+    /// Whether what's called `names` (`org/name@release lane`; none: a run's files), last used at `used`, goes by itself for a model to come.
+    pub fn goes_unasked(&self, names: &BTreeSet<String>, used: std::time::SystemTime) -> bool {
+        self.goes(names, used, false, gc::For::Model)
+    }
+
+    /// The same for `room_for`, of a `guess` or not.
+    fn goes(&self, names: &BTreeSet<String>, used: std::time::SystemTime, guess: bool, room_for: gc::For) -> bool {
         let Some(sharing) = self.models.sharing.get() else { return true };
         match room_for {
             gc::For::Person => true,
-            gc::For::Model => guess && !names.iter().any(|name| (sharing.stays)(name.split('@').next().unwrap_or_default())),
+            gc::For::Model => {
+                let old = !names.is_empty() && used.elapsed().is_ok_and(|unused| unused >= sharing.old);
+                (guess || old) && !names.iter().any(|name| (sharing.stays)(name.split('@').next().unwrap_or_default()))
+            }
             gc::For::Files => names.is_empty(),
         }
     }
@@ -953,6 +962,7 @@ impl Store {
     }
 
     pub fn put_bytes(&self, bytes: &[u8]) -> Result<ObjectRef> { self.put(bytes, None) }
+    /// For a part of a model (`admit`). `WriterHandle`'s, called the same, is for a run's own bytes: it says which they are.
     pub fn put_bytes_pinned(&self, bytes: &[u8]) -> Result<(ObjectRef, StorePin)> { self.put_pinned(bytes, None) }
 
     /// Admits `path` and atomically pins it under `gc_read` (skips opening `path` if `expect` exists).
@@ -1305,7 +1315,7 @@ pub struct Stretch {
     held: Arc<Mutex<Vec<(u64, u64)>>>,
     refused: Refused,
     path: PathBuf,
-    paced: durable::Paced,
+    pub(crate) paced: durable::Paced,
     /// Unflushed contiguous stretch pending write to `.held`.
     pending: Option<(u64, u64)>,
 }
@@ -1347,6 +1357,14 @@ impl Stretch {
             }
         }
         Ok(())
+    }
+
+    /// Returns once the disk has all that this one wrote. Its last write: another begins with nothing of it to wait behind.
+    pub fn finish(&mut self) -> crate::err::Result<()> {
+        let open = self.file.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(file) = open.as_ref() else { return Ok(()) };
+        let finished = self.paced.finish(file);
+        finished.map_err(|error| self.refuse(error))
     }
 
     /// Nothing of the partial is resumed: its files go at once, for a kill that comes before its drop.
@@ -1396,6 +1414,13 @@ impl Partial {
             paced: durable::Paced::default(),
             pending: None,
         }
+    }
+
+    /// As `writer`, for a request of a download: they take turns at the disk.
+    pub(crate) fn writer_of_many(&self) -> Stretch {
+        let mut writer = self.writer();
+        writer.paced = durable::Paced::one_of_many();
+        writer
     }
 
     /// Takes the file from every writer, once the writes under way are done.

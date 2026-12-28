@@ -44,7 +44,7 @@ use crate::edit_preserve::{
 #[cfg(feature = "ffmpeg")]
 use crate::mux::{
     Mp4FrameStreamReader, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, TempDirGuard,
-    comparable_path_key, mux_video_with_source_audio, reject_if_symlink,
+    VideoColorRange, comparable_path_key, mux_video_with_source_audio, reject_if_symlink,
     validate_local_path_no_nul,
 };
 use crate::resize::{
@@ -90,10 +90,39 @@ pub const VIDEO_COMPOSITE_BLUR_SIGMA: f32 = 1.5;
 /// Default per-stream chunk buffer cap (`64 MiB`) for Pass 2 native-res streaming.
 pub const VIDEO_COMPOSITE_MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum relative aspect-ratio difference (`<= 2%`) where a 32 px-snapped video canvas
+/// (such as `1344×768` for 16:9 `1920×1080` / `3840×2160`, `1.59%` delta) uses full-frame
+/// [`VideoSourceAlignment::Stretch`] so zero pixels are cropped or smeared at frame borders.
+pub const VIDEO_COMPOSITE_NEAR_MATCH_STRETCH_TOLERANCE: f64 = 0.02;
+
 const PASS1_BATCH_FRAMES: usize = 32;
 const MIN_RING_PIXELS: usize = 16;
-const MAX_RING_LAB_NORM: f32 = 14.0;
+const MAX_RING_LAB_CHANNEL_SHIFT: f32 = VIDEO_COMPOSITE_STILL_DELTA_E;
+const MIN_COMPONENT_AREA: usize = 4;
+/// Maximum sum of per-channel RGB8 absolute diffs (`<= 12` mean L1 per channel) for a source
+/// plate pixel to count as temporally stationary across neighboring frames.
+const SOURCE_STABLE_RGB_L1_SUM: u16 = 36;
 const LINEAR_TO_SRGB_LUT_LEN: usize = 4096;
+
+/// Select [`VideoSourceAlignment::Stretch`] when `|src_ar / gen_ar - 1.0| <= 0.02` (preventing
+/// 15–30 px border crop/smearing on 16:9 / 9:16 32 px-snapped canvases) and
+/// [`VideoSourceAlignment::CoverCrop`] for larger aspect-ratio differences (`cr-710`).
+#[inline]
+pub fn recommended_source_alignment(
+    src_dims: (u32, u32),
+    gen_dims: (u32, u32),
+) -> VideoSourceAlignment {
+    if src_dims.0 == 0 || src_dims.1 == 0 || gen_dims.0 == 0 || gen_dims.1 == 0 {
+        return VideoSourceAlignment::CoverCrop;
+    }
+    let src_ar = f64::from(src_dims.0) / f64::from(src_dims.1);
+    let gen_ar = f64::from(gen_dims.0) / f64::from(gen_dims.1);
+    if (src_ar / gen_ar - 1.0).abs() <= VIDEO_COMPOSITE_NEAR_MATCH_STRETCH_TOLERANCE {
+        VideoSourceAlignment::Stretch
+    } else {
+        VideoSourceAlignment::CoverCrop
+    }
+}
 
 /// How the generated video's canvas maps back onto the native-resolution source plate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -525,54 +554,62 @@ fn interquartile_mean_f32(vals: &mut [f32]) -> f32 {
     (sum / (hi - lo) as f64) as f32
 }
 
-/// Radius-1 binary morphological opening (3×3 erode followed by 3×3 dilate) to suppress isolated
-/// 1–2 px VAE/codec noise specks without removing small real edits.
-fn morph_open_r1(src: &[bool], w: usize, h: usize) -> Vec<bool> {
+/// Prune isolated 8-connected binary specks with pixel area `< min_area` (`area <= 3` by default),
+/// preserving thin 1–2 px high-aspect-ratio structures (hair wisps, blades, sparks, VFX strands)
+/// that 3×3 morphological opening would erase (`cr-710`).
+fn prune_small_components(src: &[bool], w: usize, h: usize, min_area: usize) -> Vec<bool> {
     let hw = w * h;
-    let mut eroded = vec![false; hw];
-    for y in 0..h {
-        let y0 = y.saturating_sub(1);
-        let y1 = (y + 1).min(h - 1);
-        for x in 0..w {
-            if !src[y * w + x] {
-                continue;
-            }
+    if min_area <= 1 {
+        return src.to_vec();
+    }
+    let mut out = vec![false; hw];
+    let mut visited = vec![false; hw];
+    let mut stack: Vec<usize> = Vec::with_capacity(64);
+    let mut component: Vec<usize> = Vec::with_capacity(64);
+
+    for start in 0..hw {
+        if !src[start] || visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        stack.clear();
+        component.clear();
+        stack.push(start);
+        while let Some(idx) = stack.pop() {
+            component.push(idx);
+            let y = idx / w;
+            let x = idx % w;
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
             let x0 = x.saturating_sub(1);
             let x1 = (x + 1).min(w - 1);
-            let mut all = true;
-            'outer: for yy in y0..=y1 {
+            for yy in y0..=y1 {
                 let row = yy * w;
                 for xx in x0..=x1 {
-                    if !src[row + xx] {
-                        all = false;
-                        break 'outer;
+                    let nb = row + xx;
+                    if src[nb] && !visited[nb] {
+                        visited[nb] = true;
+                        stack.push(nb);
                     }
                 }
             }
-            eroded[y * w + x] = all;
         }
-    }
-    let mut opened = vec![false; hw];
-    for y in 0..h {
-        let y0 = y.saturating_sub(1);
-        let y1 = (y + 1).min(h - 1);
-        for x in 0..w {
-            let x0 = x.saturating_sub(1);
-            let x1 = (x + 1).min(w - 1);
-            let mut any = false;
-            'outer2: for yy in y0..=y1 {
-                let row = yy * w;
-                for xx in x0..=x1 {
-                    if eroded[row + xx] {
-                        any = true;
-                        break 'outer2;
-                    }
-                }
+        if component.len() >= min_area {
+            for &idx in &component {
+                out[idx] = true;
             }
-            opened[y * w + x] = any;
         }
     }
-    opened
+    out
+}
+
+#[inline]
+fn source_pixel_is_stable(orig_a: &[u8], orig_b: &[u8], px_idx: usize) -> bool {
+    let p = px_idx * 3;
+    let sum = u16::from(orig_a[p].abs_diff(orig_b[p]))
+        + u16::from(orig_a[p + 1].abs_diff(orig_b[p + 1]))
+        + u16::from(orig_a[p + 2].abs_diff(orig_b[p + 2]));
+    sum <= SOURCE_STABLE_RGB_L1_SUM
 }
 
 fn masked_edge_corr_and_energy(
@@ -657,20 +694,24 @@ fn fit_robust_rgb_grade(
         vx /= n;
         vy /= n;
         cov /= n;
-        if vx < 1e-4 {
-            gain[c] = 1.0;
-            bias[c] = (my - mx).clamp(-0.35, 0.35) as f32;
+        // C¹ smoothstep confidence ramp over variance [1e-4, 1e-3] and correlation [0.25, 0.55]
+        // so per-frame gain blends smoothly toward 1.0 with zero step cliff at corr=0.35 / vx=1e-4.
+        let w_var = smoothstep01(((vx - 1e-4) / 9e-4) as f32);
+        let corr = if vx > 1e-12 && vy > 1e-12 {
+            cov / (vx * vy).sqrt()
         } else {
-            let corr = cov / (vx * vy).sqrt().max(1e-9);
-            if corr < 0.35 {
-                gain[c] = 1.0;
-                bias[c] = (my - mx).clamp(-0.35, 0.35) as f32;
-            } else {
-                let g = (cov / vx).clamp(0.72, 1.35);
-                gain[c] = g as f32;
-                bias[c] = (my - g * mx).clamp(-0.35, 0.35) as f32;
-            }
-        }
+            0.0
+        };
+        let w_corr = smoothstep01(((corr - 0.25) / 0.30) as f32);
+        let w = f64::from(w_var * w_corr);
+        let raw_g = if vx > 1e-12 {
+            (cov / vx).clamp(0.72, 1.35)
+        } else {
+            1.0
+        };
+        let g = 1.0 + w * (raw_g - 1.0);
+        gain[c] = g as f32;
+        bias[c] = (my - g * mx).clamp(-0.35, 0.35) as f32;
     }
     FrameGrade { gain, bias }
 }
@@ -863,8 +904,8 @@ fn analyze_measurement_frame(
         raw_soft[i] = smoothstep01((d - low_de) * inv_span);
         raw_core[i] = d > cfg.changed_delta_e;
     }
-    let cleaned_core = if mw.max(mh) >= 192 {
-        morph_open_r1(&raw_core, mw, mh)
+    let cleaned_core = if mw.max(mh) >= 64 {
+        prune_small_components(&raw_core, mw, mh, MIN_COMPONENT_AREA)
     } else {
         raw_core
     };
@@ -941,40 +982,57 @@ fn finalize_window_frame(
     let m_lo = center.saturating_sub(r_mask);
     let m_hi = center.saturating_add(r_mask).min(n - 1);
 
-    // 1. Bidirectional temporal max-pool + EMA soft mask smoothing BEFORE L2 EDT feathering.
+    // 1. Source-stability-gated bidirectional temporal consensus BEFORE L2 EDT feathering:
+    //    - Keeps frame `center`'s own area-pruned edit detections verbatim.
+    //    - Only promotes a pixel missed on frame `center` when neighboring frames share a stable
+    //      source plate pixel (`source_pixel_is_stable`) AND either form a bracketed `>= 2`-frame
+    //      consensus across `center` (bridging 1-frame dropouts without trailing/leading halos)
+    //      or confirm a partial edit (`raw_soft >= 0.25`) via stable EMA >= 0.5 (`cr-710`).
     let mut ema_weights = Vec::with_capacity(m_hi - m_lo + 1);
-    let mut max_weights = Vec::with_capacity(m_hi - m_lo + 1);
-    let mut ema_wsum = 0.0_f32;
     for k in m_lo..=m_hi {
         let d = k.abs_diff(center) as i32;
-        let ew = 0.65_f32.powi(d);
-        let mw_d = match d {
-            0 => 1.0_f32,
-            1 => 0.90_f32,
-            2 => 0.78_f32,
-            3 => 0.66_f32,
-            _ => 0.55_f32,
-        };
-        ema_weights.push(ew);
-        max_weights.push(mw_d);
-        ema_wsum += ew;
+        ema_weights.push(0.65_f32.powi(d));
     }
-    let inv_ema_wsum = 1.0 / ema_wsum.max(1e-6);
 
+    let cur = &window[center];
     let mut core = vec![false; hw];
     let mut core_count = 0usize;
     for i in 0..hw {
-        let mut ema_acc = 0.0_f32;
-        let mut max_clean = 0.0_f32;
+        if cur.cleaned_core[i] {
+            core[i] = true;
+            core_count += 1;
+            continue;
+        }
+        let cur_soft = cur.raw_soft[i];
+        let mut ema_acc = cur_soft;
+        let mut ema_wsum = 1.0_f32;
+        let mut has_stable_prev = false;
+        let mut has_stable_next = false;
+        let mut stable_clean_neighbors = 0usize;
         for (off, k) in (m_lo..=m_hi).enumerate() {
+            if k == center {
+                continue;
+            }
             let f = &window[k];
-            ema_acc += ema_weights[off] * f.raw_soft[i];
+            if !source_pixel_is_stable(&cur.orig_rgb, &f.orig_rgb, i) {
+                continue;
+            }
+            let ew = ema_weights[off];
+            ema_acc += ew * f.raw_soft[i];
+            ema_wsum += ew;
             if f.cleaned_core[i] {
-                max_clean = max_clean.max(max_weights[off]);
+                stable_clean_neighbors += 1;
+                if k < center {
+                    has_stable_prev = true;
+                } else {
+                    has_stable_next = true;
+                }
             }
         }
-        let combined = (ema_acc * inv_ema_wsum).max(0.85 * max_clean);
-        if combined >= 0.5 {
+        let bracketed_consensus =
+            has_stable_prev && has_stable_next && stable_clean_neighbors >= 2;
+        let soft_confirmed = cur_soft >= 0.25 && (ema_acc / ema_wsum) >= 0.5;
+        if bracketed_consensus || soft_confirmed {
             core[i] = true;
             core_count += 1;
         }
@@ -1043,12 +1101,16 @@ fn finalize_window_frame(
     }
     let edited_frac = alpha_sum / hw as f64;
 
-    // 4. Annular CIE-Lab boundary-ring color match immediately outside the dilated edit matte.
+    // 4. Guarded & bounded annular CIE-Lab boundary-ring color match immediately outside the
+    //    dilated edit matte: averages ONLY genuinely still ring pixels (`de_corr < still_delta_e`
+    //    = `6.0`, requiring `>= MIN_RING_PIXELS = 16` still pixels), applies a C¹ smoothstep
+    //    confidence ramp over `16..=48` pixels (preventing a step cliff at 15 vs 16 px), and
+    //    clamps per-channel Lab shifts to `[-6.0, 6.0]` (matching `snapback.rs`, `cr-710`).
     let outer_r = total_reach + (0.025 * long_meas).max(4.0);
     let outer_r_sq = outer_r * outer_r;
-    let cur = &window[center];
     let srgb_lin = srgb_u8_to_linear_lut();
     let gen_lin_luts = smoothed_grade.build_linear_luts();
+    let channel_cap = MAX_RING_LAB_CHANNEL_SHIFT.min(cfg.still_delta_e.max(1.0));
 
     let collect_ring = |min_r_sq: f32, max_r_sq: f32| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let mut dls = Vec::new();
@@ -1058,7 +1120,7 @@ fn finalize_window_frame(
             if core[i]
                 || dist_sq[i] <= min_r_sq
                 || dist_sq[i] > max_r_sq
-                || cur.de_corr[i] >= cfg.changed_delta_e
+                || cur.de_corr[i] >= cfg.still_delta_e
             {
                 continue;
             }
@@ -1080,25 +1142,45 @@ fn finalize_window_frame(
         (dls, das, dbs)
     };
 
-    let (mut dls, mut das, mut dbs) = collect_ring(core_pad_sq, outer_r_sq);
-    if dls.len() < MIN_RING_PIXELS {
-        let widened_r = (outer_r * 1.5).max(outer_r + 8.0);
-        (dls, das, dbs) = collect_ring(0.0, widened_r * widened_r);
-    }
-    let raw_ring = if dls.len() >= MIN_RING_PIXELS {
-        let mut dl = interquartile_mean_f32(&mut dls);
-        let mut da = interquartile_mean_f32(&mut das);
-        let mut db = interquartile_mean_f32(&mut dbs);
-        let norm = (dl * dl + da * da + db * db).sqrt();
-        if norm > MAX_RING_LAB_NORM {
-            let s = MAX_RING_LAB_NORM / norm;
-            dl *= s;
-            da *= s;
-            db *= s;
-        }
-        Some([dl, da, db])
+    let (mut p_dls, mut p_das, mut p_dbs) = collect_ring(core_pad_sq, outer_r_sq);
+    let primary_len = p_dls.len();
+    let full_ring_pixels = 3 * MIN_RING_PIXELS;
+    let ring_ramp = |count: usize| {
+        smoothstep01(count.saturating_sub(MIN_RING_PIXELS) as f32 / ((2 * MIN_RING_PIXELS) as f32))
+    };
+    let clamped_iqm = |dls: &mut [f32], das: &mut [f32], dbs: &mut [f32], scale: f32| {
+        [
+            (interquartile_mean_f32(dls) * scale).clamp(-channel_cap, channel_cap),
+            (interquartile_mean_f32(das) * scale).clamp(-channel_cap, channel_cap),
+            (interquartile_mean_f32(dbs) * scale).clamp(-channel_cap, channel_cap),
+        ]
+    };
+
+    // Smoothly blend between the widened fallback ring and the primary boundary ring over
+    // `MIN_RING_PIXELS..3*MIN_RING_PIXELS` (`16..48` still pixels) so there is zero step
+    // discontinuity at `15 -> 16` or `47 -> 48` pixels (`cr-710`).
+    let raw_ring = if primary_len >= full_ring_pixels {
+        Some(clamped_iqm(&mut p_dls, &mut p_das, &mut p_dbs, 1.0))
     } else {
-        None
+        let widened_r = (outer_r * 1.5).max(outer_r + 8.0);
+        let (mut w_dls, mut w_das, mut w_dbs) = collect_ring(0.0, widened_r * widened_r);
+        let widened_len = w_dls.len();
+        if widened_len < MIN_RING_PIXELS {
+            None
+        } else {
+            let w_lab = clamped_iqm(&mut w_dls, &mut w_das, &mut w_dbs, ring_ramp(widened_len));
+            if primary_len >= MIN_RING_PIXELS {
+                let t = ring_ramp(primary_len);
+                let p_lab = clamped_iqm(&mut p_dls, &mut p_das, &mut p_dbs, 1.0);
+                Some([
+                    w_lab[0] * (1.0 - t) + p_lab[0] * t,
+                    w_lab[1] * (1.0 - t) + p_lab[1] * t,
+                    w_lab[2] * (1.0 - t) + p_lab[2] * t,
+                ])
+            } else {
+                Some(w_lab)
+            }
+        }
     };
 
     (alpha_u8, smoothed_grade, raw_ring, edited_frac)
@@ -1113,13 +1195,12 @@ fn smooth_ring_lab_sequence(raw: &[Option<[f32; 3]>], radius: usize) -> Vec<Opti
         let (mut sdl, mut sda, mut sdb) = (0.0_f64, 0.0_f64, 0.0_f64);
         let mut wsum = 0.0_f64;
         for (k, entry) in raw.iter().enumerate().take(hi + 1).skip(lo) {
-            let Some([dl, da, db]) = *entry else {
-                continue;
-            };
             let w = 0.72_f64.powi(k.abs_diff(t) as i32);
-            sdl += w * f64::from(dl);
-            sda += w * f64::from(da);
-            sdb += w * f64::from(db);
+            if let Some([dl, da, db]) = *entry {
+                sdl += w * f64::from(dl);
+                sda += w * f64::from(da);
+                sdb += w * f64::from(db);
+            }
             wsum += w;
         }
         if wsum > 0.0 {
@@ -2076,17 +2157,23 @@ pub fn composite_video_files(
         None => out_video_path.to_path_buf(),
     };
 
+    let inherited_color_range = match orig_probe.color_range.as_deref() {
+        Some("pc") => VideoColorRange::Full,
+        _ => VideoColorRange::Limited,
+    };
     let mut writer_cfg = match writer_template {
         Some(tpl) => {
             let mut c = tpl.clone();
             c.output_path = video_write_path.clone();
             c.width = out_w;
             c.height = out_h;
+            c.color_range = inherited_color_range;
             c
         }
         None => {
             let mut c = Mp4StreamWriterConfig::new(&video_write_path, out_w, out_h)
-                .with_preset("ultrafast");
+                .for_keeping()
+                .with_color_range(inherited_color_range);
             if gen_probe.fps_num > 0 && gen_probe.fps_den > 0 {
                 c = c.with_fps_rational(gen_probe.fps_num, gen_probe.fps_den);
             }
@@ -3202,5 +3289,340 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn grade_fit_smoothstep_eliminates_corr_035_and_variance_step_cliffs() {
+        // Sweep correlation continuously across the former 0.35 cliff with strong target slope (1.30)
+        // and verify per-step gain jumps stay tiny (C¹ smooth, never popping abruptly).
+        let hw = 1024usize;
+        let inliers: Vec<usize> = (0..hw).collect();
+        let x: Vec<f32> = (0..hw)
+            .map(|i| 0.5 + 0.15 * ((i as f32) * 0.11).sin())
+            .collect();
+        // Orthogonal zero-mean wave for blending correlation continuously from 0.10 to 0.80.
+        let z: Vec<f32> = (0..hw)
+            .map(|i| 0.15 * ((i as f32) * 0.29 + 0.7).cos())
+            .collect();
+        let mut prev_gain = None::<f32>;
+        let mut max_step = 0.0_f32;
+        let mut gains = Vec::new();
+        for step in 0..=40 {
+            let mix = 0.05 + (step as f32) * 0.02;
+            let noise = (1.0 - mix * mix).max(0.0).sqrt();
+            let mut gen_chw = vec![0.0_f32; 3 * hw];
+            let mut orig_chw = vec![0.0_f32; 3 * hw];
+            for i in 0..hw {
+                let gx = x[i].clamp(0.0, 1.0);
+                // Slope > 1.0 when correlated: y = 0.5 + 1.3 * (mix * (x - 0.5) + noise * z)
+                let oy = (0.5 + 1.3 * (mix * (gx - 0.5) + noise * z[i])).clamp(0.0, 1.0);
+                for c in 0..3 {
+                    gen_chw[c * hw + i] = gx;
+                    orig_chw[c * hw + i] = oy;
+                }
+            }
+            let grade = fit_robust_rgb_grade(&orig_chw, &gen_chw, &inliers, hw);
+            let g = grade.gain[0];
+            if let Some(pg) = prev_gain {
+                max_step = max_step.max((g - pg).abs());
+            }
+            prev_gain = Some(g);
+            gains.push(g);
+        }
+        assert!(
+            max_step < 0.04,
+            "smoothstep grade must not have a cliff across corr=0.35 (max step {max_step:.4}, gains={gains:?})"
+        );
+        assert!(
+            (*gains.first().unwrap() - 1.0).abs() < 1e-5,
+            "low-correlation frame must stay near gain=1.0, got {}",
+            gains[0]
+        );
+        assert!(
+            *gains.last().unwrap() > 1.05,
+            "high-correlation frame must still recover slope > 1.0, got {}",
+            gains.last().unwrap()
+        );
+    }
+
+    #[test]
+    fn area_pruning_preserves_1px_hair_strands_and_drops_specks() {
+        let (w, h) = (64usize, 64usize);
+        let mut mask = vec![false; w * h];
+        // 1. Isolated 1-px, 2-px, and 3-px specks (area <= 3) -> must be pruned.
+        mask[5 * w + 5] = true;
+        mask[10 * w + 10] = true;
+        mask[10 * w + 11] = true;
+        mask[15 * w + 15] = true;
+        mask[15 * w + 16] = true;
+        mask[16 * w + 15] = true;
+        // 2. Thin 1-px wide diagonal hair/VFX strand of length 12 (8-connected) -> must survive!
+        for k in 0..12 {
+            mask[(25 + k) * w + (20 + k)] = true;
+        }
+        // 3. Thin 1-px vertical blade of length 8 -> must survive!
+        for k in 0..8 {
+            mask[(30 + k) * w + 50] = true;
+        }
+
+        let cleaned = prune_small_components(&mask, w, h, MIN_COMPONENT_AREA);
+        assert!(!cleaned[5 * w + 5], "1-px speck must be pruned");
+        assert!(!cleaned[10 * w + 10] && !cleaned[10 * w + 11], "2-px speck must be pruned");
+        assert!(!cleaned[15 * w + 15], "3-px speck must be pruned");
+        for k in 0..12 {
+            assert!(
+                cleaned[(25 + k) * w + (20 + k)],
+                "1-px diagonal hair strand pixel {k} must survive area pruning"
+            );
+        }
+        for k in 0..8 {
+            assert!(
+                cleaned[(30 + k) * w + 50],
+                "1-px vertical strand pixel {k} must survive area pruning"
+            );
+        }
+    }
+
+    #[test]
+    fn moving_subject_has_no_5frame_motion_halo_and_stationary_dropout_bridges() {
+        let (w, h) = (192usize, 108usize);
+        let n_frames = 7usize;
+        let orig_owned: Vec<Vec<u8>> = (0..n_frames)
+            .map(|t| make_textured_scene_frame(w, h, t))
+            .collect();
+
+        // Fast-moving edited disk jumping 24 px/frame horizontally (`x = 24, 48, 72, 96, 120, 144, 168`)
+        // so at center frame t=3 (x=96), the old t-2 position (x=48) and t-1 position (x=72) are
+        // strictly untouched native background!
+        let mut gen_owned: Vec<Vec<u8>> = Vec::with_capacity(n_frames);
+        for t in 0..n_frames {
+            let cx = 24 + t * 24;
+            let cy = h / 2;
+            let mut f = orig_owned[t].clone();
+            for y in cy.saturating_sub(7)..=(cy + 7).min(h - 1) {
+                for x in cx.saturating_sub(7)..=(cx + 7).min(w - 1) {
+                    let dx = x as isize - cx as isize;
+                    let dy = y as isize - cy as isize;
+                    if dx * dx + dy * dy <= 49 {
+                        let p = (y * w + x) * 3;
+                        f[p] = 235;
+                        f[p + 1] = 35;
+                        f[p + 2] = 35;
+                    }
+                }
+            }
+            // Stationary edited badge at (x=160, y=22) present on all frames EXCEPT a 1-frame
+            // dropout on frame t=3 (must be bridged by bracketed consensus!).
+            if t != 3 {
+                for y in 16..28 {
+                    for x in 154..166 {
+                        let p = (y * w + x) * 3;
+                        f[p] = 230;
+                        f[p + 1] = 210;
+                        f[p + 2] = 30;
+                    }
+                }
+            }
+            gen_owned.push(f);
+        }
+
+        let orig_refs: Vec<&[u8]> = orig_owned.iter().map(Vec::as_slice).collect();
+        let gen_refs: Vec<&[u8]> = gen_owned.iter().map(Vec::as_slice).collect();
+        let mut cfg = VideoCompositeConfig::auto();
+        cfg.grow_fraction = 0.005; // tight feather (~1 px) to isolate temporal mask core behavior
+        let (out_opt, rep) =
+            composite_video_rgb8_frames(&orig_refs, (w as u32, h as u32), &gen_refs, (w as u32, h as u32), &cfg)
+                .unwrap();
+        assert!(!rep.bypassed, "unexpected bypass: {rep:?}");
+        let out = out_opt.unwrap();
+
+        // 1. At frame t=3, prior moving-subject sites (x=48 from t=1, x=72 from t=2) and future
+        //    sites (x=120 from t=4, x=144 from t=5) MUST remain 100% bit-exact untouched source!
+        for stale_x in [48usize, 72, 120, 144] {
+            let p = ((h / 2) * w + stale_x) * 3;
+            assert_eq!(
+                &out[3][p..p + 3],
+                &orig_owned[3][p..p + 3],
+                "moving subject left motion halo at stale x={stale_x} on frame 3"
+            );
+        }
+        // 2. Current moving-subject center (x=96) on frame t=3 MUST retain the crimson edit.
+        let p_cur = ((h / 2) * w + 96) * 3;
+        assert!(
+            out[3][p_cur] > 200 && out[3][p_cur + 1] < 60,
+            "current subject center lost on frame 3: {:?}",
+            &out[3][p_cur..p_cur + 3]
+        );
+        // 3. Stationary dropout site at frame t=3 (bridged by t=1,2 and t=4,5 on stable source)
+        //    is covered by core (`alpha = 255`) in Pass 1 even when t=3 missed detection!
+        let mut p1 = Pass1Runner::new(w, h, cfg);
+        p1.push_measurement_batch(
+            orig_owned.iter().cloned().zip(gen_owned.iter().cloned()).collect(),
+        )
+        .unwrap();
+        let p1_res = p1.finish();
+        assert_eq!(
+            p1_res.alpha_maps[3][22 * w + 160],
+            255,
+            "1-frame stationary dropout must be bridged by bracketed temporal consensus"
+        );
+        assert_eq!(
+            p1_res.alpha_maps[3][(h / 2) * w + 48],
+            0,
+            "t-2 moving subject site must have alpha=0 (zero motion halo)"
+        );
+        assert_eq!(
+            p1_res.alpha_maps[3][(h / 2) * w + 72],
+            0,
+            "t-1 moving subject site must have alpha=0 (zero motion halo)"
+        );
+    }
+
+    #[test]
+    fn ring_lab_guard_rejects_non_still_halo_clamps_to_6_and_ramps_smoothly() {
+        let (w, h) = (128usize, 128usize);
+        let orig = make_textured_scene_frame(w, h, 0);
+        // Strong blue glow halo (`de >> 6.0`) covering the entire annular ring around a neutral gray
+        // edited square -> must NOT produce a large opposite-tint ring shift!
+        let mut gen_halo = orig.clone();
+        for y in 24..104 {
+            for x in 24..104 {
+                let p = (y * w + x) * 3;
+                if (44..84).contains(&y) && (44..84).contains(&x) {
+                    gen_halo[p] = 180;
+                    gen_halo[p + 1] = 180;
+                    gen_halo[p + 2] = 180;
+                } else {
+                    // Bright blue halo (`de > 15`) immediately surrounding the square.
+                    gen_halo[p] = orig[p].saturating_sub(15);
+                    gen_halo[p + 1] = orig[p + 1].saturating_sub(15);
+                    gen_halo[p + 2] = orig[p + 2].saturating_add(70);
+                }
+            }
+        }
+        let cfg = VideoCompositeConfig::forced();
+        let mut p1 = Pass1Runner::new(w, h, cfg);
+        p1.push_measurement_batch(vec![(orig.clone(), gen_halo)]).unwrap();
+        let res = p1.finish();
+        if let Some([dl, da, db]) = res.ring_labs[0] {
+            assert!(
+                dl.abs() <= MAX_RING_LAB_CHANNEL_SHIFT + 1e-4
+                    && da.abs() <= MAX_RING_LAB_CHANNEL_SHIFT + 1e-4
+                    && db.abs() <= MAX_RING_LAB_CHANNEL_SHIFT + 1e-4,
+                "ring Lab shift exceeded ±6.0 channel cap: {:?}",
+                [dl, da, db]
+            );
+            // Because blue-halo pixels have `de >= 6.0`, they are excluded from the still ring.
+            assert!(
+                db.abs() < 2.0,
+                "non-still blue glow halo should not bias ring Δb*: got {db:.2}"
+            );
+        }
+
+        // Verify `smooth_ring_lab_sequence` decays smoothly into `None` without popping.
+        let raw = vec![
+            Some([4.0, 0.0, 0.0]),
+            Some([4.0, 0.0, 0.0]),
+            Some([4.0, 0.0, 0.0]),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ];
+        let smoothed = smooth_ring_lab_sequence(&raw, 4);
+        let vals: Vec<f32> = smoothed.iter().map(|e| e.map_or(0.0, |v| v[0])).collect();
+        for pair in vals.windows(2) {
+            assert!(
+                pair[1] <= pair[0] + 1e-4 && (pair[0] - pair[1]).abs() < 1.5,
+                "ring EMA must decay monotonically without popping into None: {vals:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recommended_source_alignment_uses_stretch_for_16_9_and_9_16_within_2_pct() {
+        // 16:9 1080p / 1440p / 4K vs H3 1344x768 (`1.59% <= 2%`) -> Stretch (zero border crop/smear!).
+        assert_eq!(recommended_source_alignment((1920, 1080), (1344, 768)), VideoSourceAlignment::Stretch);
+        assert_eq!(recommended_source_alignment((2560, 1440), (1344, 768)), VideoSourceAlignment::Stretch);
+        assert_eq!(recommended_source_alignment((3840, 2160), (1344, 768)), VideoSourceAlignment::Stretch);
+        // 9:16 portrait 1080x1920 / 2160x3840 vs H3 768x1344 (`1.56% <= 2%`) -> Stretch.
+        assert_eq!(recommended_source_alignment((1080, 1920), (768, 1344)), VideoSourceAlignment::Stretch);
+        assert_eq!(recommended_source_alignment((2160, 3840), (768, 1344)), VideoSourceAlignment::Stretch);
+        // Larger mismatches (`> 2%`, e.g. 640x360 vs 640x352 = 2.27%, or 4:3 vs 16:9) -> CoverCrop.
+        assert_eq!(recommended_source_alignment((640, 360), (640, 352)), VideoSourceAlignment::CoverCrop);
+        assert_eq!(recommended_source_alignment((1600, 1200), (1344, 768)), VideoSourceAlignment::CoverCrop);
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn composite_video_files_inherits_limited_tv_color_range_from_source_plate() {
+        if !crate::mux::ffmpeg_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let orig_tv = dir.path().join("orig_tv.mp4");
+        let gen_pc = dir.path().join("gen_pc.mp4");
+        let out_path = dir.path().join("composited_tv.mp4");
+
+        let (w, h) = (320u32, 180u32);
+        let n_frames = 4usize;
+        let orig_frames: Vec<Vec<u8>> = (0..n_frames)
+            .map(|t| make_textured_scene_frame(w as usize, h as usize, t))
+            .collect();
+
+        // Source plate written in standard broadcast Limited (`tv`) range.
+        let mut ow = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&orig_tv, w, h)
+                .with_fps(24)
+                .with_crf(8)
+                .with_preset("ultrafast")
+                .with_color_range(VideoColorRange::Limited),
+            None,
+        )
+        .unwrap();
+        for f in &orig_frames {
+            ow.push_rgb8_chunk(f, 1).unwrap();
+        }
+        ow.finish().unwrap();
+        assert_eq!(Mp4Reader::probe(&orig_tv).unwrap().color_range.as_deref(), Some("tv"));
+
+        // Generated H3 edit written in Full (`pc`) range with localized edit.
+        let mut gw = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&gen_pc, w, h)
+                .with_fps(24)
+                .with_crf(8)
+                .with_preset("ultrafast")
+                .with_color_range(VideoColorRange::Full),
+            None,
+        )
+        .unwrap();
+        for orig_f in &orig_frames {
+            let gen_f = apply_h3_dark_contrast_and_local_edit(
+                orig_f, w as usize, h as usize, w as usize, h as usize,
+                0.62, 0.50, 0.09, 0.20, -4.0,
+            );
+            gw.push_rgb8_chunk(&gen_f, 1).unwrap();
+        }
+        gw.finish().unwrap();
+
+        let template_pc = Mp4StreamWriterConfig::new(dir.path().join("tpl.mp4"), w, h)
+            .for_keeping()
+            .with_color_range(VideoColorRange::Full);
+        let rep = composite_video_files(
+            &orig_tv,
+            &gen_pc,
+            &out_path,
+            &VideoCompositeConfig::auto(),
+            Some(&template_pc),
+            None,
+        )
+        .unwrap();
+        assert!(!rep.bypassed, "expected localized composite, got {rep:?}");
+        assert_eq!(
+            Mp4Reader::probe(&out_path).unwrap().color_range.as_deref(),
+            Some("tv"),
+            "composited MP4 must inherit Limited (tv) color range from source plate"
+        );
     }
 }

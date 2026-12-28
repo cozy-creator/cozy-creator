@@ -293,7 +293,7 @@ pub(super) async fn copy(
                     }
                 }
                 take_ids.insert(key.clone(), ids);
-                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, discarded: vec![], tried: None, failed: None, ..held });
+                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, discarded: vec![], unread: vec![], tried: None, failed: None, ..held });
             }
         })?;
         // Remap timeline source pins to a copied source only when that old take ID maps uniquely in this batch.
@@ -722,7 +722,7 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
             let intrinsic = held.get("tool").and_then(Value::as_str).is_some_and(|target| format::plain_tool(target, folder) == tool::EDIT);
             let current = if intrinsic { "video".to_owned() }
-                else if let Some(kind) = format::node_kind(held.get(format::NODE_KIND))? { kind.to_owned() }
+                else if let Some(kind) = format::node_kind(held.get(format::NODE_KIND)).ok().flatten() { kind.to_owned() }
                 else {
                     let doc = Doc::load(folder)?;
                     let i = doc.find(&name).ok_or_else(|| own_lines(&name))?;
@@ -963,7 +963,7 @@ pub(super) async fn join(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
         let i = find(&doc, &name).map_err(Refusal)?;
         let asset = &doc.assets[i];
         let name = asset.name.clone();
-        let kept = keep_file(folder, &asked.source).await?;
+        let kept = super::keep_for(&api, &project, &asked.source).await?;
         // Its answer is kept with it, in its transaction (cl-885), as `moving` says it.
         let (number, already) = folder.act(|| {
             let (number, already) = joined(folder, &doc, i, &kept)?;

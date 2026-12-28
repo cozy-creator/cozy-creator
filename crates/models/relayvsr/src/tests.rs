@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use strassen::SmArch;
+use strassen::{SmArch, WeightResolver};
 use strassen::author::CheckpointWeightStore;
 use strassen::engine::Engine;
 use strassen::prelude::*;
@@ -16,8 +16,11 @@ use strassen_model::{HostAuthorSession, LocalRunHarness};
 use crate::config::RelayVsrConfig;
 use crate::entrypoints::package;
 use crate::pipeline::{UpscaleOptions, upscale_rgb_frames};
+use crate::config::{WAN_COMPONENT_NAME, WanVsrConfig};
 use crate::wan_vsr::{
-    WanKvRingStorageMode, select_wan_kv_ring_storage_mode, wan_keyframe_gpu_ring_bytes,
+    WanKvRing, WanKvRingStorageMode, select_wan_kv_ring_storage_mode, wan_block_ops,
+    wan_input_embed_ops, wan_keyframe_forward, wan_keyframe_gpu_ring_bytes, wan_output_head_ops,
+    wan_precompute_static_prompt, wan_static_prompt_ops,
 };
 
 #[test]
@@ -643,26 +646,15 @@ fn non_square_padded_input_edge_replicate_and_letterbox_crop_bit_exact() {
     assert_letterboxed(&nchw_f32_img, &expected_f32_px, "CropOnlyNchw F32");
 }
 
-#[test]
-fn wan_fp32_time_embedder_scale_shift_table_and_noise_sub_bind_on_sm89_and_sm120() {
-    use strassen::author::{MemoryWeightResolver, ProbeWeightResolver, WeightSlot, derive_manifest_from_graph};
-    use strassen::exec::{
-        ExecTarget, HardwareBudget, WeightEncoding, bind_cuda_plan, compile_plan_ladder_prepared,
-    };
-
-    use crate::config::WanVsrConfig;
-    use crate::wan_vsr::{
-        wan_block_ops, wan_input_embed_ops, wan_output_head_ops, wan_static_prompt_ops,
-    };
-
-    // Tiny WanVSR matching all real layers (time_embedder, time_proj, text_embedder, scale_shift_table,
-    // patch_embedding, lq_proj, block attn1/attn2/ffn, proj_out, FP32 noise - velocity).
+/// Tiny WanVSR matching all real layers (time_embedder, time_proj, text_embedder, scale_shift_table,
+/// patch_embedding, lq_proj, block attn1/attn2/ffn, proj_out, FP32 noise - velocity).
+fn small_wan(num_layers: usize) -> WanVsrConfig {
     let cfg = WanVsrConfig {
         dim: 64,
         num_heads: 2,
         head_dim: 32,
         ffn_dim: 128,
-        num_layers: 1,
+        num_layers,
         in_channels: 8,
         out_channels: 8,
         text_dim: 64,
@@ -679,6 +671,109 @@ fn wan_fp32_time_embedder_scale_shift_table_and_noise_sub_bind_on_sm89_and_sm120
         fixed_timestep: 1000.0,
     };
     cfg.validate().unwrap();
+    cfg
+}
+
+/// Its static prompt, and one keyframe of 64 x 64 that has none before it.
+fn small_wan_graphs(cfg: &WanVsrConfig, weights: &dyn WeightResolver) -> [strassen::OpGraph; 2] {
+    let (batch, lh, lw, ph, pw) = (1usize, 4usize, 4usize, 2usize, 2usize);
+    let seq = ph * pw;
+    let static_inputs = [(
+        "steps",
+        TensorDesc::contiguous(vec![1, 1, cfg.freq_dim], DType::F32),
+    )];
+    let step_inputs = [
+        ("upsampled", TensorDesc::new(vec![batch, 3, lh * 16, lw * 16], DType::Bf16, Layout::Nchw)),
+        ("noise", TensorDesc::new(vec![batch, cfg.in_channels, lh, lw], DType::F32, Layout::Nchw)),
+        ("out_mod2", TensorDesc::contiguous(vec![1, 2, cfg.dim], DType::F32)),
+        ("mod6", TensorDesc::contiguous(vec![1, 6, cfg.dim], DType::F32)),
+        ("cross_k", TensorDesc::new(vec![batch, cfg.text_tokens, cfg.num_heads, cfg.head_dim], DType::Bf16, Layout::Bshd)),
+        ("cross_v", TensorDesc::new(vec![batch, cfg.text_tokens, cfg.num_heads, cfg.head_dim], DType::Bf16, Layout::Bshd)),
+        ("cos", TensorDesc::contiguous(vec![seq, cfg.head_dim / 2], DType::F32)),
+        ("sin", TensorDesc::contiguous(vec![seq, cfg.head_dim / 2], DType::F32)),
+    ];
+    let prompt = Ops::record_multi(&static_inputs, weights, |ops, xs| {
+        wan_static_prompt_ops(ops, xs[0], cfg, batch, DType::Bf16)
+    });
+    let step = Ops::record(&step_inputs, weights, |ops, xs| {
+        let mut x = wan_input_embed_ops(ops, xs[0], xs[1], cfg, batch, lh, lw, ph, pw)?;
+        for i in 0..cfg.num_layers {
+            (x, _, _) = wan_block_ops(
+                ops, i, x, xs[3], xs[4], xs[5], &[], 1, 0, xs[6], xs[7], xs[6], xs[7], cfg, batch, ph, pw,
+            )?;
+        }
+        wan_output_head_ops(ops, x, xs[2], xs[1], cfg, batch, lh, lw, ph, pw)
+    });
+    [prompt.expect("static prompt graph"), step.expect("step graph")]
+}
+
+/// The key, shape and dtype of each of its weights.
+fn small_wan_weights(cfg: &WanVsrConfig) -> Vec<(String, Vec<usize>, DType)> {
+    use strassen::author::{ProbeWeightResolver, derive_manifest_from_graph};
+    let mut all = Vec::new();
+    for graph in small_wan_graphs(cfg, &ProbeWeightResolver) {
+        for w in derive_manifest_from_graph(&graph, |_| false).unwrap().weights {
+            let shape = match w.key.as_str() {
+                "lq_proj.norm1.weight" | "lq_proj.norm2.weight" => vec![w.shape[0], 1, 1],
+                _ => w.shape.as_slice().to_vec(),
+            };
+            let dtype = WanVsrConfig::dense_weight_dtype(&w.key);
+            all.push((w.key, shape, dtype));
+        }
+    }
+    all
+}
+
+#[test]
+fn a_keyframe_is_the_same_wherever_the_earlier_ones_lie() {
+    let cfg = small_wan(2);
+    let wave = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n).map(|i| ((i * 7 + seed * 13) % 23) as f32 * 0.04 - 0.44).collect()
+    };
+    let store = CheckpointWeightStore::new();
+    for (i, (key, shape, dtype)) in small_wan_weights(&cfg).into_iter().enumerate() {
+        let values = HostTensor::from_f32_as(&wave(shape.iter().product(), i), shape, dtype).unwrap();
+        store.insert_tensor(WAN_COMPONENT_NAME, key, &values).unwrap();
+    }
+    let store = Arc::new(store);
+    // Two more than are kept, so that each block's oldest is written over twice.
+    let made = |mode| {
+        let mut host = HostAuthorSession::open_for_cpu_test(Engine::cpu(SmArch::Sm120), None, Arc::clone(&store)).unwrap();
+        let mut harness = LocalRunHarness::new();
+        let cfg = cfg.clone();
+        let made: Vec<Vec<f32>> = host
+            .run_request(&mut harness.env(), 1, move |req| {
+                Box::pin(async move {
+                    let prompt = wan_precompute_static_prompt(req, &cfg, 1, DType::Bf16).await?;
+                    let mut ring = WanKvRing::new(cfg.ring_keyframes, mode)?;
+                    let mut made = Vec::new();
+                    for f in 0..6 {
+                        let frame = HostTensor::from_f32_as(&wave(3 * 64 * 64, f), [1, 3, 64, 64], DType::Bf16)?;
+                        let noise = HostTensor::from_f32(&wave(8 * 4 * 4, f + 6), [1, 8, 4, 4])?;
+                        let frame = req.import(frame.with_layout(Layout::Nchw)).await?;
+                        let noise = req.import(noise.with_layout(Layout::Nchw)).await?;
+                        let latent = wan_keyframe_forward(req, &cfg, &prompt, &frame, &noise, &mut ring).await?;
+                        made.push(req.readback(&latent).await?.to_f32()?);
+                    }
+                    Ok(made)
+                })
+            })
+            .unwrap();
+        made
+    };
+    let on_card = made(WanKvRingStorageMode::GpuResident);
+    assert!(on_card.iter().flatten().all(|x| x.is_finite()) && on_card[4] != on_card[5]);
+    assert_eq!(made(WanKvRingStorageMode::HostStreamed), on_card);
+}
+
+#[test]
+fn wan_fp32_time_embedder_scale_shift_table_and_noise_sub_bind_on_sm89_and_sm120() {
+    use strassen::author::{MemoryWeightResolver, WeightSlot};
+    use strassen::exec::{
+        ExecTarget, HardwareBudget, WeightEncoding, bind_cuda_plan, compile_plan_ladder_prepared,
+    };
+
+    let cfg = small_wan(1);
 
     // Verify dense_weight_dtype protects time_embedder, time_proj, and scale_shift_table in F32.
     for f32_key in [
@@ -699,71 +794,16 @@ fn wan_fp32_time_embedder_scale_shift_table_and_noise_sub_bind_on_sm89_and_sm120
         assert_eq!(WanVsrConfig::dense_weight_dtype(bf16_key), DType::Bf16, "{bf16_key}");
     }
 
-    let (batch, lh, lw, ph, pw) = (1usize, 4usize, 4usize, 2usize, 2usize);
-    let seq = ph * pw;
-    let static_inputs = [(
-        "steps",
-        TensorDesc::contiguous(vec![1, 1, cfg.freq_dim], DType::F32),
-    )];
-    let step_inputs = [
-        ("upsampled", TensorDesc::new(vec![batch, 3, lh * 16, lw * 16], DType::Bf16, Layout::Nchw)),
-        ("noise", TensorDesc::new(vec![batch, cfg.in_channels, lh, lw], DType::F32, Layout::Nchw)),
-        ("out_mod2", TensorDesc::contiguous(vec![1, 2, cfg.dim], DType::F32)),
-        ("mod6", TensorDesc::contiguous(vec![1, 6, cfg.dim], DType::F32)),
-        ("cross_k", TensorDesc::new(vec![batch, cfg.text_tokens, cfg.num_heads, cfg.head_dim], DType::Bf16, Layout::Bshd)),
-        ("cross_v", TensorDesc::new(vec![batch, cfg.text_tokens, cfg.num_heads, cfg.head_dim], DType::Bf16, Layout::Bshd)),
-        ("cos", TensorDesc::contiguous(vec![seq, cfg.head_dim / 2], DType::F32)),
-        ("sin", TensorDesc::contiguous(vec![seq, cfg.head_dim / 2], DType::F32)),
-    ];
-
-    // Probe both graphs to build exact metadata matching `WanVsrConfig::dense_weight_dtype`.
-    let probe_static = Ops::record_multi(&static_inputs, &ProbeWeightResolver, |ops, xs| {
-        wan_static_prompt_ops(ops, xs[0], &cfg, batch, DType::Bf16)
-    })
-    .expect("probe static prompt graph");
-    let probe_step = Ops::record(&step_inputs, &ProbeWeightResolver, |ops, xs| {
-        let x = wan_input_embed_ops(ops, xs[0], xs[1], &cfg, batch, lh, lw, ph, pw)?;
-        let (x, _, _) = wan_block_ops(
-            ops, 0, x, xs[3], xs[4], xs[5], &[], 1, 0, xs[6], xs[7], xs[6], xs[7], &cfg, batch, ph, pw,
-        )?;
-        wan_output_head_ops(ops, x, xs[2], xs[1], &cfg, batch, lh, lw, ph, pw)
-    })
-    .expect("probe step graph");
-
     let mut resolver = MemoryWeightResolver::new().with_strict_slots(true);
-    for graph in [&probe_static, &probe_step] {
-        let manifest = derive_manifest_from_graph(graph, |_| false).unwrap();
-        for w in manifest.weights {
-            let enc = match WanVsrConfig::dense_weight_dtype(&w.key) {
-                DType::F32 => WeightEncoding::F32,
-                _ => WeightEncoding::Bf16,
-            };
-            let shape = if matches!(w.key.as_str(), "lq_proj.norm1.weight" | "lq_proj.norm2.weight")
-            {
-                vec![w.shape[0], 1, 1]
-            } else {
-                w.shape.as_slice().to_vec()
-            };
-            let _ = resolver.insert_shaped(WeightSlot::DEFAULT, w.key, shape, enc);
-        }
+    for (key, shape, dtype) in small_wan_weights(&cfg) {
+        let enc = if dtype == DType::F32 { WeightEncoding::F32 } else { WeightEncoding::Bf16 };
+        resolver.insert_shaped(WeightSlot::DEFAULT, key, shape, enc).unwrap();
     }
 
-    let g_static = Ops::record_multi(&static_inputs, &resolver, |ops, xs| {
-        wan_static_prompt_ops(ops, xs[0], &cfg, batch, DType::Bf16)
-    })
-    .expect("record static prompt graph with FP32 time_embedder/scale_shift_table");
+    let [g_static, g_step] = small_wan_graphs(&cfg, &resolver);
     // Outputs: [out_mod2 (F32), ck (BF16), cv (BF16), mod6 (F32)].
     assert_eq!(g_static.value_desc(g_static.outputs[0]).unwrap().dtype, DType::F32);
     assert_eq!(g_static.value_desc(g_static.outputs[3]).unwrap().dtype, DType::F32);
-
-    let g_step = Ops::record(&step_inputs, &resolver, |ops, xs| {
-        let x = wan_input_embed_ops(ops, xs[0], xs[1], &cfg, batch, lh, lw, ph, pw)?;
-        let (x, _, _) = wan_block_ops(
-            ops, 0, x, xs[3], xs[4], xs[5], &[], 1, 0, xs[6], xs[7], xs[6], xs[7], &cfg, batch, ph, pw,
-        )?;
-        wan_output_head_ops(ops, x, xs[2], xs[1], &cfg, batch, lh, lw, ph, pw)
-    })
-    .expect("record WanVSR step graph with FP32 mod6/out_mod2 and FP32 noise-velocity");
     assert_eq!(g_step.value_desc(g_step.outputs[0]).unwrap().dtype, DType::Bf16);
 
     let budget = HardwareBudget {
@@ -784,5 +824,161 @@ fn wan_fp32_time_embedder_scale_shift_table_and_noise_sub_bind_on_sm89_and_sm120
                     .unwrap_or_else(|e| panic!("bind {label} on {target}: {e}"));
             }
         }
+    }
+}
+
+#[test]
+fn mp4_ftyp_header_and_odd_bypass_padding_guards() {
+    use crate::entrypoints::{has_mp4_ftyp_header, pad_odd_bypass_rgb8};
+
+    // Standard MP4 headers (`isom`, `mp42`, `M4V `, and compatible-brand `mp41`) pass.
+    let ftyp = |major: &[u8; 4], compat: &[u8; 4]| -> Vec<u8> {
+        let mut h = Vec::with_capacity(24);
+        h.extend_from_slice(&24u32.to_be_bytes());
+        h.extend_from_slice(b"ftyp");
+        h.extend_from_slice(major);
+        h.extend_from_slice(&0u32.to_be_bytes());
+        h.extend_from_slice(compat);
+        h.extend_from_slice(b"avc1");
+        h
+    };
+    assert!(has_mp4_ftyp_header(&ftyp(b"isom", b"iso2")));
+    assert!(has_mp4_ftyp_header(&ftyp(b"mp42", b"isom")));
+    assert!(has_mp4_ftyp_header(&ftyp(b"M4V ", b"mp42")));
+    assert!(has_mp4_ftyp_header(&ftyp(b"dash", b"mp41")));
+
+    // Non-MP4 containers (EBML WebM/MKV, QuickTime `qt  `, RIFF/AVI, truncated) are rejected.
+    assert!(!has_mp4_ftyp_header(&[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(!has_mp4_ftyp_header(&ftyp(b"qt  ", b"qt  ")));
+    assert!(!has_mp4_ftyp_header(&ftyp(b"qt  ", b"isom")));
+    assert!(!has_mp4_ftyp_header(b"RIFF\x24\x00\x00\x00AVI LIST\x00\x00\x00\x00"));
+    assert!(!has_mp4_ftyp_header(b"short"));
+
+    // Odd-dimension re-encode fallback pads symmetrically to even H.264 dimensions.
+    let odd_rgb = vec![
+        10, 20, 30, 40, 50, 60, 70, 80, 90,
+        11, 21, 31, 41, 51, 61, 71, 81, 91,
+        12, 22, 32, 42, 52, 62, 72, 82, 92,
+    ];
+    let padded = pad_odd_bypass_rgb8(odd_rgb, 3, 3, 4, 4).unwrap();
+    assert_eq!(padded.len(), 4 * 4 * 3);
+    // Rightmost column replicates x=2, bottom row replicates y=2.
+    let px = |x: usize, y: usize| &padded[(y * 4 + x) * 3..(y * 4 + x + 1) * 3];
+    assert_eq!(px(3, 0), &[70, 80, 90]);
+    assert_eq!(px(3, 3), &[72, 82, 92]);
+}
+
+#[test]
+fn bypass_streams_staged_container_untouched_including_odd_dimensions() {
+    use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs, StagedMedia};
+    use crate::entrypoints::try_bypass_staged_video;
+
+    if !strassen_media::mux::ffmpeg_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+
+    // Generate even 1920x1080 MP4, odd 1921x1080 yuv444p MP4, below-target 640x360 MP4,
+    // and non-MP4 1920x1080 containers (QuickTime `.mov` + MKV/EBML) to verify container gating.
+    let even_mp4 = dir.path().join("even_1080p.mp4");
+    let odd_mp4 = dir.path().join("odd_1921x1080.mp4");
+    let small_mp4 = dir.path().join("small_480p.mp4");
+    let qt_mov = dir.path().join("quicktime_1080p.mov");
+    let ebml_mkv = dir.path().join("ebml_1080p.mkv");
+    for (path, size, pix_fmt) in [
+        (&even_mp4, "1920x1080", "yuv420p"),
+        (&odd_mp4, "1921x1080", "yuv444p"),
+        (&small_mp4, "640x360", "yuv420p"),
+        (&qt_mov, "1920x1080", "yuv420p"),
+        (&ebml_mkv, "1920x1080", "yuv420p"),
+    ] {
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-y", "-f", "lavfi", "-i",
+                &format!("testsrc=s={size}:r=24:d=0.125"),
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", pix_fmt,
+            ])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg failed generating {}", path.display());
+    }
+
+    let make_staged = |id: &str, path: &std::path::Path| -> StagedMedia {
+        let mut media = StagedMedia::new(id).unwrap();
+        let mut inputs = StagedInputs::new();
+        inputs.insert(ResolvedStagedMedia::from_path(
+            id,
+            MediaKind::Video,
+            path.to_path_buf(),
+        ));
+        media.resolve(id, MediaKind::Video, &inputs).unwrap();
+        media
+    };
+
+    let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
+    let eng = Engine::cpu(SmArch::Sm120);
+    let mut host = HostAuthorSession::open_for_cpu_test(Arc::clone(&eng), None, store).unwrap();
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&eng));
+    let mut env = harness.env();
+
+    // 1. Even 1920x1080 and odd 1921x1080 both bypass losslessly with byte-identical container output.
+    for (label, path, expected_w, expected_h) in [
+        ("even_1080p", &even_mp4, 1920u32, 1080u32),
+        ("odd_1921x1080", &odd_mp4, 1921u32, 1080u32),
+    ] {
+        let orig_bytes = std::fs::read(path).unwrap();
+        let staged = make_staged(label, path);
+        let opts = UpscaleOptions {
+            resolution: ResolutionTier::R1080p,
+            aspect_ratio: None,
+            ..UpscaleOptions::default()
+        };
+        let vid = host
+            .run_request(&mut env, 1, move |req| {
+                Box::pin(async move { try_bypass_staged_video(req, &staged, &opts, 42) })
+            })
+            .unwrap()
+            .unwrap_or_else(|| panic!("{label} should trigger lossless bypass"));
+        assert_eq!(vid.width(), expected_w, "{label} width");
+        assert_eq!(vid.height(), expected_h, "{label} height");
+        assert!(vid.frame_count() >= 1, "{label} frame_count");
+        let emitted = host
+            .artifact_store()
+            .lock()
+            .unwrap()
+            .resolve_video_encoded_bytes(&vid)
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            emitted, orig_bytes,
+            "{label} bypass output must be byte-for-byte identical to staged input"
+        );
+    }
+
+    // 2. Below-target 640x360 returns None so normal RelayVSR upscaling runs.
+    let small_staged = make_staged("small", &small_mp4);
+    let opts = UpscaleOptions::default();
+    let non_bypass = host
+        .run_request(&mut env, 1, move |req| {
+            Box::pin(async move { try_bypass_staged_video(req, &small_staged, &opts, 42) })
+        })
+        .unwrap();
+    assert!(non_bypass.is_none(), "640x360 must not bypass 1080p upscale");
+
+    // 3. Non-MP4 containers (QuickTime `.mov` `qt  ` and EBML `.mkv`) MUST NOT raw-bypass under
+    //    `media_type = "video/mp4"` — they return `None` so the caller transcodes cleanly to MP4.
+    for (label, path) in [("quicktime_mov", &qt_mov), ("ebml_mkv", &ebml_mkv)] {
+        let staged = make_staged(label, path);
+        let opts = UpscaleOptions::default();
+        let res = host
+            .run_request(&mut env, 1, move |req| {
+                Box::pin(async move { try_bypass_staged_video(req, &staged, &opts, 42) })
+            })
+            .unwrap();
+        assert!(
+            res.is_none(),
+            "{label} must not raw-bypass as video/mp4"
+        );
     }
 }

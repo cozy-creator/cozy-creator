@@ -107,6 +107,8 @@ pub(crate) struct Machines {
     pub(crate) lists: crate::prefetch::Lists,
     /// Whether state.db may hold an owed clean-up (`owed`): true at start, so the first answer looks; false once a look finds none.
     pub(crate) maybe_owed: std::sync::atomic::AtomicBool,
+    /// The encrypted projects whose earlier runs joined computers are asked to forget (`elsewhere`); true for one opened again meanwhile.
+    pub(crate) forgetting: Mutex<HashMap<String, bool>>,
     /// Moves when a machine becomes ready or ends: what plans re-plan on (cl-967).
     pub(crate) arrivals: tokio::sync::watch::Sender<u64>,
     /// Anonymous performance data: whether it's sent, and the reports waiting (cl-1006).
@@ -298,6 +300,7 @@ impl Machines {
             by_hand: Mutex::default(),
             lists: crate::prefetch::Lists::default(),
             maybe_owed: true.into(),
+            forgetting: Mutex::default(),
             arrivals: tokio::sync::watch::channel(0).0,
             reports,
             dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
@@ -516,7 +519,7 @@ impl Machines {
             self.local_row()?;
         }
         let rows = self.store().live_machines().map_err(internal)?;
-        let load = self.calcifer.machine_load().map_err(internal)?;
+        let load = self.calcifer.machine_load(false).map_err(internal)?;
         let mut machines = Vec::new();
         let listed = |r: &&MachineRow| r.state != MachineState::Ended && (here || r.kind != MachineKind::Local);
         for row in rows.iter().filter(listed) {
@@ -1137,18 +1140,35 @@ impl Machines {
         start.await.unwrap_or_else(|_| Err(Error::new(Kind::Internal, "machine_start_stopped", "Starting this computer's machine stopped unexpectedly.")))
     }
 
+    /// Takes what this computer's machine downloads for its graphics card: a row in the queue, as any download has (cl-1761), and its words.
+    pub(crate) fn for_the_card(self: &Arc<Self>) -> Arc<dyn Fn(Option<engine::ForTheCard>) + Send + Sync> {
+        let machines = Arc::downgrade(self);
+        let row = Mutex::new(None);
+        Arc::new(move |files: Option<engine::ForTheCard>| {
+            let Some(me) = machines.upgrade() else { return };
+            let mut row = lock(&row);
+            let Some(now) = &files else {
+                *row = None;
+                me.local.downloads.send_replace(None);
+                return me.calcifer.machine_changed();
+            };
+            let (name, what_for) = now.said();
+            if row.as_ref().is_none_or(|(listed, _)| *listed != name) {
+                let listed = crate::doing::Listed::of(me.calcifer.clone(), "local", None, wire::OperationKind::Download, name, now.total);
+                listed.stage(what_for);
+                *row = Some((name, listed));
+            }
+            if let Some((_, listed)) = &*row { listed.moved(now.done); }
+            me.local.downloads.send_replace(files);
+        })
+    }
+
     async fn start_local(self: &Arc<Self>) -> Result<(), Error> {
         if self.local_runs() {
             return Ok(());
         }
         let key = self.owner_key()?;
-        let machines = Arc::downgrade(self);
-        let downloads = Arc::new(move |words| {
-            if let Some(me) = machines.upgrade() {
-                me.local.downloads.send_replace(words);
-                me.calcifer.machine_changed();
-            }
-        });
+        let downloads = self.for_the_card();
         let starts = self.local.in_process().is_none();
         let started = self
             .local
@@ -1166,6 +1186,8 @@ impl Machines {
                 if starts {
                     let machines = Arc::downgrade(self);
                     machine.forget_gone(Arc::new(move |project| machines.upgrade().is_some_and(|me| crate::project::nowhere(me.store(), project))));
+                    let calcifer = Arc::downgrade(&self.calcifer);
+                    machine.keeps(Arc::new(move || calcifer.upgrade().and_then(|calcifer| calcifer.api.get()?.upgrade()).map(|api| api.projects.waited_for()).unwrap_or_default()));
                 }
                 self.put_local_in_process(endpoint, machine)
             }
@@ -1768,10 +1790,21 @@ impl Machines {
         self.picture_for(row, &[])
     }
 
+    /// Whether `name` is ready and runs nothing. What it's just stopping doesn't count (cl-1766): one look at the runs says both, or one
+    /// that ends between two would count as work.
+    pub(crate) fn idle(&self, name: &str) -> bool {
+        let picture = || {
+            let row = self.store().machine(name).map_err(internal)?;
+            let load = self.calcifer.machine_load(true).map_err(internal)?;
+            row.map(|row| self.picture_for_with_load(&row, &[], &load)).transpose()
+        };
+        picture().ok().flatten().is_some_and(|machine| machine.state == MachineState::Ready && machine.running == 0)
+    }
+
     /// The machine, its installs and downloads naming those of `projects`' own runs that wait on each: never another project's, nor a
     /// locked one's, which are counted (`operation`).
     pub(crate) fn picture_for(&self, row: &MachineRow, projects: &[String]) -> Result<Machine, Error> {
-        let load = self.calcifer.machine_load().map_err(internal)?;
+        let load = self.calcifer.machine_load(false).map_err(internal)?;
         self.picture_for_with_load(row, projects, &load)
     }
 
@@ -1824,7 +1857,7 @@ impl Machines {
             machine.state = MachineState::Ending;
             machine.reason = Some(reason);
         }
-        let (mut held, mut activity, mut queue) = (vec![], vec![], vec![]);
+        let (mut held, mut activity, mut finished, mut queue) = (vec![], vec![], vec![], vec![]);
         // Copied under the lock and worked out after it: a picture never holds up what a machine's Status says.
         let seen = lock(&self.seen).get(&row.name).map(|seen| Seen { frame: seen.frame.clone(), boot: seen.boot.clone(), attempt: seen.attempt.clone(), unreachable: seen.unreachable.clone(), silent: seen.silent.clone(), vouched: seen.vouched.clone(), unanswered: seen.unanswered, ..*seen });
         if let Some(seen) = seen {
@@ -1838,6 +1871,7 @@ impl Machines {
             });
             held = seen.frame.as_ref().map(|f| f.runs.clone()).unwrap_or_default();
             activity = seen.frame.as_ref().map(|f| f.activity.clone()).unwrap_or_default();
+            finished = seen.frame.as_ref().map(|f| f.finished.clone()).unwrap_or_default();
             queue = seen.frame.as_ref().and_then(|f| f.queue.clone()).unwrap_or_default();
             if row.kind == MachineKind::Local {
                 let followed = lock(&self.project_activity);
@@ -1850,7 +1884,7 @@ impl Machines {
             machine.attempt = seen.attempt;
         }
         if row.kind == MachineKind::Local {
-            let words = self.local.downloads.borrow().clone();
+            let words = self.local.downloads.borrow().as_ref().map(ToString::to_string);
             if words.is_some() || lock(&self.local.start).is_some() {
                 (machine.state, machine.boot) = (MachineState::Booting, words);
             }
@@ -1895,6 +1929,7 @@ impl Machines {
                     gpus,
                 });
             }
+            status.finished = finished.iter().filter_map(|operation| self.operation(&row.name, operation, projects, &[])).collect();
             status.activity = merged(activity).iter().filter_map(|operation| self.operation(&row.name, operation, projects, &waiters)).collect();
             // Every other client's runs there, as the machine says them (cl-1193): counted with this computer's.
             let packages = self.calcifer.packages();
@@ -2121,9 +2156,9 @@ impl Machines {
         );
         Some(wire::Operation {
             id:operation.id.clone(),kind:wire::OperationKind::of(&operation.kind),subject:operation.subject.clone(),release:operation.release.clone(),
-            components:operation.components.clone(),stage:operation.stage.clone(),bytes_done:operation.bytes_done,bytes_total:operation.bytes_total,
-            bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,
-            started_at_ms:operation.started_at_unix_ms,runs,names,unnamed,project,speculative,label,display_label,
+            components:operation.components.clone(),lane:operation.lane.clone(),stage:operation.stage.clone(),bytes_done:operation.bytes_done,bytes_total:operation.bytes_total,
+            bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,share:None,
+            started_at_ms:operation.started_at_unix_ms,ended_at_ms:Some(operation.ended_at_unix_ms).filter(|at|*at>0),used_ms:Some(operation.used_ms).filter(|at|*at>0),stops:false,runs,names,unnamed,project,speculative,label,display_label,
         })
     }
 
@@ -2832,7 +2867,7 @@ impl Machines {
 
     /// Places each job of Calcifer's queue, now, whenever one is created or returns to it, and whenever a machine appears, is
     /// ready, or answers again.
-    async fn place_runs(self: Arc<Self>) {
+    pub(crate) async fn place_runs(self: Arc<Self>) {
         let mut events = self.calcifer.subscribe();
         loop {
             {
@@ -2864,7 +2899,7 @@ impl Machines {
     /// What calls no function (a package's install or sync, a model's download, a warm set) has no finish to quote (cl-1244): it
     /// takes the first of its machines that takes work now (`placement::takes`), as the install of a run naming none does. A job
     /// every machine refuses for the request itself fails with that refusal, once.
-    async fn place_unplaced(self: &Arc<Self>) {
+    pub(crate) async fn place_unplaced(self: &Arc<Self>) {
         let unplaced = match self.calcifer.unplaced() {
             Ok(unplaced) => unplaced,
             Err(e) => return warn!("reading unplaced runs: {e}"),
@@ -2894,6 +2929,18 @@ impl Machines {
                 Ok(_) => continue,
                 Err(Unplaced::Waits(why)) => {
                     self.calcifer.waiting(&run.id, why);
+                    continue;
+                }
+                Err(Unplaced::Unable(why)) => {
+                    if !crate::project::taken_back(&api, &run) {
+                        self.calcifer.waiting(&run.id, why);
+                        continue;
+                    }
+                    let missed = self.calcifer.run_now(&run.id).and_then(|run| self.never_came(&run));
+                    let reason = wire::Reason { code: crate::project::UNSENT.into(), message: missed.map_or(why, |missed| missed.line), ..Default::default() };
+                    if let Err(e) = self.calcifer.fail(&run.id, reason) {
+                        warn!(run = %run.id, "{e}");
+                    }
                     continue;
                 }
                 Err(Unplaced::Never(reason)) => {
@@ -2948,7 +2995,7 @@ impl Machines {
     /// memory is capped: as in the render set, it runs only what names it (cl-920).
     fn fitting(&self, gpus: u32) -> Result<Option<String>, Error> {
         let store = self.store();
-        let load = self.calcifer.machine_load().map_err(internal)?;
+        let load = self.calcifer.machine_load(false).map_err(internal)?;
         let queues: Vec<(String, Vec<v1::Queued>)> =
             lock(&self.seen).iter().filter_map(|(name, seen)| Some((name.clone(), seen.frame.as_ref()?.queue.clone()?))).collect();
         let others: HashMap<String, u32> =
@@ -3705,6 +3752,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
             .unwrap_or(0),
         runs: vec![],
         activity: vec![],
+        finished: vec![],
         models: frame
             .models
             .iter()

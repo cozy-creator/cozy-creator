@@ -299,6 +299,11 @@ pub(crate) async fn bind(
     let positional = binder.read_terms(&inputs)?;
     binder.primary(positional)?;
     binder.loras()?;
+    for field in &callable.request.fields {
+        if let Some(value) = binder.document.get_mut(&field.name) {
+            needs::labels::each(&field.ty, value, &mut |_, prompt| needs::labels::respell(prompt));
+        }
+    }
     let mut files = binder.attach().await?;
     binder.fidelities()?;
     let tree_files = binder.trees(&mut files)?;
@@ -2235,6 +2240,7 @@ const PROMPT_REF_KEYS: &[&str] = &[
     "asset_type",
     "use_audio",
     "voice_owner",
+    "began_s",
     "metadata",
 ];
 

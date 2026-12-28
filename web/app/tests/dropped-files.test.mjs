@@ -54,6 +54,27 @@ const chat = { id: "t/chat", label: "Chat", name: "Chat", makes: "text", fields:
 const main = { output: "image", field: "image", path: "files/a.png", sha256: "aa".repeat(32), width: 64, height: 64 }
 const hero = { name: "hero", standing: "current", kind: "image", noun: "version", versions: 1, last_number: 1, prefixes: [{ number: 1, prefix: "aa", main }], version: 1, approved: 1, pinned: true, status: "", fields: { node_kind: "image" }, etag: "of hero", ...main }
 
+describe("A file dropped in New run", () => {
+  it("leaves the form without a word when it's stopped in the queue, and says why when it fails", async () => {
+    const { send } = await vite.ssrLoadModule("/src/panels/FileDrop.tsx")
+    const { moving, stopMoving } = await load("api/moving")
+    const row = async (held, meanwhile) => {
+      const told = []
+      const sending = send({ held }, picture("lantern.png"), new AbortController().signal, (change) => told.push(change))
+      await meanwhile?.()
+      assert.equal(await sending, undefined)
+      assert.equal(moving.get().length, 0)
+      return told.at(-1)
+    }
+    const stopped = async () => {
+      while (!moving.get().length) await settled(5)
+      assert.equal(stopMoving(moving.get()[0].id), true)
+    }
+    assert.equal(await row(() => new Promise(() => {}), stopped), null)
+    assert.equal((await row(async () => { throw new Error("There's no room") })).failed, "There's no room")
+  })
+})
+
 describe("While a dropped file is on its way to Calcifer", () => {
   let id, sent, drafts, uploads, refusal, called, machines, answered, worked, asked, away, outbox, store, placer, assets, client
   const gone = () => { if (away) throw new ApiError(0, { kind: "unavailable", code: "unreachable", message: "Cozy isn't answering" }) }

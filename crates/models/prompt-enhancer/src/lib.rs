@@ -31,14 +31,19 @@ use cozy_model_catalog::models::{prompt_enhancer, qwen3_5, qwen4};
 use cozy_plugin_spec::StagedInputs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use strassen::author::OperationOutputKind;
 use strassen::prelude::*;
+use strassen_model::child_call::{
+    ChildCallEnvelope, ChildCallResponse, LlmAskChildOp, build_child_model_override,
+    has_child_spool, llm_ask_child_op, llm_ask_schema_hash,
+};
 use strassen_model::{
-    EntrypointPrepareHints, Result as ModelResult, SPOOL_DIR_RESOURCE_KEY,
-    STAGED_INPUTS_RESOURCE_KEY, TextBatchOutput, TypedEntrypointPackage, TypedPrepareCtx,
+    EntrypointPrepareHints, Result as ModelResult, STAGED_INPUTS_RESOURCE_KEY,
+    TypedEntrypointPackage, TypedPrepareCtx,
 };
 
-pub use image_cap::{CappedImage, ENHANCE_IMAGE_MAX_EDGE, SavedChildFile, cap_image_file};
+pub use image_cap::{
+    CappedImage, ENHANCE_IMAGE_MAX_EDGE, SavedChildFile, cap_image_file, cap_image_for_child,
+};
 pub use official::{
     DEFAULT_FALLBACK_GUIDE, NativeUnwrapResult, OfficialPlan, default_qwen4_checkpoint,
     format_official_prompts, resolve_guide, resolve_official_plan, split_target_model,
@@ -80,107 +85,20 @@ impl WireSchema for EnhanceOutput {
             ],
         })
     }
-
-    fn wire_output_kind() -> OperationOutputKind {
-        OperationOutputKind::Structured
-    }
-
-    fn wire_output_selector() -> Option<&'static str> {
-        None
-    }
-}
-
-/// Child `_/qwen4/ask` / `_/qwen3.5/ask` serving-envelope request encoded for `Engine::calls`.
-#[derive(Clone, Debug, Serialize)]
-struct ChildAskEnvelope {
-    #[serde(rename = "__cozy_serving_envelope__")]
-    envelope: bool,
-    payload: Value,
-    models: Value,
-    #[serde(rename = "__cozy_saved__", skip_serializing_if = "Vec::is_empty")]
-    saved: Vec<SavedChildFile>,
-}
-
-/// Child `_/qwen4/ask` / `_/qwen3.5/ask` wire response document (`{ texts, finish_reason }`).
-#[derive(Clone, Debug, Default, Deserialize)]
-struct ChildAskResponse {
-    #[serde(default)]
-    texts: Vec<String>,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    finish_reason: Option<String>,
-}
-
-impl ChildAskResponse {
-    fn raw_text(&self) -> &str {
-        self.texts
-            .first()
-            .map(String::as_str)
-            .or(self.text.as_deref())
-            .unwrap_or_default()
-    }
-}
-
-fn encode_child_ask(env: &ChildAskEnvelope) -> std::result::Result<String, String> {
-    serde_json::to_string(env).map_err(|e| e.to_string())
-}
-
-fn no_output_selector() -> Option<&'static str> {
-    None
-}
-
-fn compute_llm_ask_schema_hash<I: cozy_plugin_spec::ModelInputs>(package: &'static str) -> u64 {
-    let probe_in = strassen::__private::PayloadSchemaProbe::<I>(std::marker::PhantomData);
-    let probe_out =
-        strassen::__private::OutputSchemaProbe::<TextBatchOutput>(std::marker::PhantomData);
-    use strassen::__private::{
-        ModelInputsPayloadSchema as _, WireSchemaOutputProbe as _,
-    };
-    let input_schema = (&probe_in).input_schema();
-    let media_roles = (&probe_in).media_roles();
-    let defaults = (&probe_in).defaults();
-    let output_kind = (&probe_out).output_kind();
-    let output_schema = (&probe_out).output_schema();
-    let output_selector = (&probe_out).output_selector();
-    strassen::__private::compute_wire_schema_hash(
-        package,
-        "ask",
-        &input_schema,
-        output_kind,
-        &output_schema,
-        output_selector,
-        &media_roles,
-        &defaults,
-        &[],
-    )
 }
 
 /// Exact wire-schema compatibility hash matching `qwen_lm::qwen4_ops::ASK`.
 pub fn qwen4_ask_schema_hash() -> u64 {
-    compute_llm_ask_schema_hash::<qwen4::AskInput>("_/qwen4")
+    llm_ask_schema_hash::<qwen4::AskInput>("_/qwen4")
 }
 
 /// Exact wire-schema compatibility hash matching `qwen_lm::qwen3_5_ops::ASK`.
 pub fn qwen3_5_ask_schema_hash() -> u64 {
-    compute_llm_ask_schema_hash::<qwen3_5::AskInput>("_/qwen3.5")
+    llm_ask_schema_hash::<qwen3_5::AskInput>("_/qwen3.5")
 }
 
-const QWEN4_ASK_OP: Operation<ChildAskEnvelope, ChildAskResponse> = Operation::__from_macro(
-    "_/qwen4",
-    "ask",
-    qwen4_ask_schema_hash,
-    encode_child_ask,
-    no_output_selector,
-);
-
-const QWEN3_5_ASK_OP: Operation<ChildAskEnvelope, ChildAskResponse> = Operation::__from_macro(
-    "_/qwen3.5",
-    "ask",
-    qwen3_5_ask_schema_hash,
-    encode_child_ask,
-    no_output_selector,
-);
+const QWEN4_ASK_OP: LlmAskChildOp = llm_ask_child_op("_/qwen4", qwen4_ask_schema_hash);
+const QWEN3_5_ASK_OP: LlmAskChildOp = llm_ask_child_op("_/qwen3.5", qwen3_5_ask_schema_hash);
 
 /// Prepared staged image paths extracted once at prepare/resolve time.
 #[derive(Clone, Debug, Default)]
@@ -189,59 +107,49 @@ struct PreparedEnhance {
     staged_paths: Vec<(String, PathBuf)>,
 }
 
+fn de_lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    Ok(Option::<Value>::deserialize(d)?.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+#[derive(Default, Deserialize)]
+struct RawCanonicalMedia {
+    #[serde(default, deserialize_with = "de_lenient")]
+    slot: Option<usize>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    role: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    label: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    asset: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    description: Option<String>,
+}
+
 fn parse_canonical_media(raw_media: &[Value]) -> Vec<CanonicalMedia> {
-    let mut out = Vec::with_capacity(raw_media.len());
-    for (idx, item) in raw_media.iter().enumerate() {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let slot = obj
-            .get("slot")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(idx + 1);
-        let role = obj
-            .get("role")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("reference")
-            .to_owned();
-        let kind = obj
-            .get("kind")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("image")
-            .to_owned();
-        let label = obj
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let asset = obj
-            .get("asset")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_owned();
-        let description = obj
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        out.push(CanonicalMedia {
-            slot,
-            role,
-            kind,
-            label,
-            asset,
-            description,
-        });
-    }
-    out
+    let trim_nonempty = |opt: Option<String>| {
+        opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    };
+    raw_media
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            item.is_object()
+                .then(|| serde_json::from_value::<RawCanonicalMedia>(item.clone()).ok())
+                .flatten()
+                .map(|raw| CanonicalMedia {
+                    slot: raw.slot.filter(|&v| v > 0).unwrap_or(idx + 1),
+                    role: trim_nonempty(raw.role).unwrap_or_else(|| "reference".to_owned()),
+                    kind: trim_nonempty(raw.kind).unwrap_or_else(|| "image".to_owned()),
+                    label: raw.label.unwrap_or_default(),
+                    asset: raw.asset.map(|s| s.trim().to_owned()).unwrap_or_default(),
+                    description: trim_nonempty(raw.description),
+                })
+        })
+        .collect()
 }
 
 fn collect_ordered_image_digests(input: &prompt_enhancer::EnhanceInput, media: &[CanonicalMedia]) -> Vec<String> {
@@ -318,49 +226,6 @@ fn lookup_staged_path(
         .map(PathBuf::from)
 }
 
-fn build_models_override(checkpoint: &str, loras: &[String]) -> Value {
-    let mut entry = Map::new();
-    if !checkpoint.trim().is_empty() {
-        entry.insert("ref".into(), Value::String(checkpoint.trim().to_owned()));
-    }
-    if !loras.is_empty() {
-        let lora_items: Vec<Value> = loras
-            .iter()
-            .filter_map(|raw| {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    return None;
-                }
-                let stripped = trimmed.split_once('=').map_or(trimmed, |(_, rhs)| rhs.trim());
-                let (model_ref, strength) = match stripped.rsplit_once(',') {
-                    Some((r, s)) => match s.trim().parse::<f64>() {
-                        Ok(val) => (r.trim(), Some(val)),
-                        Err(_) => (stripped, None),
-                    },
-                    None => (stripped, None),
-                };
-                if model_ref.is_empty() {
-                    return None;
-                }
-                let mut obj = Map::new();
-                obj.insert("ref".into(), Value::String(model_ref.to_owned()));
-                if let Some(val) = strength {
-                    obj.insert("strength".into(), json!(val));
-                }
-                Some(Value::Object(obj))
-            })
-            .collect();
-        if !lora_items.is_empty() {
-            entry.insert("lora".into(), Value::Array(lora_items));
-        }
-    }
-    if entry.is_empty() {
-        json!({})
-    } else {
-        json!({ "model": Value::Object(entry) })
-    }
-}
-
 fn check_finish_reason(finish_reason: Option<&str>) -> Result<()> {
     if let Some(reason) = finish_reason
         && (reason.eq_ignore_ascii_case("length") || reason.eq_ignore_ascii_case("capacity"))
@@ -403,41 +268,81 @@ fn append_inferable_params_addendum(guide: &str, specs: &[InferableParamSpec]) -
 
 /// Whether `text` holds the asked-for object or a part of it, however it's quoted.
 fn holds_envelope(text: &str) -> bool {
-    let after = |key: &str| text.match_indices(key).any(|(at, _)| text[at + key.len()..].trim_start().starts_with(':'));
-    text.contains("{\"") || text.contains("{'") || [r#""prompt""#, "'prompt'", r#""params""#, "'params'"].into_iter().any(after)
+    official::holds_json_envelope(text, &["prompt", "params"])
 }
 
-/// The prompt and the sanitized `params` of a structured reply. Plain text without any such object is the prompt as it
-/// stands. Anything else gives `""`, a failed rewrite: no JSON in a prompt, and no word fished out of a sentence.
-fn parse_qwen4_structured_reply(raw: &str, specs: &[InferableParamSpec]) -> (String, BTreeMap<String, Value>) {
+fn extract_structured_reply_fields(
+    reply: &Map<String, Value>,
+    specs: &[InferableParamSpec],
+) -> std::result::Result<(String, BTreeMap<String, Value>), &'static str> {
+    let prompt = reply
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("enhancer returned a JSON object without a non-empty string \"prompt\"")?
+        .to_owned();
+    let params = (reply
+        .get("params")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten())
+    .filter_map(|(key, value)| {
+        let spec = specs.iter().find(|spec| spec.name == *key)?;
+        Some((key.clone(), sanitize_param_value(value, spec)?))
+    })
+    .collect();
+    Ok((prompt, params))
+}
+
+/// The prompt and the sanitized `params` of a structured reply. Tries strict full-string JSON
+/// first, then falls back to `extract_last_json_object_with_any_key` when Qwen-4 wraps a valid
+/// structured envelope (`{"prompt": "...", "params": {...}}`) in brief prose. Plain text without
+/// any JSON envelope is returned as-is; anything else is rejected as a failed rewrite so raw JSON
+/// never leaks into diffusion models and stray `{"prompt": "..."}` quotes inside prose sentences
+/// are never fished out as prompts.
+fn parse_qwen4_structured_reply(
+    raw: &str,
+    specs: &[InferableParamSpec],
+) -> std::result::Result<(String, BTreeMap<String, Value>), &'static str> {
     let cleaned = api::think::strip_think_blocks(raw);
     let text = strip_markdown_fence(&cleaned);
-    let Ok(Value::Object(reply)) = serde_json::from_str::<Value>(text) else {
-        let prompt = if holds_envelope(text) { String::new() } else { raw.to_owned() };
-        return (prompt, BTreeMap::new());
-    };
-    let prompt = reply.get("prompt").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let params = (reply.get("params").and_then(Value::as_object).into_iter().flatten())
-        .filter_map(|(key, value)| {
-            let spec = specs.iter().find(|spec| spec.name == *key)?;
-            Some((key.clone(), sanitize_param_value(value, spec)?))
-        })
-        .collect();
-    (prompt, params)
+    if let Ok(Value::Object(reply)) = serde_json::from_str::<Value>(text) {
+        return extract_structured_reply_fields(&reply, specs);
+    }
+    if let Some(reply) = api::param_inference::extract_last_json_object_with_any_key(text, &["prompt"])
+        && reply.get("params").is_some_and(Value::is_object)
+    {
+        return extract_structured_reply_fields(&reply, specs);
+    }
+    if holds_envelope(text) {
+        return Err("enhancer returned a malformed JSON envelope");
+    }
+    Ok((raw.to_owned(), BTreeMap::new()))
 }
 
-/// What the second request for a rewrite says after the guide.
-const ONCE_MORE: &str = "Your last answer could not be used. Answer with the finished prompt alone, in the format above. No notes, no analysis, nothing in bold, no negative prompt. Keep every media label, and word for word what the user put in quotation marks.";
+/// What the second request for a plain-text rewrite says after the guide.
+const ONCE_MORE_PLAIN: &str = "Your last answer could not be used. Answer with the finished prompt alone, in the format above. No notes, no analysis, nothing in bold, no negative prompt. Keep every media label, and word for word what the user put in quotation marks.";
+
+/// What the second request for a structured JSON rewrite says after the guide.
+const ONCE_MORE_STRUCTURED: &str = "Your last answer could not be used. Respond with ONLY the single valid JSON object {\"prompt\": \"...\", \"params\": {...}} matching the schema above (no markdown fences, no commentary, no notes, no analysis, nothing in bold, no negative prompt). Inside `prompt`, keep every required media label and word for word what the user put in quotation marks.";
+
+fn retry_reason(err: &AuthorError) -> &str {
+    match err {
+        AuthorError::InvalidOp { detail, .. } => detail.as_str(),
+        _ => "invalid rewrite output",
+    }
+}
 
 /// The prompt of Qwen4's `answer` to `canonical`, if a render can go by it, and the settings that `specs` ask for.
-fn usable(canonical: &CanonicalPrompt, answer: &ChildAskResponse, specs: &[InferableParamSpec]) -> Result<(String, BTreeMap<String, Value>)> {
+fn usable(canonical: &CanonicalPrompt, answer: &ChildCallResponse, specs: &[InferableParamSpec]) -> Result<(String, BTreeMap<String, Value>)> {
     let unusable = |detail: String| AuthorError::InvalidOp { op: "enhance_invalid".into(), detail };
     check_finish_reason(answer.finish_reason.as_deref())?;
     let raw = answer.raw_text();
     let (prompt, params) = match specs {
         [] => (raw.to_owned(), BTreeMap::new()),
         _ if api::think::has_unclosed_think_block(raw) => return Err(unusable("enhancer returned an unclosed <think> block".into())),
-        _ => parse_qwen4_structured_reply(raw, specs),
+        _ => parse_qwen4_structured_reply(raw, specs).map_err(|why| unusable(why.to_owned()))?,
     };
     let prompt = validate_enhanced_output(canonical, &prompt).map_err(|why| unusable(why.to_string()))?;
     if holds_notes(&prompt) {
@@ -465,12 +370,8 @@ pub mod ops {
             let wrong = best.as_ref().map(|(_, wrong)| wrong.clone()).unwrap_or_default();
             let mut payload = divide::asked(&input.prompt, &input.segments, &input.pictures, &wrong);
             payload.insert("seed".into(), attempt.into());
-            let env = ChildAskEnvelope {
-                envelope: true,
-                payload: Value::Object(payload),
-                models: build_models_override(checkpoint, &[]),
-                saved: vec![],
-            };
+            let env = ChildCallEnvelope::new(Value::Object(payload))
+                .with_models(build_child_model_override("model", checkpoint, &[]));
             let reply = req.spawn(QWEN4_ASK_OP, env).await?;
             let read = check_finish_reason(reply.finish_reason.as_deref()).map_err(|why| why.to_string())
                 .and_then(|()| divide::answered(reply.raw_text(), &input.prompt, input.segments.len(), &input.pictures));
@@ -535,16 +436,16 @@ pub mod ops {
         let raw_image_digests = collect_ordered_image_digests(&input, &media);
         let prepared = req.prepared::<PreparedEnhance>();
         let host_staged = req.host_resource::<StagedInputs>(STAGED_INPUTS_RESOURCE_KEY);
-        let spool_dir = req.host_resource::<PathBuf>(SPOOL_DIR_RESOURCE_KEY);
+        let has_spool = has_child_spool(req);
 
         let mut capped_images: Vec<String> = Vec::with_capacity(raw_image_digests.len());
         let mut saved_files: Vec<SavedChildFile> = Vec::new();
         for digest in raw_image_digests {
-            if let (Some(path), Some(spool)) = (
-                lookup_staged_path(&digest, prepared.as_deref(), host_staged.as_deref()),
-                spool_dir.as_deref(),
-            ) {
-                match cap_image_file(&path, &digest, spool, ENHANCE_IMAGE_MAX_EDGE) {
+            if has_spool
+                && let Some(path) =
+                    lookup_staged_path(&digest, prepared.as_deref(), host_staged.as_deref())
+            {
+                match cap_image_for_child(req, &path, &digest, ENHANCE_IMAGE_MAX_EDGE) {
                     Ok(capped) => {
                         capped_images.push(capped.digest);
                         if let Some(saved) = capped.saved {
@@ -655,12 +556,9 @@ pub mod ops {
             }
             api::builtins::plain_sampling(plan.target, &mut payload);
 
-            let env = ChildAskEnvelope {
-                envelope: true,
-                payload: Value::Object(payload),
-                models: build_models_override(&plan.checkpoint, &plan.loras),
-                saved: saved_files,
-            };
+            let env = ChildCallEnvelope::new(Value::Object(payload))
+                .with_models(build_child_model_override("model", &plan.checkpoint, &plan.loras))
+                .with_saved(saved_files);
             let resp = match plan.target {
                 "qwen3.5/ask" | "_/qwen3.5/ask" => req.spawn(QWEN3_5_ASK_OP, env).await?,
                 "qwen4/ask" | "_/qwen4/ask" => req.spawn(QWEN4_ASK_OP, env).await?,
@@ -696,7 +594,24 @@ pub mod ops {
                         aspect_ratio: None,
                     }
                 }
-                other => unwrap_native_output_structured(other, raw),
+                other => {
+                    let res = unwrap_native_output_structured(other, raw);
+                    let expects_json = matches!(
+                        other,
+                        cozy_plugin_spec::NativeOutputUnwrapSpec::JsonField(_)
+                            | cozy_plugin_spec::NativeOutputUnwrapSpec::LastJsonObject { .. }
+                    );
+                    if expects_json
+                        && res.prompt.is_empty()
+                        && !api::think::strip_think_blocks(raw).trim().is_empty()
+                    {
+                        return Err(AuthorError::InvalidOp {
+                            op: "enhance_invalid".into(),
+                            detail: "official enhancer returned a malformed JSON envelope".into(),
+                        });
+                    }
+                    res
+                }
             };
             let prompt = validate_enhanced_output(&canonical, &unwrapped.prompt).map_err(|why| {
                 AuthorError::InvalidOp {
@@ -758,16 +673,30 @@ pub mod ops {
             }
             api::builtins::plain_sampling("qwen4/ask", &mut payload);
 
-            // A rewrite that can't be used is asked for once more, and told what counts. Another seed alone gave the same notes again.
-            let mut unusable = None;
-            for system in [system.clone(), format!("{system}\n\n{ONCE_MORE}")] {
-                payload.insert("system".into(), Value::String(system));
-                let env = ChildAskEnvelope {
-                    envelope: true,
-                    payload: Value::Object(payload.clone()),
-                    models: build_models_override(&checkpoint, &input.loras),
-                    saved: saved_files.clone(),
-                };
+            // A rewrite that can't be used is asked for once more, with the concise reason and a
+            // perturbed seed, while preserving the active plain vs structured JSON contract.
+            let base_seed = payload.get("seed").and_then(Value::as_u64).unwrap_or(0);
+            let mut unusable: Option<AuthorError> = None;
+            for attempt in 0..2u64 {
+                if attempt == 0 {
+                    payload.insert("system".into(), Value::String(system.clone()));
+                    payload.insert("seed".into(), json!(base_seed));
+                } else {
+                    let retry_guidance = if inferable_specs.is_empty() {
+                        ONCE_MORE_PLAIN
+                    } else {
+                        ONCE_MORE_STRUCTURED
+                    };
+                    let why = unusable.as_ref().map_or("invalid rewrite", retry_reason);
+                    payload.insert(
+                        "system".into(),
+                        Value::String(format!("{system}\n\n{retry_guidance} Reason: {why}.")),
+                    );
+                    payload.insert("seed".into(), json!(base_seed.wrapping_add(attempt)));
+                }
+                let env = ChildCallEnvelope::new(Value::Object(payload.clone()))
+                    .with_models(build_child_model_override("model", &checkpoint, &input.loras))
+                    .with_saved(saved_files.clone());
                 match usable(&canonical, &req.spawn(QWEN4_ASK_OP, env).await?, &inferable_specs) {
                     Ok((prompt, params)) => {
                         return Ok(EnhanceOutput {
@@ -808,7 +737,9 @@ mod tests {
     use strassen::author::{
         CancelToken, ChildDispatcher, OperationRegistry, PendingChild,
     };
-    use strassen_model::{HostAuthorSession, LocalRunHarness, PrepareMeta};
+    use strassen_model::{
+        HostAuthorSession, LocalRunHarness, PrepareMeta, SPOOL_DIR_RESOURCE_KEY,
+    };
 
     use super::*;
 
@@ -862,7 +793,13 @@ mod tests {
                 schema_hash,
                 payload: parsed,
             });
-            let again = self.captured.lock().unwrap().last().is_some_and(|call| call.payload["payload"]["system"].as_str().is_some_and(|system| system.ends_with(ONCE_MORE)));
+            let again = self.captured.lock().unwrap().last().is_some_and(|call| {
+                call.payload["payload"]["system"]
+                    .as_str()
+                    .is_some_and(|system| {
+                        system.contains(ONCE_MORE_PLAIN) || system.contains(ONCE_MORE_STRUCTURED)
+                    })
+            });
             let response = self.response.lock().unwrap();
             let body = response.get("again").filter(|_| again).unwrap_or(&response).to_string();
             Ok(PendingChild::ready(call_index, child_cancel, Ok(body)))
@@ -976,7 +913,7 @@ mod tests {
         assert_eq!(calls[0].module, "_/qwen4");
         assert_eq!(calls[0].export, "ask");
         assert_eq!(calls[0].schema_hash, qwen4_ask_schema_hash());
-        assert_eq!(calls[0].payload["__cozy_serving_envelope__"], json!(true));
+        assert_eq!(calls[0].payload[strassen_model::child_call::SERVING_ENVELOPE_MARKER], json!(true));
         assert_eq!(calls[0].payload["payload"]["thinking"], json!(false));
         assert_eq!(calls[0].payload["payload"]["max_edge"], json!(1024));
         assert!(
@@ -986,7 +923,7 @@ mod tests {
                 .contains("<Picture 1>")
         );
         // Verify oversized 2048x1024 image was capped at 1024 px and attached via __cozy_saved__.
-        let saved = calls[0].payload["__cozy_saved__"]
+        let saved = calls[0].payload[strassen_model::child_call::SERVING_SAVED_KEY]
             .as_array()
             .expect("resized image must be passed via __cozy_saved__");
         assert_eq!(saved.len(), 1);
@@ -1103,7 +1040,8 @@ mod tests {
 
     #[test]
     fn build_models_override_preserves_component_qualified_loras() {
-        let out = build_models_override(
+        let out = build_child_model_override(
+            "model",
             "org/base@0.1.0",
             &[
                 "model=org/lora-weighted@0.1.0,0.75".into(),
@@ -1126,6 +1064,42 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn parse_canonical_media_preserves_lenient_defaults_and_trimming() {
+        let parsed = parse_canonical_media(&[
+            json!("not-an-object"),
+            json!({
+                "slot": 0,
+                "role": "  ",
+                "kind": 42,
+                "label": " <Picture 2> ",
+                "asset": "  sha256:abcd  ",
+                "description": "   "
+            }),
+            json!({
+                "slot": 7,
+                "role": " edit ",
+                "kind": " video ",
+                "label": "<Video 1>",
+                "asset": "sha256:ef01",
+                "description": "  walking dog  "
+            }),
+        ]);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].slot, 2);
+        assert_eq!(parsed[0].role, "reference");
+        assert_eq!(parsed[0].kind, "image");
+        assert_eq!(parsed[0].label, " <Picture 2> ");
+        assert_eq!(parsed[0].asset, "sha256:abcd");
+        assert_eq!(parsed[0].description, None);
+        assert_eq!(parsed[1].slot, 7);
+        assert_eq!(parsed[1].role, "edit");
+        assert_eq!(parsed[1].kind, "video");
+        assert_eq!(parsed[1].label, "<Video 1>");
+        assert_eq!(parsed[1].asset, "sha256:ef01");
+        assert_eq!(parsed[1].description.as_deref(), Some("walking dog"));
     }
 
     #[test]
@@ -1215,13 +1189,32 @@ mod tests {
             assert!(utf8_out.params.is_empty());
         }
 
+        // 2c. Prose-wrapped valid structured JSON envelope (`{"prompt": ..., "params": {...}}`)
+        //     extracts cleanly on Attempt 1 without falling into retry.
+        for prose_wrapped in [
+            r#"Here is the enhanced prompt: {"prompt":"A wide alpine sunset at dusk.","params":{"aspect_ratio":"16:9"}}"#,
+            r#"{"prompt":"A wide alpine sunset at dusk.","params":{"aspect_ratio":"16:9"}} Note: {chose wide framing}"#,
+        ] {
+            let (wrapped_ok, wrapped_calls) = run_enhance_with_mock(
+                req.clone(),
+                StagedInputs::new(),
+                dir.path().to_path_buf(),
+                json!({ "texts": [prose_wrapped], "finish_reason": "stop" }),
+            );
+            let wrapped_out: EnhanceOutput =
+                serde_json::from_value(wrapped_ok.expect("prose-wrapped JSON parses on Attempt 1"))
+                    .unwrap();
+            assert_eq!(wrapped_calls.len(), 1);
+            assert_eq!(wrapped_out.prompt, "A wide alpine sunset at dusk.");
+            assert_eq!(wrapped_out.params.get("aspect_ratio"), Some(&json!("16:9")));
+        }
+
         // 3. Anything else that holds the object or a part of it is a failed rewrite, never a prompt.
         for bad in [
             r#"{"prompt":"A wide sunset.","params":{"aspect_ratio":"16:9""#,
             r#"{"params":{"aspect_ratio":"16:9"}}"#,
             "```json\n{\"prompt\": broken}\n```",
             r#"{"prompt":{"summary":"A wide sunset."},"params":{}}"#,
-            r#"{"prompt":"A wide sunset.","params":{}} Note: {chose wide framing}"#,
             r#"Enhanced result: {"prompt":"A wide sunset.","params":{"duration_s":10"#,
             r#"Enhanced result: {"pro"#,
             "{'prompt': 'A wide sunset.', 'params': {'duration_s': 10}}",
@@ -1244,19 +1237,136 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let notes = "1.  **Analyze the Request:**\n    *   **User Prompt:** \"a red moth\"\n\nA red moth on black velvet.";
         let ask = |again: &str| {
-            let request = json!({"prompt": "a red moth", "target_model": "flux.3-klein/image"});
+            let request = json!({"prompt": "a red moth", "target_model": "flux.3-klein/image", "seed": 41});
             let (answer, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), json!({"texts": [notes], "finish_reason": "stop", "again": {"texts": [again], "finish_reason": "stop"}}));
             (answer.map(|answer| serde_json::from_value::<EnhanceOutput>(answer).unwrap().prompt), calls)
         };
         let (prompt, calls) = ask("A red moth rests on black velvet.");
         assert_eq!(prompt.unwrap(), "A red moth rests on black velvet.");
-        let mut second = calls[1].payload.clone();
-        let system = second["payload"]["system"].as_str().unwrap().strip_suffix(ONCE_MORE).expect("told what counts").trim_end().to_owned();
-        second["payload"]["system"] = json!(system);
-        assert_eq!((calls.len(), &second), (2, &calls[0].payload));
+        assert_eq!(calls.len(), 2);
+        let second_sys = calls[1].payload["payload"]["system"].as_str().unwrap();
+        assert!(second_sys.contains(ONCE_MORE_PLAIN));
+        assert!(
+            second_sys.contains("Reason: enhancer returned its notes on the way to a prompt."),
+            "retry prompt must include concise rejection reason: {second_sys}"
+        );
+        assert_eq!(calls[0].payload["payload"]["seed"], json!(41));
+        assert_eq!(calls[1].payload["payload"]["seed"], json!(42));
         let (prompt, calls) = ask(notes);
         assert!(prompt.is_err());
         assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn structured_retry_preserves_json_schema_passes_reason_and_perturbs_seed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "a wide panoramic alpine valley at sunrise",
+            "target_model": "qwen-image-2/image",
+            "seed": 7,
+            "inferable_params": [{
+                "name": "aspect_ratio",
+                "type": "aspect_ratio",
+                "min_ratio": 0.0625,
+                "max_ratio": 16.0
+            }]
+        });
+        let (ok, calls) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["{\"prompt\": \"truncated"],
+                "finish_reason": "stop",
+                "again": {
+                    "texts": ["{\"prompt\":\"A sweeping wide panoramic sunrise over an alpine valley.\",\"params\":{\"aspect_ratio\":\"16:9\"}}"],
+                    "finish_reason": "stop"
+                }
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("structured retry must succeed")).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(out.prompt, "A sweeping wide panoramic sunrise over an alpine valley.");
+        assert_eq!(out.params.get("aspect_ratio"), Some(&json!("16:9")));
+        let retry_sys = calls[1].payload["payload"]["system"].as_str().unwrap();
+        assert!(
+            retry_sys.contains(ONCE_MORE_STRUCTURED),
+            "structured retry must use structured JSON guidance: {retry_sys}"
+        );
+        assert!(
+            !retry_sys.contains(ONCE_MORE_PLAIN),
+            "structured retry must NOT contradict JSON schema with plain-text-only ONCE_MORE_PLAIN"
+        );
+        assert!(
+            retry_sys.contains("Reason: enhancer returned a malformed JSON envelope."),
+            "structured retry must include concise rejection reason: {retry_sys}"
+        );
+        assert_eq!(calls[0].payload["payload"]["seed"], json!(7));
+        assert_eq!(calls[1].payload["payload"]["seed"], json!(8));
+    }
+
+    #[test]
+    fn enhance_official_minimax_h3_image_extracts_aspect_ratio_recovers_quotes_and_rejects_broken_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "a storefront sign saying OPEN at dusk",
+            "mode": "official",
+            "target_model": "minimax-h3-image/generate",
+            "inferable_params": [{
+                "name": "aspect_ratio",
+                "type": "aspect_ratio",
+                "min_ratio": 0.42857142857142855,
+                "max_ratio": 2.3333333333333335
+            }]
+        });
+
+        // 1. Loose quote recovery + target_aspect_ratio extraction in Official mode.
+        let (ok, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["<think>plan</think>{\"expanded_caption\": \"A glowing storefront sign reading \"OPEN\" at dusk.\", \"target_aspect_ratio\": \"16:9\"}"],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("loose typography quotes recover cleanly")).unwrap();
+        assert_eq!(out.prompt, r#"A glowing storefront sign reading "OPEN" at dusk."#);
+        assert_eq!(out.params.get("aspect_ratio"), Some(&json!("16:9")));
+
+        // 2. Irrecoverably broken JSON envelope is rejected as malformed JSON (never leaked raw).
+        let (err, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["{\"expanded_caption\": \"Truncated caption without closing"],
+                "finish_reason": "stop"
+            }),
+        );
+        let err_msg = err.expect_err("broken official JSON envelope must fail cleanly").to_string();
+        assert!(
+            err_msg.contains("malformed JSON envelope"),
+            "expected malformed JSON diagnostic, got {err_msg}"
+        );
+
+        // 3. Think-only response still reports empty output (not malformed JSON).
+        let (empty_err, _) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["<think>only reasoning</think>   "],
+                "finish_reason": "stop"
+            }),
+        );
+        let empty_msg = empty_err.expect_err("think-only official response must fail").to_string();
+        assert!(
+            empty_msg.contains("empty output"),
+            "think-only response must report empty output, got {empty_msg}"
+        );
     }
 
     #[test]

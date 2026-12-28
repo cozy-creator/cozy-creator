@@ -338,8 +338,8 @@ impl Store {
         self.room_made(incoming, 0, For::Files)
     }
 
-    /// `make_room` for a model's bytes. On a disk this store shares (`share_disk`) only what nobody chose goes for them: cut fetches'
-    /// partials, guesses, derived pages, and what nothing refers to.
+    /// `make_room` for a model's bytes. On a disk this store shares (`share_disk`) what nobody chose goes for them (cut fetches'
+    /// partials, guesses, derived pages, what nothing refers to), and then the models that go unasked, if they make the room.
     pub fn make_room_for_model(&self, incoming: u64) -> Result<Collected> {
         self.room_made(incoming, self.models_leave(), For::Model)
     }
@@ -403,6 +403,7 @@ impl Store {
             .iter()
             .map(|lane| RoomLane {
                 name: lane.name(&names),
+                names: lane.names(&names),
                 used: lane.used,
                 holders: holders
                     .iter()
@@ -470,6 +471,8 @@ pub struct Room {
 /// holds/leases keep it (0: a root no process ending lets go).
 pub struct RoomLane {
     pub name: String,
+    /// All that it's called; none: a run's files.
+    pub names: BTreeSet<String>,
     pub used: SystemTime,
     pub holders: BTreeSet<u32>,
     digests: BTreeSet<String>,
@@ -667,7 +670,7 @@ mod tests {
         let file = store.put_bytes(b"a run's file").unwrap();
         used(&file, &[&file]);
         let left = store.put_bytes(b"what nothing refers to").unwrap();
-        store.share_disk(room_on(dir.path()).unwrap().0 + (1 << 30), |model| model == "org/stays");
+        store.share_disk(room_on(dir.path()).unwrap().0 + (1 << 30), Duration::MAX, |model| model == "org/stays");
         let held = || [&chosen, &stays, &guessed, &file, &left].map(|object| store.holds(object));
 
         let coming = ObjectRef::of(b"another model");
@@ -679,6 +682,65 @@ mod tests {
         assert_eq!(went(store.make_room_for_model(coming.length).unwrap()), ["org/guessed@1.0.0 bf16"]);
         assert_eq!(held(), [true, true, false, false, false]);
         assert_eq!(went(store.collect(u64::MAX, Duration::ZERO, false, For::Person).unwrap()).len(), 2);
+    }
+
+    /// On a disk its models share, none goes for another that wouldn't fit all the same, only what nobody chose, and other writes don't mind
+    /// what models leave free. For one that fits then, the model unused longest goes, never one used lately, one that stays by any of its
+    /// names, one that frees next to nothing, or a run's file (cl-1762).
+    #[test]
+    fn on_a_shared_disk_only_old_models_go_for_another() {
+        const DAY: Duration = Duration::from_secs(86_400);
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
+        let used = |digests: &[&ObjectRef], days: u32| {
+            let at = fs::FileTimes::new().set_modified(SystemTime::now() - days * DAY);
+            let records = digests.iter().map(|digest| store.root().join("uses").join(&digest.sha256)).filter(|record| record.exists());
+            records.for_each(|record| platform::durable::set_times(&record, at).unwrap());
+        };
+        let names = |name: &str, tree: &ObjectRef| {
+            store.update_ref(name, |_| {
+                let mut model = Model::new(name);
+                model.set_lane("1.0.0", "bf16", tree.clone());
+                Some(model)
+            }).unwrap();
+        };
+        let model = |name: &str, bytes: &str, days: u32| {
+            let weights = store.put_bytes(&bytes.repeat(1 << 13).into_bytes()).unwrap();
+            let label = store.put_bytes(name.as_bytes()).unwrap();
+            let header = crate::format::Header::new(vec![weights.clone(), label.clone()], None, vec![], Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = store.put_tree(&crate::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+            names(name, &tree);
+            store.used(&header.sha256, [&header, &weights, &label, &tree]).unwrap();
+            used(&[&header, &tree], days);
+            (weights, label, header, tree)
+        };
+        let [stays, lately, older, old] = [("org/stays", 90), ("org/lately", 3), ("org/older", 40), ("org/old", 20)].map(|(name, days)| model(name, name, days));
+        names("zzz/its-other-name", &stays.3);
+        used(&[&stays.2, &stays.3], 90);
+        let release_before = model("org/lately-before", "org/lately", 60);
+        let file = store.put_bytes(&vec![7; 1 << 16]).unwrap();
+        store.used(&file.sha256, [&file]).unwrap();
+        used(&[&file], 90);
+        let left = store.put_bytes(b"what nothing refers to").unwrap();
+        store.share_disk(room_on(dir.path()).unwrap().0 + (1 << 30), 14 * DAY, |model| model == "org/stays");
+        let held = || [&stays.0, &lately.0, &release_before.1, &older.0, &old.0, &file, &left].map(|object| store.holds(object));
+
+        let coming = ObjectRef::of(b"another model");
+        assert!(matches!(store.partial_of_model(&coming), Err(super::super::Error::Low { incoming: 13, .. })));
+        assert!(store.make_room_for_model(coming.length).unwrap().evicted.is_empty());
+        assert_eq!(held(), [true, true, true, true, true, true, false]);
+        drop(store.partial(&coming).unwrap());
+
+        let went = |need, room_for| store.collect(need, Duration::ZERO, false, room_for).unwrap().evicted.into_iter().map(|model| model.name).collect::<Vec<_>>();
+        assert_eq!(went(older.0.length, For::Model), ["org/older@1.0.0 bf16"]);
+        assert_eq!(held(), [true, true, true, false, true, true, false]);
+        store.upkeep(&|| Ok(1)).unwrap();
+        assert_eq!(held(), [true, true, true, false, true, false, false], "for a file or a checkpoint that's opened only files go");
+        assert_eq!(went(old.0.length, For::Model), ["org/old@1.0.0 bf16"]);
+        assert!(went(old.0.length, For::Model).is_empty());
+        assert_eq!(held(), [true, true, true, false, false, false, false]);
+        assert_eq!(went(stays.0.length, For::Person), ["zzz/its-other-name@1.0.0 bf16"]);
     }
 
     /// Two that would fit alone and not together: one comes, however close they ask. One that was cut has its room still.
@@ -697,7 +759,7 @@ mod tests {
         drop(open);
         assert_eq!(store.set_aside(&cut), (0, SIZE));
         assert!(store.cut().unwrap() >= SIZE);
-        store.share_disk(room_on(dir.path()).unwrap().0 - SIZE - SIZE / 2, |_| true);
+        store.share_disk(room_on(dir.path()).unwrap().0 - SIZE - SIZE / 2, Duration::MAX, |_| true);
 
         let together = std::sync::Barrier::new(8);
         let come = std::thread::scope(|scope| {

@@ -35,6 +35,7 @@ pub mod image;
 pub mod image_ops;
 pub mod mask;
 pub mod mux;
+pub mod place;
 pub mod rational;
 pub mod resize;
 pub mod signs;
@@ -93,7 +94,7 @@ pub use edit_frame::{
 };
 pub use edit_preserve::{
     KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_FEATHER_FRACTION,
-    KEEP_GLOBAL_FRACTION, KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_UPSCALE,
+    KEEP_GLOBAL_FRACTION, KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_MOVE, KEEP_MAX_UPSCALE,
     KEEP_MEASURE_SIDE, KEEP_MIN_STILL, KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E,
     KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig, Kept, SourceImage, blend_outpaint_mask_rgb8,
     is_transparent, keep_unchanged, keep_unchanged_with_config, paste_original_rgba8,
@@ -116,7 +117,8 @@ pub use image::{
     merge_rgb8_and_alpha_to_rgba8, nchw_f32_to_rgb8, planar_bf16_neg1_pos1_to_rgba8,
     plane_extrema_u8, probe_bytes, probe_file, probe_jpeg_orientation_file, rgb8_to_nchw_f32,
     rgb8_to_nchw_imagenet, rgb8_to_nchw_neg1_1, rgb8_to_rgba8,
-    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, rgba8_has_transparency, rgba8_to_nchw_neg1_1,
+    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, rgb_or_rgba_bytes_to_planar_f16_neg1_pos1,
+    rgba8_has_transparency, rgba8_to_nchw_neg1_1,
     rgba8_to_rgb8,
     split_rgba8_to_rgb_and_alpha, try_decode_ppm_p6, write_image_rgb,
 };
@@ -153,6 +155,7 @@ pub use mux::{
     apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
     ffmpeg_passthrough_args, ffmpeg_picture_demuxer, ffmpeg_supports_fps_mode, ffmpeg_vfr_args,
     ffprobe_available, mux_rgb8_mp4_bytes, mux_video_with_source_audio,
+    transcode_mp4_video_copy_audio,
 };
 #[cfg(feature = "ffmpeg")]
 pub use splice::{SpliceAt, Spliced, splice_video};
@@ -163,7 +166,8 @@ pub use resize::{
     downsample_rgb8_max_pixels, fit_crop_rgba8_to_grid, fit_cropped_grid_dims,
     fit_pad_rgba8_to_grid, fit_padded_grid_dims, fit_resize_rgba8_lanczos, letterbox_rgb8,
     pad_rgb8, pad_rgba8, replicate_pad_nchw_f32, resize_area_chw_f32,
-    resize_bicubic_interleaved_f32, resize_bicubic_rgb8, resize_bilinear_planes_f32,
+    resize_bicubic_interleaved_f32, resize_bicubic_rgb8, resize_bilinear_plane_u8,
+    resize_bilinear_planes_f32,
     resize_bilinear_rgb8, resize_cover_crop_bicubic_interleaved_f32,
     resize_cover_crop_lanczos3_chw_f32, resize_cover_crop_plane_u8, resize_cover_crop_rgb8,
     resize_cover_crop_rgba8, resize_lanczos3_chw_f32, resize_lanczos3_plane_u8,
@@ -172,14 +176,14 @@ pub use resize::{
 };
 pub use tiling::{
     AxisTilePlan, CausalTemporalDecodePlan, CausalTemporalEncodePlan, CausalTemporalWindow,
-    LatentStats, MAX_MEDIA_RAYON_THREADS, Rgb8FrameChunk, TemporalFadeMode, TileGridPlan,
+    LatentStats, MAX_MEDIA_RAYON_THREADS, Rgb8FrameChunk, TemporalFadeMode, TileGridPlan, TileNumbers, TileRow,
     blend_f32, blend_temporal_windows, compute_tile_ranges, concat_axis_f32,
     crossfade_rgb8_overlap, denormalize_bf16_ncthw_bytes_to_rgb8_frames,
     denormalize_ncthw_to_rgb8_frames, f16_bits_to_f32, f32_to_f16_bits, linear_blend_weights,
     media_cpu_thread_budget, media_cpu_thread_budget_for, mirror_extend_slice,
     normalize_rgb8_frames_to_ncthw, pad_temporal_latents_f32, round_trip_f16_f32,
     round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, split_tiles_aligned,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, temporal_blend_weights,
+    stitch_tiles_f32, temporal_blend_weights,
     tile_feather_1d, tile_spans_1d, with_bounded_media_pool,
 };
 pub use video::{
@@ -190,20 +194,21 @@ pub use video::{
 #[cfg(feature = "ffmpeg")]
 pub use video::{
     decode_audio_file_stereo_f32, decode_audio_file_stereo_f32_max_seconds,
-    decode_video_file_packed_rgb8_with_audio, decode_video_file_resampled_rgb8,
-    decode_video_file_rgb8_with_audio,
+    decode_audio_file_stereo_f32_range, decode_video_file_packed_rgb8_with_audio,
+    decode_video_file_resampled_rgb8, decode_video_file_rgb8_with_audio,
 };
 pub use video_composite::{
     VIDEO_COMPOSITE_BLUR_SIGMA, VIDEO_COMPOSITE_CHANGED_DELTA_E, VIDEO_COMPOSITE_COLOR_EMA_RADIUS,
     VIDEO_COMPOSITE_GLOBAL_CHANGED_FRACTION, VIDEO_COMPOSITE_GLOBAL_RELIGHT_CHROMA,
     VIDEO_COMPOSITE_GLOBAL_RELIGHT_DELTA_E, VIDEO_COMPOSITE_GROW_FRACTION,
     VIDEO_COMPOSITE_MAX_CHUNK_BYTES, VIDEO_COMPOSITE_MAX_EDITED_MATTE_FRACTION,
-    VIDEO_COMPOSITE_MAX_STILL_HALF_RESIDUAL_DE,
-    VIDEO_COMPOSITE_MAX_UPSCALE_TO_GEN, VIDEO_COMPOSITE_MEASURE_SIDE,
-    VIDEO_COMPOSITE_MIN_EDGE_CORR, VIDEO_COMPOSITE_MIN_STILL_FRACTION,
+    VIDEO_COMPOSITE_MAX_STILL_HALF_RESIDUAL_DE, VIDEO_COMPOSITE_MAX_UPSCALE_TO_GEN,
+    VIDEO_COMPOSITE_MEASURE_SIDE, VIDEO_COMPOSITE_MIN_EDGE_CORR,
+    VIDEO_COMPOSITE_MIN_STILL_FRACTION, VIDEO_COMPOSITE_NEAR_MATCH_STRETCH_TOLERANCE,
     VIDEO_COMPOSITE_RATIO_TOLERANCE, VIDEO_COMPOSITE_STILL_DELTA_E,
     VIDEO_COMPOSITE_TEMPORAL_MASK_RADIUS, VideoCompositeConfig, VideoCompositeReport,
     VideoSourceAlignment, choose_composite_chunk_frames, composite_video_rgb8_frames,
+    recommended_source_alignment,
 };
 #[cfg(feature = "ffmpeg")]
 pub use video_composite::composite_video_files;

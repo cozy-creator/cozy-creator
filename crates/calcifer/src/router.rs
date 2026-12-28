@@ -1376,92 +1376,6 @@ fn router_model_name(backend: &VlmBackend) -> Option<String> {
     }
 }
 
-/// Infers `(capability, style)` hints from media kind, prompt text, and mentions when not supplied
-/// explicitly by the caller.
-pub(crate) fn infer_capability_and_style(
-    node_kind: &str,
-    original_prompt: &str,
-    mentions: &[RouteMention],
-) -> (String, Option<String>) {
-    let constraints = analyze_constraints(original_prompt, mentions);
-    let kind = node_kind.trim().to_ascii_lowercase();
-    let capability = if constraints.wants_upscale {
-        "upscale"
-    } else if kind == "video" {
-        if constraints.has_first_frame || constraints.has_last_frame {
-            "i2v"
-        } else if constraints.has_edit {
-            "edit"
-        } else {
-            "t2v"
-        }
-    } else if constraints.has_edit {
-        "edit"
-    } else if mentions.iter().any(|m| !m.kind.eq_ignore_ascii_case("unknown")) {
-        "ref"
-    } else {
-        "t2i"
-    };
-
-    let lower = original_prompt.to_ascii_lowercase();
-    let is_nsfw = ["nsfw", "nude", "explicit", "erotic"]
-        .iter()
-        .any(|kw| lower.contains(kw));
-    let is_anime = [
-        "anime",
-        "manga",
-        "cel-shaded",
-        "cel shaded",
-        "danbooru",
-        "waifu",
-        "chibi",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw));
-    let is_typo = ["poster", "typography", "logo", "title card", "signage", "banner"]
-        .iter()
-        .any(|kw| lower.contains(kw));
-    let is_illus = [
-        "illustration",
-        "watercolor",
-        "oil painting",
-        "concept art",
-        "comic book",
-        "storybook",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw));
-    let is_real = [
-        "photoreal",
-        "photograph",
-        "cinematic",
-        "realistic",
-        "portrait",
-        "35mm",
-        "editorial",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw));
-
-    let style = if is_nsfw && is_anime {
-        Some("nsfw-anime".to_owned())
-    } else if is_nsfw {
-        Some("nsfw-realistic".to_owned())
-    } else if is_anime {
-        Some("anime".to_owned())
-    } else if is_typo {
-        Some("typography".to_owned())
-    } else if is_illus {
-        Some("illustration".to_owned())
-    } else if is_real {
-        Some("realistic".to_owned())
-    } else {
-        None
-    };
-
-    (capability.to_owned(), style)
-}
-
 /// Strips CR/LF control characters from Hub-sourced metadata before interpolating into the
 /// single-line prompt digest so untrusted tags/triggers cannot inject fake digest sections.
 fn sanitize_digest_token(raw: &str) -> String {
@@ -2087,18 +2001,6 @@ mod tests {
     }
 
     #[test]
-    fn infer_capability_and_style_handles_image_and_video_prompts() {
-        let (cap, style) = infer_capability_and_style("image", "anime magical girl portrait", &[]);
-        assert_eq!(cap, "t2i");
-        assert_eq!(style.as_deref(), Some("anime"));
-
-        let (vcap, vstyle) =
-            infer_capability_and_style("video", "cinematic tracking shot <first-frame:hero>", &[]);
-        assert_eq!(vcap, "i2v");
-        assert_eq!(vstyle.as_deref(), Some("realistic"));
-    }
-
-    #[test]
     fn raw_route_decision_tolerates_null_loras_and_params_and_rejects_nonfinite_shape() {
         let raw_nulls = r#"{
           "tool": "sdxl/image",
@@ -2149,8 +2051,6 @@ mod tests {
             asset_type: None,
             description: None,
         }];
-        let (cap, _) = infer_capability_and_style("image", "A portrait in <style> lighting", &unknown_style);
-        assert_eq!(cap, "t2i");
 
         let unknown_edit = vec![RouteMention {
             key: "deleted".into(),
@@ -2159,8 +2059,7 @@ mod tests {
             asset_type: None,
             description: None,
         }];
-        let (edit_cap, _) = infer_capability_and_style("image", "<edit:deleted> warm sunset", &unknown_edit);
-        assert_eq!(edit_cap, "t2i");
+        assert!(!analyze_constraints("<edit:deleted> warm sunset", &unknown_edit).has_edit);
 
         let tools = builtin_tools_with_cozy();
         let entries = sample_entries();

@@ -15,6 +15,7 @@
 //!   linear feather blending so even 4K clips decode effortlessly under a 6 GiB VRAM cap.
 
 use strassen::author::{Before, CausalConv3d, PreNorm};
+use strassen::exec::WeightEncoding;
 use strassen::exec::graph::{AccumulationMask, PrecisionReq};
 use strassen::prelude::*;
 use strassen::toolkit::noise::Noise;
@@ -24,6 +25,10 @@ use strassen_model::tiled_vae::{
 };
 
 use crate::config::{SeedVr2VaeConfig, VAE_COMPONENT_NAME};
+
+/// Lazy BF16 fallback slot for SeedVR2's 3D Causal VAE (`cr-709`), mounted with `0 B` host RAM
+/// via `CheckpointWeightStore::mount_cast_slot` and invoked only if an FP16 tile overflows.
+pub const VAE_BF16_FALLBACK_SLOT: &str = "vae_bf16";
 
 /// Maximum spatial tile width/height in latent pixels (`64 * 8 = 512` RGB px; `64 * 64 = 4096`)
 /// for single-slice (`MemoryState::Disabled`) encodes/decodes.
@@ -144,10 +149,12 @@ fn causal_conv<'g>(
 fn encoder_conv_in<'g>(vae: &Ops<'g>, state: &mut CausalConvState<'g>, x: Value<'g>, out_c: usize) -> AuthorResult<Value<'g>> {
     let key = "encoder.conv_in";
     let x = vae.permute(x, &[0, 2, 3, 4, 1])?;
-    let first = vae.slice(x, 1, 0, 1)?;
     let x = match state.kept(key)? {
         Some(kept) => vae.concat(&[kept, x], 1)?,
-        None => vae.concat(&[first, first, x], 1)?,
+        None => {
+            let first = vae.slice(x, 1, 0, 1)?;
+            vae.concat(&[first, first, x], 1)?
+        }
     };
     let keep = state.keep(3, 1);
     if keep > 0 {
@@ -228,6 +235,7 @@ fn mid_block<'g>(
 /// in ONE fused `req.compute_many` graph (with on-device causal conv3d cache passed in/out).
 async fn encode_slice<'r>(
     req: &mut Request<'r>,
+    slot: &str,
     cfg: &SeedVr2VaeConfig,
     cache: &mut CausalConvCache<'r>,
     x_slice: Tensor<'r>,
@@ -240,10 +248,11 @@ async fn encode_slice<'r>(
         Vec::new()
     };
     let cfg_c = cfg.clone();
+    let slot_owned = slot.to_owned();
     let inputs = (x_slice, prev);
     let mut outs = req
         .compute_many(&inputs, move |ops, (xv, prev_vals)| {
-            let vae = ops.slot(VAE_COMPONENT_NAME)?;
+            let vae = ops.slot(&slot_owned)?;
             let mut state = CausalConvState::new(memory_state, prev_vals);
             let g = cfg_c.norm_num_groups;
             let eps = cfg_c.norm_eps;
@@ -295,6 +304,7 @@ async fn encode_slice<'r>(
 /// in ONE fused `req.compute_many` graph (with on-device causal conv3d cache passed in/out).
 async fn decode_slice<'r>(
     req: &mut Request<'r>,
+    slot: &str,
     cfg: &SeedVr2VaeConfig,
     cache: &mut CausalConvCache<'r>,
     z_slice: Tensor<'r>,
@@ -307,10 +317,11 @@ async fn decode_slice<'r>(
         Vec::new()
     };
     let cfg_c = cfg.clone();
+    let slot_owned = slot.to_owned();
     let inputs = (z_slice, prev);
     let mut outs = req
         .compute_many(&inputs, move |ops, (zv, prev_vals)| {
-            let vae = ops.slot(VAE_COMPONENT_NAME)?;
+            let vae = ops.slot(&slot_owned)?;
             let mut state = CausalConvState::new(memory_state, prev_vals);
             let g = cfg_c.norm_num_groups;
             let eps = cfg_c.norm_eps;
@@ -382,21 +393,196 @@ async fn decode_slice<'r>(
     Ok(out)
 }
 
+/// Verify every element in a VAE encode/decode float buffer is finite, returning an explicit
+/// diagnostic error instead of silently letting a single FP16 `NaN`/`Inf` slip through
+/// `clamp(-30.0, 20.0)` and poison downstream color correction into a solid black frame (`cr-711`).
+pub(crate) fn ensure_finite_vae_slice(vals: &[f32], stage: &str) -> AuthorResult<()> {
+    let mut bad_count = 0usize;
+    let mut first_bad: Option<(usize, f32)> = None;
+    for (idx, &v) in vals.iter().enumerate() {
+        if !v.is_finite() {
+            bad_count += 1;
+            if first_bad.is_none() {
+                first_bad = Some((idx, v));
+            }
+        }
+    }
+    if let Some((first_idx, first_val)) = first_bad {
+        return Err(AuthorError::Strassen(strassen::Error::Runtime(format!(
+            "seedvr2 {stage} produced {bad_count}/{} non-finite values (first at index {first_idx}: {first_val})",
+            vals.len()
+        ))));
+    }
+    Ok(())
+}
+
 /// How far a pass over all tiles is, one slice of time after another: a single tile of a long video can take minutes.
-struct Slices {
+pub(crate) struct Slices {
     done: usize,
     total: usize,
 }
 
 impl Slices {
-    fn of(total: usize) -> Self {
+    pub(crate) fn of(total: usize) -> Self {
         Self { done: 0, total }
     }
 
-    fn next(&mut self, req: &mut Request<'_>) {
-        self.done += 1;
-        req.count(self.done, self.total, "slices");
+    fn report_at(&self, req: &mut Request<'_>, offset: usize) {
+        req.count((self.done + offset).min(self.total), self.total, "slices");
     }
+
+    fn advance(&mut self, count: usize) {
+        self.done = (self.done + count).min(self.total);
+    }
+}
+
+/// Encode one complete spatial tile across all causal temporal slices in `dtype` on `slot`,
+/// returning `Ok(None)` if any slice produces a non-finite (`NaN`/`±Inf`) value so the caller can
+/// cleanly retry the entire tile from slice 0 in `BF16` with a fresh causal cache.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn encode_spatial_tile<'r>(
+    req: &mut Request<'r>,
+    slot: &str,
+    dtype: DType,
+    cfg: &SeedVr2VaeConfig,
+    pixels_cthw_f32: &[f32],
+    t: usize,
+    h: usize,
+    w: usize,
+    py0: usize,
+    ph: usize,
+    px0: usize,
+    pw: usize,
+    t_lat: usize,
+    th_lat: usize,
+    tw_lat: usize,
+    t_ranges: &[(usize, usize, MemoryState)],
+    slices: &Slices,
+) -> AuthorResult<Option<Vec<f32>>> {
+    let c2 = 2 * cfg.latent_channels;
+    let mut tile_post = vec![0.0_f32; c2 * t_lat * th_lat * tw_lat];
+    let mut cache = CausalConvCache::default();
+    let mut lat_t_off = 0usize;
+    for (si, &(t0, t1, mstate)) in t_ranges.iter().enumerate() {
+        req.check_cancelled()?;
+        let st_len = t1 - t0;
+        let mut slice_buf = vec![0.0_f32; 3 * st_len * ph * pw];
+        for ch in 0..3 {
+            for ti in 0..st_len {
+                let src_t = t0 + ti;
+                for dy in 0..ph {
+                    let src_off = ((ch * t + src_t) * h + (py0 + dy)) * w + px0;
+                    let dst_off = ((ch * st_len + ti) * ph + dy) * pw;
+                    slice_buf[dst_off..dst_off + pw]
+                        .copy_from_slice(&pixels_cthw_f32[src_off..src_off + pw]);
+                }
+            }
+        }
+        let x_dev = req
+            .import(HostTensor::from_f32_as(
+                &slice_buf,
+                [1, 3, st_len, ph, pw],
+                dtype,
+            )?)
+            .await?;
+        let z_dev = encode_slice(req, slot, cfg, &mut cache, x_dev, mstate).await?;
+        let z_t = z_dev.shape()[2];
+        let z_host = req.readback(&z_dev).await?;
+        drop(z_dev);
+        if !z_host.is_finite() {
+            return Ok(None);
+        }
+        let z_f32 = z_host.to_f32()?;
+        for ch in 0..c2 {
+            for ti in 0..z_t {
+                let dst_t = lat_t_off + ti;
+                let src_off = (ch * z_t + ti) * th_lat * tw_lat;
+                let dst_off = (ch * t_lat + dst_t) * th_lat * tw_lat;
+                tile_post[dst_off..dst_off + th_lat * tw_lat]
+                    .copy_from_slice(&z_f32[src_off..src_off + th_lat * tw_lat]);
+            }
+        }
+        lat_t_off += z_t;
+        slices.report_at(req, si + 1);
+    }
+    debug_assert_eq!(lat_t_off, t_lat);
+    Ok(Some(tile_post))
+}
+
+/// Decode one complete spatial tile across all causal temporal slices in `dtype` on `slot`,
+/// returning `Ok(None)` if any slice produces a non-finite (`NaN`/`±Inf`) pixel so the caller can
+/// cleanly retry the entire tile from slice 0 in `BF16` with a fresh causal cache.
+#[allow(clippy::too_many_arguments)]
+async fn decode_spatial_tile<'r>(
+    req: &mut Request<'r>,
+    slot: &str,
+    dtype: DType,
+    cfg: &SeedVr2VaeConfig,
+    tile_z: &[f32],
+    tile_sh: &[usize],
+    t_out: usize,
+    ph: usize,
+    pw: usize,
+    t_ranges: &[(usize, usize, MemoryState)],
+    slices: &Slices,
+) -> AuthorResult<Option<Vec<f32>>> {
+    let mut tile_rgb = vec![0.0_f32; 3 * t_out * ph * pw];
+    let mut cache = CausalConvCache::default();
+    let mut rgb_t_off = 0usize;
+    let frame_hw = ph * pw;
+    for (si, &(t0, t1, mstate)) in t_ranges.iter().enumerate() {
+        req.check_cancelled()?;
+        let (z_sub, z_sub_sh) = slice_axis_f32(tile_z, tile_sh, 2, t0, t1 - t0).map_err(|e| {
+            AuthorError::InvalidShape {
+                op: "vae_decode_video".into(),
+                detail: e.to_string(),
+            }
+        })?;
+        let z_dev = req
+            .import(HostTensor::from_f32_as(&z_sub, z_sub_sh, dtype)?)
+            .await?;
+        let y_dev = decode_slice(req, slot, cfg, &mut cache, z_dev, mstate).await?;
+        let y_t = y_dev.shape()[2];
+        let y_host = req.readback(&y_dev).await?;
+        drop(y_dev);
+        if !y_host.is_finite() {
+            return Ok(None);
+        }
+        let y_f32 = y_host.to_f32()?;
+        for ch in 0..3 {
+            let src_off = ch * y_t * frame_hw;
+            let dst_off = (ch * t_out + rgb_t_off) * frame_hw;
+            tile_rgb[dst_off..dst_off + y_t * frame_hw]
+                .copy_from_slice(&y_f32[src_off..src_off + y_t * frame_hw]);
+        }
+        rgb_t_off += y_t;
+        slices.report_at(req, si + 1);
+    }
+    debug_assert_eq!(rgb_t_off, t_out);
+    Ok(Some(tile_rgb))
+}
+
+/// What `tile` makes in FP16; if a value overflows there or cuDNN doesn't take one of its convolutions, what it makes in BF16, from
+/// its beginning. `tile` gets the slot and its type, and gives `None` for values that aren't finite.
+pub(crate) async fn in_fp16_or_bf16<'r, T>(
+    req: &mut Request<'r>,
+    probe_key: &str,
+    op: &str,
+    tile: impl AsyncFn(&mut Request<'r>, &str, DType) -> AuthorResult<Option<T>>,
+) -> AuthorResult<T> {
+    let not_finite = |detail: &str| AuthorError::InvalidOp { op: op.to_owned(), detail: format!("SeedVR2 CausalVideoVAE produced non-finite values {detail}") };
+    let declined = match tile(req, VAE_COMPONENT_NAME, DType::Fp16).await {
+        Ok(Some(made)) => return Ok(made),
+        Ok(None) => None,
+        Err(err) if err.is_declined() => Some(err),
+        Err(err) => return Err(err),
+    };
+    if req.weight_encoding(Some(VAE_BF16_FALLBACK_SLOT), probe_key) != Some(WeightEncoding::Bf16) {
+        return Err(declined.unwrap_or_else(|| not_finite("in FP16 (no BF16 fallback slot mounted)")));
+    }
+    let why = declined.map_or_else(|| "a value isn't finite".to_owned(), |err| err.to_string());
+    tracing::warn!("{op}: a tile doesn't work in FP16, {why}; it runs again in BF16");
+    tile(req, VAE_BF16_FALLBACK_SLOT, DType::Bf16).await?.ok_or_else(|| not_finite("in both FP16 and BF16"))
 }
 
 /// Encode `[3, T, H, W]` `f32` pixels in `[-1, 1]` into a scaled `[T_lat, H_lat, W_lat, C_lat]`
@@ -504,52 +690,22 @@ pub async fn vae_encode_video<'r>(
             let px0 = lx0 * vs;
             let pw = tw_lat * vs;
 
-            let mut cache = CausalConvCache::default();
-            let mut lat_t_off = 0usize;
-            for &(t0, t1, mstate) in &t_ranges {
-                req.check_cancelled()?;
-                let st_len = t1 - t0;
-                let mut slice_buf = vec![0.0_f32; 3 * st_len * ph * pw];
-                for ch in 0..3 {
-                    for ti in 0..st_len {
-                        let src_t = t0 + ti;
-                        for dy in 0..ph {
-                            let src_off = ((ch * t + src_t) * h + (py0 + dy)) * w + px0;
-                            let dst_off = ((ch * st_len + ti) * ph + dy) * pw;
-                            slice_buf[dst_off..dst_off + pw]
-                                .copy_from_slice(&pixels_cthw_f32[src_off..src_off + pw]);
+            let tile_post = in_fp16_or_bf16(req, "encoder.conv_in.weight", "vae_encode_video", async |req, slot, dtype| {
+                encode_spatial_tile(req, slot, dtype, cfg, pixels_cthw_f32, t, h, w, py0, ph, px0, pw, t_lat, th_lat, tw_lat, &t_ranges, &slices).await
+            })
+            .await?;
+            slices.advance(t_ranges.len());
+            for ch in 0..c2 {
+                for ti in 0..t_lat {
+                    for (dy, &wy_v) in wy.iter().enumerate().take(th_lat) {
+                        let src_row = ((ch * t_lat + ti) * th_lat + dy) * tw_lat;
+                        let dst_row = ((ch * t_lat + ti) * h_lat + (ly0 + dy)) * w_lat + lx0;
+                        for (dx, &wx_v) in wx.iter().enumerate().take(tw_lat) {
+                            posterior[dst_row + dx] += tile_post[src_row + dx] * (wy_v * wx_v);
                         }
                     }
                 }
-                let x_dev = req
-                    .import(HostTensor::from_f32_as(
-                        &slice_buf,
-                        [1, 3, st_len, ph, pw],
-                        DType::Fp16,
-                    )?)
-                    .await?;
-                let z_dev = encode_slice(req, cfg, &mut cache, x_dev, mstate).await?;
-                let z_sh = z_dev.shape();
-                let z_t = z_sh[2];
-                let z_f32 = req.readback(&z_dev).await?.to_f32()?;
-                drop(z_dev);
-
-                for ch in 0..c2 {
-                    for ti in 0..z_t {
-                        let dst_t = lat_t_off + ti;
-                        for (dy, &wy_v) in wy.iter().enumerate().take(th_lat) {
-                            let src_row = ((ch * z_t + ti) * th_lat + dy) * tw_lat;
-                            let dst_row = ((ch * t_lat + dst_t) * h_lat + (ly0 + dy)) * w_lat + lx0;
-                            for (dx, &wx_v) in wx.iter().enumerate().take(tw_lat) {
-                                posterior[dst_row + dx] += z_f32[src_row + dx] * (wy_v * wx_v);
-                            }
-                        }
-                    }
-                }
-                lat_t_off += z_t;
-                slices.next(req);
             }
-            debug_assert_eq!(lat_t_off, t_lat);
 
             for (dy, &wy_v) in wy.iter().enumerate().take(th_lat) {
                 let row = (ly0 + dy) * w_lat + lx0;
@@ -575,9 +731,20 @@ pub async fn vae_encode_video<'r>(
                     let idx_m = ((ch * t_lat + ti) * h_lat + y) * w_lat + x;
                     let idx_lv = (((ch + c_lat) * t_lat + ti) * h_lat + y) * w_lat + x;
                     let mean = posterior[idx_m] * inv_w;
-                    let logvar = (posterior[idx_lv] * inv_w).clamp(-30.0, 20.0);
+                    let raw_logvar = posterior[idx_lv] * inv_w;
+                    if !mean.is_finite() || !raw_logvar.is_finite() {
+                        return Err(AuthorError::Strassen(strassen::Error::Runtime(format!(
+                            "seedvr2 vae_encode_video posterior non-finite at ch={ch} t={ti} y={y} x={x} (mean={mean}, logvar={raw_logvar})"
+                        ))));
+                    }
+                    let logvar = raw_logvar.clamp(-30.0, 20.0);
                     let std = (0.5 * logvar).exp();
                     let sample = (mean + std * post_noise[idx_m]) * scale;
+                    if !sample.is_finite() {
+                        return Err(AuthorError::Strassen(strassen::Error::Runtime(format!(
+                            "seedvr2 vae_encode_video sampled non-finite latent at ch={ch} t={ti} y={y} x={x}"
+                        ))));
+                    }
                     let dst = ((ti * h_lat + y) * w_lat + x) * c_lat + ch;
                     latent_thwc[dst] = sample;
                 }
@@ -627,6 +794,7 @@ pub async fn vae_decode_video<'r>(
             ),
         });
     }
+    ensure_finite_vae_slice(latent_thwc_f32, "vae_decode_video (input latent)")?;
     let t_out = (t_lat - 1) * vt + 1;
     let h_out = h_lat * vs;
     let w_out = w_lat * vs;
@@ -701,34 +869,11 @@ pub async fn vae_decode_video<'r>(
         async |req, slices, tile_z, tile_sh| {
             let (th_lat, tw_lat) = (tile_sh[3], tile_sh[4]);
             let (ph, pw) = (th_lat * vs, tw_lat * vs);
-            let mut tile_rgb = vec![0.0_f32; 3 * t_out * ph * pw];
-            let mut cache = CausalConvCache::default();
-            let mut rgb_t_off = 0usize;
-            for &(t0, t1, mstate) in &t_ranges {
-                req.check_cancelled()?;
-                let (z_sub, z_sub_sh) = slice_axis_f32(tile_z, tile_sh, 2, t0, t1 - t0)
-                    .map_err(|e| AuthorError::InvalidShape {
-                        op: "vae_decode_video".into(),
-                        detail: e.to_string(),
-                    })?;
-                let z_dev = req
-                    .import(HostTensor::from_f32_as(&z_sub, z_sub_sh, DType::Fp16)?)
-                    .await?;
-                let y_dev = decode_slice(req, cfg, &mut cache, z_dev, mstate).await?;
-                let y_t = y_dev.shape()[2];
-                let y_f32 = req.readback(&y_dev).await?.to_f32()?;
-                drop(y_dev);
-                let frame_hw = ph * pw;
-                for ch in 0..3 {
-                    let src_off = ch * y_t * frame_hw;
-                    let dst_off = (ch * t_out + rgb_t_off) * frame_hw;
-                    tile_rgb[dst_off..dst_off + y_t * frame_hw]
-                        .copy_from_slice(&y_f32[src_off..src_off + y_t * frame_hw]);
-                }
-                rgb_t_off += y_t;
-                slices.next(req);
-            }
-            debug_assert_eq!(rgb_t_off, t_out);
+            let tile_rgb = in_fp16_or_bf16(req, "decoder.conv_in.weight", "vae_decode_video", async |req, slot, dtype| {
+                decode_spatial_tile(req, slot, dtype, cfg, tile_z, tile_sh, t_out, ph, pw, &t_ranges, slices).await
+            })
+            .await?;
+            slices.advance(t_ranges.len());
             HostTensor::from_f32(&tile_rgb, [1, 3, t_out, ph, pw])
         },
     )

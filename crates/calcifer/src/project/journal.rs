@@ -35,6 +35,8 @@ pub(crate) struct OpenProject {
 impl OpenProject {
     pub(crate) fn owner(&self) -> Option<RunOwner> { Some(RunOwner { project: self.project.upgrade()?, controller: self.controller.clone() }) }
     pub(crate) fn is(&self, owner: &RunOwner) -> bool { std::ptr::eq(self.project.as_ptr(), Arc::as_ptr(&owner.project)) }
+    /// Whether it's open, and not as `owner` has it. Never holds it: its last holder closes it.
+    pub(crate) fn another(&self, owner: &RunOwner) -> bool { self.project.strong_count() > 0 && !self.is(owner) }
 }
 
 impl RunOwner {
@@ -51,6 +53,13 @@ impl RunOwner {
     }
     pub(crate) fn in_place(&self) -> bool { self.project.in_place() }
     pub(crate) fn located(&self) -> super::Located { self.project.located() }
+    /// Returns once the view it was opened in has closed, also if the project is open again by then.
+    pub(crate) async fn closes(&self) {
+        let mut revoked = vault::subscribe_revoked();
+        while self.project.require_view().is_ok() {
+            if revoked.changed().await.is_err() { return; }
+        }
+    }
     /// A read of the project for one write into it (cl-1060), waited for behind a lock that has its turn: the lock waits for the
     /// write, and none starts into a view the lock took.
     pub(crate) async fn writing(&self) -> Result<vault::Read, Error> {
@@ -316,6 +325,7 @@ impl Projects {
 /// What `store`'s project owes goes on, as nothing of it did before.
 fn go_on(api: &Arc<Api>, store: &ProjectStore) -> Result<(), Error> {
     tokio::spawn(crate::hub::jobs::resume_project(api.clone(), store.project_id().into()));
+    if vault::encrypted(&store.project.root) && crate::elsewhere::any(store).unwrap_or(false) { api.machines.have_forgotten(store.owner()); }
     super::take_up(api, store)
 }
 
@@ -516,6 +526,9 @@ pub(crate) const WORDS: &str = "CREATE TABLE IF NOT EXISTS run_words (
 ) STRICT, WITHOUT ROWID;";
 /// Auto-routing provenance (`AutoRouteProvenance`) when a run was routed via `model: "auto"` or `cozy/auto`.
 pub(crate) const ROUTES: &str = "CREATE TABLE IF NOT EXISTS run_routes (run TEXT PRIMARY KEY, routed TEXT NOT NULL) STRICT, WITHOUT ROWID;";
+
+/// The runs from before the project was encrypted that joined computers still have (`elsewhere`).
+pub(crate) const ELSEWHERE: &str = "CREATE TABLE IF NOT EXISTS runs_to_forget (machine TEXT NOT NULL, sent TEXT NOT NULL, run TEXT NOT NULL, PRIMARY KEY (machine, sent)) STRICT, WITHOUT ROWID;";
 
 /// What's left of a response's conversation once it's summed up (cl-1543), by the response's id, and the run it goes with.
 pub(crate) const RESPONSES: &str = "CREATE TABLE IF NOT EXISTS responses (id TEXT PRIMARY KEY, run TEXT NOT NULL, held TEXT NOT NULL) STRICT, WITHOUT ROWID;";

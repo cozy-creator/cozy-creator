@@ -360,6 +360,8 @@ pub enum Event {
     FilesHeld { job_id: JobId, bytes: u64 },
     /// A run's folder in memory is gone.
     FilesGone { job_id: JobId },
+    /// Other programs have the last of the computer's RAM: what runs pauses at its next step, and nothing starts until there is some.
+    HostRam { gone: bool },
     PlanFailed {
         job_id: JobId,
         reason: String,

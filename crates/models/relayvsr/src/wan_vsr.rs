@@ -148,8 +148,8 @@ pub struct WanKvRing<'r> {
     storage_mode: WanKvRingStorageMode,
     /// `gpu_slots[slot][block_idx] = (k, v)` when `storage_mode == GpuResident`.
     gpu_slots: Vec<Vec<(Tensor<'r>, Tensor<'r>)>>,
-    /// `host_slots[slot][block_idx] = (k, v)` when `storage_mode == HostStreamed`.
-    host_slots: Vec<Vec<(HostTensor, HostTensor)>>,
+    /// `host_slots[slot][block_idx] = (k, v)` when `storage_mode == HostStreamed`, `None` once no block reads it any more.
+    host_slots: Vec<Vec<Option<(HostTensor, HostTensor)>>>,
     /// Cached device RoPE `(cos, sin)` keyed by `(ph, pw, frames)`.
     rope_cache: HashMap<(usize, usize, Vec<usize>), (Tensor<'r>, Tensor<'r>)>,
 }
@@ -745,6 +745,10 @@ pub async fn wan_keyframe_forward<'r>(
                     flat_prior.push(rv.clone());
                 }
             }
+            // Drop stale VRAM tensors in `write_slot` before recording the next keyframe.
+            if ring.gpu_slots.len() > write_slot {
+                ring.gpu_slots[write_slot].clear();
+            }
             let cfg_c = cfg.clone();
             let prior_indices_c = prior_slot_indices.clone();
             let inputs = (
@@ -835,22 +839,24 @@ pub async fn wan_keyframe_forward<'r>(
 
             // 2. Block-by-block streaming: import ONLY block `i`'s prior KV slots from host RAM,
             //    run block `i`, readback new unrotated `(k_cur, v_cur)` to host RAM, and drop GPU KV.
-            if ring.context() > 1 && ring.host_slots.len() <= write_slot {
-                ring.host_slots.resize_with(write_slot + 1, Vec::new);
+            //    The slot that the next keyframe takes is read for the last time and leaves RAM block by block.
+            let last_read = (f + 1 >= ring.context()).then_some((f + 1) % ring.context());
+            if ring.context() > 1 {
+                if ring.host_slots.len() <= write_slot {
+                    ring.host_slots.resize_with(write_slot + 1, Vec::new);
+                }
+                ring.host_slots[write_slot].resize_with(num_layers, || None);
             }
-            let mut new_host_slot = if ring.context() > 1 {
-                Vec::with_capacity(num_layers)
-            } else {
-                Vec::new()
-            };
 
             for i in 0..num_layers {
                 req.check_cancelled()?;
                 let mut prior_dev = Vec::with_capacity(prior_slot_indices.len() * 2);
                 for &s_idx in &prior_slot_indices {
-                    let (ref hk, ref hv) = ring.host_slots[s_idx][i];
-                    prior_dev.push(req.import(hk.clone()).await?);
-                    prior_dev.push(req.import(hv.clone()).await?);
+                    let kept = &mut ring.host_slots[s_idx][i];
+                    let pair = if last_read == Some(s_idx) { kept.take() } else { kept.clone() };
+                    let (hk, hv) = pair.expect("an earlier keyframe");
+                    prior_dev.push(req.import(hk).await?);
+                    prior_dev.push(req.import(hv).await?);
                 }
                 let cfg_b = cfg.clone();
                 let prior_indices_b = prior_slot_indices.clone();
@@ -899,13 +905,10 @@ pub async fn wan_keyframe_forward<'r>(
                 if ring.context() > 1 {
                     let hk = req.readback(&k_cur).await?;
                     let hv = req.readback(&v_cur).await?;
-                    new_host_slot.push((hk, hv));
+                    ring.host_slots[write_slot][i] = Some((hk, hv));
                 }
                 drop(k_cur);
                 drop(v_cur);
-            }
-            if ring.context() > 1 {
-                ring.host_slots[write_slot] = new_host_slot;
             }
 
             // 3. Final output head (`norm_out` + `proj_out` + unpatchify + `noise - velocity`).

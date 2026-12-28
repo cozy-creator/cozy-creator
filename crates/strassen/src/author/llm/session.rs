@@ -101,8 +101,9 @@ pub(crate) struct LmBucketKey {
     pub(super) expert_slots: Option<SlotLayers>,
 }
 
-/// A model as [`room_of`] works it out for: its config, its weights and adapters, and the card's bytes.
-pub(crate) type LmRoomKey = (Option<[u8; 32]>, (u64, u64), u64);
+/// A model as [`room_of`] works it out for: its config, its weights and adapters, the card's bytes, and the whole GiB of RAM that its
+/// experts can have.
+pub(crate) type LmRoomKey = (Option<[u8; 32]>, (u64, u64), u64, u64);
 
 /// What an input after the fixed ones binds.
 #[derive(Debug, Clone, Copy)]

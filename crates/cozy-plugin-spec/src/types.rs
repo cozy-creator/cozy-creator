@@ -635,6 +635,28 @@ impl ImageFormat {
     }
 }
 
+/// Normalized `[0, 1]` crop/outpaint rectangle for localized in-place editing (`<edit:name>`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EditFrame {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// Workflow (1) Pure Outpainting flag (Owner decision 2026-12-25 / `cr-584`):
+    /// when `true` on a single-image outpaint, strictly preserve the source overlap interior and
+    /// only extend outpaint margins. Defaults to `false` (Workflow (2): edit freely across the
+    /// expanded canvas with zero interior locking).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_interior: bool,
+}
+
+impl EditFrame {
+    #[inline]
+    pub const fn to_rect(&self) -> [f64; 4] {
+        [self.x, self.y, self.w, self.h]
+    }
+}
+
 /// Reusable canvas sizing input struct (`width`, `height`, `aspect_ratio`, `megapixels`).
 ///
 /// Can be embedded directly with `#[cozy(flatten)]` inside any `#[derive(ModelInputs)]` struct.
@@ -979,6 +1001,10 @@ pub struct PromptReference {
     pub voice_owner: Option<String>,
     #[serde(rename = "metadata", default, skip_serializing_if = "Option::is_none")]
     pub character_sheet: Option<CharacterSheet>,
+    /// Of a sound that the take being gone on from has already: the second of that take at which it began. It's heard on from there.
+    /// Without it, a sound begins with the new part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub began_s: Option<f64>,
 }
 
 /// Structured prompt input: prompt text plus optional ordered staged media references.
@@ -1045,6 +1071,7 @@ impl PromptInput {
                                     use_audio: false,
                                     voice_owner: None,
                                     character_sheet: None,
+                                    began_s: None,
                                 });
                                 continue;
                             }
@@ -1089,6 +1116,7 @@ impl PromptInput {
                                         use_audio: false,
                                         voice_owner: None,
                                         character_sheet: None,
+                                        began_s: None,
                                     });
                                 }
                                 serde_json::Value::Object(r_obj) => {
@@ -1343,6 +1371,13 @@ fn parse_prompt_reference_obj(
         }
     };
     let mut character_sheet = None;
+    let began_s = match r_obj.remove("began_s") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_f64().filter(|second| second.is_finite()).ok_or_else(|| SchemaError::InvalidType {
+            field: ref_field.to_owned(),
+            message: "prompt reference `began_s` must be a number of seconds".to_owned(),
+        })?),
+    };
     match r_obj.remove("metadata") {
         None | Some(serde_json::Value::Null) => {}
         Some(serde_json::Value::Object(meta)) => {
@@ -1382,5 +1417,6 @@ fn parse_prompt_reference_obj(
         use_audio,
         voice_owner,
         character_sheet,
+        began_s,
     }))
 }

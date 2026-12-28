@@ -13,7 +13,7 @@ import { Failure, Section } from "../common"
 import { usdAnHour } from "../format"
 import { dismiss, isHubUnavailable, order, paused, place, quote, type RefusalKind } from "./order"
 import { counted, GpuCount } from "./quote"
-import { stableName } from "./words"
+import { cards, stableName } from "./words"
 
 function refusalActionLabel(reason: RefusalKind): string {
   switch (reason) {
@@ -93,10 +93,10 @@ export function Order({ onRented }: { onRented?: (rented: Rented) => void }) {
   }
 
   if (now.state === "idle") return null
-  const line = (held: { sku: string; gpus?: number | null }, price: number) => `${held.gpus ?? 1}× ${held.sku.toUpperCase()} at ${usdAnHour(price)}/h`
+  const line = (held: { sku: string; gpus?: number | null }, price: number) => `${cards(held.sku, held.gpus)} at ${usdAnHour(price)}/h`
   return (
     <div className="order" aria-live="polite" ref={here}>
-      {now.state === "quoting" && <p className="muted">Getting the price for {now.order.gpus ?? 1}× {now.order.sku}…</p>}
+      {now.state === "quoting" && <p className="muted">Getting the price for {cards(now.order.sku, now.order.gpus)}…</p>}
       {now.state === "quoted" && (
         <>
           {now.quote.warnings?.map((warning) => (

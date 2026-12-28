@@ -637,7 +637,11 @@ pub async fn run_llm_plan(
             };
             let tokens = prompt_tokens.len() + generated.tokens.len() - thought;
             if let Some(room) = req.room(&mut sess, model)? {
-                req.set_output_meta("context", json!({"tokens": tokens, "fits": room.fits, "target": room.target}));
+                let mut context = json!({"tokens": tokens, "fits": room.fits, "target": room.target});
+                if room.short_of_ram {
+                    context["short_of_ram"] = json!(true);
+                }
+                req.set_output_meta("context", context);
             }
         }
         if plan.conversations.len() == 1

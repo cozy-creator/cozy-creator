@@ -647,7 +647,7 @@ fn preview(
         .into(),
     );
     let payload = Value::Object(bound.payload);
-    let plan = package.admitted().plan(package.document(), &[], &renderer.function, Some(&payload));
+    let plan = package.admitted().plan(package.document(), &[], &renderer.function, Some(&payload), &::needs::pictures(&payload, &|digest| asking.lock.measured(digest)));
     for (field, why) in &plan.answers.unanswered {
         out.warnings.push(format!(
             "The rule for {field} could not be evaluated. {why}"

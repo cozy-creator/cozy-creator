@@ -121,7 +121,9 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   // A render on its way says how between its name and its picture, large, and covers none of it (Paul, 11-12).
   const onItsWay = view.asset?.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)
   // What its runs said (a slow run, a hot GPU: cl-913), as an open box's head says it: a compact warning pill that shows the lines.
-  const warnings = view.ui.warnings ?? []
+  // What the run of the take in view said is a line of its own under it, but not in a chat, whose answers have a place of their own.
+  const said = writing || failedTake || store.chatOf(name) ? [] : view.asset?.prefixes?.find((held) => held.number === version)?.said ?? []
+  const warnings = (view.ui.warnings ?? []).filter((warning) => !said.some((line) => warning.endsWith(line)))
   const missingCount = view.asset?.missing?.length ?? 0
   const warningLabel = missingCount > 0 && warnings.length <= missingCount
     ? `${missingCount} missing ${missingCount === 1 ? "ref" : "refs"}`
@@ -237,6 +239,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
         )}
       </AnimatePresence>
       <div className="focus-body"><FocusedCard name={name} actionsSlot={actionsSlot} /></div>
+      {said.map((line) => <p key={line} className="muted focus-said">{noHash(line)}</p>)}
       {veil && <div className="dropveil" />}
     </section>
   )

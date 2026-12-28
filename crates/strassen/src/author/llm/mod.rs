@@ -50,7 +50,7 @@ pub use prefix_cache::LlmRuntimeStats;
 #[allow(unused_imports)]
 pub(crate) use prefix_cache::{
     CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery, LlmStatEvent, PrefixCandidate,
-    PrefixMediaSpan, validate_reusable_prefix,
+    PrefixMediaSpan, SavedLater, validate_reusable_prefix,
 };
 pub use record::{Kv, Pos, Toks};
 pub(crate) use record::{Head, Keep, Kept, ModelState, State, StateKey};
@@ -145,7 +145,7 @@ use sampling::{
 use step_exec::{
     AUTO_DRAFT_K, AUTO_DRAFT_MAX_REPREFILL_TOKENS, AutoDraftController,
     DRAFT_PREFIX_MAX_REREAD_TOKENS, MOST_TOKENS_BEHIND, PROMPT_PIECE, SHORT_STEP, Step,
-    auto_draft_cost, fit_experts, goes_on_undrafted, most_tokens, piece_end, record_step,
+    auto_draft_cost, fit_experts, goes_on_undrafted, most_tokens, most_tokens_now, piece_end, record_step,
     run_step, undrafted_warning,
 };
 #[cfg(test)]

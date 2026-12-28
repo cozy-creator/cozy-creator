@@ -45,6 +45,8 @@ export interface Turn {
   unsummed?: string
   /** The GPU that answered had no room for all of it, and it isn't summed up. */
   slow?: boolean
+  /** With more free RAM it could get longer before it's summed up. */
+  shortOfRam?: boolean
   /** Once it landed. */
   number?: number
   answer?: string
@@ -91,6 +93,7 @@ export function turnsOf(view: NodeRecord): Turn[] {
         summary: version.summary ?? undefined,
         unsummed: version.unsummed ?? undefined,
         slow: version.slow || undefined,
+        shortOfRam: version.short_of_ram || undefined,
         number: version.number,
         answer: version.main?.text ?? undefined,
         calls: version.calls?.length ? version.calls : undefined,

@@ -39,42 +39,165 @@ pub(crate) struct CropRect {
 const AUTO_TRIM_WHITE_MIN_CH: u8 = 240;
 /// Maximum `max(R, G, B) - min(R, G, B)` spread for a pixel to count as neutral studio white.
 const AUTO_TRIM_WHITE_MAX_SPREAD: u8 = 12;
+/// Maximum brightness drop below the outer studio-white corner floor for border flood-fill,
+/// preventing bright off-white shirts/dresses/sneakers from merging into a pure-white background (`cr-712`).
+const AUTO_TRIM_BG_CORNER_TOL: u8 = 8;
+/// Minimum non-background pixel fraction per row/column (`0.25%`) so isolated studio shadow or
+/// vignette specks cannot disable auto-trim or shift centering (`cr-712`).
+const AUTO_TRIM_MIN_DENSITY_FRACTION: f64 = 0.0025;
 /// Target white margin preserved around trimmed full-body subjects (~5% of subject span).
 const BODY_AUTO_TRIM_MARGIN_FRACTION: f64 = 0.05;
 
 #[inline]
 fn is_studio_white_rgba(px: &[u8]) -> bool {
+    is_bg_candidate_rgba(px, AUTO_TRIM_WHITE_MIN_CH)
+}
+
+#[inline]
+fn is_bg_candidate_rgba(px: &[u8], min_ch: u8) -> bool {
     if px[3] == 0 {
         return true;
     }
     let mn = px[0].min(px[1]).min(px[2]);
     let mx = px[0].max(px[1]).max(px[2]);
-    mn >= AUTO_TRIM_WHITE_MIN_CH && (mx - mn) <= AUTO_TRIM_WHITE_MAX_SPREAD
+    mn >= min_ch && (mx - mn) <= AUTO_TRIM_WHITE_MAX_SPREAD
 }
 
+fn corner_studio_white_min_ch(rgba: &[u8], width: usize, height: usize) -> Option<u8> {
+    let corners = [
+        (0, 0),
+        (width - 1, 0),
+        (0, height - 1),
+        (width - 1, height - 1),
+    ];
+    let mut min_corner: Option<u8> = None;
+    for (x, y) in corners {
+        let off = (y * width + x) * 4;
+        let px = &rgba[off..off + 4];
+        if px[3] != 0 && is_studio_white_rgba(px) {
+            let mn = px[0].min(px[1]).min(px[2]);
+            min_corner = Some(min_corner.map_or(mn, |cur| cur.min(mn)));
+        }
+    }
+    min_corner
+}
+
+#[inline]
+fn min_fg_pixels_for_span(span: usize) -> usize {
+    let dense = ((span as f64) * AUTO_TRIM_MIN_DENSITY_FRACTION).ceil() as usize;
+    let floor = if span >= 64 { 2 } else { 1 };
+    dense.max(floor).min(span)
+}
+
+/// Compute the foreground subject bounding box via border-connected studio-white flood-fill plus
+/// a per-row/column density threshold (`cr-712`):
+/// - Interior white clothing, dresses, hats, hair, and sneakers are unreachable from outer edges
+///   (and shaded off-white fabrics sit below the corner-anchored background floor), so they stay
+///   foreground instead of being clipped.
+/// - Single isolated shadow or vignette pixels in empty studio margins fall below the row/column
+///   density threshold and cannot disable auto-trim or shift centering.
 fn subject_bbox_rgba8(rgba: &[u8], width: usize, height: usize) -> Option<CropRect> {
-    if width == 0 || height == 0 || rgba.len() != width.checked_mul(height)?.checked_mul(4)? {
+    let num_pixels = width.checked_mul(height)?;
+    if num_pixels == 0 || rgba.len() != num_pixels.checked_mul(4)? {
         return None;
     }
-    let (mut min_x, mut min_y) = (width, height);
-    let (mut max_x, mut max_y) = (0usize, 0usize);
-    let mut found = false;
+
+    let bg_min_ch = corner_studio_white_min_ch(rgba, width, height)
+        .map(|c| {
+            c.saturating_sub(AUTO_TRIM_BG_CORNER_TOL)
+                .max(AUTO_TRIM_WHITE_MIN_CH)
+        })
+        .unwrap_or(AUTO_TRIM_WHITE_MIN_CH);
+
+    let mut is_bg = vec![0u8; num_pixels];
+    let mut stack = Vec::with_capacity(width.saturating_add(height).saturating_mul(2));
+
+    let mut try_seed = |x: usize, y: usize| {
+        let idx = y * width + x;
+        if is_bg[idx] == 0 {
+            let off = idx * 4;
+            if is_bg_candidate_rgba(&rgba[off..off + 4], bg_min_ch) {
+                is_bg[idx] = 1;
+                stack.push(idx);
+            }
+        }
+    };
+    for x in 0..width {
+        try_seed(x, 0);
+        if height > 1 {
+            try_seed(x, height - 1);
+        }
+    }
+    for y in 1..height.saturating_sub(1) {
+        try_seed(0, y);
+        if width > 1 {
+            try_seed(width - 1, y);
+        }
+    }
+
+    while let Some(idx) = stack.pop() {
+        let x = idx % width;
+        let y = idx / width;
+        let mut visit = |nidx: usize| {
+            if is_bg[nidx] == 0 {
+                let off = nidx * 4;
+                if is_bg_candidate_rgba(&rgba[off..off + 4], bg_min_ch) {
+                    is_bg[nidx] = 1;
+                    stack.push(nidx);
+                }
+            }
+        };
+        if x > 0 {
+            visit(idx - 1);
+        }
+        if x + 1 < width {
+            visit(idx + 1);
+        }
+        if y > 0 {
+            visit(idx - width);
+        }
+        if y + 1 < height {
+            visit(idx + width);
+        }
+    }
+
+    let min_row_fg = min_fg_pixels_for_span(width);
+    let mut min_y: Option<usize> = None;
+    let mut max_y = 0usize;
     for y in 0..height {
-        let row = y * width * 4;
-        for x in 0..width {
-            let off = row + x * 4;
-            if !is_studio_white_rgba(&rgba[off..off + 4]) {
-                found = true;
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
+        let row = &is_bg[y * width..(y + 1) * width];
+        let fg_count = row.iter().filter(|&&b| b == 0).count();
+        if fg_count >= min_row_fg {
+            if min_y.is_none() {
+                min_y = Some(y);
+            }
+            max_y = y;
+        }
+    }
+    let min_y = min_y?;
+
+    let min_col_fg = min_fg_pixels_for_span(height);
+    let mut col_fg = vec![0usize; width];
+    for y in min_y..=max_y {
+        let row = &is_bg[y * width..(y + 1) * width];
+        for (x, &b) in row.iter().enumerate() {
+            if b == 0 {
+                col_fg[x] += 1;
             }
         }
     }
-    if !found {
-        return None;
+    let mut min_x: Option<usize> = None;
+    let mut max_x = 0usize;
+    for (x, &fg_count) in col_fg.iter().enumerate() {
+        if fg_count >= min_col_fg {
+            if min_x.is_none() {
+                min_x = Some(x);
+            }
+            max_x = x;
+        }
     }
+    let min_x = min_x?;
+
     Some(CropRect {
         x: min_x as u32,
         y: min_y as u32,
@@ -83,22 +206,19 @@ fn subject_bbox_rgba8(rgba: &[u8], width: usize, height: usize) -> Option<CropRe
     })
 }
 
-fn centered_crop_rect(
+fn centered_horizontal_crop_rect(
     subj: CropRect,
+    shared_y: usize,
     out_w: usize,
     out_h: usize,
     img_w: usize,
-    img_h: usize,
 ) -> CropRect {
     let out_w = out_w.clamp(1, img_w);
-    let out_h = out_h.clamp(1, img_h);
     let cx = subj.x as usize + (subj.width as usize) / 2;
-    let cy = subj.y as usize + (subj.height as usize) / 2;
     let x = cx.saturating_sub(out_w / 2).min(img_w - out_w);
-    let y = cy.saturating_sub(out_h / 2).min(img_h - out_h);
     CropRect {
         x: x as u32,
-        y: y as u32,
+        y: shared_y as u32,
         width: out_w as u32,
         height: out_h as u32,
     }
@@ -166,16 +286,23 @@ fn stitch_body_panels_trimmed_rgba8(
     ) else {
         return stitch_rgba8_side_by_side((left_rgba, lw, lh), (&right_norm, lw, lh), None);
     };
+    // Lock front & back panels to shared vertical bounds (`min_y..max_y`) so head and feet
+    // horizons stay aligned across both views while centering each figure horizontally (`cr-712`).
+    let min_y = (lb.y as usize).min(rb.y as usize);
+    let max_y = (lb.y as usize + lb.height as usize).max(rb.y as usize + rb.height as usize);
+    let union_h = max_y.saturating_sub(min_y);
     let max_subj_w = (lb.width as usize).max(rb.width as usize);
-    let max_subj_h = (lb.height as usize).max(rb.height as usize);
-    let pad = ((max_subj_w.max(max_subj_h) as f64) * margin_fraction.max(0.0)).round() as usize;
+    let pad = ((max_subj_w.max(union_h) as f64) * margin_fraction.max(0.0)).round() as usize;
     let out_pw = snap_even_within(max_subj_w.saturating_add(pad.saturating_mul(2)), lw);
-    let out_ph = snap_even_within(max_subj_h.saturating_add(pad.saturating_mul(2)), lh);
+    let out_ph = snap_even_within(union_h.saturating_add(pad.saturating_mul(2)), lh);
     if out_pw == lw && out_ph == lh {
         return stitch_rgba8_side_by_side((left_rgba, lw, lh), (&right_norm, lw, lh), None);
     }
-    let l_rect = centered_crop_rect(lb, out_pw, out_ph, lw, lh);
-    let r_rect = centered_crop_rect(rb, out_pw, out_ph, lw, lh);
+    let shared_y = (min_y + union_h / 2)
+        .saturating_sub(out_ph / 2)
+        .min(lh - out_ph);
+    let l_rect = centered_horizontal_crop_rect(lb, shared_y, out_pw, out_ph, lw);
+    let r_rect = centered_horizontal_crop_rect(rb, shared_y, out_pw, out_ph, lw);
     let l_crop = crop_panel_rgba8(left_rgba, lw, lh, l_rect)?;
     let r_crop = crop_panel_rgba8(&right_norm, lw, lh, r_rect)?;
     stitch_rgba8_side_by_side(
@@ -190,6 +317,11 @@ fn invalid(reason: impl ToString) -> AuthorError {
         op: "character".into(),
         detail: reason.to_string(),
     }
+}
+
+/// A no that the person is told in these words alone.
+fn refused(reason: &str) -> AuthorError {
+    AuthorError::Refused(reason.to_owned())
 }
 
 fn split_side_by_side_bounds(width: u32, height: u32) -> Result<(CropRect, CropRect)> {
@@ -213,6 +345,26 @@ fn split_side_by_side_bounds(width: u32, height: u32) -> Result<(CropRect, CropR
             height,
         },
     ))
+}
+
+/// Return the left (`neutral`) panel crop rectangle when a face reference is a 2-panel
+/// side-by-side `[neutral | smile]` expression sheet (`~2:1`, within `[1.95, 2.05]` to match
+/// `expressions::sheet`'s two square panels without bisecting `3:2`, `16:10`, `16:9`, or `21:9`
+/// single landscape portraits); return `None` for single portrait references (`cr-712`).
+fn look_neutral_face_crop_rect(width: u32, height: u32) -> Result<Option<CropRect>> {
+    if width == 0 || height == 0 {
+        return Err(invalid(
+            "Expected a face reference with non-zero dimensions.",
+        ));
+    }
+    let w100 = u64::from(width) * 100;
+    let h = u64::from(height);
+    if w100 >= h * 195 && w100 <= h * 205 {
+        let (neutral_box, _) = split_side_by_side_bounds(width, height)?;
+        Ok(Some(neutral_box))
+    } else {
+        Ok(None)
+    }
 }
 
 fn crop_input(source: &Image, rect: CropRect) -> Result<CropInput> {
@@ -479,9 +631,9 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     .await
     {
         Ok(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
-        Err(err) => {
+        Err(_) => {
             req.check_cancelled()?;
-            req.warn("description", format!("Both sheets were saved. Enter a description manually: {err}"));
+            req.warn("description", "Both sheets were saved, but the description couldn't be written. Enter one by hand.");
             String::new()
         }
     };
@@ -499,13 +651,20 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
 async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
     let change = input.instruction.trim();
     if change.is_empty() {
-        return Err(invalid("Describe the new Look."));
+        return Err(refused("Describe the new Look."));
     }
     let body = req.staged_image("source-0")?;
     let face = req.staged_image("source-1")?;
     let (left_box, right_box) = split_side_by_side_bounds(body.width(), body.height())?;
     let old_front = req.spawn(CROP, crop_input(&body, left_box)?).await?;
     let old_back = req.spawn(CROP, crop_input(&body, right_box)?).await?;
+    let neutral_face = if let Some(neutral_box) =
+        look_neutral_face_crop_rect(face.width(), face.height())?
+    {
+        req.spawn(CROP, crop_input(&face, neutral_box)?).await?
+    } else {
+        face
+    };
 
     req.stage("Generating the front view");
     let front_prompt = format!(
@@ -513,7 +672,7 @@ async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
     );
     let new_front = draw(
         req,
-        &[old_front.staged_ref(), face.staged_ref()],
+        &[old_front.staged_ref(), neutral_face.staged_ref()],
         &front_prompt,
         "3:4",
         input.seed,
@@ -750,16 +909,17 @@ mod tests {
         let left = make_panel(100, 40, [25, 70, 50, 255]);
         let right = make_panel(92, 44, [30, 65, 48, 255]);
 
-        // Dual-panel body stitch: 100×320 figure + 5% of 320 (=16px) each side -> 132×352 per
-        // panel -> 264×352 stitched (38.7% area, >61% white margin trimmed!) while keeping exact
-        // 50/50 split symmetry for `split_side_by_side_bounds` / `look()`.
+        // Dual-panel body stitch with shared vertical horizon lock (`min_y=40`, `max_y=364`,
+        // `union_h=324`): 100×324 span + 5% of 324 (=16px) each side -> 132×356 per panel ->
+        // 264×356 stitched while keeping exact 50/50 split symmetry for `look()` and preserving
+        // front/back feet horizon alignment (`cr-712`).
         let (out_w, out_h, stitched) = stitch_body_panels_trimmed_rgba8(
             (&left, pw, ph),
             (&right, pw, ph),
             BODY_AUTO_TRIM_MARGIN_FRACTION,
         )
         .unwrap();
-        assert_eq!((out_w, out_h), (264, 352));
+        assert_eq!((out_w, out_h), (264, 356));
         let (lb, rb) = split_side_by_side_bounds(out_w, out_h).unwrap();
         assert_eq!((lb.width, rb.width), (132, 132));
         // Verify clean 16px white margin on outer corners AND intact jacket + interior white shirt!
@@ -807,5 +967,268 @@ mod tests {
             let at = |y: u32| <[u8; 4]>::try_from(&picture[((y * all_w + (1024 + all_w) / 2) * 4) as usize..][..4]).unwrap();
             assert_eq!([at(all_h / 4), at(all_h * 3 / 4)], [front, back], "a sheet of {w}x{h}");
         }
+    }
+
+    #[test]
+    fn look_neutral_face_crop_splits_two_panel_sheets_and_keeps_single_portraits() {
+        // Exact ~2:1 expression sheets (2 MP = 2896×1448, legacy 1 MP = 2048×1024, odd rounding)
+        // crop the left neutral panel.
+        assert_eq!(
+            look_neutral_face_crop_rect(2896, 1448).unwrap(),
+            Some(CropRect { x: 0, y: 0, width: 1448, height: 1448 })
+        );
+        assert_eq!(
+            look_neutral_face_crop_rect(2048, 1024).unwrap(),
+            Some(CropRect { x: 0, y: 0, width: 1024, height: 1024 })
+        );
+        assert_eq!(
+            look_neutral_face_crop_rect(2049, 1024).unwrap(),
+            Some(CropRect { x: 0, y: 0, width: 1024, height: 1024 })
+        );
+        // Single portraits — including 3:2, 16:10, 16:9, 21:9 landscapes, 1:1, 3:4, and 4:3 —
+        // must pass through uncropped so landscape portraits are never bisected.
+        assert_eq!(look_neutral_face_crop_rect(1500, 1000).unwrap(), None);
+        assert_eq!(look_neutral_face_crop_rect(1920, 1200).unwrap(), None);
+        assert_eq!(look_neutral_face_crop_rect(1920, 1080).unwrap(), None);
+        assert_eq!(look_neutral_face_crop_rect(2560, 1080).unwrap(), None);
+        assert_eq!(look_neutral_face_crop_rect(1024, 1024).unwrap(), None);
+        assert_eq!(look_neutral_face_crop_rect(768, 1024).unwrap(), None);
+        assert_eq!(look_neutral_face_crop_rect(1000, 750).unwrap(), None);
+        assert!(look_neutral_face_crop_rect(0, 1024).is_err());
+        assert!(look_neutral_face_crop_rect(1024, 0).is_err());
+    }
+
+    #[test]
+    fn corner_flood_trim_preserves_white_clothing_ignores_stray_shadow_and_locks_feet_horizon() {
+        let (pw, ph) = (300usize, 400usize);
+        let fill_rect = |img: &mut [u8], x0: usize, y0: usize, w: usize, h: usize, px: [u8; 4]| {
+            for y in y0..(y0 + h) {
+                for x in x0..(x0 + w) {
+                    let off = (y * pw + x) * 4;
+                    img[off..off + 4].copy_from_slice(&px);
+                }
+            }
+        };
+
+        // 1. Bright white dress (`[245, 245, 245]`, above old `240` cutoff!) + pure `#FFFFFF`
+        //    interior enclosed by a thin light-gray contour `[242, 242, 242]` + white sneakers
+        //    at bottom (`y = 330..360`), against a pure `[255, 255, 255]` studio background,
+        //    PLUS an isolated stray shadow speck `[210, 210, 210]` in the empty top-left margin.
+        let mut left = solid_rgba(pw, ph, [255, 255, 255, 255]);
+        // Dark hair/head at top (y=40..90)
+        fill_rect(&mut left, 125, 40, 50, 50, [60, 45, 35, 255]);
+        // Unoutlined off-white blouse (y=90..200, x=90..210) in `[244, 244, 244]` (would be clipped by old `>= 240`!)
+        fill_rect(&mut left, 90, 90, 120, 110, [244, 244, 244, 255]);
+        // Enclosed pure `#FFFFFF` skirt with 1px light-gray `[242, 242, 242]` outline (y=200..330, x=80..220)
+        fill_rect(&mut left, 80, 200, 140, 130, [242, 242, 242, 255]);
+        fill_rect(&mut left, 81, 201, 138, 128, [255, 255, 255, 255]);
+        // Bright white sneakers at bottom (y=330..360) in `[245, 245, 245]`
+        fill_rect(&mut left, 105, 330, 35, 30, [245, 245, 245, 255]);
+        fill_rect(&mut left, 160, 330, 35, 30, [245, 245, 245, 255]);
+        // Single stray shadow speck in top-left margin must NOT shift or disable auto-trim.
+        fill_rect(&mut left, 5, 5, 1, 1, [210, 210, 210, 255]);
+
+        let lb = subject_bbox_rgba8(&left, pw, ph).expect("white outfit subject detected");
+        assert_eq!(
+            lb,
+            CropRect { x: 80, y: 40, width: 140, height: 320 },
+            "flood-fill must keep full white dress, white sneakers, and ignore the single stray speck"
+        );
+
+        // 2. Back view has taller hair bun (`y=24..90`) but stands on the EXACT SAME floor (`y=360`).
+        let mut right = solid_rgba(pw, ph, [255, 255, 255, 255]);
+        fill_rect(&mut right, 120, 24, 60, 66, [60, 45, 35, 255]);
+        fill_rect(&mut right, 90, 90, 120, 240, [244, 244, 244, 255]);
+        fill_rect(&mut right, 105, 330, 90, 30, [245, 245, 245, 255]);
+
+        let rb = subject_bbox_rgba8(&right, pw, ph).expect("back view detected");
+        assert_eq!(rb, CropRect { x: 90, y: 24, width: 120, height: 336 });
+
+        let (out_w, out_h, stitched) = stitch_body_panels_trimmed_rgba8(
+            (&left, pw, ph),
+            (&right, pw, ph),
+            BODY_AUTO_TRIM_MARGIN_FRACTION,
+        )
+        .unwrap();
+        let half_w = (out_w / 2) as usize;
+        // Find lowest non-pure-white pixel row (sneaker sole) in left and right halves.
+        let lowest_row = |x_start: usize, x_end: usize| -> usize {
+            (0..out_h as usize)
+                .rev()
+                .find(|&y| {
+                    (x_start..x_end).any(|x| {
+                        let off = (y * out_w as usize + x) * 4;
+                        stitched[off] < 250
+                    })
+                })
+                .unwrap()
+        };
+        let left_feet_y = lowest_row(0, half_w);
+        let right_feet_y = lowest_row(half_w, out_w as usize);
+        assert_eq!(
+            left_feet_y, right_feet_y,
+            "front and back feet horizons must align on the exact same row"
+        );
+        // Verify white skirt width was not clipped inside the left half.
+        assert!(half_w >= 140, "trimmed panel must preserve full 140px white skirt width");
+    }
+
+    #[test]
+    fn front_view_shows_an_adult_and_smile_seed_increments() {
+        assert!(FRONT_VIEW.contains("one adult"));
+        assert_eq!(expressions::smile_seed(Some(42)), Some(43));
+        assert_eq!(expressions::smile_seed(Some(u64::MAX)), Some(0));
+        assert_eq!(expressions::smile_seed(None), None);
+    }
+
+    #[test]
+    fn head_crop_expands_to_centered_square_and_lowers_hard_floor_to_24px() {
+        // Rectangular 2:3 head (160×240) expands horizontally to a centered 336×336 square.
+        let spec = photos::crop_spec_for_head(1000, 1000, [420.0, 200.0, 580.0, 440.0]).unwrap();
+        assert!(!spec.low_res);
+        assert_eq!(spec.rect, CropRect { x: 332, y: 152, width: 336, height: 336 });
+
+        // Low-res full-body photo (480×640, ~33.6×38.4 px head) succeeds with `low_res = true`.
+        let low = photos::crop_spec_for_head(480, 640, [450.0, 100.0, 520.0, 160.0]).unwrap();
+        assert!(low.low_res);
+        assert_eq!(low.rect.width, low.rect.height);
+
+        // A sub-24 px head is refused.
+        let small = photos::crop_spec_for_head(480, 640, [480.0, 100.0, 520.0, 130.0]).err();
+        assert!(matches!(&small, Some(AuthorError::Refused(said)) if said == "No usable face crop. Add a closer portrait."), "{small:?}");
+    }
+
+    fn run_ready_future<F: std::future::Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = std::pin::pin!(fut);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("mock future unexpectedly returned Pending"),
+        }
+    }
+
+    #[test]
+    fn photos_select_degrades_optional_expression_failures_and_validates_body_people_count() {
+        use std::collections::BTreeMap;
+
+        struct MockOps {
+            dims: Vec<(u32, u32)>,
+            selection: photos::Selection,
+            locate_results: BTreeMap<usize, Result<photos::Head>>,
+            locate_calls: Vec<usize>,
+            warnings: Vec<(String, String)>,
+        }
+        impl photos::PhotoSelectOps for MockOps {
+            type Crop = (usize, CropRect);
+            fn check_cancelled(&self) -> Result<()> {
+                Ok(())
+            }
+            fn stage(&mut self, _msg: &str) {}
+            fn warn(&mut self, tag: &str, msg: String) {
+                self.warnings.push((tag.to_owned(), msg));
+            }
+            fn photo_dims(&self, index: usize) -> (u32, u32) {
+                self.dims[index - 1]
+            }
+            async fn choose(&mut self) -> Result<photos::Selection> {
+                Ok(self.selection)
+            }
+            async fn locate(&mut self, index: usize) -> Result<photos::Head> {
+                self.locate_calls.push(index);
+                match self.locate_results.get(&index).expect("mock locate result") {
+                    Ok(h) => Ok(h.clone()),
+                    Err(e) => Err(invalid(e.to_string())),
+                }
+            }
+            async fn crop(&mut self, index: usize, rect: CropRect) -> Result<Self::Crop> {
+                Ok((index, rect))
+            }
+        }
+
+        // 1. Optional neutral/smile failures (API error + tiny <24px head) warn and fall back to None
+        //    while valid single-person wide `chosen.body` (even with tiny head) succeeds!
+        let mut ops = MockOps {
+            dims: vec![(1000, 1000), (1000, 1000), (480, 640), (1000, 1000)],
+            selection: photos::Selection {
+                ambiguous: false,
+                face: 1,
+                body: 4,
+                neutral: 2,
+                smile: 3,
+            },
+            locate_results: BTreeMap::from([
+                (
+                    1,
+                    Ok(photos::Head {
+                        people: 1,
+                        head: [350.0, 200.0, 650.0, 500.0],
+                        expression: "other".into(),
+                    }),
+                ),
+                (2, Err(invalid("transient locate failure"))),
+                (
+                    3,
+                    Ok(photos::Head {
+                        people: 1,
+                        head: [490.0, 100.0, 510.0, 120.0], // 9.6x12.8px < 24px
+                        expression: "smile".into(),
+                    }),
+                ),
+                (
+                    4,
+                    Ok(photos::Head {
+                        people: 1,
+                        head: [0.0, 0.0, 10.0, 10.0], // wide body shot, head too tiny to crop, still 1 person!
+                        expression: "other".into(),
+                    }),
+                ),
+            ]),
+            locate_calls: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let views = run_ready_future(photos::select_with(&mut ops, 4)).unwrap();
+        assert_eq!(views.head.0, 1);
+        assert_eq!(views.body_index, 4);
+        assert_eq!(views.neutral, None);
+        assert_eq!(views.smile, None);
+        assert_eq!(ops.warnings.len(), 2);
+        assert_eq!(ops.locate_calls, vec![1, 2, 3, 4]);
+
+        // 2. Group shot in `chosen.body` (when distinct from `chosen.face`) MUST be rejected!
+        let mut group_body = MockOps {
+            dims: vec![(1000, 1000), (1000, 1000)],
+            selection: photos::Selection {
+                ambiguous: false,
+                face: 1,
+                body: 2,
+                neutral: 0,
+                smile: 0,
+            },
+            locate_results: BTreeMap::from([
+                (
+                    1,
+                    Ok(photos::Head {
+                        people: 1,
+                        head: [350.0, 200.0, 650.0, 500.0],
+                        expression: "neutral".into(),
+                    }),
+                ),
+                (
+                    2,
+                    Ok(photos::Head {
+                        people: 2,
+                        head: [0.0, 0.0, 0.0, 0.0],
+                        expression: "other".into(),
+                    }),
+                ),
+            ]),
+            locate_calls: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let group = run_ready_future(photos::select_with(&mut group_body, 2)).err();
+        assert!(matches!(&group, Some(AuthorError::Refused(said)) if said.starts_with("Use photos of the same person")), "a group in chosen.body: {group:?}");
+        assert_eq!(group_body.locate_calls, vec![1, 2]);
     }
 }

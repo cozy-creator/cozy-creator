@@ -30,9 +30,9 @@ export interface FormattedFailure {
 
 const MISSING_WEIGHTS_CODES = new Set(["missing_weights"])
 const OOM_CODES = new Set(["device_out_of_memory", "cuda_out_of_memory", "out_of_memory"])
-const RAM_CODES = new Set(["host_out_of_memory"])
+const RAM_CODES = new Set(["host_out_of_memory", "ram_taken"])
 /** What these failed of is said in the run's own words, with what helps. */
-const SAID_CODES = new Set(["device_out_of_memory", "host_out_of_memory", "gpu_handover_failed"])
+const SAID_CODES = new Set(["device_out_of_memory", "host_out_of_memory", "ram_taken", "gpu_handover_failed"])
 const DISK_FULL_CODES = new Set(["machine_disk_full", "capacity_exhausted", "disk_full"])
 /** The machine's, or this computer's as it keeps a person's file. */
 const DISK_FAILED_CODES = new Set(["machine_disk_failed", "disk_failed"])
@@ -143,6 +143,8 @@ function classify(body: ErrorBody | undefined, rawMessage: string, mode: "render
   const haystack = meta.detail ? `${rawMessage}\n${meta.detail}` : rawMessage
   const isUserValidation = body?.kind === "validation" || body?.kind === "usage"
 
+  // A function's own no, written for the person: whatever words are in it, they stay.
+  if (codes.has("request_refused")) return "human"
   if (codes.has("machine_lost")) return "machine_lost"
   if (hasAny(codes, MISSING_WEIGHTS_CODES) || MISSING_WEIGHTS_RE.test(haystack)) return "missing_weights"
   if (codes.has("gpu_handover_failed")) return "execution_failed"

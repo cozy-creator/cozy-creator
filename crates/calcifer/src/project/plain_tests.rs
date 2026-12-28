@@ -146,6 +146,37 @@ fn a_refresh_is_sent_with_a_seed() {
     });
 }
 
+/// A box's length goes as far as its model does in several goes, written by `cozy apply` or changed on the box. What's over that is held
+/// to it and said, as any other number is to its own bound (cl-1580).
+#[test]
+fn a_box_is_as_long_as_its_model_makes_in_several_goes() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let quoted = async |name: String| {
+            let asking = super::Asking::of(&api, &project.folder).unwrap();
+            // The usual 5 s aren't written.
+            let kept = asking.doc.inputs_of(asking.doc.find(&name).unwrap()).remove("duration_s").unwrap_or(json!(5));
+            let rental = vec![On::Machine("rental".into())];
+            let job = super::job_of(&super::host::Host::new(&api), &project.folder.dir, "k".into(), rental, "https://hub.test", "minimax-h3/generate", Map::new(), Some((&asking, &name))).await.unwrap();
+            (kept, job.goes)
+        };
+        for (asked, kept, goes) in [(60, 60, 5), (2000, 907, 64), (15, 15, 1), (2, 5, 1)] {
+            let name = format!("Shot{asked}");
+            let nodes = json!({"nodes": {name.clone(): {"kind": "video", "minimax-h3/generate": {"prompt": "A cat walks.", "duration_s": asked}}}});
+            let applied = super::apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap().0;
+            assert!(applied.applied && applied.errors.is_empty(), "{applied:?}");
+            let said: Vec<&str> = applied.warnings.iter().filter(|said| said.path == format!("{name}.duration_s")).map(|said| said.message.as_str()).collect();
+            let held = match asked { 2000 => vec!["2000 is over 907 s, so 907"], 2 => vec!["2 is under 5 s, so 5"], _ => vec![] };
+            assert_eq!(said, held);
+            assert_eq!(quoted(name).await, (json!(kept), goes), "{asked}");
+        }
+        let patch = json!({"fields": {"duration_s": 60}});
+        assets::patch(State(api.clone()), Path((project.id.clone(), "Shot15".into())), Ok(Bytes::from(patch.to_string()))).await.map(drop).unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        assert_eq!(quoted("Shot15".into()).await, (json!(60), 5));
+    });
+}
+
 /// A person's own rewriter that knows no seed isn't sent one by a Refresh: it would refuse the whole call (cl-1740).
 #[test]
 fn a_rewriter_is_only_sent_what_it_declares() {
@@ -247,6 +278,8 @@ fn a_rewrite_made_ahead_goes_as_a_renders_does() {
             let typed = typed();
             tokio::spawn(async move { typed.await.map_or_else(|refusal| format!("{:?}", refusal.0), |said| said.0.to_string()) })
         };
+        // The first one's request goes before it's noted whose its run is, though its machine works on it by then.
+        let unnoted = api.calcifer.unnoted.lock().await;
         let first = ask();
         let (target, _) = tokio::time::timeout(Duration::from_secs(60), first_run(&api, &project)).await.expect("no run was recorded");
         assert!(target.contains("prompt-enhancer/enhance"), "{target}");
@@ -261,6 +294,11 @@ fn a_rewrite_made_ahead_goes_as_a_renders_does() {
         store.accept(run.as_str(), "rental", &v1::RunState { id: run.to_string(), number: 1, state: "running".into(), ..Default::default() }).unwrap();
         let mut second = ask();
         first.abort();
+        tokio::select! {
+            said = &mut second => panic!("put off: {said:?}"),
+            () = tokio::time::sleep(Duration::from_millis(500)) => assert!(newest() == run, "both at once"),
+        }
+        drop(unnoted);
         let went = async { while newest() == run { tokio::time::sleep(Duration::from_millis(20)).await } };
         tokio::select! {
             () = went => {}

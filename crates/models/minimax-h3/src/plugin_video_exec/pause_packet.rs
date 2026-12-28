@@ -10,6 +10,7 @@ use strassen_model::step_checkpoint::expect_tensor;
 use strassen_model::{StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck};
 
 use super::invalid_op;
+use crate::continuation::Rational;
 use crate::plugin_video_req::MinimaxH3Request;
 use crate::ref2va::Ref2VaPackedPlan;
 use crate::{
@@ -32,6 +33,10 @@ pub(super) struct H3PostDenoiseMeta {
     pub(super) carried_frames: u32,
     #[serde(default)]
     pub(super) carried_audio: bool,
+    /// Exact rational entry offset (`context.audio_offset ∈ [-1/3, +1/3]` ticks) carried in from
+    /// the predecessor `AVContext`, persisted across step-boundary pause/resume (`cr-710`).
+    #[serde(default)]
+    pub(super) entry_audio_offset: Rational,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) splice: Option<SpliceAt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -504,22 +509,33 @@ pub(super) fn unpack_h3_step_checkpoint(
                 ),
             });
         }
-        if let Some(ref pm) = meta.post_meta
-            && (pm.effective_num_frames == 0
+        if let Some(ref pm) = meta.post_meta {
+            let third = Rational::from_ratio_const(1, 3);
+            if !pm.entry_audio_offset.is_on_bounded_grid(3, third) {
+                return Err(invalid_op(
+                    op,
+                    format!(
+                        "checkpoint post_meta entry_audio_offset ({}) is off the frame/tick grid",
+                        pm.entry_audio_offset
+                    ),
+                ));
+            }
+            if pm.effective_num_frames == 0
                 || pm.effective_num_frames != plan.num_frames
                 || pm.deliver_start_frame >= pm.deliver_end_frame
-                || pm.deliver_end_frame > pm.effective_num_frames as usize)
-        {
-            return Err(AuthorError::InvalidShape {
-                op: op.into(),
-                detail: format!(
-                    "checkpoint post_meta frame range [{}..{}) invalid for effective_num_frames={} (plan.num_frames={})",
-                    pm.deliver_start_frame,
-                    pm.deliver_end_frame,
-                    pm.effective_num_frames,
-                    plan.num_frames
-                ),
-            });
+                || pm.deliver_end_frame > pm.effective_num_frames as usize
+            {
+                return Err(AuthorError::InvalidShape {
+                    op: op.into(),
+                    detail: format!(
+                        "checkpoint post_meta frame range [{}..{}) invalid for effective_num_frames={} (plan.num_frames={})",
+                        pm.deliver_start_frame,
+                        pm.deliver_end_frame,
+                        pm.effective_num_frames,
+                        plan.num_frames
+                    ),
+                });
+            }
         }
     }
 
@@ -685,6 +701,7 @@ mod tests {
             deliver_end_frame: 20,
             carried_frames: 4,
             carried_audio: true,
+            entry_audio_offset: Rational::from_ratio_const(-1, 3),
             splice: Some(SpliceAt {
                 start_s: 1.0,
                 end_s: Some(5.0 + 1.0 / 6.0),
@@ -789,7 +806,8 @@ mod tests {
         let req = test_req(128, 128, 8, true, true);
         let (plan, _, _) = make_sample_plan(&cfg, &sched, 22, true, false);
 
-        // Construct an authentic pre-change unframed `BinaryPacketWriter` checkpoint blob.
+        // Construct an authentic pre-change unframed `[u32 json_len][json][u64 blob_len][bytes]...`
+        // checkpoint blob (matching the retired public `BinaryPacketWriter` framing).
         let mut plan_hdr = plan.clone();
         let v_lat = std::mem::take(&mut plan_hdr.video_latents);
         let a_lat = std::mem::take(&mut plan_hdr.audio_latents);
@@ -797,17 +815,26 @@ mod tests {
             .into_iter()
             .flatten()
             .collect();
-        let mut w = strassen_model::BinaryPacketWriter::new(&H3DenoiseHeader {
+        let hdr_json = serde_json::to_vec(&H3DenoiseHeader {
             plan_hdr,
             schedule: sched,
             start_step: 3,
         })
         .unwrap();
-        w.push_f32_slice(&v_lat);
-        w.push_f32_slice(&a_lat);
-        w.push_f64_slice(&pos_flat);
-        w.push_bytes(&vec![0u8; plan.text_indices.len() * (cfg.text_dim as usize) * 2]);
-        let legacy_raw = w.finish();
+        let mut legacy_raw = Vec::new();
+        legacy_raw.extend_from_slice(&(hdr_json.len() as u32).to_le_bytes());
+        legacy_raw.extend_from_slice(&hdr_json);
+        let push_bytes = |dst: &mut Vec<u8>, bytes: &[u8]| {
+            dst.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            dst.extend_from_slice(bytes);
+        };
+        let v_bytes: Vec<u8> = v_lat.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let a_bytes: Vec<u8> = a_lat.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let pos_bytes: Vec<u8> = pos_flat.iter().flat_map(|v| v.to_le_bytes()).collect();
+        push_bytes(&mut legacy_raw, &v_bytes);
+        push_bytes(&mut legacy_raw, &a_bytes);
+        push_bytes(&mut legacy_raw, &pos_bytes);
+        push_bytes(&mut legacy_raw, &vec![0u8; plan.text_indices.len() * (cfg.text_dim as usize) * 2]);
 
         let err = unpack_h3_step_checkpoint(&legacy_raw, &cfg, &req).err().expect("legacy blob must fail closed");
         assert!(
@@ -1021,6 +1048,13 @@ mod tests {
             H3PostDenoiseMeta { effective_num_frames: 22, deliver_start_frame: 12, deliver_end_frame: 10, ..Default::default() },
             H3PostDenoiseMeta { effective_num_frames: 22, deliver_start_frame: 0, deliver_end_frame: 23, ..Default::default() },
             H3PostDenoiseMeta { effective_num_frames: 124, deliver_start_frame: 0, deliver_end_frame: 124, ..Default::default() },
+            H3PostDenoiseMeta {
+                effective_num_frames: 22,
+                deliver_start_frame: 0,
+                deliver_end_frame: 22,
+                entry_audio_offset: Rational::from_ratio_const(2, 3),
+                ..Default::default()
+            },
         ] {
             let raw = pack_h3_step_checkpoint(
                 &plan,

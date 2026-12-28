@@ -2,7 +2,7 @@
 //! `memory.events`, and an eventfd Engine's own events write.
 use super::{HostMode, WINDOW};
 use rustix::{
-    event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
+    event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll},
     fs::inotify::{self, CreateFlags, WatchFlags},
     io::{Errno, read, write},
 };
@@ -12,6 +12,7 @@ use std::{
     os::{fd::OwnedFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 /// What wakes the watcher: a PSI trigger, if this process may arm one, inotify on each limited
@@ -63,8 +64,9 @@ impl Pressure {
     }
 
     /// Blocks until the kernel reports a stall, a watched `memory.events` changes, or a nudge
-    /// comes: no timeout, no work in between.
-    pub fn wait(&mut self) -> crate::Result<()> {
+    /// comes, or `at_most` is over: no work in between.
+    pub fn wait(&mut self, at_most: Option<Duration>) -> crate::Result<()> {
+        let at_most = at_most.map(|time| Timespec { tv_sec: time.as_secs() as i64, tv_nsec: time.subsec_nanos().into() });
         let mut fds = vec![];
         if let Some(psi) = &self.psi {
             fds.push(PollFd::new(psi, PollFlags::PRI));
@@ -74,8 +76,8 @@ impl Pressure {
         }
         fds.push(PollFd::new(&*self.nudge.0, PollFlags::IN));
         loop {
-            match poll(&mut fds, None) {
-                Ok(0) | Err(Errno::INTR) => continue,
+            match poll(&mut fds, at_most.as_ref()) {
+                Err(Errno::INTR) => continue,
                 Err(error) => return Err(io::Error::from(error).into()),
                 Ok(_) => break,
             }

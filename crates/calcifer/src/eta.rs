@@ -12,11 +12,14 @@ use std::collections::BTreeMap;
 
 use api::{
     calcifer::{EtaBasis, Progress},
-    machine::{Basis, InputFile, JobSize, RunSpec, TimedRun},
+    machine::{Basis, InputFile, JobSize, Outcome, RunSpec, TimedRun},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+/// The size variable a function's step takes in proportion to, where it declares one (`EstimateSpec::size`): attention over a picture's
+/// tokens takes the square of them, so three times the pixels can take seven times as long.
+const WORK: &str = "work";
 /// How many of the newest runs like it a prior stands on.
 const RECENT: usize = 5;
 /// A run within this share of another's megapixels is its size.
@@ -76,17 +79,9 @@ struct Measured {
     #[serde(default)]
     attribution: Attribution,
     #[serde(default)]
-    execution: Execution,
-    #[serde(default)]
     size: JobSize,
     #[serde(default)]
     memory_limit_bytes: u64,
-}
-
-#[derive(Deserialize, Default)]
-struct Execution {
-    #[serde(default)]
-    degree: u32,
 }
 
 #[derive(Deserialize, Default)]
@@ -117,14 +112,13 @@ struct Track {
 }
 
 impl Took {
-    /// A completed run's phases from its executor's `measurements` (JSON), its machine's start (ms) and its execution's time; none
-    /// without them.
-    pub(crate) fn of(machine: &str, gpu: &str, started_at_ms: i64, execution_ms: u64, measurements: &str, megapixels: Option<f64>) -> Option<Self> {
-        if started_at_ms <= 0 || execution_ms == 0 {
+    /// A completed run's phases, by its machine's start (ms) and how it ended there; none without its executor's `measurements`.
+    pub(crate) fn of(machine: &str, started_at_ms: i64, outcome: &Outcome, megapixels: Option<f64>) -> Option<Self> {
+        if started_at_ms <= 0 || outcome.execution_ms == 0 {
             return None;
         }
-        let measured: Measured = serde_json::from_str(measurements).ok()?;
-        let (started, end) = (started_at_ms as f64, started_at_ms as f64 + execution_ms as f64);
+        let measured: Measured = serde_json::from_str(outcome.measurements.as_ref()?.get()).ok()?;
+        let (started, end) = (started_at_ms as f64, started_at_ms as f64 + outcome.execution_ms as f64);
         let attribution = measured.attribution;
         let mut spans: Vec<(&String, &Span)> = attribution.stages.iter().filter(|(name, _)| !name.starts_with("host · ")).collect();
         spans.sort_by(|a, b| a.1.started_unix_ms.total_cmp(&b.1.started_unix_ms));
@@ -138,9 +132,9 @@ impl Took {
         };
         Some(Took {
             machine: machine.into(),
-            gpu: gpu.into(),
+            gpu: outcome.gpu.clone(),
             megapixels,
-            width: measured.execution.degree.max(1),
+            width: crate::store::outcome_gpu_width(outcome).unwrap_or(1),
             lead_ms,
             stages,
             tail_ms,
@@ -152,6 +146,11 @@ impl Took {
 
     pub(crate) fn total_ms(&self) -> f64 {
         self.lead_ms + self.stages.iter().map(|stage| stage.ms).sum::<f64>() + self.tail_ms
+    }
+
+    /// Its `work` in place of its megapixels, for a run whose own is known; none where its function declared none.
+    pub(crate) fn by_work(self) -> Option<Self> {
+        Some(Took { megapixels: Some(work(&self.size)?), ..self })
     }
 
     /// As it would have been at `megapixels`: its steps and what follows them scale with the picture, what comes before doesn't.
@@ -172,6 +171,11 @@ impl Took {
         scaled.megapixels = Some(want);
         (scaled, true)
     }
+}
+
+/// What a step of a run of `size` takes, where its function says.
+pub(crate) fn work(size: &JobSize) -> Option<f64> {
+    size.get(WORK).filter(|work| *work > 0.0)
 }
 
 /// What a run is asked.
@@ -383,11 +387,12 @@ pub(crate) fn like(history: &[Took], machine: &str, gpu: &str) -> Option<(Vec<Ti
 
 /// What a run's machine quoted as it was sent (cl-816), on this computer's clock: when it would start and finish, and what that
 /// stands on. Either unknown where nothing measured times it there.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Quoted {
     pub start_at: Option<f64>,
     pub finish_at: Option<f64>,
     pub basis: Basis,
+    pub size: JobSize,
 }
 
 /// An estimate of what a run has left.
@@ -633,7 +638,7 @@ impl Clock {
         // What's left of the phase it's in, and how well that phase keeps to what was expected of it.
         let ((current, fit), rest) = match (self.started, &self.stage, whole) {
             (None, ..) => {
-                let queued = self.quoted.and_then(|quoted| quoted.finish_at).map_or(0.0, |finish| finish - here);
+                let queued = self.quoted.as_ref().and_then(|quoted| quoted.finish_at).map_or(0.0, |finish| finish - here);
                 let fetching = self.fetching_ms.unwrap_or(0.0);
                 ((fetching, 1.0), (prior?.total_ms()).max(queued - fetching))
             }
@@ -698,8 +703,9 @@ impl Clock {
             (Some(before), Some(own)) if seen >= 1.0 => (weight * before.steady_ms + seen * own) / (weight + seen),
             (Some(before), _) => before.steady_ms,
             (None, Some(own)) if seen >= 1.0 => own,
-            // Nothing like it before and one step of its own: that step's pace, warm-up and all, until another says more.
-            (None, _) if steps.first_ms > 0.0 => steps.first_ms,
+            // Nothing like it before and one step of its own: that step's pace, warm-up and all, until another says more. A sampler
+            // that computes its first step before its stage begins counts it there at once: that says no pace (cl-1823).
+            (None, _) if steps.first_ms >= 1.0 => steps.first_ms,
             _ => return None,
         };
         let (current, fit) = match steps.completed {
@@ -755,6 +761,43 @@ fn left_of(expected: f64, ran: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run on `gpus` GPUs as its machine said it ended, after `execution_ms`.
+    fn ended(gpus: u32, execution_ms: u64, measured: &Value) -> Outcome {
+        let measurements = api::machine::Json::parse(&measured.to_string()).ok();
+        Outcome { status: "succeeded".into(), gpu: "RTX 4090".into(), gpu_width: Some(gpus), execution_ms, measurements, ..Default::default() }
+    }
+
+    /// SeedVR2 on one photo three times, as an RTX 4090 reported it. The kernels of a warm run have nothing new to say, so its `execution`
+    /// is null: it counts all the same, and with as many GPUs as it had (cl-1828).
+    #[test]
+    fn a_warm_run_times_the_next() {
+        let first = serde_json::json!({ "execution": { "degree": 1, "gpus": [{ "gpu": 0 }] } });
+        let warm = serde_json::json!({ "execution": null });
+        let took = |gpus, ms, measured: &Value| Took::of("here", 1_000, &ended(gpus, ms, measured), None).unwrap();
+        let ran = [took(1, 7_082, &warm), took(4, 2_100, &warm), took(1, 7_114, &warm), took(1, 9_734, &first)];
+        let (runs, own) = like(&ran, "here", "RTX 4090").unwrap();
+        assert_eq!((runs.iter().map(|run| run.ms).collect::<Vec<_>>(), own), (vec![7_082.0, 7_114.0, 9_734.0], 3));
+    }
+
+    /// Ideogram's first run on a machine, as an RTX 4090 reported it: "sampling" begins with its first step done (cl-1823).
+    #[test]
+    fn a_first_step_done_as_its_stage_begins_says_no_time_left() {
+        let mut clock = Clock::new(None);
+        clock.started(0.0);
+        let mut left = |stage: &str, completed, total, step_ms, at| {
+            let step_steady_ms = if completed > 1 { step_ms } else { 0.0 };
+            clock.observe(&Progress { stage: stage.into(), completed, total, step_ms, step_steady_ms, ..Default::default() }, at, at);
+            clock.shown(at).map(|(seconds, ..)| seconds)
+        };
+        assert_eq!(left("denoising", 0, 0, 0.0, 3_145.0), None);
+        assert_eq!(left("sampling", 0, 0, 0.0, 6_500.0), None);
+        assert_eq!(left("sampling", 1, 12, 0.02364, 6_500.0), None);
+        // It took 25 s from here, 2 of them after its steps.
+        assert_eq!(left("sampling", 2, 12, 2_221.4, 8_721.0), Some(22));
+        assert_eq!(left("sampling", 3, 12, 2_221.1, 10_942.0), Some(20));
+        assert_eq!(left("sampling", 12, 12, 2_228.3, 30_969.0), Some(0));
+    }
 
     #[test]
     fn a_paused_run_keeps_the_pace_of_its_steps() {
@@ -835,9 +878,27 @@ mod tests {
                 "denoising": { "count": 20, "first_ms": 1_000.0, "total_ms": 20_000.0 }
             }
         } });
-        let took = Took::of("here", "", 1_000, 32_000, &measured.to_string(), None).unwrap();
+        let took = Took::of("here", 1_000, &ended(1, 32_000, &measured), None).unwrap();
         let of = |steps| Prior::of(&[took.clone()], "here", "", None).unwrap().with_steps(steps).total_ms();
         assert_eq!((of(None), of(Some(40))), (32_000.0, 52_000.0));
+    }
+
+    /// Ideogram's edit at 4 megapixels (35.6 s) times its edit of a 12 megapixel photo, which took 237.5 s.
+    #[test]
+    fn a_run_is_timed_by_what_a_step_of_it_takes() {
+        let measured = serde_json::json!({ "size": { "steps": 12, "work": 38.2 }, "attribution": {
+            "stages": {
+                "encoding prompt": { "started_unix_ms": 1_000.0, "ended_unix_ms": 1_546.0, "total_ms": 546.0 },
+                "denoising": { "started_unix_ms": 1_546.0, "ended_unix_ms": 4_356.0, "total_ms": 2_810.0 },
+                "sampling": { "started_unix_ms": 4_356.0, "ended_unix_ms": 34_906.0, "total_ms": 30_550.0 },
+                "decoding": { "started_unix_ms": 34_906.0, "ended_unix_ms": 36_561.0, "total_ms": 1_655.0 }
+            },
+            "steps": { "sampling": { "count": 12, "first_ms": 0.03, "total_ms": 30_550.0 } }
+        } });
+        let took = Took::of("here", 1_000, &ended(1, 35_634, &measured), Some(4.2)).unwrap().by_work().unwrap();
+        let photo = Prior::of(&[took], "here", "", Some(259.5)).unwrap().total_ms();
+        assert!((photo / 237_500.0 - 1.0).abs() < 0.1, "{photo}");
+        assert!(Took::default().by_work().is_none());
     }
 
     #[test]
@@ -854,8 +915,7 @@ mod tests {
                     "denoising": { "count": 40, "first_ms": 400.0, "total_ms": 8000.0, "series": [[1.0, 400.0], [2.0, 200.0], [3.0, 200.0]] }
                 }
             }
-        })
-        .to_string();
+        });
         let capped_json = serde_json::json!({
             "memory_limit_bytes": CAP_6G,
             "execution": { "degree": 1 },
@@ -868,10 +928,9 @@ mod tests {
                     "denoising": { "count": 40, "first_ms": 5000.0, "total_ms": 180000.0, "series": [[1.0, 5000.0], [2.0, 4500.0], [3.0, 4500.0]] }
                 }
             }
-        })
-        .to_string();
+        });
 
-        let uncapped = Took::of("pod-1", "RTX 4090", 1000, 11_000, &uncapped_json, Some(1.0)).unwrap();
+        let uncapped = Took::of("pod-1", 1_000, &ended(1, 11_000, &uncapped_json), Some(1.0)).unwrap();
         assert_eq!(uncapped.memory_limit_bytes, 0);
 
         // Before any 6 GiB run completes, filtering history for 6 GiB yields no prior -> Clock uses live steps (`EtaBasis::Steps`).
@@ -901,7 +960,7 @@ mod tests {
         assert_eq!(clock.estimate(196_000.0).unwrap().left_ms, 0.0);
 
         // After the 6 GiB run completes, warm 6 GiB runs get the 6 GiB Machine prior while uncapped remains isolated.
-        let capped = Took::of("pod-1", "RTX 4090", 1_000, 204_000, &capped_json, Some(1.0)).unwrap();
+        let capped = Took::of("pod-1", 1_000, &ended(1, 204_000, &capped_json), Some(1.0)).unwrap();
         assert_eq!(capped.memory_limit_bytes, CAP_6G);
         let history_after = vec![capped, uncapped];
         let warm_6g: Vec<Took> = history_after.iter().filter(|t| t.memory_limit_bytes == CAP_6G).cloned().collect();

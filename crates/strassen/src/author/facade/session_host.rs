@@ -45,7 +45,7 @@ use crate::yield_gate::StepYieldGate;
 
 use super::{
     AttentionPolicyRequest, HandleRecord, LaneState, LlmLogitFilter, MemoryPhase, MemorySnapshot,
-    NEXT_REQUEST_NONCE, RequestHost, RequestTransferTotals, RoomBeside, UlyssesTransport,
+    NEXT_REQUEST_NONCE, RequestHost, RequestTransferTotals, UlyssesTransport,
 };
 
 // ============================================================================
@@ -1387,17 +1387,6 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(Some(results))
     }
 
-    fn room_beside(&mut self, graph: &OpGraph, wanted: u64) -> AuthorResult<RoomBeside> {
-        let (whole, missing) = self.session.whole_bytes(graph)?;
-        let on_card = self.session.request_spec().hw_budget.effective_cap_bytes().saturating_sub(whole);
-        let needed = missing.saturating_add(wanted);
-        if on_card >= wanted && self.speculative_vram_headroom_bytes().is_none_or(|free| free < needed) {
-            self.memory_phase(MemoryPhase::PreDecode { min_free_bytes: needed, aggressive: false });
-        }
-        let now = self.speculative_vram_headroom_bytes().map_or(on_card, |free| free.saturating_sub(missing).min(on_card));
-        Ok(RoomBeside { on_card, now, in_ram: varena::most_pinned_host_bytes() })
-    }
-
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,
@@ -1541,11 +1530,15 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.backend().engine().model_ceiling_bytes()
     }
 
-    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
-        self.session.step_bytes(graph, head)
+    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>, ram: u64) -> AuthorResult<[u64; 3]> {
+        self.session.step_bytes(graph, head, ram)
     }
 
-    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>> {
+    fn most_ram_for_experts(&self) -> u64 {
+        self.session.backend().most_ram_for_experts()
+    }
+
+    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, (usize, bool)>> {
         Some(self.session.lm_rooms())
     }
 
@@ -2296,6 +2289,10 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(Some((matched, state?)))
     }
 
+    fn llm_prefix_saved_at(&mut self, message: LlmPrefixQuery, end: usize) -> Arc<()> {
+        self.session.will_be_saved(message, end)
+    }
+
     fn llm_prefix_store(
         &mut self,
         mut prefixes: Vec<(CachedPrefixEntry, ModelState<u64>)>,
@@ -2620,6 +2617,16 @@ impl RequestHost for SessionRequestHost<'_> {
         }
         let ffn_row_stripes = match phase {
             MemoryPhase::Inspect => 1,
+            MemoryPhase::NeedsRam { bytes } => {
+                let short = varena::live_host_shortage(bytes);
+                let gave = if short > 0 { self.session.backend().give_ram(short) } else { 0 };
+                tracing::info!(needed_mib = bytes >> 20, short_mib = short >> 20, gave_mib = gave >> 20, "RAM is needed; weights with a LoRA worked in go for what is short");
+                1
+            }
+            MemoryPhase::MayGoInParts(yes) => {
+                self.session.may_go_in_parts = yes;
+                1
+            }
             MemoryPhase::PreDenoise { rows, ffn_dim } => crate::exec::recommend_ffn_row_stripes(
                 &self.session.request_spec().hw_budget,
                 rows,

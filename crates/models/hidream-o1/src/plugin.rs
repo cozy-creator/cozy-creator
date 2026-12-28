@@ -139,6 +139,7 @@ fn direct_picture((i, item): (usize, Value)) -> Result<PromptReference> {
         use_audio: false,
         voice_owner: None,
         character_sheet: None,
+        began_s: None,
     })
 }
 

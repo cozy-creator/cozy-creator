@@ -269,11 +269,11 @@ impl InProcessHost {
         Self::boot_local_telling(options, Arc::new(|_| {})).await
     }
 
-    /// The same. `downloads` is told, in words a person reads, what the machine downloads for its graphics card, at its start or
+    /// The same. `downloads` is told what the machine downloads for its graphics card, as it moves, at its start or
     /// later, and how far that is; None once it's over.
     pub async fn boot_local_telling(
         options: LocalBootOptions,
-        downloads: Arc<dyn Fn(Option<String>) + Send + Sync>,
+        downloads: Arc<dyn Fn(Option<crate::ForTheCard>) + Send + Sync>,
     ) -> io::Result<Arc<Self>> {
         let runtime = tokio::runtime::Handle::current();
         let LocalBootOptions {
@@ -459,7 +459,7 @@ impl InProcessHost {
                 ::api::machine::Broken { code: code.into(), message }
             });
             if let Some(broken) = &broken {
-                lifecycle.broken(&broken.message);
+                lifecycle.broken(broken.clone());
             }
             updates.set_sidecar_context(
                 grant.home.clone(),
@@ -1277,6 +1277,11 @@ impl InProcessMachine {
         if let Ok(live) = self.live() { live.runs.service.engine.forget_gone_projects(Some(gone)); }
     }
 
+    /// `waited_for` says what the renders waiting for this machine read, whenever an old model may go for another (`reclaim::share`).
+    pub fn keeps(&self, waited_for: Arc<dyn Fn() -> Vec<String> + Send + Sync>) {
+        *crate::reclaim::WAITED_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waited_for);
+    }
+
     /// Notifies the local machine that project `project`'s folder is gone.
     pub async fn project_gone(&self, project: &str) -> Result<(), InProcessError> {
         let live = self.live()?;
@@ -1752,7 +1757,7 @@ impl InProcessMachine {
         let (id, actor) = (id.to_owned(), self.actor);
         self.scoped(move |live| async move {
             run_id(&id)?;
-            blocking(&live.runs, move |runs| runs.purge_artifacts(actor, &id)).await?;
+            blocking(&live.runs, move |runs| runs.purge_artifacts(actor, &id, false)).await?;
             Ok(())
         })
         .await
@@ -2272,6 +2277,22 @@ impl SealedVaultWorkerServer {
         dir: &Path,
         client_keys: Vec<::api::machine::capability::MlDsa65VerifyingKey>,
     ) -> io::Result<Self> {
+        Self::start_with(dir, client_keys, ::api::config::EncryptObjects::Ephemeral).await
+    }
+
+    /// The same without a sealed vault, as a computer that was joined.
+    pub async fn start_joined(
+        dir: &Path,
+        client_keys: Vec<::api::machine::capability::MlDsa65VerifyingKey>,
+    ) -> io::Result<Self> {
+        Self::start_with(dir, client_keys, ::api::config::EncryptObjects::Off).await
+    }
+
+    async fn start_with(
+        dir: &Path,
+        client_keys: Vec<::api::machine::capability::MlDsa65VerifyingKey>,
+        encrypt_objects: ::api::config::EncryptObjects,
+    ) -> io::Result<Self> {
         use hyper_util::{
             rt::{TokioExecutor, TokioIo},
             server::conn::auto,
@@ -2306,7 +2327,7 @@ impl SealedVaultWorkerServer {
             1,
             store,
             false,
-            ::api::config::EncryptObjects::Ephemeral,
+            encrypt_objects,
             false,
             crate::sealed_vault::no_swap,
         )
@@ -2418,6 +2439,38 @@ impl SealedVaultWorkerServer {
         let actor = actor_id(VerifiedActor { public_key: key.actor_bytes(), owner: true, owns_machine: true });
         let run = crate::journal::Accepting { id, digest: id, invocation: Default::default(), objects: &[], spec: b"{}" };
         crate::sealed_vault::within_scope(scope.to_owned(), || self.runs.service.engine.accept_runs(&actor, vec![run], false)?.remove(0).map(drop))
+    }
+
+    /// Run `id` of `key`, in no project's scope, is over here. It made `file`, given by its output's name.
+    pub fn over(&self, key: &::api::machine::capability::MlDsa65VerifyingKey, id: &str, file: Option<(&str, &[u8])>) -> io::Result<()> {
+        let actor = actor_id(VerifiedActor { public_key: key.actor_bytes(), owner: true, owns_machine: true });
+        let engine = &self.runs.service.engine;
+        let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(id.as_bytes()));
+        let run = crate::journal::Accepting { id, digest: &digest, invocation: Default::default(), objects: &[], spec: b"{}" };
+        let run = engine.accept_runs(&actor, vec![run], false)?.remove(0)?.0.id;
+        if !engine.with_journal(|j| j.claim(&run, 0))? {
+            return Err(io::Error::other("the run wasn't there to begin"));
+        }
+        if let Some((output, bytes)) = file {
+            let source = crate::products::retain(engine, &actor, &run, &format!("owner:{id}:{output}:0"), &mut &*bytes, &tensorfs::format::ObjectRef::of(bytes))?;
+            let content = crate::stored::Ref { digest: tensorfs::sha256::digest(bytes).to_vec(), length: bytes.len() as u64 };
+            let product = crate::stored::RunProduct {
+                output: output.into(),
+                checkpoint: None,
+                op: crate::stored::RunProductOp::Set as i32,
+                index: 0,
+                content: Some(content),
+                media_type: "application/octet-stream".into(),
+                label: String::new(),
+                source: Some(source),
+                parts: Vec::new(),
+            };
+            engine.append_product(&run, |_| Ok(Some(crate::products::encode(&product))))?;
+        }
+        let result = crate::journal::ResultRecord { value: serde_json::json!({}), artifacts: Vec::new(), asset_bindings: Vec::new(), adjustments: Vec::new() };
+        engine.finish(&run, crate::journal::Outcome::Completed(result))?;
+        engine.end_observation(&run);
+        Ok(())
     }
 
     /// Whether a run goes or waits in `scope`.

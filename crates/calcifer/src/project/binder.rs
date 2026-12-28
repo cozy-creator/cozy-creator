@@ -15,6 +15,7 @@ use api::{
     calcifer::project::{Pickup, Unused},
     calcifer::tool::{MEDIA, PLATFORM, snap},
 };
+use needs::labels;
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -945,7 +946,16 @@ impl<'a> Binder<'a> {
         Ok(Some(match (ty.plain(), value) {
             (Type::Str, Value::String(text)) => json!(self.words(at, text)),
             (Type::Prompt(spec), Value::String(text)) => self.prompt(at, ptr, spec, text),
-            (Type::Prompt(_), Value::Object(_)) => value.clone(),
+            (Type::Prompt(spec), Value::Object(_)) => {
+                let mut whole = value.clone();
+                labels::respell(&mut whole);
+                if !spec.labels.is_empty() {
+                    for inner in labels::label(spec, &self.call.callable.request, &self.request(), &mut whole) {
+                        graph::mention(&inner).iter().for_each(|mention| self.record_edit_target(mention, &inner));
+                    }
+                }
+                whole
+            }
             (Type::Asset(kind), _) if is_file(kind) => match self.slot(at, kind, value, false)?.into_iter().next() {
                 Some(named) => {
                     self.record_cut_slot(ptr, &named.file);
@@ -1519,19 +1529,8 @@ impl<'a> Binder<'a> {
             })
         };
 
-        // 1. Promote the first `<edit:...>` (`role == "edit"`) reference to index 0 BEFORE
-        //    numbering and `max` truncation so the edit target is always reference 1 (xs-253).
-        if spec.promote_edit_to_front {
-            if let Some(edit_idx) = state
-                .references
-                .iter()
-                .position(|r| r.get("role").and_then(Value::as_str) == Some("edit"))
-                && edit_idx > 0
-            {
-                let edit_ref = state.references.remove(edit_idx);
-                state.references.insert(0, edit_ref);
-            }
-        }
+        // 1. Before numbering and `max` truncation, so the edit target is always reference 1 (xs-253).
+        labels::promote_edit(spec, &mut state.references);
 
         // 2. Enforce `spec.max` references. What's past it is left out, struck through on its box, and its mention leaves the text.
         if let Some(max_refs) = spec.max
@@ -1576,27 +1575,11 @@ impl<'a> Binder<'a> {
         }
 
         // 4. Compute each kept reference's rendered label once from `spec.labels` (xs-253).
-        let mut request_map = self.call.fields.clone();
-        for (k, v) in &self.bound.payload {
-            request_map.insert(k.clone(), v.clone());
-        }
-        if spec.one_picture_per_person
-            && state.only_characters()
-            && request_map.get(EDIT_FRAME_FIELD).is_none_or(Value::is_null)
-        {
+        let request = self.request();
+        if spec.one_picture_per_person && state.only_characters() && request.get(EDIT_FRAME_FIELD).is_none_or(Value::is_null) {
             state.join_sheets();
         }
-        let request_ctx = Value::Object(request_map);
-        let mut label_by_key: HashMap<String, String> = HashMap::with_capacity(state.references.len());
-        for (idx, r) in state.references.iter().enumerate() {
-            let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
-            let display_name = state.names.get(key).map(String::as_str).unwrap_or(key);
-            let rendered = render_label(
-                spec, &self.call.callable.request, &request_ctx, &state.references,
-                idx, display_name, carried.is_some(),
-            );
-            label_by_key.insert(key.to_owned(), rendered);
-        }
+        let label_by_key = labels::labels(spec, &self.call.callable.request, &request, &state.references, &state.names, carried.is_some());
 
         // 5. Render final prompt text from tokenized segments.
         let mut rendered_text = if state.characters.is_empty() {
@@ -1607,12 +1590,19 @@ impl<'a> Binder<'a> {
         if spec.renders_description() && !state.references.is_empty() {
             // Collapse extra spaces left by empty `{description}` substitutions (matching SDXL),
             // while preserving intentional line breaks.
-            rendered_text = collapse_inline_spaces(&rendered_text);
+            rendered_text = labels::collapse_inline_spaces(&rendered_text);
         }
 
         state.said.into_iter().for_each(|line| self.warn(line));
         self.nothing.extend(state.nothing);
         json!({"text": rendered_text, "references": state.references})
+    }
+
+    /// What this call sends so far: what was asked, and what binding made of it.
+    fn request(&self) -> Value {
+        let mut request = self.call.fields.clone();
+        request.extend(self.bound.payload.iter().map(|(at, value)| (at.clone(), value.clone())));
+        Value::Object(request)
     }
 
     /// What's said of `<inner>`, written at `at`, whose file isn't here: its name goes instead.
@@ -2276,14 +2266,6 @@ fn render_tokenized_prompt(tokens: Vec<PromptToken>, label_by_key: &HashMap<Stri
     join_stripped_chunks(&chunks)
 }
 
-/// Collapse runs of spaces/tabs on each line while preserving intentional newlines (used for empty `{description}` substitutions).
-fn collapse_inline_spaces(text: &str) -> String {
-    text.split('\n')
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Joins text segments left around stripped `<slot:name>` mentions, collapsing only whitespace directly
 /// orphaned by the removed tags while preserving intentional user newlines elsewhere.
 pub(crate) fn join_stripped_chunks(chunks: &[String]) -> String {
@@ -2445,63 +2427,18 @@ pub(crate) fn canonical_media_key(key: &str) -> String {
     }
 }
 
-/// Apply the package's ordered label rules to a reference after edit promotion.
-/// A label is model text. It does not establish a dependency on a project asset.
-pub(crate) fn render_label(
-    spec: &api::interface::PromptSpec,
-    request: &api::interface::Struct,
-    request_ctx: &Value,
-    references: &[Value],
-    idx: usize,
-    display_name: &str,
-    enhanced: bool,
-) -> String {
-    let r = &references[idx];
-    let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
-    let role = r.get("role").and_then(Value::as_str).unwrap_or("reference");
-    let kind = r.get("type").and_then(Value::as_str).unwrap_or("image");
-    let desc = r.get("description").and_then(Value::as_str).unwrap_or_default();
-    let current_ref = json!({
-        "n": idx + 1,
-        "i": idx,
-        "role": role,
-        "kind": kind,
-        "type": kind,
-        "name": display_name,
-        "key": key,
-        "description": desc,
-    });
-    if spec.labels.is_empty() {
-        format!("<{key}>")
-    } else {
-        let matched = spec.labels.iter().find(|rule| match rule.when.as_deref() {
-            None => true,
-            Some(when_expr) => needs::eval_label_when(
-                when_expr,
-                request,
-                request_ctx,
-                references,
-                &current_ref,
-            )
-            .unwrap_or(false),
-        });
-        match matched {
-            Some(rule) => {
-                let effective_desc = if enhanced && spec.renders_description() {
-                    ""
-                } else {
-                    desc
-                };
-                spec.render_rule(rule, idx, display_name, effective_desc)
-            }
-            None => format!("<{key}>"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a box sends, which the machine's own labelling (`needs::labels::settle`) must leave as it is.
+    fn bind(call: &Call) -> Result<Bound, Error> {
+        let bound = super::bind(call)?;
+        let mut again = bound.payload.clone();
+        needs::labels::settle(&call.callable.request, &mut again);
+        assert_eq!(again, bound.payload);
+        Ok(bound)
+    }
     use super::super::folder::Folder;
     use super::super::format::State as AssetState;
     use super::super::written::{Boxed, Written};
@@ -2773,6 +2710,7 @@ mod tests {
         assert!(prompt.contains("distinct coat") && !prompt.contains("old coat"));
         assert!(prompt.lines().any(|l| l.starts_with("<Subject 1>") && l.contains("<Picture 2>") && l.contains("<Picture 3>")));
         assert!(prompt.lines().any(|l| l.starts_with("<Subject 2>") && l.contains("<Picture 4>") && l.contains("<Picture 5>")));
+        assert_eq!(run("<plate> at dusk", None, BTreeSet::new()).unwrap().payload["prompt"]["text"], "<plate> at dusk");
         assert!(run("<Alice> meets <Alice.Winter>", None, BTreeSet::new()).is_err());
         assert!(run("<Bob>", None, BTreeSet::from([hash('d')])).is_err());
         let face = run("<Face:Bob>", None, BTreeSet::from([hash('d')])).unwrap();

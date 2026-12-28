@@ -264,28 +264,15 @@ fn embed_timestep<'g>(ops: &Ops<'g>, t_sin: Value<'g>, t_target_sin: Option<Valu
     ops.silu(temb)
 }
 
-/// Per-block KV cache execution mode for [`klein_parallel_block_kv`].
-#[derive(Clone, Copy)]
-enum KleinBlockKvMode<'g> {
-    None,
-    /// Full `[img, txt, (refs)]` sequence; captures post-RoPE `(K_prefix, V_prefix)` at
-    /// `[:, prefix_start..prefix_start + prefix_len, :, :]`.
-    Capture { prefix_start: usize, prefix_len: usize },
-    /// Live `img` tokens ONLY (`[batch * img_tokens, D]`), attending over `[k_prefix, k_live]`
-    /// via [`DenseAttention::apply_with_kv_prefix`].
-    Reuse { k_prefix: Value<'g>, v_prefix: Value<'g> },
-}
-
 /// Uniform FLUX.3 Klein parallel block (`KleinBlock`, 8 zero-bias weights):
 /// exact F32 AdaLN (`ops.modulate`), consecutive Q/K/V linears (enabling 1× INT8 Hadamard-quantize
 /// reuse across Q/K/V), FP32 Q/K RMSNorm + 4D interleaved RoPE, parallel SwiGLU (`gate_first=true`),
-/// and exact F32 gated residual (`ops.gate_residual`), with optional 3-tier KV cache capture/reuse.
+/// and exact F32 gated residual (`ops.gate_residual`).
 #[allow(clippy::too_many_arguments)]
-fn klein_parallel_block_kv<'g>(
+fn klein_parallel_block<'g>(
     blk: &Ops<'g>, x: Value<'g>, mod3: ModTriple<'g>, cos: Value<'g>, sin: Value<'g>,
     batch: usize, layer: usize, attention: &DenseAttention, cfg: &Flux3KleinConfig,
-    kv_mode: KleinBlockKvMode<'g>,
-) -> Result<(Value<'g>, Option<(Value<'g>, Value<'g>)>)> {
+) -> Result<Value<'g>> {
     let total_rows = blk.shape(x)?[0];
     let seq = total_rows / batch;
     let (d, h, hd, ff) = (cfg.dim, cfg.num_heads, cfg.head_dim, cfg.ff_inner_dim());
@@ -302,34 +289,13 @@ fn klein_parallel_block_kv<'g>(
     let ff_out = ffn.linear("linear_out", ffn.silu_mul(ffn.slice(h_ff, 1, 0, ff)?, ffn.slice(h_ff, 1, ff, ff)?)?, d)?;
     let (q, k, v) = (attn.reshape(q_lin, [batch, seq, h, hd])?, attn.reshape(k_lin, [batch, seq, h, hd])?, attn.reshape(v_lin, [batch, seq, h, hd])?);
     let (q, k) = attn.qk_norm_rope(q, k, cos, sin, cfg.eps)?;
-    let (attended, captured_kv) = match kv_mode {
-        KleinBlockKvMode::None => (attention.apply(&attn, layer, q, &[(k, v)])?, None),
-        KleinBlockKvMode::Capture { prefix_start, prefix_len } => {
-            let k_pref = attn.slice(k, 1, prefix_start, prefix_len)?;
-            let v_pref = attn.slice(v, 1, prefix_start, prefix_len)?;
-            let out = attention.apply(&attn, layer, q, &[(k, v)])?;
-            (out, Some((k_pref, v_pref)))
-        }
-        KleinBlockKvMode::Reuse { k_prefix, v_prefix } => {
-            let out = attention.apply_with_kv_prefix(&attn, layer, q, Some((k_prefix, v_prefix)), (k, v))?;
-            (out, None)
-        }
-    };
+    let attended = attention.apply(&attn, layer, q, &[(k, v)])?;
     let combined = blk.add(attn.sub("to_out").linear("0", attn.reshape(attended, [total_rows, d])?, d)?, ff_out)?;
-    let out = if matches!(mod3.rows, Rows::PerBatch) {
-        blk.reshape(blk.gate_residual(blk.reshape(x, [batch, seq, d])?, blk.reshape(combined, [batch, seq, d])?, mod3.gate, mod3.rows, GateMode::Linear)?, [total_rows, d])?
+    if matches!(mod3.rows, Rows::PerBatch) {
+        blk.reshape(blk.gate_residual(blk.reshape(x, [batch, seq, d])?, blk.reshape(combined, [batch, seq, d])?, mod3.gate, mod3.rows, GateMode::Linear)?, [total_rows, d])
     } else {
-        blk.gate_residual(x, combined, mod3.gate, mod3.rows, GateMode::Linear)?
-    };
-    Ok((out, captured_kv))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn klein_parallel_block<'g>(
-    blk: &Ops<'g>, x: Value<'g>, mod3: ModTriple<'g>, cos: Value<'g>, sin: Value<'g>,
-    batch: usize, layer: usize, attention: &DenseAttention, cfg: &Flux3KleinConfig,
-) -> Result<Value<'g>> {
-    klein_parallel_block_kv(blk, x, mod3, cos, sin, batch, layer, attention, cfg, KleinBlockKvMode::None).map(|(o, _)| o)
+        blk.gate_residual(x, combined, mod3.gate, mod3.rows, GateMode::Linear)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -458,187 +424,11 @@ pub fn flux3_klein_conditions_forward<'g>(
     Ok(outs)
 }
 
-/// Per-step target image prologue (`x_embedders.image` + `mode_blocks.image` + image/final
-/// AdaLN modulations) returning `[img_h, single_mod_img, mod_final]` for FLUX.3 Klein Base
-/// (`cfg.flow_map == false`) per-block 3-tier [`strassen::KvCache`] denoising (`cr-612`).
-///
-/// Only valid for Base (`flow_map == false`) where `[txt, refs]` share a strictly step-invariant
-/// `cond_act(t_zero, None)`; Distilled (`flow_map == true`) varies `t_target_sin = sigma_next` on
-/// every step for both `txt` and `refs`, so `KvCache` is intentionally disabled there.
-#[allow(clippy::too_many_arguments)]
-pub fn flux3_klein_step_image_prologue<'g>(
-    ops: &Ops<'g>,
-    cfg: &Flux3KleinConfig,
-    latent: Value<'g>,
-    t_sin: Value<'g>,
-    cos_img: Value<'g>,
-    sin_img: Value<'g>,
-    attention: &DenseAttention,
-) -> Result<Vec<Value<'g>>> {
-    let d = cfg.dim;
-    let x_bf16 = if ops.dtype(latent)? == DType::Bf16 {
-        latent
-    } else {
-        ops.cast(latent, DType::Bf16)?
-    };
-    let img_act = embed_timestep(ops, t_sin, None, d)?;
-    let early_mod_img = ops.sub("early_stream_modulations.image").linear("linear", img_act, 3 * d)?;
-    let single_mod_img = ops.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
-    let mod_final = ops.sub("norm_out").linear("linear", img_act, 2 * d)?;
-    let img_in = ops.sub("x_embedders").linear("image", x_bf16, d)?;
-    let img_h = run_mode_blocks(ops, "mode_blocks.image", img_in, early_mod_img, cos_img, sin_img, attention, cfg)?;
-    Ok(vec![img_h, single_mod_img, mod_final])
-}
-
-/// Single-block capture pass for `single_transformer_blocks.{idx}` over full `[img, txt, (refs)]`
-/// (either `batch = 1` or batched `batch = 2` CFG when `neg_mod_txt` is `Some`), capturing
-/// post-RoPE `[batch, txt_tokens + ref_tokens, H, HD]` `(k_prefix, v_prefix)` into 3-tier
-/// [`strassen::KvCache`] (`cr-612`).
-///
-/// Modulation is expanded from compact `[1, 3 * D]` rows inside the block so Strassen Pass E
-/// streams modulation rows directly without materializing full `[seq, D]` buffers.
-#[allow(clippy::too_many_arguments)]
-pub fn flux3_klein_single_block_capture<'g>(
-    ops: &Ops<'g>,
-    cfg: &Flux3KleinConfig,
-    idx: usize,
-    joint: Value<'g>,
-    single_mod_img: Value<'g>,
-    single_mod_txt: Value<'g>,
-    single_mod_ref: Option<Value<'g>>,
-    neg_mod_txt: Option<Value<'g>>,
-    cos_joint: Value<'g>,
-    sin_joint: Value<'g>,
-    img_tokens: usize,
-    txt_tokens: usize,
-    ref_tokens: usize,
-    capture_kv: bool,
-    attention: &DenseAttention,
-) -> Result<Vec<Value<'g>>> {
-    let d = cfg.dim;
-    let build_branch_mod = |txt_m_row: Value<'g>| -> Result<ModTriple<'g>> {
-        let img_m = expand_mod(ops, single_mod_img, d, img_tokens)?;
-        let txt_m = expand_mod(ops, txt_m_row, d, txt_tokens)?;
-        if let Some(ref_m_row) = single_mod_ref && ref_tokens > 0 {
-            let ref_m = expand_mod(ops, ref_m_row, d, ref_tokens)?;
-            concat_mods(ops, &[img_m, txt_m, ref_m])
-        } else {
-            concat_mods(ops, &[img_m, txt_m])
-        }
-    };
-    let (batch, joint_mod) = if let Some(neg_m_row) = neg_mod_txt {
-        let cond_m = build_branch_mod(single_mod_txt)?;
-        let uncond_m = build_branch_mod(neg_m_row)?;
-        (2usize, concat_mods(ops, &[cond_m, uncond_m])?)
-    } else {
-        (1usize, build_branch_mod(single_mod_txt)?)
-    };
-    let prefix_len = txt_tokens + ref_tokens;
-    let kv_mode = if capture_kv && prefix_len > 0 {
-        KleinBlockKvMode::Capture {
-            prefix_start: img_tokens,
-            prefix_len,
-        }
-    } else {
-        KleinBlockKvMode::None
-    };
-    let (next_joint, kv_opt) = ops.block(idx, "single_transformer_blocks", |blk| {
-        klein_parallel_block_kv(
-            blk, joint, joint_mod, cos_joint, sin_joint, batch, idx, attention, cfg, kv_mode,
-        )
-    })?;
-    if let Some((k_p, v_p)) = kv_opt {
-        Ok(vec![next_joint, k_p, v_p])
-    } else {
-        Ok(vec![next_joint])
-    }
-}
-
-/// Single-block cached reuse pass for `single_transformer_blocks.{idx}` running ONLY live target
-/// image tokens (`[batch * img_tokens, D]`) attending over `[k_prefix, k_live]` streamed from
-/// 3-tier [`strassen::KvCache`] via [`DenseAttention::apply_with_kv_prefix`] (`cr-612`).
-///
-/// Uses zero-copy `Rows::PerBatch` modulation and skips all `[txt, refs]` QKV + FFN projections.
-#[allow(clippy::too_many_arguments)]
-pub fn flux3_klein_single_block_reuse<'g>(
-    ops: &Ops<'g>,
-    cfg: &Flux3KleinConfig,
-    idx: usize,
-    img_h: Value<'g>,
-    single_mod_img: Value<'g>,
-    cos_img: Value<'g>,
-    sin_img: Value<'g>,
-    kv_prefix: (Value<'g>, Value<'g>),
-    batch: usize,
-    attention: &DenseAttention,
-) -> Result<Value<'g>> {
-    let d = cfg.dim;
-    let mut mod3 = slice_mod(ops, single_mod_img, d)?;
-    if batch > 1 {
-        mod3.shift = ops.expand(mod3.shift, &[batch, d])?;
-        mod3.scale = ops.expand(mod3.scale, &[batch, d])?;
-        mod3.gate = ops.expand(mod3.gate, &[batch, d])?;
-    }
-    ops.block(idx, "single_transformer_blocks", |blk| {
-        klein_parallel_block_kv(
-            blk,
-            img_h,
-            mod3,
-            cos_img,
-            sin_img,
-            batch,
-            idx,
-            attention,
-            cfg,
-            KleinBlockKvMode::Reuse {
-                k_prefix: kv_prefix.0,
-                v_prefix: kv_prefix.1,
-            },
-        )
-        .map(|(out, _)| out)
-    })
-}
-
-/// Final `norm_out` + `proj_out` velocity head for single (`batch = 1`) or batched (`batch = 2`)
-/// target image hidden states `[batch * img_tokens, D]` -> `[batch * img_tokens, out_channels]`.
-pub fn flux3_klein_project_head<'g>(
-    ops: &Ops<'g>,
-    cfg: &Flux3KleinConfig,
-    img_hidden: Value<'g>,
-    mod_final: Value<'g>,
-    img_tokens: usize,
-    batch: usize,
-) -> Result<Value<'g>> {
-    let d = cfg.dim;
-    let img_3d = ops.reshape(img_hidden, [batch, img_tokens, d])?;
-    let scale = if batch > 1 {
-        ops.expand(ops.slice(mod_final, 1, 0, d)?, &[batch, d])?
-    } else {
-        ops.slice(mod_final, 1, 0, d)?
-    };
-    let shift = if batch > 1 {
-        ops.expand(ops.slice(mod_final, 1, d, d)?, &[batch, d])?
-    } else {
-        ops.slice(mod_final, 1, d, d)?
-    };
-    let final_mod = Mod {
-        scale,
-        shift: Some(shift),
-        rows: Rows::PerBatch,
-    };
-    ops.linear(
-        "proj_out",
-        ops.reshape(ops.modulate(img_3d, &final_mod, Norm::LAYER, cfg.eps)?, [batch * img_tokens, d])?,
-        cfg.out_channels,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn flux3_klein_cached_step_forward<'g>(
     ops: &Ops<'g>, cfg: &Flux3KleinConfig, latent: Value<'g>, t_sin: Value<'g>,
     txt_hidden: Value<'g>, single_mod_txt: Value<'g>, cos_joint: Value<'g>, sin_joint: Value<'g>,
-    ref_cached: Option<(Value<'g>, Value<'g>)>, neg_branch: Option<(Value<'g>, Value<'g>, Value<'g>, Value<'g>, f32)>,
-    attention: &DenseAttention,
+    ref_cached: Option<(Value<'g>, Value<'g>)>, attention: &DenseAttention,
 ) -> Result<Value<'g>> {
     let (d, img_tokens) = (cfg.dim, ops.shape(latent)?[0]);
     let img_act = embed_timestep(ops, t_sin, None, d)?;
@@ -647,35 +437,7 @@ pub fn flux3_klein_cached_step_forward<'g>(
     let mod_final = ops.sub("norm_out").linear("linear", img_act, 2 * d)?;
     let img_in = ops.sub("x_embedders").linear("image", latent, d)?;
     let img_h = run_mode_blocks(ops, "mode_blocks.image", img_in, early_mod_img, ops.slice(cos_joint, 0, 0, img_tokens)?, ops.slice(sin_joint, 0, 0, img_tokens)?, attention, cfg)?;
-
-    let Some((neg_txt, neg_mod_txt, cos_neg, sin_neg, guidance)) = neg_branch else {
-        return run_joint_blocks_and_head(ops, img_h, txt_hidden, ref_cached, single_mod_img, single_mod_txt, mod_final, cos_joint, sin_joint, attention, cfg);
-    };
-    let (cond_v, uncond_v) = if ops.shape(txt_hidden)?[0] == ops.shape(neg_txt)?[0] {
-        let (cond_j, cond_m) = build_joint_inputs(ops, img_h, txt_hidden, ref_cached, single_mod_img, single_mod_txt, d)?;
-        let (uncond_j, uncond_m) = build_joint_inputs(ops, img_h, neg_txt, ref_cached, single_mod_img, neg_mod_txt, d)?;
-        let joint_seq = ops.shape(cond_j)?[0];
-        let mut joint2 = ops.concat(&[cond_j, uncond_j], 0)?;
-        let joint_mod2 = concat_mods(ops, &[cond_m, uncond_m])?;
-        for idx in 0..cfg.num_single_blocks {
-            joint2 = ops.block(idx, "single_transformer_blocks", |blk| klein_parallel_block(blk, joint2, joint_mod2, cos_joint, sin_joint, 2, idx, attention, cfg))?;
-        }
-        let both_img = ops.reshape(ops.concat(&[ops.slice(joint2, 0, 0, img_tokens)?, ops.slice(joint2, 0, joint_seq, img_tokens)?], 0)?, [2, img_tokens, d])?;
-        let final_mod = Mod {
-            scale: ops.expand(ops.slice(mod_final, 1, 0, d)?, &[2, d])?,
-            shift: Some(ops.expand(ops.slice(mod_final, 1, d, d)?, &[2, d])?),
-            rows: Rows::PerBatch,
-        };
-        let both_v = ops.linear("proj_out", ops.reshape(ops.modulate(both_img, &final_mod, Norm::LAYER, cfg.eps)?, [2 * img_tokens, d])?, cfg.out_channels)?;
-        (ops.slice(both_v, 0, 0, img_tokens)?, ops.slice(both_v, 0, img_tokens, img_tokens)?)
-    } else {
-        (
-            run_joint_blocks_and_head(ops, img_h, txt_hidden, ref_cached, single_mod_img, single_mod_txt, mod_final, cos_joint, sin_joint, attention, cfg)?,
-            run_joint_blocks_and_head(ops, img_h, neg_txt, ref_cached, single_mod_img, neg_mod_txt, mod_final, cos_neg, sin_neg, attention, cfg)?,
-        )
-    };
-    let (c32, u32) = (ops.cast(cond_v, DType::F32)?, ops.cast(uncond_v, DType::F32)?);
-    ops.add(u32, ops.scale(ops.subtract(c32, u32)?, guidance)?)
+    run_joint_blocks_and_head(ops, img_h, txt_hidden, ref_cached, single_mod_img, single_mod_txt, mod_final, cos_joint, sin_joint, attention, cfg)
 }
 
 /// Batched/sequential CFG velocity prediction pair `(cond, uncond)` for [`Request::sample`]

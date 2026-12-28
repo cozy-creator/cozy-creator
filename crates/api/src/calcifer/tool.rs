@@ -528,6 +528,9 @@ pub struct ToolField {
     pub min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
+    /// The most of a length that's made in several goes once it's over `max`, which is what one makes (`Tool::any_length`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longest: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<f64>,
     /// What a number counts: `s`.
@@ -1122,13 +1125,16 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
             || callable.retired_fields.contains_key(name)
             || retired_option_reason(&package, name).is_some()
     };
-    let fields: Vec<ToolField> = callable
+    let mut fields: Vec<ToolField> = callable
         .request
         .fields
         .iter()
         .filter(|field| !PLATFORM.contains(&field.name.as_str()) && !is_retired(&field.name))
         .filter_map(|field| field_of(field, default(field)))
         .collect();
+    if let Some((on, length)) = callable.goes_on.as_ref().and_then(|on| Some((on, fields.iter_mut().find(|field| field.field == on.length)?))) {
+        length.longest = on.longest();
+    }
     let called = interface.call_slots(callable);
     let main_slot = choices::main_model(&callable.models, &called);
     let mut seen = std::collections::BTreeSet::new();

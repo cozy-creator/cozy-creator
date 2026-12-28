@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use executor_api::{
     AbortNcclComm, Answer, AttachSharedWeightSlab, Cancel, Command as WireCommand,
-    DetachSharedWeightSlab, Event as WireEvent, ForgetProject, Frame, GpuResidency, Hello,
+    DetachSharedWeightSlab, Event as WireEvent, ForgetProject, Frame, GiveBackRam, GpuResidency, Hello,
     InitNcclComm, Invoke, Load, MintNcclUniqueId, NcclBootstrap, PrepareRequest, Release, Start,
     Yield as WireYield,
 };
@@ -532,6 +532,9 @@ impl WorkerExitSlot {
         let stderr_tail = read_worker_stderr_tail(&self.root_path, self.stderr_from.load(Ordering::Acquire));
         self.resolve(WorkerExitEvidence { ended: None, stderr_tail, exit_unproven: None, reason: reason.to_owned() });
     }
+    fn is_resolved(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
     fn wait_snapshot(&self) -> (Option<device_executor::Ended>, String, Option<String>, String) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while guard.is_none() { guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner()); }
@@ -742,6 +745,8 @@ impl WorkerClient {
 
     fn shutdown_with_reason(&self, reason: &str) {
         self.alive.store(false, Ordering::Release);
+        // Before the stream closes: the thread that reads it would give that as the reason.
+        if !self.exit_evidence.has_executor { self.exit_evidence.resolve_fallback(reason); }
         // Never block the reactor thread on `self.writer.lock()`: shutting down the lock-free
         // cloned handle immediately unblocks any `AnswerPush` stuck in `write_all` with EPIPE.
         if let Some(ref handle) = self.shutdown_stream {
@@ -762,7 +767,6 @@ impl WorkerClient {
             let _ = p.tx.send(Err(io::Error::new(io::ErrorKind::UnexpectedEof, reason)));
             if let Some(wake) = &p.wake { wake.set(); }
         }
-        if !self.exit_evidence.has_executor { self.exit_evidence.resolve_fallback(reason); }
     }
 }
 
@@ -774,6 +778,9 @@ fn is_nccl_cuda_error(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
     lower.contains("unhandled cuda error") || lower.contains("cuda_context_poisoned") || lower.contains("cuda_error_") || lower.contains("ncclunhandledcudaerror")
 }
+
+/// Why a worker is ended for want of the computer's RAM, and the code of what it ran: Calcifer sends that again.
+const RAM_TAKEN: &str = "ram_taken";
 
 struct WorkerHandle {
     ordinal: u32,
@@ -898,8 +905,11 @@ enum InboxMsg {
     },
     ReleaseHostRam {
         files: Option<Vec<u64>>,
+        only_for_runs: bool,
         reply: mpsc::Sender<Option<PendingUnloadConfirm>>,
     },
+    GiveBackHostRam { ram: GiveBackRam, reply: mpsc::Sender<bool> },
+    StopForHostRam { wait: bool, reply: mpsc::Sender<Option<&'static str>> },
     HoldFiles { job_id: JobId, bytes: u64, reply: mpsc::Sender<bool> },
     ShortOfRam { reply: mpsc::Sender<ShortOfRam> },
     /// Released constructions the worker's `Hello` no longer lists.
@@ -1071,6 +1081,7 @@ impl NodeScheduler {
             spawn_threads: Vec::new(),
             job_threads: Vec::new(),
             reap_threads: Vec::new(),
+            ended_for_ram: None,
         };
         let tick = reactor.now_tick();
         let boot_cmds = reactor.wal.apply_and_record(&mut reactor.core, tick, CoreEvent::BootTopology { gpus, topology, host_budget_limit_bytes: limit })?;
@@ -1356,19 +1367,38 @@ impl NodeScheduler {
     }
 
     /// Has the worker idle the longest let go of the models that hold the computer's RAM, and waits for its answer. None
-    /// when no idle worker has any.
-    pub(crate) fn release_host_ram(&self) -> Option<(PhysicalGpuId, Vec<String>)> {
-        self.release_ram(None)
+    /// when no idle worker has any, or `only_for_runs` and no card runs anything.
+    pub(crate) fn release_host_ram(&self, only_for_runs: bool) -> Option<(PhysicalGpuId, Vec<String>)> {
+        self.release_ram(None, only_for_runs)
+    }
+
+    /// Has the workers that run something give back `ram` of the computer's between them, each before its next step. False when
+    /// none runs.
+    pub(crate) fn give_back_host_ram(&self, ram: GiveBackRam) -> bool {
+        let (reply, rx) = mpsc::channel();
+        self.inbox.send(InboxMsg::GiveBackHostRam { ram, reply }).is_ok() && rx.recv().unwrap_or(false)
+    }
+
+    /// If anything runs, nothing else starts until `ram_is_back`, and it pauses at its next step (`paused`). If nothing can, or
+    /// without `wait`, the worker that holds the most RAM ends with what it runs (`running`). None: nothing new was done.
+    pub(crate) fn stop_for_host_ram(&self, wait: bool) -> Option<&'static str> {
+        let (reply, rx) = mpsc::channel();
+        self.inbox.send(InboxMsg::StopForHostRam { wait, reply }).ok()?;
+        rx.recv().ok().flatten()
+    }
+
+    pub(crate) fn ram_is_back(&self) {
+        let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::HostRam { gone: false }));
     }
 
     /// `release_host_ram`, but only of a worker that makes room by it (`Core::idle_that_make_room`).
     pub(crate) fn make_room(&self, files: Vec<u64>) -> bool {
-        self.release_ram(Some(files)).is_some()
+        self.release_ram(Some(files), false).is_some()
     }
 
-    fn release_ram(&self, files: Option<Vec<u64>>) -> Option<(PhysicalGpuId, Vec<String>)> {
+    fn release_ram(&self, files: Option<Vec<u64>>, only_for_runs: bool) -> Option<(PhysicalGpuId, Vec<String>)> {
         let (reply, rx) = mpsc::channel();
-        self.inbox.send(InboxMsg::ReleaseHostRam { files, reply }).ok()?;
+        self.inbox.send(InboxMsg::ReleaseHostRam { files, only_for_runs, reply }).ok()?;
         let pending = rx.recv().ok().flatten()?;
         let gone = (pending.gpu.clone(), pending.constructions.clone());
         self.confirm_unloads(vec![pending]);
@@ -1547,6 +1577,9 @@ struct Reactor {
     spawn_threads: Vec<JoinHandle<()>>,
     job_threads: Vec<JoinHandle<()>>,
     reap_threads: Vec<JoinHandle<()>>,
+    /// The worker ended last for want of the computer's RAM. It took 3 s until 16 GB were free, so no other one ends before it's
+    /// reaped.
+    ended_for_ram: Option<Arc<WorkerExitSlot>>,
 }
 
 struct ExitEvidenceGuard(Option<(Arc<WorkerExitSlot>, String)>);
@@ -1709,6 +1742,13 @@ impl Reactor {
                 w.pending_nccl = None;
             }
         }
+    }
+
+    /// The GPUs whose workers run something, and what each worker holds of the computer's RAM.
+    fn running_with_ram(&self) -> Vec<(PhysicalGpuId, u64)> {
+        let idle: BTreeSet<_> = self.idle_gpus().into_iter().map(|(_, gpu)| gpu).collect();
+        let held = |w: &WorkerHandle| platform::contain::host_memory::resident(w.pid?).ok().map(|now| now.anon);
+        self.workers.iter().filter(|(gpu, _)| !idle.contains(gpu)).map(|(gpu, w)| (gpu.clone(), held(w).unwrap_or(0).max(1))).collect()
     }
 
     /// The GPUs no job holds, the longest idle first.
@@ -2044,7 +2084,11 @@ impl Reactor {
                         self.fail_unservable_queued_jobs();
                     }
                 }
-                InboxMsg::ReleaseHostRam { files, reply } => {
+                InboxMsg::ReleaseHostRam { files, only_for_runs, reply } => {
+                    if only_for_runs && !self.core.gpus.values().any(|gpu| matches!(gpu.state, GpuState::Busy { .. })) {
+                        let _ = reply.send(None);
+                        continue;
+                    }
                     let from = files.map(|files| self.core.idle_that_make_room(&files));
                     let idle = self.idle_gpus().into_iter().filter(|(_, gpu)| from.as_ref().is_none_or(|from| from.contains(gpu)));
                     let step = idle.into_iter().find_map(|(_, gpu)| {
@@ -2054,6 +2098,36 @@ impl Reactor {
                         self.begin_worker_unload(&gpu, w, &holds, true, "the computer is short of RAM")
                     });
                     let _ = reply.send(step);
+                }
+                InboxMsg::GiveBackHostRam { ram, reply } => {
+                    let run = self.running_with_ram();
+                    let all = run.iter().map(|(_, held)| held).sum::<u64>().max(1);
+                    let asked = run.iter().filter(|(gpu, held)| {
+                        let share = |bytes: u64| (u128::from(bytes) * u128::from(*held)).div_ceil(all.into()) as u64;
+                        let share = WireCommand::GiveBackRam(GiveBackRam { bytes: share(ram.bytes), needed: share(ram.needed) });
+                        self.workers[gpu].client.as_ref().is_some_and(|c| c.send_wire(&share).is_ok())
+                    });
+                    let _ = reply.send(asked.count() > 0);
+                }
+                InboxMsg::StopForHostRam { wait, reply } => {
+                    if self.ended_for_ram.as_ref().is_some_and(|slot| !slot.is_resolved()) {
+                        let _ = reply.send(None);
+                        continue;
+                    }
+                    let most = self.running_with_ram().into_iter().max_by_key(|(_, held)| *held).map(|(gpu, _)| gpu);
+                    let new = most.is_some() && !self.core.ram_is_gone;
+                    if new {
+                        self.apply_event(CoreEvent::HostRam { gone: true });
+                    }
+                    if wait && self.core.gpus.values().any(|r| matches!(r.state, GpuState::Busy { yielding: true, .. })) {
+                        let _ = reply.send(new.then_some("paused"));
+                        continue;
+                    }
+                    let _ = reply.send(most.is_some().then_some("running"));
+                    if let Some(gpu) = most {
+                        self.ended_for_ram = self.workers[&gpu].client.as_ref().map(|client| Arc::clone(&client.exit_evidence));
+                        self.kill_worker_now(gpu.clone(), self.workers[&gpu].incarnation, RAM_TAKEN.into());
+                    }
                 }
                 InboxMsg::HoldFiles { job_id, bytes, reply } => {
                     let fits = self.core.files_fit(bytes, &[]);
@@ -3606,18 +3680,21 @@ fn build_worker_call_error(
         });
     }
     let lost = device_executor::channel_lost(&err);
+    let mut refusal_code = None;
     let (ended, stderr_tail, exit_unproven, message) = if lost {
         let reason = format!("rank {} worker {} (incarnation {}) closed during `{}`: {err}", r.rank, r.client.gpu, r.client.incarnation, phase.as_str());
         if inbox.send(InboxMsg::WorkerClosed { gpu: r.client.gpu.clone(), incarnation: r.client.incarnation, reason: reason.clone() }).is_err() {
             r.client.exit_evidence.resolve_fallback(&reason);
         }
-        let (ended, stderr_tail, exit_unproven, _) = r.client.exit_evidence.wait_snapshot();
-        (ended, stderr_tail, exit_unproven, reason)
+        let (ended, stderr_tail, exit_unproven, why) = r.client.exit_evidence.wait_snapshot();
+        refusal_code = (why == RAM_TAKEN).then_some(why);
+        let said = || "Other programs needed this computer's RAM, so this was stopped.".to_owned();
+        (ended, stderr_tail, exit_unproven, refusal_code.as_ref().map_or(reason, |_| said()))
     } else {
         (None, read_worker_stderr_tail(&r.root_path, from), None, format!("rank {} `{}` error: {err}", r.rank, phase.as_str()))
     };
     io::Error::new(kind, WorkerCallError {
-        pid: r.pid, phase, reused_worker, channel_lost: lost, refusal_code: None, ended,
+        pid: r.pid, phase, reused_worker, channel_lost: lost, refusal_code, ended,
         stderr_tail, exit_unproven, stalled: None, message,
     })
 }
@@ -5749,17 +5826,17 @@ mod tests {
 
         (run(1, 0, "model-a", &a), run(2, 1, "model-b", &b));
         (report(0, "model-a", false), report(1, "model-b", false));
-        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (None, (2, 8192)), "neither holds any");
+        assert_eq!((sched.release_host_ram(false), lease_counts(&writer)), (None, (2, 8192)), "neither holds any");
         report(1, "model-b", true);
-        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)));
+        assert_eq!((sched.release_host_ram(false), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)));
 
         run(3, 1, "model-b", &b);
         (report(0, "model-a", true), report(1, "model-b", true));
         spawner.ignore_release.lock().unwrap().insert(gpu_id(0));
-        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(0, "model-a"), (2, 8192)), "gives nothing back");
-        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)), "so the next one goes");
+        assert_eq!((sched.release_host_ram(false), lease_counts(&writer)), (went(0, "model-a"), (2, 8192)), "gives nothing back");
+        assert_eq!((sched.release_host_ram(false), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)), "so the next one goes");
         (report(0, "model-a", true), report(1, "model-b", false));
-        assert_eq!(sched.release_host_ram(), None, "it was asked already");
+        assert_eq!(sched.release_host_ram(false), None, "it was asked already");
         sched.stop();
     }
 

@@ -13,9 +13,7 @@ use strassen::prelude::{
     PcrgPruneConfig, PcrgRgbVideoGuide, SpatialRgbGuide, WhiteMarginPruneConfig,
     prune_static_video_tokens_2d_with_rgb_guide, prune_white_margin_tokens_guide,
 };
-use strassen_media::fit::{
-    cap_reference_video_size, clamp_aspect_dims, sample_uniform_video_frames,
-};
+use strassen_media::fit::{cap_reference_video_size, clamp_aspect_dims};
 
 use crate::{
     CanvasSize, H3_AUDIO_CHANNELS, H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
@@ -1198,39 +1196,24 @@ impl Ref2VaPackedPlan {
         Ok(())
     }
 
+    /// Drop the packed rows `keep` doesn't mark, the others in their order, preserving 1-to-1
+    /// correspondence across `video_indices`, `video_latents`, `audio_indices`, `audio_latents`,
+    /// `text_indices`, `position_ids`, `token_tags`, `row_timestep_plan`, `protected_prefix`, and
+    /// `num_condition_video_rows`.
+    ///
+    /// The slots of kept unprotected conditioning video rows are sorted by their packed row, so
+    /// `runner.rs` coalesces them into a single contiguous `H3StaticRun::CondVideo` slice (`cr-623`).
     pub fn select_rows(&mut self, keep: &[bool]) -> Result<()> {
-        if keep.len() != self.token_tags.len() {
+        let old_total = self.token_tags.len();
+        if keep.len() != old_total {
             return Err(MinimaxH3Error::Geometry(format!(
-                "select_rows mask len ({}) != total_tokens ({})",
+                "select_rows mask len ({}) != total_tokens ({old_total})",
                 keep.len(),
-                self.token_tags.len()
             )));
         }
-        let ordered: Vec<usize> = keep
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &k)| k.then_some(i))
-            .collect();
-        self.select_and_reorder_rows(&ordered)
-    }
-
-    /// Compact and/or reorder the packed sequence to the exact sequence of unique old packed row
-    /// indices `ordered_packed_indices`, preserving 1-to-1 correspondence across `video_indices`,
-    /// `video_latents`, `audio_indices`, `audio_latents`, `text_indices`, `position_ids`,
-    /// `token_tags`, `row_timestep_plan`, `protected_prefix`, and `num_condition_video_rows`.
-    ///
-    /// Kept unprotected conditioning video rows (`old_packed >= old_prefix`) are reordered inside
-    /// `video_indices` and `video_latents` to match their ascending new packed order so `runner.rs`
-    /// coalesces tile-major `U` into a single contiguous `H3StaticRun::CondVideo` slice (`cr-623`).
-    pub fn select_and_reorder_rows(&mut self, ordered_packed_indices: &[usize]) -> Result<()> {
-        let old_total = self.token_tags.len();
+        let kept: Vec<usize> = (0..old_total).filter(|&row| keep[row]).collect();
         let mut new_pos: Vec<Option<usize>> = vec![None; old_total];
-        for (new_idx, &old_idx) in ordered_packed_indices.iter().enumerate() {
-            if old_idx >= old_total || new_pos[old_idx].is_some() {
-                return Err(MinimaxH3Error::Geometry(format!(
-                    "select_and_reorder_rows index {old_idx} is out of bounds or duplicated (total_tokens={old_total})"
-                )));
-            }
+        for (new_idx, &old_idx) in kept.iter().enumerate() {
             new_pos[old_idx] = Some(new_idx);
         }
 
@@ -1242,7 +1225,7 @@ impl Ref2VaPackedPlan {
             .count();
 
         // Partition kept condition video slots into protected (kept in original logical order) and
-        // unprotected (sorted by ascending `new_packed_idx` so tile-major `U` coalesces into one
+        // unprotected (sorted by ascending `new_packed_idx` so `U` coalesces into one
         // contiguous `CondVideo` run while keeping `video_indices` and `video_latents` 1-to-1).
         let mut kept_unprot_cond_v: Vec<(usize, usize)> = Vec::new();
         for (old_slot, &old_p) in self.video_indices[..old_cond_v].iter().enumerate() {
@@ -1329,16 +1312,16 @@ impl Ref2VaPackedPlan {
             );
         }
 
-        self.position_ids = ordered_packed_indices
+        self.position_ids = kept
             .iter()
             .map(|&old| self.position_ids[old])
             .collect();
-        self.token_tags = ordered_packed_indices
+        self.token_tags = kept
             .iter()
             .map(|&old| self.token_tags[old])
             .collect();
         for step in &mut self.row_timestep_plan {
-            step.timestep_indices = ordered_packed_indices
+            step.timestep_indices = kept
                 .iter()
                 .map(|&old| step.timestep_indices[old])
                 .collect();
@@ -1469,7 +1452,7 @@ impl Ref2VaPackedPlan {
     /// Apply modular PCRG static-patch pruning (`strassen::diffusion::pcrg`) orthogonally to clean
     /// conditioning video latents for BOTH Alissonerdx (`guide_video`) AND Akatz
     /// (`RefKind::Video` with `is_public == true`, i.e. `<Video 1>`..`<Video k>`), compacting the
-    /// packed sequence via [`Self::select_and_reorder_rows`] while preserving exact 3D RoPE `position_ids`,
+    /// packed sequence via [`Self::select_rows`] while preserving exact 3D RoPE `position_ids`,
     /// `token_tags`, `video_indices`, `audio_indices`, and `protected_prefix()` (`cr-577` / `cr-578`).
     ///
     /// Never prunes target latents, text, keyframe anchors, reference images, carried continuation
@@ -1665,9 +1648,9 @@ impl Ref2VaPackedPlan {
         let mut weighted_delta_p50_sum = 0.0_f64;
         let mut weighted_delta_p75_sum = 0.0_f64;
 
-        // Per-target replacement span `(packed_start, packed_len, ordered_kept_packed_indices)`.
-        let mut span_replacements: Vec<(usize, usize, Vec<usize>)> =
-            Vec::with_capacity(targets.len());
+        // The rows that stay keep their order: the sparse attention computes with blocks of 64
+        // consecutive rows, and H3's makers leave the clip's rows as they are.
+        let mut keep = vec![true; old_total];
         for t in targets {
             if cfg.require_rgb_guide && t.rgb_guide.is_none() {
                 continue;
@@ -1699,24 +1682,9 @@ impl Ref2VaPackedPlan {
             weighted_delta_p50_sum += f64::from(res.delta_p50) * w_tok;
             weighted_delta_p75_sum += f64::from(res.delta_p75) * w_tok;
 
-            let span_slice = &self.video_indices[t.logical_offset..t.logical_offset + res.total_tokens];
-            let span_start = span_slice[0];
-            if !span_slice
-                .iter()
-                .enumerate()
-                .all(|(i, &p)| p == span_start + i)
-            {
-                return Err(MinimaxH3Error::Geometry(format!(
-                    "PCRG target video at logical_offset={} is not contiguous in packed order",
-                    t.logical_offset
-                )));
+            for (&row, &stays) in self.video_indices[t.logical_offset..].iter().zip(&res.keep_mask) {
+                keep[row] = stays;
             }
-            let ordered_packed: Vec<usize> = res
-                .kept_indices_ordered()
-                .into_iter()
-                .map(|local_idx| self.video_indices[t.logical_offset + local_idx])
-                .collect();
-            span_replacements.push((span_start, res.total_tokens, ordered_packed));
         }
         let homogeneous_units =
             rgb_guided_videos == 0 || rgb_guided_videos == summary.videos_pruned;
@@ -1731,31 +1699,8 @@ impl Ref2VaPackedPlan {
             summary.delta_p75 = (weighted_delta_p75_sum / denom) as f32;
         }
 
-        // Preserve `[0..protected_prefix)`, emit each pruned video's retained rows in
-        // `kept_indices_ordered()` (tile-major 8x8 order even when `pruned == 0` to sharpen Sol
-        // block-mean keys), and preserve target video/audio/carried rows in exact order.
-        span_replacements.sort_unstable_by_key(|&(start, _, _)| start);
-        let mut ordered_packed_indices = Vec::with_capacity(old_total);
-        let mut cursor = 0usize;
-        for (span_start, span_len, replacement) in span_replacements {
-            if span_start < cursor {
-                return Err(MinimaxH3Error::Geometry(
-                    "overlapping PCRG video spans in packed sequence".into(),
-                ));
-            }
-            ordered_packed_indices.extend(cursor..span_start);
-            ordered_packed_indices.extend(replacement);
-            cursor = span_start + span_len;
-        }
-        ordered_packed_indices.extend(cursor..old_total);
-
-        let changed = ordered_packed_indices.len() != old_total
-            || ordered_packed_indices
-                .iter()
-                .enumerate()
-                .any(|(i, &p)| i != p);
-        if changed {
-            self.select_and_reorder_rows(&ordered_packed_indices)?;
+        if summary.pruned_video_tokens > 0 {
+            self.select_rows(&keep)?;
         }
         Ok(summary)
     }
@@ -1925,14 +1870,14 @@ pub trait GaussianRng {
 
 #[derive(Debug, Clone)]
 pub struct DeterministicNormalRng {
-    inner: strassen_components::fixture::DeterministicNormalRng,
+    inner: strassen::noise::DeterministicNormalRng,
     pub trace: Vec<(String, Vec<usize>)>,
 }
 
 impl DeterministicNormalRng {
     pub fn new(seed: u64) -> Self {
         Self {
-            inner: strassen_components::fixture::DeterministicNormalRng::with_offset_seed(seed),
+            inner: strassen::noise::DeterministicNormalRng::with_offset_seed(seed),
             trace: Vec::new(),
         }
     }
@@ -2083,144 +2028,6 @@ pub fn pack_ref2va_noised_latents<R: GaussianRng>(
         anchor_count += plan.apply_anchor_rows(&packed, a.anchor)?;
     }
     Ok((guide_count, anchor_count))
-}
-
-// ============================================================================
-// Qwen3-VL Multimodal Prompt Ordering Helper
-// ============================================================================
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QwenRefSpec {
-    pub kind: RefKind,
-    pub has_audio: bool,
-    pub image_vision_tokens: usize,
-    pub video_block_vision_tokens: usize,
-    pub video_num_frames: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum QwenPresentationSegment {
-    Text(String),
-    ImageVision { num_pad_tokens: usize },
-    VideoVision { num_pad_tokens: usize },
-}
-
-impl QwenPresentationSegment {
-    #[inline]
-    pub fn modality_tag(&self) -> u8 {
-        match self {
-            Self::Text(_) => H3_TEXT_TAG,
-            Self::ImageVision { .. } | Self::VideoVision { .. } => H3_VIDEO_TAG,
-        }
-    }
-
-    pub fn render(&self) -> String {
-        match self {
-            Self::Text(s) => s.clone(),
-            Self::ImageVision { num_pad_tokens } => {
-                format!("<|vision_start|>{}<|vision_end|>", "<|image_pad|>".repeat(*num_pad_tokens))
-            }
-            Self::VideoVision { num_pad_tokens } => {
-                format!("<|vision_start|>{}<|vision_end|>", "<|video_pad|>".repeat(*num_pad_tokens))
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QwenPresentation {
-    pub segments: Vec<QwenPresentationSegment>,
-    pub prompt_string: String,
-    pub segment_tags: Vec<u8>,
-}
-
-impl QwenPresentation {
-    pub fn build_token_tags<F>(&self, mut count_text_tokens: F) -> Vec<u8>
-    where
-        F: FnMut(&str) -> usize,
-    {
-        let mut tags = Vec::new();
-        for seg in &self.segments {
-            match seg {
-                QwenPresentationSegment::Text(s) => {
-                    tags.extend(std::iter::repeat_n(H3_TEXT_TAG, count_text_tokens(s)));
-                }
-                QwenPresentationSegment::ImageVision { num_pad_tokens }
-                | QwenPresentationSegment::VideoVision { num_pad_tokens } => {
-                    tags.extend(std::iter::repeat_n(H3_VIDEO_TAG, num_pad_tokens + 2));
-                }
-            }
-        }
-        tags
-    }
-}
-
-pub fn sample_video_condition_frames(
-    num_frames: usize,
-    fps: f64,
-    sample_fps: f64,
-    temporal_patch: usize,
-) -> Result<(Vec<usize>, Vec<f64>)> {
-    sample_uniform_video_frames(num_frames, fps, sample_fps, temporal_patch)
-        .map_err(|e| MinimaxH3Error::InvalidRequest(e.to_string()))
-}
-
-pub fn format_video_timestamp_tag(ts: f64) -> String {
-    let tenths = (ts * 10.0).round_ties_even();
-    format!("<{:.1} seconds>", tenths / 10.0)
-}
-
-pub fn build_ref2va_qwen_presentation(
-    prompt: &str,
-    references: &[QwenRefSpec],
-    fps: f64,
-    sample_fps: f64,
-    temporal_patch: usize,
-) -> Result<QwenPresentation> {
-    let mut segments = Vec::new();
-    let (mut img_idx, mut vid_idx, mut aud_idx) = (0usize, 0usize, 0usize);
-
-    for r in references {
-        if r.has_audio {
-            aud_idx += 1;
-            segments.push(QwenPresentationSegment::Text(format!("<Audio {aud_idx}>: ")));
-        }
-        match r.kind {
-            RefKind::Image => {
-                img_idx += 1;
-                segments.push(QwenPresentationSegment::Text(format!("<Picture {img_idx}>: ")));
-                segments.push(QwenPresentationSegment::ImageVision {
-                    num_pad_tokens: r.image_vision_tokens,
-                });
-            }
-            RefKind::Video => {
-                vid_idx += 1;
-                segments.push(QwenPresentationSegment::Text(format!("<Video {vid_idx}>: ")));
-                let (_, block_timestamps) =
-                    sample_video_condition_frames(r.video_num_frames, fps, sample_fps, temporal_patch)?;
-                for ts in block_timestamps {
-                    segments.push(QwenPresentationSegment::Text(format_video_timestamp_tag(ts)));
-                    segments.push(QwenPresentationSegment::VideoVision {
-                        num_pad_tokens: r.video_block_vision_tokens,
-                    });
-                }
-            }
-            RefKind::Audio => {}
-        }
-    }
-    segments.push(QwenPresentationSegment::Text(prompt.to_owned()));
-
-    let mut prompt_string = String::new();
-    let mut segment_tags = Vec::with_capacity(segments.len());
-    for seg in &segments {
-        prompt_string.push_str(&seg.render());
-        segment_tags.push(seg.modality_tag());
-    }
-    Ok(QwenPresentation {
-        segments,
-        prompt_string,
-        segment_tags,
-    })
 }
 
 #[cfg(test)]
@@ -2776,7 +2583,7 @@ mod tests {
         let a_dim = cfg.audio_in_channels as usize;
 
         // 16 latent frames on a NON-SQUARE 16x32 latent grid (= 8x16 patched 2D grid, TWO full 8x8
-        // Sol-aligned tiles side-by-side, 128 patches/frame, 2048 tokens) so any transposed
+        // tiles side-by-side, 128 patches/frame, 2048 tokens) so any transposed
         // `(height, width)` regression is caught immediately!
         // Left 8x8 tile (`px < 8`): flat studio wall; right 8x8 tile (`px >= 8`): checkerboard subject.
         // Identical subtle alternating motion (`delta = 0.025 < base 0.06`) across both halves.
@@ -2862,7 +2669,7 @@ mod tests {
             .collect();
         assert_eq!(new_target_pos, orig_target_pos);
 
-        // Verify `U` packs all 19 retained 8x8 tiles contiguously in tile-major order, with
+        // Verify `U` packs all 19 retained 8x8 tiles contiguously, in the clip's own row order, with
         // strictly sequential `video_indices` (so `runner.rs` coalesces `U` into 1 CondVideo slice)
         // and exact 1-to-1 `(position_id, video_latent)` preservation!
         let u_packed_slice = &plan.video_indices[..plan.num_condition_video_rows];
@@ -2870,17 +2677,12 @@ mod tests {
         for (i, &packed_idx) in u_packed_slice.iter().enumerate() {
             assert_eq!(packed_idx, prefix_before + i, "U must stay contiguous right after protected_prefix");
         }
-        // Build expected tile-major order of the 19 retained tiles:
-        // frames {0, 8, 15} emit tile (0,0) then (0,1); all other frames emit only tile (0,1).
+        // Frames {0, 8, 15} keep whole rows; all others keep only the right half of each row.
         let mut expected_local = Vec::with_capacity(1216);
         for t in 0..frames {
-            let kept_txs: &[usize] = if matches!(t, 0 | 8 | 15) { &[0, 1] } else { &[1] };
-            for &tx in kept_txs {
-                for ly in 0..8 {
-                    for lx in 0..8 {
-                        expected_local.push(t * (ph * pw) + ly * pw + (tx * 8 + lx));
-                    }
-                }
+            let first = if matches!(t, 0 | 8 | 15) { 0 } else { 8 };
+            for y in 0..ph {
+                expected_local.extend((first..pw).map(|x| t * (ph * pw) + y * pw + x));
             }
         }
         assert_eq!(expected_local.len(), 1216);
@@ -2889,20 +2691,12 @@ mod tests {
             let orig_packed = prefix_before + orig_local;
             assert_eq!(
                 plan.position_ids[new_packed], orig_pos_before[orig_packed],
-                "3D RoPE must match exact tile-major token at slot {new_slot}"
+                "3D RoPE must match the token at slot {new_slot}"
             );
             assert_eq!(
                 &plan.video_latents[new_slot * v_dim..(new_slot + 1) * v_dim],
                 &orig_v_latents_before[orig_local * v_dim..(orig_local + 1) * v_dim],
-                "packed video_latents must move 1-to-1 with tile-major video_indices at slot {new_slot}"
-            );
-        }
-        // Every 64-token Sol block inside U shares one single frame timestamp `pos_t`!
-        for chunk in plan.position_ids[prefix_before..prefix_before + 1216].chunks_exact(64) {
-            let t0 = chunk[0][0];
-            assert!(
-                chunk.iter().all(|p| (p[0] - t0).abs() < 1e-12),
-                "every 64-token 8x8 tile in U must belong to a single latent frame"
+                "packed video_latents must move 1-to-1 with video_indices at slot {new_slot}"
             );
         }
     }

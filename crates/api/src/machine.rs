@@ -1593,7 +1593,7 @@ pub struct ModelRef {
 /// What a job makes, by the variables a function's time scales with: its function's own (`estimate.size`, cl-1286: `needs::Cost`),
 /// else those `of` guesses from its input (each above 0). A declared one may be 0, a switch off, which no ratio scales by; each unknown
 /// one is absent.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct JobSize {
     #[serde(flatten)]
@@ -1602,6 +1602,16 @@ pub struct JobSize {
     /// measured request it is most like (`estimate::References`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refs: Option<u32>,
+    /// Its variables are its function's own (`needs::Cost`), and nothing but them says its time: the function has no formula, which
+    /// would say itself what it reads of a run. Never sent.
+    #[serde(skip)]
+    pub declared: bool,
+}
+
+impl PartialEq for JobSize {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values && self.refs == other.refs
+    }
 }
 
 /// On the wire a whole value is written whole, and `frames`, `steps` and `tokens` always are (rounded): a cozy before named variables
@@ -1628,6 +1638,12 @@ impl JobSize {
     /// Its variable `name`.
     pub fn get(&self, name: &str) -> Option<f64> {
         self.values.get(name).copied()
+    }
+
+    /// Whether a run of size `ran` times this one. One from before the function declared a variable lacks it, and how far apart the two
+    /// are in it can't be told, so it doesn't.
+    pub fn timed_by(&self, ran: &JobSize) -> bool {
+        !self.declared || self.values.keys().all(|name| ran.values.contains_key(name))
     }
 
     /// The guess, for a function that declares no size: `megapixels`, else `width` by `height` or
@@ -1710,7 +1726,7 @@ impl JobSize {
             ("tokens", count("tokens").map(|n| n as f64)),
             ("seconds", seconds),
         ];
-        JobSize { values: guessed.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(), refs: None }
+        JobSize { values: guessed.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(), ..Default::default() }
     }
 
     /// How much longer `self` takes than `other`: the product of each variable both know above 0 (a switch off scales nothing).
@@ -1879,6 +1895,9 @@ pub struct StatusFrame {
     /// What it does for the caller's runs besides their own work, each once however many wait on it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub activity: Vec<Operation>,
+    /// What it did that took a moment and is over, newest first: a model removed for another (cl-1762). None of it is going.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub finished: Vec<Operation>,
     /// Every root here not ended, every caller's, in acceptance order: what a job sent now waits behind (cl-967). On a stream,
     /// absent: as its last frame said.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2028,6 +2047,9 @@ pub struct Queued {
     /// `<package>/<function>`, as `Timed::function` names it; empty: an encrypted project's run.
     pub function: String,
     pub size: JobSize,
+    /// `JobSize::declared` of that size.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sized: bool,
     /// The widths it may run at, smallest first; none: no GPU.
     pub widths: Vec<u32>,
     /// It gives the machine its width: no count asked, and more than one width.
@@ -2204,7 +2226,7 @@ pub struct GpuHeat {
 pub struct Operation {
     /// The same for as long as it lasts: its kind and subject.
     pub id: String,
-    /// `download` or `install`.
+    /// `download` or `install`; of what's over (`StatusFrame::finished`), `remove`, whose `bytes_done` were freed.
     pub kind: String,
     /// The model's repository (or provider source), or the package.
     pub subject: String,
@@ -2214,6 +2236,9 @@ pub struct Operation {
     pub release: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
+    /// Of a model that was removed: which lane of its release went, and comes again if it's wanted back.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub lane: String,
     /// Where it is, in words; empty when only its bytes say.
     pub stage: String,
     /// Bytes fetched of those it has to fetch (0: unknown), never what was here already: a download's each object once, however
@@ -2228,6 +2253,12 @@ pub struct Operation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eta_s: Option<i64>,
     pub started_at_unix_ms: i64,
+    /// When it was over (`StatusFrame::finished`).
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub ended_at_unix_ms: i64,
+    /// When a run last read the model that was removed (0: another kind).
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub used_ms: i64,
     /// The runs waiting on it, by the caller's ids: a call's root, the run its caller knows. Only the caller's own.
     pub runs: Vec<String>,
     /// The runs waiting on it the caller can't read (another project's, another client's), counted: a download or an install is the

@@ -72,7 +72,7 @@ Cozy doesn't prevent these. With the whole disk encrypted (LUKS, FileVault, BitL
 - **A file manager or viewer** can keep thumbnails, names and a list of recent files of its own for what you open in the unlocked project.
 - **Swap, hibernation and sleep:** swap and hibernation write the memory of running programs to the disk (macOS encrypts its swap), and when the computer goes to sleep, NVIDIA's driver can save the card's memory to a file.
 - **A deleted original:** after `cozy vault encrypt`, special tools can still read the unencrypted files until the disk reuses their space. A normal browser window in which the project was open before keeps pictures in its cache: clear that browser's cache and its data for Cozy.
-- **A computer you joined** may keep what it has of runs it made before the project was encrypted.
+- **A computer you joined** forgets the runs it made before the project was encrypted. That begins right after encrypting, or once it answers while the project is open. `cozy vault status` names the runs that are still there. A computer that you removed, or removed and joined again, can't be asked any more. It needs the same Cozy as this computer, or a newer one. What its runs worked out on the way, such as an encoded prompt (numbers, not words), and pictures sent ahead for a box that was never rendered can stay there longer.
 
 ## Turning encryption off
 

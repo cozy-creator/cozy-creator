@@ -479,6 +479,11 @@ impl TensorEntry {
     fn only_saved(&self) -> bool {
         self.saved > 0 && self.writer.is_none()
     }
+
+    /// Nobody but saved chats holds it.
+    fn is_idle(&self) -> bool {
+        self.saved > 0 && self.refcount == self.saved
+    }
 }
 
 /// Runtime-owned store for device-resident immutable tensors, generation fencing
@@ -495,8 +500,12 @@ pub struct DeviceTensorStore {
     states: BTreeMap<StateSlotId, StateSlot>,
     resident_tensor_bytes: u64,
     host_ram_tier_bytes: u64,
+    /// See [`Self::set_earlier_points`].
+    earlier_points: BTreeSet<u64>,
     host_ram_budget: Arc<varena::PinnedHostBudget>,
     use_live_host_admission: bool,
+    /// Something of a saved chat was forgotten since this was last asked.
+    forgot: bool,
     host_ram_reclaim: Option<Arc<dyn Fn(usize) -> usize + Send + Sync>>,
     #[cfg(feature = "cuda")]
     readback_staging: std::sync::Mutex<Option<crate::cuda_ffi::PinnedHostBuf>>,
@@ -545,8 +554,10 @@ impl DeviceTensorStore {
             states: BTreeMap::new(),
             resident_tensor_bytes: 0,
             host_ram_tier_bytes: 0,
+            earlier_points: BTreeSet::new(),
             host_ram_budget,
             use_live_host_admission,
+            forgot: false,
             host_ram_reclaim: None,
             #[cfg(feature = "cuda")]
             readback_staging: std::sync::Mutex::new(None),
@@ -1099,8 +1110,8 @@ impl DeviceTensorStore {
         }
     }
 
-    /// Return currently device-resident handles covering at least `target_bytes`: [saved](Self::is_saved) ones, then the
-    /// coldest (LRU), preferring tensors NOT in `protected_ids` first (`Q1 Option-B`) and strictly excluding any
+    /// Return currently device-resident handles covering at least `target_bytes`: [saved](Self::is_saved) ones, of them
+    /// [what's needed least](Self::set_earlier_points) first, then the coldest (LRU), preferring tensors NOT in `protected_ids` first (`Q1 Option-B`) and strictly excluding any
     /// handle in `never_evict_ids` (such as active in-place `DeviceDirect` decode state buffers) and those that
     /// [`Self::stays_on_device`].
     pub(crate) fn evict_lru_to_host_ram_candidates_excluding(
@@ -1112,7 +1123,7 @@ impl DeviceTensorStore {
         if target_bytes == 0 {
             return Vec::new();
         }
-        let mut cold: Vec<(bool, bool, u64, u64, DeviceTensorId)> = self
+        let mut cold: Vec<(bool, bool, bool, u64, u64, DeviceTensorId)> = self
             .entries
             .iter()
             .filter_map(|(&id, e)| {
@@ -1132,12 +1143,12 @@ impl DeviceTensorStore {
                     desc: e.desc.clone(),
                     byte_len: e.byte_len,
                 };
-                Some((is_protected, !e.only_saved(), e.touch_seq, id, handle))
+                Some((is_protected, !e.only_saved(), !self.is_earlier_point(id), e.touch_seq, id, handle))
             })
             .collect();
         // Evict non-protected coldest tensors first; fall back to protected inputs only if still
         // needed (host-RAM-tier inputs stream directly into the pre-allocated arena via H2D).
-        cold.sort_by_key(|&(prot, unsaved, seq, id, _)| (prot, unsaved, seq, id));
+        cold.sort_by_key(|&(prot, unsaved, latest, seq, id, _)| (prot, unsaved, latest, seq, id));
         let mut picked = Vec::new();
         let mut acc = 0u64;
         for (.., handle) in cold {
@@ -1578,6 +1589,76 @@ impl DeviceTensorStore {
         let entry = self.entries.get_mut(&handle.id).expect("validated");
         entry.saved = entry.saved.saturating_sub(1);
         self.release_tensor(handle)
+    }
+
+    /// What saved chats need least: the next message goes on from a later point of the same chat.
+    pub(crate) fn set_earlier_points(&mut self, tensors: BTreeSet<u64>) {
+        self.earlier_points = tensors;
+    }
+
+    pub(crate) fn is_earlier_point(&self, id: u64) -> bool {
+        self.earlier_points.contains(&id)
+    }
+
+    /// The bytes in RAM of [earlier points](Self::set_earlier_points) that a message going on from them still reads. After its first
+    /// graph it reads a copy or what it has written itself. Not those it [writes on behind](Self::write_behind): it has them to its end.
+    pub(crate) fn earlier_points_in_use(&self) -> u64 {
+        let in_use = self.entries.iter().filter(|&(&id, entry)| entry.only_saved() && entry.refcount > entry.saved && self.is_earlier_point(id));
+        in_use.filter(|(_, entry)| matches!(entry.backing, TensorBacking::HostRamTier { .. })).map(|(_, entry)| entry.byte_len).sum()
+    }
+
+    /// What only saved chats have in RAM: whether it's of a chat's latest point, the tensor and its bytes. [What they need
+    /// least](Self::set_earlier_points) first, then what was used longest ago.
+    fn saved_in_ram(&self) -> Vec<(bool, u64, u64)> {
+        let in_ram = |entry: &TensorEntry| matches!(entry.backing, TensorBacking::HostRamTier { .. });
+        let idle = self.entries.iter().filter(|(_, entry)| entry.is_idle() && in_ram(entry));
+        let mut idle: Vec<_> = idle.map(|(&id, entry)| (!self.is_earlier_point(id), entry.touch_seq, id, entry.byte_len)).collect();
+        idle.sort_unstable();
+        idle.into_iter().map(|(is_latest, _, id, len)| (is_latest, id, len)).collect()
+    }
+
+    /// The bytes of those, or `only_earlier` points'.
+    pub(crate) fn saved_bytes_in_ram(&self, only_earlier: bool) -> u64 {
+        self.saved_in_ram().into_iter().filter(|&(is_latest, ..)| !(is_latest && only_earlier)).map(|(.., bytes)| bytes).sum()
+    }
+
+    /// Drops what only saved chats have in RAM, [in this order](Self::saved_in_ram): earlier points until `bytes` are free there, then
+    /// latest ones until `from_latest` are. Those chats have to be read again. Returns how many are.
+    pub(crate) fn forget_saved(&mut self, bytes: u64, from_latest: u64) -> u64 {
+        let mut freed = 0;
+        for (is_latest, id, len) in self.saved_in_ram() {
+            if freed >= if is_latest { from_latest } else { bytes } {
+                break;
+            }
+            self.entries.remove(&id);
+            freed += len;
+        }
+        self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_sub(freed);
+        self.forgot |= freed > 0;
+        freed
+    }
+
+    pub(crate) fn is_only_saved(&self, handle: &DeviceTensorId) -> bool {
+        self.entries.get(&handle.id).is_some_and(TensorEntry::is_idle)
+    }
+
+    /// Drops a tensor from the device that only saved chats have. Returns its bytes, or `None` if somebody else needs it.
+    pub(crate) fn forget_on_device(&mut self, handle: &DeviceTensorId) -> Option<u64> {
+        self.is_only_saved(handle).then_some(())?;
+        let gone = self.entries.remove(&handle.id)?;
+        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(gone.byte_len);
+        self.forgot = true;
+        Some(gone.byte_len)
+    }
+
+    /// Whether some saved chat lost anything since the last time this was asked.
+    pub(crate) fn has_forgotten(&mut self) -> bool {
+        std::mem::take(&mut self.forgot)
+    }
+
+    /// Whether the tensor is still kept.
+    pub(crate) fn has(&self, handle: &DeviceTensorId) -> bool {
+        self.validate_handle(handle, None, None, "has").is_ok()
     }
 
     /// Whether the tensor belongs to a saved chat and no running one writes behind it. So it's the first to leave the card,

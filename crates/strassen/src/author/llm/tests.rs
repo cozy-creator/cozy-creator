@@ -802,6 +802,26 @@ mod mtp_auto_tests {
         assert_eq!(most_tokens(&[takes(40_960)], 30e9 as u64, 40_960), 40_960);
     }
 
+    /// RAM would take 8 GB of experts off the card.
+    #[test]
+    fn a_conversation_is_short_for_want_of_ram_only_if_more_would_make_it_longer() {
+        let takes = |tokens: usize| {
+            let all = 2e9 + 57e3 * tokens as f64;
+            (tokens, [20e9 + all, 1e9 + all, 12e9 + all])
+        };
+        let points = [4096, 65_536, 131_072].map(takes);
+        for (card, expected) in [
+            (24e9, (34_816, true)),
+            (60e9, (262_144, false)),
+            // The weights don't fit here even with the RAM, so they're streamed either way.
+            (8e9, (86_016, false)),
+            // Here they would with it, but that leaves less than streaming does.
+            (15e9, (208_896, false)),
+        ] {
+            assert_eq!(most_tokens_now(&points, card as u64, 262_144), expected, "{card}");
+        }
+    }
+
     /// A conversation longer than fits its card is read all the same, and says what does fit. Once there's no memory for it,
     /// it's refused with that number, and a shorter one with what happened.
     #[test]
@@ -828,7 +848,7 @@ mod mtp_auto_tests {
         };
         let (short, long) = (PROMPT_PIECE, PROMPT_PIECE + 404);
         ask(short, false).unwrap();
-        assert_eq!(ask(long, false).unwrap(), Some(Room { fits: PROMPT_PIECE, target: PROMPT_PIECE }));
+        assert_eq!(ask(long, false).unwrap(), Some(Room { fits: PROMPT_PIECE, target: PROMPT_PIECE, short_of_ram: false }));
         let refused = ask(long, true).unwrap_err();
         assert!(matches!(refused, AuthorError::ContextLengthExceeded { prompt: 4500, limit: PROMPT_PIECE, on_card: true }), "{refused}");
         let lacked = ask(short, true).unwrap_err();
@@ -1941,5 +1961,62 @@ mod encode_text_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_saved_chat_that_lost_a_tensor_is_not_read() {
+        let mut store = crate::exec::DeviceTensorStore::new();
+        let mut tensor = || store.insert_cpu_resident(TensorDesc::contiguous([1], DType::F32), vec![0; 4]).unwrap();
+        let mut cache = LlmPrefixCache::new(4);
+        let [whole, lost, other] = [(); 3].map(|()| tensor());
+        for (tokens, state) in [(1, vec![&whole]), (2, vec![&lost, &other])] {
+            let kept = state.into_iter().enumerate().map(|(layer, value)| ((layer, "gdn"), (Keep::Latest, value.clone()))).collect();
+            let state = ModelState { target: State { cap: 0, kept }, head: None };
+            cache.insert(CachedPrefixEntry { tokens: vec![tokens], state, ..Default::default() }, 1 << 20);
+        }
+        let released = cache.take_lost(|saved| saved.id() != lost.id());
+        assert_eq!(released.iter().map(DeviceTensorId::id).collect::<Vec<_>>(), [lost.id(), other.id()]);
+        assert_eq!((cache.entries.len(), cache.entries[0].tokens.clone()), (1, vec![1]));
+    }
+
+    /// The point that a message goes on from is an earlier one if the message will be saved behind it, which another answer to the
+    /// same message isn't. Never the system prompt before it, nor another chat that only starts alike.
+    #[test]
+    fn only_what_a_message_goes_on_from_and_leaves_behind_is_an_earlier_point() {
+        let mut store = crate::exec::DeviceTensorStore::new();
+        let mut cache = LlmPrefixCache::new(4);
+        let long = |tokens: &[u32]| (tokens.to_vec(), (0..tokens.len() as i32).collect::<Vec<_>>(), vec![TokenKind::Text; tokens.len()]);
+        let [_, chat, _] = [(true, &[1, 1][..]), (false, &[1, 1, 2, 2][..]), (false, &[1, 1, 3, 3][..])].map(|(is_system, ids)| {
+            let (tokens, positions, kinds) = long(ids);
+            let value = store.insert_cpu_resident(TensorDesc::contiguous([1], DType::F32), vec![0; 4]).unwrap();
+            let kept = BTreeMap::from([((0, "k"), (Keep::Rows { axis: 0, tokens: 1 }, value.clone()))]);
+            let state = ModelState { target: State { cap: 0, kept }, head: None };
+            let consumed = ids.len();
+            let entry = CachedPrefixEntry { is_system, consumed, tokens, positions, kinds, next_turn_at: consumed, state, ..Default::default() };
+            assert!(cache.insert(entry, 1 << 20).is_empty());
+            value.id()
+        });
+        let earlier = |ids: &[u32], end: usize| {
+            let (tokens, positions, kinds) = long(ids);
+            let message = LlmPrefixQuery {
+                authority_scope: None,
+                role: String::new(),
+                model_ptr: 0,
+                config_digest: [0; 32],
+                weights_revision: 0,
+                adapter_digest: 0,
+                template_id: None,
+                tokens,
+                positions,
+                mrope_positions: None,
+                kinds,
+                media_spans: Vec::new(),
+                drafts: DraftPolicy::Off,
+            };
+            Vec::from_iter(cache.only_in_earlier_points(&[SavedLater { message, end, alive: std::sync::Weak::new() }]))
+        };
+        assert_eq!(earlier(&[1, 1, 2, 2, 5, 5], 5), [chat]);
+        assert!(earlier(&[1, 1, 2, 2, 5, 5], 4).is_empty(), "the same message again");
+        assert!(earlier(&[1, 1, 3, 9], 4).is_empty(), "another chat that starts alike");
     }
 }

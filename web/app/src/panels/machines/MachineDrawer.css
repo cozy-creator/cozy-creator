@@ -212,8 +212,12 @@
   gap: 6px;
 }
 .qrow .bar,
-.qrow .said {
+.qrow .said,
+.qrow .tb {
   grid-column: 2 / 4;
+}
+.qrow .tb {
+  justify-self: start;
 }
 .qrow .said {
   color: var(--mute);

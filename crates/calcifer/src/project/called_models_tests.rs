@@ -49,7 +49,7 @@ fn a_rewrite_is_quoted_the_model_it_calls() {
 
         let goes = async |on: &[&str]| {
             let set: Vec<On> = on.iter().map(|name| On::Machine((*name).into())).collect();
-            let (chosen, offers, said, _) = super::run_on(&api, &set, hub, &package, "enhance", Some(&json!({"prompt": "a boat"})), &[], v1::JobSize::default(), 1, 0, true, None, v1::Priority::Normal, 1, false, &[]).await;
+            let (chosen, offers, said, _) = super::run_on(&api, &set, hub, &package, "enhance", Some(&json!({"prompt": "a boat"})), &[], None, 1, 0, true, None, v1::Priority::Normal, 1, false, &[]).await;
             assert!(said.is_empty(), "{said:?}");
             let fetches: Vec<u64> = offers[0].iter().map(|offer| offer.fetch_bytes / GB).collect();
             (chosen.map(|(on, _)| on.to_string()).map_err(|refused| refused.code.clone()), fetches)
@@ -163,7 +163,153 @@ fn a_render_that_waits_for_its_rewriter_holds_up_no_other() {
         };
         let target = soon(goes).await;
         assert!(target.contains("p-h3-image"), "{target}");
-        assert_eq!(held(&project), [REWRITER_WAITS]);
+        // The other's models take 6 GB of the room, and it says so once they're coming.
+        let still = held(&project);
+        assert!(matches!(&still[..], [why] if why == REWRITER_WAITS || *why == REWRITER_WAITS.replace("10 GB", "4 GB")), "{still:?}");
+        api.down().await.unwrap();
+    });
+}
+
+/// A render that has no room goes to a machine that's rented for it, and that never comes up (cl-1799). Neither it nor its prompt's
+/// rewrite is left in Calcifer's queue without a word: it waits as it did before, its box says what became of the machine, and it's sent
+/// once there's room.
+#[test]
+fn a_render_whose_rental_never_came_waits_as_before() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = waits_for_its_rewriter(root.path()).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let went = |target: &str, machine: &str| {
+            let rows = store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+            rows.iter().any(|run| run.target.contains(target) && run.machine.as_deref() == Some(machine))
+        };
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async { while !is() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(120), waited).await.unwrap_or_else(|_| {
+                let runs = store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+                let runs: Vec<_> = runs.into_iter().map(|run| (run.target, run.machine, run.state, run.reason)).collect();
+                panic!("never: {what}; {:?}, {runs:?}", held(&project))
+            });
+        };
+        // A rental with room, which nobody ever reached.
+        let reached_by_nobody = |name: &str, n: u8| {
+            rental(&api, name, n, Some(1 << 40));
+            let state = rusqlite::Connection::open(api.machines.hubs.home().calcifer().join("state.db")).unwrap();
+            assert_eq!(state.execute("UPDATE machines SET served = 0 WHERE name = ?1", [name]).unwrap(), 1);
+        };
+        let missed = |name: &str| super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == name).and_then(|row| row.no_room?.missed);
+        // The machine a run was just sent to ends, and its place in the queue is looked at before it's noted who asked for it.
+        let looks = tokio::spawn(api.machines.clone().place_runs());
+        let ends = async |name: &str, taken: Vec<(api::ids::RunId, api::calcifer::Event)>| {
+            let mut heard = api.calcifer.subscribe();
+            api.calcifer.machine_ended(name, "no rtx-a4000 x1 is on sale from any provider").unwrap();
+            for (run, event) in taken { api.calcifer.publish(&run, vec![event]); }
+            let left = async { while !matches!(heard.recv().await.unwrap().1, api::calcifer::Event::Waiting { reason, .. } if reason.contains("it on a new rental")) {} };
+            tokio::time::timeout(Duration::from_secs(60), left).await.unwrap_or_else(|_| panic!("nobody looked for {name}"));
+            // And again for each event it still had: none is left to make it look once it's noted.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        // One that had served and stops: its prompt's rewrite is lost there, and the render isn't sent as it was typed.
+        rental(&api, "served", 5, Some(1 << 40));
+        project.folder.set_machines(&["rental".into(), "served".into()]).unwrap();
+        api.calcifer.machine_changed();
+        until("its rewrite goes to the one that serves", &|| went("prompt-enhancer/enhance", "served")).await;
+        api.calcifer.machine_ended("served", "its provider stopped it").unwrap();
+        until("it waits for room for its rewriter again", &|| held(&project) == [REWRITER_WAITS]).await;
+        assert!(missed("Shot").is_none() && !went("minimax-h3", "rental"));
+        for (n, target, name) in [(2, "prompt-enhancer/enhance", "for-the-rewrite"), (3, "minimax-h3", "for-the-render")] {
+            if n == 3 {
+                free(&api, 52);
+                super::as_written(State(api.clone()), Path((project.id.clone(), "Shot".into()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+                until("its own model has no room", &|| held(&project) == ["This needs 6 GB of models, and rental has room for 2 GB."]).await;
+            }
+            let (waits, unnoted) = (held(&project), api.calcifer.unnoted.lock().await);
+            reached_by_nobody(name, n);
+            project.folder.set_machines(&["rental".into(), name.into()]).unwrap();
+            api.calcifer.machine_changed();
+            until("it goes to the new one", &|| went(target, name)).await;
+            assert_eq!((missed("Shot"), held(&project).len()), (None, 0));
+            // A run's own driver can put it back before the machine's end gets to it.
+            let taken = if n == 2 { store.requeue_machine(name, "it ended", &|_| None).unwrap() } else { vec![] };
+            assert_eq!(taken.is_empty(), n != 2);
+            ends(name, taken).await;
+            drop(unnoted);
+            until("it waits as before", &|| missed("Shot").is_some()).await;
+            assert_eq!(missed("Shot").unwrap().line, "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider.");
+            assert_eq!(held(&project), waits);
+            assert!(project.jobs.board().ended.is_none() && project.folder.lock().unwrap().asset("Shot").is_none_or(|shot| shot.versions.is_empty()), "no take failed");
+        }
+        // One that was asked on the new machine alone waits as well, for any machine: this computer, which has no GPU, is one now.
+        let unnoted = api.calcifer.unnoted.lock().await;
+        reached_by_nobody("for-boat-alone", 4);
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["for-boat-alone"], "no_enhance": true})).await;
+        until("it goes there", &|| went("p-h3-image", "for-boat-alone")).await;
+        ends("for-boat-alone", vec![]).await;
+        drop(unnoted);
+        let line = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Boat").and_then(|row| Some(row.no_machine?.line));
+        until("it waits too", &|| held(&project).len() == 2 && line().is_some()).await;
+        assert_eq!(line().unwrap(), "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider. This computer has no GPU, and nothing measured says \
+            this runs without one: render it on a new rental.");
+        free(&api, 60);
+        until("it's sent once there's room", &|| went("minimax-h3", "rental")).await;
+        assert!(missed("Shot").is_none());
+        looks.abort();
+        api.down().await.unwrap();
+    });
+}
+
+/// A prompt's rewrite that is lost again and again isn't asked without end (cl-1799). Its machine stays, and only its engine starts anew each
+/// time: the render goes on with the prompt as it was typed. It comes back though no rental failed to come: the render ends, and says why.
+#[test]
+fn a_rewrite_that_is_lost_each_time_is_not_asked_without_end() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = waits_for_its_rewriter(root.path()).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let runs = |target: &str| {
+            let (rows, ..) = store.runs(&crate::store::RunFilter { limit: 20, ..Default::default() }).unwrap();
+            rows.into_iter().filter(|run| run.target.contains(target)).collect::<Vec<_>>()
+        };
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async {
+                while !is() {
+                    api.machines.place_unplaced().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(120), waited).await.unwrap_or_else(|_| {
+                let runs: Vec<_> = runs("").into_iter().map(|run| (run.target, run.machine, run.state, run.attempt, run.reason)).collect();
+                panic!("never: {what}; {:?}, {runs:?}", held(&project))
+            });
+        };
+        // The one rewrite that's under way, once it's on the machine that stays.
+        let on_it = || runs("prompt-enhancer/enhance").into_iter().find(|run| run.state != crate::store::State::Settled && run.machine.as_deref() == Some("stays"));
+        rental(&api, "stays", 5, Some(1 << 40));
+        project.folder.set_machines(&["rental".into(), "stays".into()]).unwrap();
+        api.calcifer.machine_changed();
+        let begun = v1::RunState { number: 7, state: "running".into(), started_at_ms: crate::store::now_ms() as u64, ..Default::default() };
+        until("it goes as it was typed", &|| {
+            if let Some(run) = on_it() {
+                store.mark_sent(run.id.as_str(), "stays").unwrap();
+                if matches!(store.accept(run.id.as_str(), "stays", &begun).unwrap(), crate::store::Acceptance::Fresh(_)) {
+                    api.calcifer.requeue(&run.id, "stays has no record of it", false);
+                }
+            }
+            !runs("minimax-h3").is_empty()
+        }).await;
+        assert_eq!(runs("prompt-enhancer/enhance").len(), 1);
+
+        renders(&api, &project, json!({"names": ["Boat"], "on": []})).await;
+        for asked in 0..=super::PLACED_AGAIN {
+            until(&format!("Boat's rewrite is asked again, {asked}"), &|| on_it().is_some()).await;
+            let back = v1::Reason { code: super::UNSENT.into(), message: "No machine can take it.".into(), ..Default::default() };
+            api.calcifer.fail(&on_it().unwrap().id, back).unwrap();
+        }
+        let failed = || project.folder.lock().unwrap().asset("Boat").and_then(|boat| boat.failed.clone());
+        until("the render ends", &|| failed().is_some()).await;
+        let error = failed().unwrap().error;
+        assert_eq!((error.message.as_str(), error.remedy.as_deref()), ("The prompt couldn't be rewritten.", Some("No machine can take it.")));
+        assert_eq!((runs("prompt-enhancer/enhance").len(), runs("p-h3-image").len()), (2 + super::PLACED_AGAIN as usize, 0));
         api.down().await.unwrap();
     });
 }
@@ -233,7 +379,8 @@ async fn waits_for_its_rewriter(root: &std::path::Path) -> (Arc<Api>, Arc<Projec
     let (api, project) = room_for_10(root).await;
     makes(&api, &project, "Boat", "p-h3-image/generate").await;
     makes(&api, &project, "Shot", "minimax-h3/generate").await;
-    renders(&api, &project, json!({"names": ["Shot"], "on": ["rental"]})).await;
+    project.folder.set_machines(&["rental".into()]).unwrap();
+    renders(&api, &project, json!({"names": ["Shot"], "on": []})).await;
     let waits = async {
         while held(&project).is_empty() {
             assert!(project.folder.walk_now().unwrap().pending.values().all(|pending| pending.run == 0), "it was sent as it was typed");

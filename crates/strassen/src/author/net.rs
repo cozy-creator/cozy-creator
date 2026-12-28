@@ -97,6 +97,9 @@ pub enum AuthorError {
     /// `on_card`: the model reads more than `limit`, but this GPU had no room for it.
     #[error("context_length_exceeded: the conversation is {prompt} tokens and this model reads at most {limit}{}", if *on_card { " on this GPU" } else { "" })]
     ContextLengthExceeded { prompt: usize, limit: usize, on_card: bool },
+    /// A function's own no to a request, told to the person in these words alone.
+    #[error("{0}")]
+    Refused(String),
     #[error("request cancelled")]
     Cancelled,
     #[error("request paused at step {next_step}/{total_steps}")]
@@ -122,9 +125,17 @@ pub enum AuthorError {
 }
 
 impl AuthorError {
+    /// The code a run ends with after [`AuthorError::Refused`].
+    pub const REFUSED: &str = "request_refused";
+
     /// Whether the card can't hold a computation, by its plan or because its memory ran out in the run.
     pub fn lacks_room_on_card(&self) -> bool {
         self.is_oom() || matches!(self, Self::Plan(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }))
+    }
+
+    /// Whether the card has no kernel for a shape in the type asked for. Another type may have one.
+    pub fn is_declined(&self) -> bool {
+        matches!(self, Self::Plan(PlanError::KernelDeclined { .. }) | Self::Exec(ExecError::Plan(PlanError::KernelDeclined { .. })))
     }
 
     /// Whether a computation was too large for the memory there is here, not for what others left of it: that can come back.
@@ -272,6 +283,11 @@ pub trait WeightResolver {
         None
     }
 
+    /// Total encoded device byte footprint of all weights mounted in `slot`, if known.
+    fn slot_weight_bytes(&self, _slot: &str) -> Option<u64> {
+        None
+    }
+
     /// Return `true` if `slot` is a known/permitted weight slot.
     fn has_slot(&self, _slot: &str) -> bool {
         true
@@ -415,6 +431,18 @@ impl WeightResolver for MemoryWeightResolver {
 
     fn has_slot(&self, slot: &str) -> bool {
         !self.strict_slots || self.slots.contains(slot)
+    }
+
+    fn slot_weight_bytes(&self, slot: &str) -> Option<u64> {
+        let mut found = false;
+        let mut total = 0u64;
+        for ((s, _), meta) in &self.weights {
+            if s == slot {
+                found = true;
+                total = total.saturating_add(meta.bytes);
+            }
+        }
+        (found || self.slots.contains(slot)).then_some(total)
     }
 }
 
@@ -2119,8 +2147,12 @@ impl<'p> Net<'p> {
                 })
             })
             .transpose()?;
-        let [kt, kh, kw] = kernel;
-        let weight = self.resolve_weight_checked(&format!("{name}.weight"), Some(&[out_channels, in_channels, kt, kh, kw]))?;
+        // A checkpoint of a picture's network holds a kernel over one frame without the axis of time.
+        let key = format!("{name}.weight");
+        let flat = kernel[0] == 1 && self.sink.resolve_weight(&self.slot, &self.full_key(&key))?.shape.is_some_and(|held| held.len() == 4);
+        let mut held = vec![out_channels, in_channels];
+        held.extend_from_slice(&kernel[usize::from(flat)..]);
+        let weight = self.resolve_weight_checked(&key, Some(&held))?;
         let bias = self.resolve_bias(name, out_channels, BiasMode::Optional)?;
         let out_desc = TensorDesc::contiguous(shape, x_desc.dtype);
         let kept_desc = TensorDesc::contiguous(vec![read[0], keep, read[2], read[3], read[4]], x_desc.dtype);
@@ -4266,7 +4298,26 @@ impl<'p> Net<'p> {
         } else {
             l_in.div_ceil(ratio)
         };
-        let filter = self.resolve_weight_checked(filter_key, Some(&[filter_len]))?;
+        let filter_full = self.full_key(filter_key);
+        let filter_meta = self.sink.resolve_weight(&self.slot, &filter_full)?;
+        if let Some(actual) = filter_meta.shape.as_deref()
+            && actual != [filter_len]
+            && actual != [1, 1, filter_len]
+        {
+            return Err(AuthorError::WeightShapeMismatch {
+                slot: self.slot.clone(),
+                key: filter_full,
+                expected: vec![filter_len],
+                actual: actual.to_vec(),
+            });
+        }
+        let filter = WeightRef::new(
+            self.slot.clone(),
+            filter_full,
+            filter_meta.bytes,
+            filter_meta.encoding,
+        )
+        .with_adapter_subset(self.adapter_subset.clone());
         let out_desc = TensorDesc::contiguous(vec![batch, channels, l_out], DType::F32);
         let prec = self
             .precision

@@ -596,15 +596,25 @@ pub fn sample_video_pairs(m: &MediaInfo, sample_fps: f64) -> AuthorResult<Vec<Vi
         // (e.g. 24 frames @ 24 fps -> [0, 12]; 25 frames -> [0, 12] + [24, 24]) WITHOUT double-
         // subsampling clips whose `frame_times` are already pre-sampled sparser than `1/eff_sample_fps`
         // (e.g. 64 pre-sampled frames spanning a 300s 24-fps clip).
+        let t0 = m.frame_times[0];
         let target_dt = 1.0 / eff_sample_fps;
         let mut idx_out = vec![0u32];
-        let mut ts_out = vec![m.frame_times[0]];
-        let mut next_t = m.frame_times[0] + target_dt;
+        let mut ts_out = vec![t0];
+        let mut grid_k: u64 = 1;
+        let mut next_t = t0 + target_dt;
         for (i, &t) in m.frame_times.iter().enumerate().skip(1) {
             if t + 1e-6 >= next_t {
                 idx_out.push(i as u32);
                 ts_out.push(t);
-                next_t = (next_t + target_dt).max(t + target_dt);
+                // Advance on the fixed target-FPS grid (never re-anchoring to `t`) so non-divisor
+                // source frame rates (e.g. 25 fps @ 2 fps) do not accumulate drift over long clips.
+                let steps = (((t + 1e-6) - t0) / target_dt).floor();
+                grid_k = if steps.is_finite() && steps >= 0.0 && steps < (u64::MAX as f64) {
+                    (steps as u64).saturating_add(1).max(grid_k.saturating_add(1))
+                } else {
+                    grid_k.saturating_add(1)
+                };
+                next_t = t0 + (grid_k as f64) * target_dt;
             }
         }
         (idx_out, ts_out)
@@ -1793,6 +1803,43 @@ mod tests {
                     if key.contains("incomplete split 4D vision patch embedding pair")
             ),
             "expected MissingWeight for incomplete pair, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn sample_video_pairs_advances_on_fixed_grid_without_fps_drift_on_25fps_at_2fps() {
+        // 60 seconds at 25 fps (1500 frames) sampled at 2 fps:
+        // Non-divisor rate (`25 / 2 = 12.5`) previously drifted to stride 13 (1.923 fps -> 58 pairs).
+        // Fixed-grid advancement selects exact alternating frames 0, 13, 25, 38, 50, ... -> 120 frames (60 pairs).
+        let frames = 60 * 25;
+        let clip_25 = MediaInfo {
+            kind: MediaKind::Video,
+            width: 128,
+            height: 128,
+            frames,
+            fps: 25.0,
+            sample_fps: Some(2.0),
+            frame_times: (0..frames).map(|i| f64::from(i) / 25.0).collect(),
+            samples: 0,
+            sample_rate: 0,
+            channels: 3,
+        };
+        let pairs = sample_video_pairs(&clip_25, 2.0).unwrap();
+        assert_eq!(
+            pairs.len(),
+            60,
+            "60s @ 25 fps sampled at 2 fps must yield exact 60 pairs (120 frames), got {}",
+            pairs.len()
+        );
+        assert_eq!((pairs[0].frame_0, pairs[0].frame_1), (0, 13));
+        assert_eq!((pairs[1].frame_0, pairs[1].frame_1), (25, 38));
+        assert_eq!((pairs[2].frame_0, pairs[2].frame_1), (50, 63));
+        let last = pairs.last().unwrap();
+        assert_eq!((last.frame_0, last.frame_1), (1475, 1488));
+        assert!(
+            (last.time_0 - 59.0).abs() < 1e-9 && (last.time_1 - 59.52).abs() < 1e-9,
+            "final pair must track 59.0s..59.52s without cumulative drift, got {:?}",
+            last
         );
     }
 }

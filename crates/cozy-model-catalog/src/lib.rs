@@ -198,6 +198,21 @@ mod tests {
             (16, 64, 4096)
         );
         assert_eq!((canvas.max_mp, canvas.default_mp), (4.0, 4.0));
+        assert!(
+            !spec
+                .recipes
+                .iter()
+                .any(|r| r.name == "svdq_nvfp4" || r.lane == "svdq-nvfp4"),
+            "dead Python svdq_nvfp4 recipe must be removed (cr-709)"
+        );
+        let quant_ep = spec.entrypoint("quantize").expect("quantize entrypoint");
+        assert!(
+            !quant_ep
+                .weights_outputs
+                .iter()
+                .any(|w| w.output_id == "svdq-nvfp4"),
+            "dead svdq-nvfp4 weights_output must be removed (cr-709)"
+        );
         let recipe = spec.recipes.iter().find(|r| r.name == "nvfp4").unwrap();
         assert_eq!(recipe.plan.components, ["transformer", "text_encoder"]);
         assert_eq!(recipe.plan.encoding, "int8.convrot");
@@ -790,6 +805,18 @@ mod tests {
             assert_eq!(emitted["plan"]["components"], json!(["transformer"]));
             let canonical_plan = serde_json::to_string(&emitted["plan"]).unwrap();
             assert!(!canonical_plan.contains("vae_decoder"), "{lane} canonical plan leaked vae_decoder: {canonical_plan}");
+        }
+        let nvfp4 = spec.recipes.iter().find(|r| r.lane == "nvfp4").expect("nvfp4 recipe");
+        for blk in 0..=2 {
+            let pat = format!("transformer.transformer_blocks.{blk}.ff.net.2.weight");
+            assert!(
+                nvfp4
+                    .plan
+                    .encodings
+                    .iter()
+                    .any(|&(p, e)| p == pat && e == "int8.convrot"),
+                "minimax-h3-image nvfp4 recipe must protect {pat} in int8.convrot (cr-709)"
+            );
         }
 
         let generate = spec.entrypoint("generate").expect("generate entrypoint");

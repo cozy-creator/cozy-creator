@@ -189,6 +189,7 @@ fn parse_direct_pictures(raw: Vec<Value>) -> Result<(Vec<PreparedPicture>, bool)
             use_audio: false,
             voice_owner: None,
             character_sheet: None,
+            began_s: None,
         });
     }
     let (_, pictures, edit) = parse_prompt_pictures(direct)?;

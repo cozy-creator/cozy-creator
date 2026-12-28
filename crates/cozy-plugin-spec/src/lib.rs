@@ -45,6 +45,6 @@ pub use crate::traits::{
     __private, FlattenInputs, InputFieldSchema, ModelChoice, ModelInputs, RuntimeFieldSpec,
 };
 pub use crate::types::{
-    AspectRatio, CanvasInput, CharacterSheet, ImageFormat, MediaKind, PromptInput, PromptReference,
+    AspectRatio, CanvasInput, CharacterSheet, EditFrame, ImageFormat, MediaKind, PromptInput, PromptReference,
     ResolvedStagedMedia, StagedInputs, StagedMedia, with_deferred_unstageable_media,
 };

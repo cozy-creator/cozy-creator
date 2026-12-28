@@ -12,9 +12,10 @@ use strassen::engine::Engine;
 use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_model::{
-    EntrypointPrepareHints, INVOKE_UNBOUND_RESOURCE_KEY, ModelError, PeftParseOptions,
+    EntrypointPrepareHints, HeldAdapters, INVOKE_UNBOUND_RESOURCE_KEY, ModelError,
     ResolvedRequestAdapters, Result as ModelResult, VARIANT_NAME_RESOURCE_KEY, WeightSlots,
-    parse_checkpoint_peft_lora, prefetch_checkpoint_needs,
+    prefetch_checkpoint_needs,
+    validate_lora_adapter_against_component,
 };
 use tensorfs::store::Checkpoint;
 
@@ -26,17 +27,23 @@ use crate::audio_vae::{H3_AUDIO_VAE_SLOT, H3AudioVaeConfig, mount_h3_audio_vae_c
 use crate::checkpoints::{
     H3ReferenceMemo, LoadedUpscale2kOverlay, extract_pdd8_component_safetensors, h3_trunk_need_set,
     load_base_adaln_tables_from_checkpoint, load_orb360_lora_from_checkpoint,
-    load_side_file_adaln_tables, load_upscale_2k_overlay_from_checkpoint, mount_h3_dit_on_store,
+    load_side_file_adaln_tables, load_upscale_2k_overlay_from_checkpoint, mount_h3_dit_on_store, upscale_2k_layout,
     mount_h3_vae_on_store, parse_pdd8_adaln_tables_from_safetensors, resolve_effective_trunk,
 };
 use crate::pdd::{AdalnPrunedHostTables, Pdd8TurboOverlay, PddOutputHeads};
-use crate::plates::{H3_PLATE_STRIP_PREFIXES, H3AdapterKind, H3AdapterStack, PlateMode};
+use crate::plates::{
+    H3AdalnCurveStack, H3AdapterKind, H3AdapterStack, H3LoadedAdapter, H3ResolvedAdapterStack,
+    PlateMode, load_h3_adapter_from_checkpoint_all,
+};
 use crate::plugin_video_req::MinimaxH3PreparedRequest;
 use crate::runner::{detect_outlier_key_blocks, load_h3_block_norm_weights_from_store};
 use crate::upscale::{LatentResizer3DConfig, Upscale2kPlan, mount_latent_resizer_3d};
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig};
 use crate::video_vae::encoder::H3VaeEncoderConfig;
-use crate::{H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, MinimaxH3Config, MinimaxH3Modulation, MinimaxH3Variant};
+use crate::{
+    H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, MinimaxH3Config, MinimaxH3Error, MinimaxH3Modulation,
+    MinimaxH3Variant,
+};
 
 // ============================================================================
 // Companion Checkpoints, Plate / ORB360 Resolution & Adapter Stack
@@ -275,64 +282,53 @@ impl BoundH3Plate<'_> {
 
     pub(super) fn push(self, stack: &mut H3AdapterStack) -> Result<()> {
         let adapter_name = self.name();
-        let adapter = parse_checkpoint_peft_lora(
+        let loaded = load_h3_adapter_from_checkpoint_all(
             &adapter_name,
+            H3AdapterKind::Plate(self.mode),
             self.checkpoint,
             self.mode.default_strength(),
-            &PeftParseOptions {
-                strip_prefixes: H3_PLATE_STRIP_PREFIXES,
-                label: "H3 edit LoRA",
-                ..Default::default()
-            },
-            str::to_owned,
-        )?
-        .ok_or_else(|| {
-            Error::Weights(format!(
-                "H3 edit LoRA {adapter_name:?}: checkpoint has no LoRA factors"
-            ))
+            "H3 edit LoRA",
+        )
+        .map_err(|e| match e {
+            MinimaxH3Error::Strassen(err) => err,
+            other => Error::Weights(format!("H3 edit LoRA {adapter_name:?}: {other}")),
         })?;
+        if loaded.adapter.is_empty() && loaded.adaln_curves.is_empty() {
+            return Err(Error::Weights(format!(
+                "H3 edit LoRA {adapter_name:?}: checkpoint has no LoRA factors"
+            )));
+        }
         let trunk = self
             .primary
             .component("transformer_ref")
             .map_err(|e| Error::Weights(format!("missing H3 reference trunk: {e}")))?;
-        for target in adapter.target_modules() {
-            let layer = adapter.get(target).ok_or_else(|| {
-                Error::Weights(format!("invalid H3 edit adapter target {target:?}"))
-            })?;
-            let base =
-                strassen::weights::resolve_component_tensor(trunk, &format!("{target}.weight"))
-                    .ok_or_else(|| {
-                        Error::Weights(format!(
-                            "H3 edit adapter {} target {target:?} missing from transformer_ref",
-                            self.mode.as_str()
-                        ))
-                    })?;
-            if base.shape != [layer.out_features as u64, layer.in_features as u64] {
-                return Err(Error::Weights(format!(
-                    "H3 edit adapter {} target {target:?} expects [{}, {}], got {:?}",
-                    self.mode.as_str(),
-                    layer.out_features,
-                    layer.in_features,
-                    base.shape
-                )));
-            }
-        }
-        stack.push_lora_adapter(H3AdapterKind::Plate(self.mode), adapter);
+        validate_lora_adapter_against_component(&loaded.adapter, trunk)?;
+        stack.push(loaded);
         Ok(())
     }
 
-    fn receipt(self, set: Option<&LoraSet>) -> Result<Value> {
+    fn receipt(
+        self,
+        set: Option<&LoraSet>,
+        curves: Option<&H3AdalnCurveStack>,
+    ) -> Result<Value> {
         let name = self.name();
-        let adapter = set
-            .and_then(|set| set.adapters().iter().find(|a| a.name == name))
+        let linear = set.and_then(|set| set.adapters().iter().find(|a| a.name == name));
+        let (curve_targets, curve_strength) = curves
+            .map(|c| c.targets_for(&name))
+            .unwrap_or((0, None));
+        let targets = linear.map_or(0, |a| a.len()) + curve_targets;
+        let strength = linear
+            .map(|a| a.strength)
+            .or(curve_strength)
             .ok_or_else(|| {
                 Error::Weights(format!("H3 edit adapter {name} absent from active stack"))
             })?;
         Ok(json!({
             "slot": self.mode.as_str(),
             "header": format!("sha256:{}", self.checkpoint.id().sha256),
-            "strength": adapter.strength,
-            "targets": adapter.len(),
+            "strength": strength,
+            "targets": targets,
         }))
     }
 }
@@ -394,7 +390,10 @@ fn load_pdd8_turbo_into_stack(
                 .map_err(|e| Error::Config(e.to_string()))?,
         };
         let mut overlay = Pdd8TurboOverlay::from_safetensors_bytes(trunk, &bytes, layout, 1.0)
-            .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo overlay: {e}")))?;
+            .map_err(|e| match e {
+                MinimaxH3Error::Strassen(Error::Unsupported(msg)) => Error::Unsupported(msg),
+                other => Error::Config(format!("invalid PDD-8 Turbo overlay: {other}")),
+            })?;
         let adaln_tables = parse_pdd8_adaln_tables_from_safetensors(
             &bytes,
             trunk,
@@ -404,7 +403,22 @@ fn load_pdd8_turbo_into_stack(
         let digest = &ck.id().sha256;
         applied_names.push(overlay.lora.name.clone());
         overlay.lora.name = format!("{}:{digest}", overlay.lora.name);
-        stack.push_lora_adapter(H3AdapterKind::Pdd8Turbo, overlay.lora);
+        let strength = overlay.lora.strength;
+        // When this PDD-8 overlay already provides its own baked `adaln_tables`, omit its own
+        // `adaln_curves` to prevent double-applying `base + 2 * curve`; separate adapters stacked
+        // later (e.g. Plate / ORB360 curves) still compose cleanly onto these tables (`cr-712`).
+        let adaln_curves = if adaln_tables.is_some() {
+            BTreeMap::new()
+        } else {
+            overlay.adaln_curves
+        };
+        stack.push(H3LoadedAdapter {
+            name: overlay.lora.name.clone(),
+            kind: H3AdapterKind::Pdd8Turbo,
+            strength,
+            adapter: overlay.lora,
+            adaln_curves,
+        });
         LoadedPdd8OverlayMeta {
             heads: Some(Arc::new(overlay.heads)),
             adaln_tables,
@@ -425,16 +439,32 @@ fn load_pdd8_turbo_into_stack(
     Ok(meta)
 }
 
-fn finish_h3_adapter_resolution(
+pub(super) fn finish_h3_adapter_resolution(
     fingerprint: Vec<String>,
     loras: Arc<LoraSet>,
-    bundle: H3RequestAdapterBundle,
+    adaln_curves: Option<Arc<H3AdalnCurveStack>>,
+    mut bundle: H3RequestAdapterBundle,
+    cfg: &MinimaxH3Config,
 ) -> ModelResult<Option<ResolvedRequestAdapters>> {
     if loras.has_dora() {
         return Err(ModelError::Strassen(Error::Unsupported(
             "runtime MiniMax-H3 adapter contains DoRA magnitude requiring offline weight baking"
                 .into(),
         )));
+    }
+    if let Some(curves) = adaln_curves.filter(|c| !c.is_empty()) {
+        curves
+            .validate_against_model(cfg.num_layers, cfg.hidden_size as usize)
+            .map_err(|e| ModelError::Strassen(Error::Config(e.to_string())))?;
+        if let Some(ref tables) = bundle.adaln_tables {
+            let baked = tables
+                .with_adaln_curves(&curves)
+                .map_err(|e| ModelError::Strassen(Error::Config(e.to_string())))?;
+            bundle.adaln_tables = Some(Arc::new(baked));
+            bundle.adaln_curves = None;
+        } else {
+            bundle.adaln_curves = Some(curves);
+        }
     }
     let mut resources: BTreeMap<String, Arc<dyn Any + Send + Sync>> = BTreeMap::new();
     resources.insert(H3_ADAPTER_BUNDLE_RESOURCE_KEY.to_owned(), Arc::new(bundle));
@@ -476,6 +506,7 @@ pub(crate) struct H3VideoSessionMeta {
 pub(crate) struct H3RequestAdapterBundle {
     pub(crate) pdd8_heads: Option<Arc<PddOutputHeads>>,
     pub(crate) adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
+    pub(crate) adaln_curves: Option<Arc<H3AdalnCurveStack>>,
     pub(crate) pdd8_manifest_sha256: Option<String>,
     pub(crate) applied_names: Vec<String>,
     pub(crate) plate_adapter_receipt: Option<Value>,
@@ -515,10 +546,10 @@ pub(crate) fn mount_h3_video_slots(
         load_h3_block_norm_weights_from_store(store, "model", cfg.num_layers, cfg.hidden_size as usize);
 
     let video_enc_dtype =
-        mount_h3_vae_on_store(store, VAE_ENCODER_SLOT, Arc::clone(vae_ck), vae_comp_name, true)
+        mount_h3_vae_on_store(store, VAE_ENCODER_SLOT, Arc::clone(vae_ck), vae_comp_name, H3DecoderMode::Video3d)
             .map_err(|e| ModelError::Weights(format!("mount H3VaeEncoder: {e}")))?;
     let video_dec_dtype =
-        mount_h3_vae_on_store(store, VAE_DECODER_SLOT, Arc::clone(vae_ck), vae_comp_name, true)
+        mount_h3_vae_on_store(store, VAE_DECODER_SLOT, Arc::clone(vae_ck), vae_comp_name, H3DecoderMode::Video3d)
             .map_err(|e| ModelError::Weights(format!("mount H3ViTDecoder: {e}")))?;
     let has_decoder_proj_in = store.contains(VAE_DECODER_SLOT, "decoder.proj_in.weight");
     let video_dec_comp = vae_ck
@@ -602,7 +633,7 @@ pub(crate) fn mount_h3_video_slots(
 pub(crate) fn resolve_h3_request_adapters(
     hints: &EntrypointPrepareHints,
     weights: &WeightSlots,
-    prev_fingerprint: Option<&[String]>,
+    held: &mut HeldAdapters<'_>,
 ) -> ModelResult<Option<ResolvedRequestAdapters>> {
     let prepared = hints
         .prepared_state::<MinimaxH3PreparedRequest>()
@@ -654,7 +685,7 @@ pub(crate) fn resolve_h3_request_adapters(
                     p.mode.default_strength().to_bits()
                 ));
             }
-            if prev_fingerprint == Some(fingerprint.as_slice()) {
+            if held.serve(&fingerprint) {
                 return Ok(None);
             }
 
@@ -680,20 +711,28 @@ pub(crate) fn resolve_h3_request_adapters(
                 p.push(&mut stack)?;
                 applied_names.push(p.mode.as_str().to_owned());
             }
-            let lora_set = (!stack.is_empty()).then(|| Arc::new(stack.into_lora_set()));
+            let H3ResolvedAdapterStack {
+                lora_set,
+                adaln_curves,
+            } = stack.into_parts();
+            let adaln_curves = (!adaln_curves.is_empty()).then(|| Arc::new(adaln_curves));
+            let lora_set = (!lora_set.is_empty()).then(|| Arc::new(lora_set));
             let plate_adapter_receipt = plate
-                .map(|p| p.receipt(lora_set.as_deref()))
+                .map(|p| p.receipt(lora_set.as_deref(), adaln_curves.as_deref()))
                 .transpose()?;
             finish_h3_adapter_resolution(
                 fingerprint,
                 lora_set.unwrap_or_else(LoraSet::empty_arc),
+                adaln_curves,
                 H3RequestAdapterBundle {
                     pdd8_heads: pdd8_meta.heads,
                     adaln_tables: pdd8_meta.adaln_tables,
+                    adaln_curves: None,
                     pdd8_manifest_sha256: pdd8_meta.manifest_sha256,
                     applied_names,
                     plate_adapter_receipt,
                 },
+                &cfg,
             )
         }
         MinimaxH3PreparedRequest::Orbit(orbit_req) => {
@@ -715,7 +754,7 @@ pub(crate) fn resolve_h3_request_adapters(
                 format!("pdd8:{pdd8_sha}"),
                 format!("orb360:{}", orb_ck.id().sha256),
             ];
-            if prev_fingerprint == Some(fingerprint.as_slice()) {
+            if held.serve(&fingerprint) {
                 return Ok(None);
             }
 
@@ -736,16 +775,24 @@ pub(crate) fn resolve_h3_request_adapters(
             applied_names.push(loaded_orb.name.clone());
             loaded_orb.adapter.name = format!("orb360:{}", orb_ck.id().sha256);
             stack.push(loaded_orb);
+            let H3ResolvedAdapterStack {
+                lora_set,
+                adaln_curves,
+            } = stack.into_parts();
+            let adaln_curves = (!adaln_curves.is_empty()).then(|| Arc::new(adaln_curves));
             finish_h3_adapter_resolution(
                 fingerprint,
-                Arc::new(stack.into_lora_set()),
+                Arc::new(lora_set),
+                adaln_curves,
                 H3RequestAdapterBundle {
                     pdd8_heads: pdd8_meta.heads,
                     adaln_tables: pdd8_meta.adaln_tables,
+                    adaln_curves: None,
                     pdd8_manifest_sha256: pdd8_meta.manifest_sha256,
                     applied_names,
                     plate_adapter_receipt: None,
                 },
+                &cfg,
             )
         }
         MinimaxH3PreparedRequest::Upscale(up_req) => {
@@ -767,13 +814,13 @@ pub(crate) fn resolve_h3_request_adapters(
                 .upscale_lora
                 .as_ref()
                 .map_or("none", |c| c.id().sha256.as_str());
-            let fingerprint = vec![format!(
-                "upscale:{reg_sha}:{:?}:{}:{:?}",
-                up_req.resolution,
-                up_req.strength.to_bits(),
-                up_req.preset
-            )];
-            if prev_fingerprint == Some(fingerprint.as_slice()) {
+            // The same LoRA serves every size. Only one without a table of its own steps has one made for this start.
+            let start = match &checkpoints.upscale_lora {
+                Some(ck) if upscale_2k_layout(ck)?.is_some() => None,
+                _ => Some(up_req.strength.to_bits()),
+            };
+            let fingerprint = vec![format!("upscale:{reg_sha}:{start:?}")];
+            if held.serve(&fingerprint) {
                 return Ok(None);
             }
 
@@ -808,10 +855,11 @@ pub(crate) fn resolve_h3_request_adapters(
                         adapter_name: String::new(),
                         lora_set: None,
                         adaln_tables: Some(base_tables),
+                        adaln_curves: None,
                     });
                 }
             }
-            let (loras, adaln_tables, applied_names) = if let Some(ov) = prebuilt_overlay {
+            let (loras, adaln_tables, adaln_curves, applied_names) = if let Some(ov) = prebuilt_overlay {
                 let names = (!ov.adapter_name.is_empty())
                     .then_some(ov.adapter_name)
                     .into_iter()
@@ -819,19 +867,22 @@ pub(crate) fn resolve_h3_request_adapters(
                 (
                     ov.lora_set.unwrap_or_else(LoraSet::empty_arc),
                     ov.adaln_tables,
+                    ov.adaln_curves,
                     names,
                 )
             } else {
-                (LoraSet::empty_arc(), None, Vec::new())
+                (LoraSet::empty_arc(), None, None, Vec::new())
             };
             finish_h3_adapter_resolution(
                 fingerprint,
                 loras,
+                adaln_curves,
                 H3RequestAdapterBundle {
                     adaln_tables,
                     applied_names,
                     ..Default::default()
                 },
+                &cfg,
             )
         }
     }

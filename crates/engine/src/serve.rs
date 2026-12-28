@@ -399,7 +399,7 @@ fn run_machine(
         ::api::machine::Broken { code: code.into(), message }
     });
     if let Some(broken) = &broken {
-        lifecycle.broken(&broken.message);
+        lifecycle.broken(broken.clone());
     }
     updates.set_sidecar_context(
         grant.home.clone(),
@@ -896,7 +896,7 @@ pub(crate) fn reach(
 fn contain(engine: &std::path::Path) {
     use platform::contain;
     let contained = contain::contain(&contain::namespace(engine))
-        .and_then(|root| match contain::follow(varena::ledger::host::machine) {
+        .and_then(|root| match contain::follow(|facts| varena::ledger::host::machine(facts, 0)) {
             Some(Ok(budget)) => Ok((root, budget)),
             Some(Err(error)) => Err(format!("its limit was not written: {error}")),
             None => Err("not contained".into()),

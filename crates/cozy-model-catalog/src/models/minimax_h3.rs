@@ -639,7 +639,7 @@ pub struct Fl2vaSegmentInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
     entrypoint = "generate",
-    summary = "One continuous shot up to 15 seconds, with sound: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
+    summary = "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
     retired(
         "instructions" => "The `instructions` field is retired; use `prompt` instead.",
         "summary" => "The `summary` field is retired; use `prompt` instead.",
@@ -780,6 +780,7 @@ pub struct UpscaleInput {
     pub to: String,
     #[cozy(default = 0.7, range(0.7..=0.909), advanced)]
     pub denoise: f64,
+    pub seed: Option<u64>,
 }
 
 const fn h3_plate_slot(
