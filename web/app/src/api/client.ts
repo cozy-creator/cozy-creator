@@ -689,7 +689,7 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "agreed" | "question" | "pasted" | "returned">,
+    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
     write: WriteInTurn,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)

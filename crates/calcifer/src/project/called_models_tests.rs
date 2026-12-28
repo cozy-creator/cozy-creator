@@ -611,6 +611,66 @@ fn a_rewrite_that_is_lost_each_time_is_not_asked_without_end() {
     });
 }
 
+/// Twice no usable answer (cl-1819): Ideogram reads its prompt in a form of its own, so nothing is sent to it and the box says why, until its
+/// person has the words sent as they are. Klein reads plain words, and goes on with theirs.
+#[test]
+fn a_prompt_that_isnt_in_its_models_form_isnt_sent() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        rental(&api, "stays", 5, Some(1 << 40));
+        project.folder.set_machines(&["stays".into()]).unwrap();
+        for (name, tool) in [("Poster", "ideogram-4-6/generate"), ("Moth", "flux.3-klein/image")] { makes(&api, &project, name, tool).await; }
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let runs = |target: &str| {
+            let (rows, ..) = store.runs(&crate::store::RunFilter { limit: 20, ..Default::default() }).unwrap();
+            rows.into_iter().filter(|run| run.target.contains(target)).collect::<Vec<_>>()
+        };
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async { while !is() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(60), waited).await.unwrap_or_else(|_| panic!("never: {what}; {:?}", project.jobs.board()));
+        };
+        let why = "Qwen-4 gave no usable answer, twice: it only repeats the request.";
+        for (at, name) in ["Poster", "Moth"].into_iter().enumerate() {
+            renders(&api, &project, json!({"names": [name], "on": []})).await;
+            until("its prompt is to be rewritten", &|| runs("prompt-enhancer/enhance").len() == at + 1).await;
+            let asked = runs("prompt-enhancer/enhance").into_iter().find(|run| run.state != crate::store::State::Settled).unwrap();
+            if name == "Poster" {
+                // Its box gets the name of one that's gone while its prompt is rewritten (cl-1833).
+                makes(&api, &project, "Banner", "flux.3-klein/image").await;
+                super::assets::deleted(&api, &project, &project.id, "Banner").map_err(|refused| refused.0).unwrap();
+                let walking = project.walking.lock().unwrap();
+                super::renamed_under(&project, &project.id, super::Rename { from: "Poster".into(), to: "Banner".into() }, *walking).map_err(|refused| refused.0).unwrap();
+            }
+            api.calcifer.fail(&asked.id, v1::Reason { code: "request_refused".into(), message: why.into(), ..Default::default() }).unwrap();
+            match name {
+                "Poster" => until("the render ends", &|| project.folder.lock().unwrap().asset("Banner").is_some_and(|held| held.failed.is_some())).await,
+                _ => until("it goes as it was typed", &|| runs("flux.3-klein").len() == 1).await,
+            }
+        }
+        let error = project.folder.lock().unwrap().asset("Banner").unwrap().failed.clone().unwrap().error;
+        assert_eq!((&*error.code, &*error.message, error.remedy.as_deref()), ("prompt_unwritten", "The prompt couldn't be rewritten for Ideogram 4.6.", Some(why)));
+        assert!(runs("ideogram").is_empty());
+        let boxed = project.folder.node_snapshot().unwrap();
+        assert!(!format!("{:?}", boxed.written.get("Banner")).contains("rewriter_label"), "nothing is kept as its rewrite");
+
+        // Retry: by the same seed it'd get the same answer again.
+        let seed = |run: &crate::store::RunRow| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["seed"].as_u64();
+        assert_eq!(runs("prompt-enhancer/enhance").iter().map(seed).collect::<Vec<_>>(), [None, None]);
+        renders(&api, &project, json!({"names": ["Banner"], "on": []})).await;
+        until("it's asked again", &|| runs("prompt-enhancer/enhance").len() == 3).await;
+        let again = runs("prompt-enhancer/enhance").into_iter().find(|run| run.state != crate::store::State::Settled).unwrap();
+        assert!(seed(&again).is_some_and(|seed| seed > 1), "{:?}", seed(&again));
+        api.calcifer.fail(&again.id, v1::Reason { code: "request_refused".into(), message: why.into(), ..Default::default() }).unwrap();
+        until("that render ends", &|| project.folder.walk_now().unwrap().is_empty() && !*project.walking.lock().unwrap()).await;
+
+        renders(&api, &project, json!({"names": ["Banner"], "on": [], "no_enhance": true})).await;
+        until("the typed words are sent", &|| runs("ideogram").len() == 1).await;
+        assert_eq!(runs("prompt-enhancer/enhance").len(), 3);
+        api.down().await.unwrap();
+    });
+}
+
 /// A shot longer than H3 makes in one go needs Qwen4 as well, on its own machine, to divide its words. It waits for room for both together,
 /// says so, and can't go with its words as they are. One whose words are divided on its timeline needs no Qwen4, and goes meanwhile.
 #[test]

@@ -4,7 +4,7 @@
 use api::canonical_prompt::CanonicalPrompt;
 use cozy_plugin_spec::{
     ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat,
-    SlotSpec, ph3_upsampler::edits_picture_1,
+    PromptForm, SlotSpec, ph3_upsampler::edits_picture_1,
 };
 use serde_json::{Map, Value};
 
@@ -58,6 +58,12 @@ pub fn resolve_guide(caller_guide: Option<&str>, target_model: Option<&str>) -> 
         }
     }
     DEFAULT_FALLBACK_GUIDE.to_owned()
+}
+
+/// The form the target model reads its prompt in. Of one that isn't in the catalog nothing is known.
+pub fn resolve_form(target_model: Option<&str>) -> PromptForm {
+    let spec = target_model.and_then(|target| cozy_model_catalog::find_spec(&split_target_model(target.trim()).0));
+    spec.and_then(|spec| spec.prompting.form).unwrap_or(PromptForm::Words)
 }
 
 /// Fully resolved official native prompt-rewriter execution plan.

@@ -37,6 +37,8 @@ export interface Also {
   readonly on?: string
   readonly gpus?: number
   readonly agreed?: Agreed
+  /** Its prompt isn't rewritten first. */
+  readonly asWritten?: boolean
   /** What a chat is asked: its prompt field is only the composer. */
   readonly question?: string
   /** What of it was pasted. */

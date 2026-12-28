@@ -7986,7 +7986,7 @@ impl Walk {
                                     active_enhanced = Some(ep);
                                 }
                                 // No room for its rewriter: it waits for that as for its own model's, not sent as it was typed.
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, no_room: true, unsent }) => {
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, no_room: true, unsent, .. }) => {
                                     let waits = self.rewrite_waits(&key, &target, &enhancer_mode, prompt().rewriting()).await;
                                     if let Some(mut unsent) = unsent {
                                         // Why, and what can be done, stands under it.
@@ -8002,6 +8002,7 @@ impl Walk {
                                 Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
                                     enhance_note = Some(note);
                                 }
+                                Ok(crate::enhance::EnhanceOutcome::Unwritten(error)) => return Err(error),
                                 Ok(crate::enhance::EnhanceOutcome::Off) => {}
                                 // Cut off by Calcifer's stop: the take stays in the queue, for the next one to send (cl-1628).
                                 Err(_) => std::future::pending().await,

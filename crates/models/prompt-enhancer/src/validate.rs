@@ -7,8 +7,9 @@ use api::{
     canonical_prompt::{CanonicalPrompt, contains_media_label},
     think::{has_unclosed_think_block, strip_think_blocks},
 };
+use cozy_plugin_spec::PromptForm;
 
-/// Strict sanity failure returned by [`validate_enhanced_output`].
+/// What's wrong with an answer, as its writer is told.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValidationError {
     Empty,
@@ -16,22 +17,28 @@ pub enum ValidationError {
     LeakedReasoning(&'static str),
     ChatbotChatter(&'static str),
     MissingMediaLabel(String),
+    Notes,
+    OnlyTheRequest,
+    NotInForm(String),
 }
 
 impl fmt::Display for ValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Empty => f.write_str("enhancer returned empty output"),
-            Self::UnclosedThink => f.write_str("enhancer returned an unclosed <think> block"),
+            Self::Empty => f.write_str("it's empty"),
+            Self::UnclosedThink => f.write_str("its <think> block isn't closed"),
             Self::LeakedReasoning(marker) => {
-                write!(f, "enhancer leaked chain-of-thought reasoning ({marker:?})")
+                write!(f, "it holds reasoning ({marker:?})")
             }
             Self::ChatbotChatter(phrase) => {
-                write!(f, "enhancer returned chatbot/refusal chatter ({phrase:?})")
+                write!(f, "it talks to the person ({phrase:?})")
             }
             Self::MissingMediaLabel(label) => {
-                write!(f, "enhancer dropped required media reference label {label:?}")
+                write!(f, "it leaves out {label:?}")
             }
+            Self::Notes => f.write_str("it holds notes on the way to a prompt"),
+            Self::OnlyTheRequest => f.write_str("it only repeats the request"),
+            Self::NotInForm(why) => f.write_str(why),
         }
     }
 }
@@ -220,6 +227,17 @@ fn before_negative_prompt(text: &str) -> &str {
         }
     }
     text
+}
+
+/// `raw` as a rewrite of `canonical` for a model that reads `form`. The request itself is none, unless it was in that form already.
+pub fn read_rewrite(canonical: &CanonicalPrompt, form: PromptForm, raw: &str) -> Result<String, ValidationError> {
+    let prompt = validate_enhanced_output(canonical, raw)?;
+    let missed = |text: &str| form.missed_by(text, !canonical.media.is_empty());
+    let words = |text: &str| text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
+    if words(&prompt) == words(&canonical.prompt) && (form == PromptForm::Words || missed(&canonical.prompt).is_some()) {
+        return Err(ValidationError::OnlyTheRequest);
+    }
+    missed(&prompt).map_or(Ok(prompt), |why| Err(ValidationError::NotInForm(why)))
 }
 
 /// Whether `text` is Qwen4's notes on the way to a prompt: a line begins with a bold label or title (`1. **Analyze the Request:**`,

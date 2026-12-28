@@ -3051,6 +3051,14 @@ impl Calcifer {
                 }
                 (None, "warning", note)
             }
+            Ok(EnhanceOutcome::Unwritten(error)) => {
+                let why = error.remedy.as_deref().unwrap_or_default();
+                let message = format!("{} {why} Run it again, or with --no-enhance to send your prompt as you wrote it.", error.message);
+                let reason = Reason { code: error.code.clone(), message, ..Default::default() };
+                let events = self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason))?;
+                self.publish(id, events);
+                return Ok(true);
+            }
             Ok(EnhanceOutcome::Off) => (None, "info", "Prompt used as written.".into()),
             // Only Calcifer's stop.
             Err(_) => {
