@@ -16,7 +16,7 @@ pub(super) async fn sheet(
     req: &mut Request<'_>,
     views: &Views,
     seed: Option<u64>,
-) -> Result<(Image, Image)> {
+) -> Result<(Image, [Image; 2])> {
     req.stage("Generating the neutral portrait");
     let neutral = portrait(req, views, false, seed).await?;
     req.stage("Generating the smiling portrait");
@@ -27,7 +27,7 @@ pub(super) async fn sheet(
         }
     }
     let sheet = stitch_side_by_side(req, &neutral, &smile, None).await?;
-    Ok((sheet, neutral))
+    Ok((sheet, [neutral, smile]))
 }
 
 async fn portrait(
@@ -53,7 +53,7 @@ async fn portrait(
         }
     };
     let prompt = format!(
-        "Edit <image1>. Make a single clear studio headshot of this same person. {expression} Preserve the distinctive facial proportions, natural asymmetries, age, skin tone, hair and hairline. Remove all head and face accessories completely: no hats, caps, beanies, hoods, helmets, glasses, eyeglasses, sunglasses, headbands, headphones, earpieces, or face coverings or masks — show them bare-headed with unobstructed eyes, eyebrows, hairline, and ears. Front-facing, eyes toward camera, full head including hair and chin, neck and clothed shoulders. Soft even light on a plain solid pure white seamless studio background. Remove any props and scenery. No other people, panels, lettering, or borders."
+        "Edit <image1>. Make a single clear studio headshot of this same person. {expression} Preserve the distinctive facial proportions, natural asymmetries, age, skin tone, hair and hairline. Front-facing, eyes toward camera, full head including hair and chin, neck and clothed shoulders. Soft even light on a plain solid pure white seamless studio background. Remove any props and scenery. No other people, panels, lettering, or borders."
     );
     let source = photo.as_ref().unwrap_or(&views.head);
     draw(

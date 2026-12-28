@@ -586,6 +586,34 @@ async fn draw(
     req.spawn(qwen_image_2::entrypoints::IMAGE, input).await
 }
 
+/// One of `answers` to a question that only a hint hangs on: without a clear answer there's no hint, and nothing stops.
+async fn choice(req: &mut Request<'_>, images: &[String], prompt: &str, answers: [&'static str; 3]) -> Result<Option<&'static str>> {
+    let schema = json!({"type":"object","properties":{"answer":{"type":"string","enum":answers}},"required":["answer"],"additionalProperties":false});
+    let said = ask(req, images, prompt, Some(schema)).await;
+    req.check_cancelled()?;
+    let said = said.ok().and_then(|said| serde_json::from_str::<serde_json::Value>(&said).ok());
+    Ok(answers.into_iter().find(|answer| said.as_ref().is_some_and(|said| said["answer"] == *answer)))
+}
+
+/// The face sheet keeps what is worn, also where it costs likeness. The person is told of that.
+async fn hints_on_what_is_worn(req: &mut Request<'_>, [neutral, smile]: &[Image; 2], two_photos: bool) -> Result<()> {
+    match choice(req, &[neutral.staged_ref()], HIDDEN, ["none", "eyes", "part"]).await? {
+        Some("eyes") => req.warn("photos", "The eyes can't be seen. A photo without sunglasses gives a better likeness."),
+        Some("part") => req.warn("photos", "Part of the face can't be seen. A photo with the whole face gives a better likeness."),
+        _ => {}
+    }
+    // Each half follows its own photo, so that somebody's own smile stays theirs.
+    if two_photos {
+        let only = match choice(req, &[neutral.staged_ref(), smile.staged_ref()], WORN, ["neither", "first", "second"]).await? {
+            Some("first") => "calm",
+            Some("second") => "smiling",
+            _ => return Ok(()),
+        };
+        req.warn("photos", format!("Only the photo with the {only} face shows something worn on the head or face, and so does the face sheet. Photos that agree make a better one."));
+    }
+    Ok(())
+}
+
 #[entrypoint(package = "_/character")]
 async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     let photos = photos::select(req, input.images.len()).await?;
@@ -613,13 +641,15 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     )
     .await?;
     let body = stitch_body_side_by_side(req, &front, &back).await?;
-    let (face, neutral) = expressions::sheet(req, &photos, input.seed).await?;
+    let (face, portraits) = expressions::sheet(req, &photos, input.seed).await?;
     req.stage("Describing the appearance");
+    let two_photos = head.staged_ref() != photos.smile.as_ref().unwrap_or(&photos.head).staged_ref();
+    hints_on_what_is_worn(req, &portraits, two_photos).await?;
     // Pass Engine-granted child outputs (`front`, `back`, `neutral`) rather than locally stitched
     // sheets, which are not granted to child calls until returned by their producing entrypoint.
     let description = match ask(
         req,
-        &[front.staged_ref(), back.staged_ref(), neutral.staged_ref()],
+        &[front.staged_ref(), back.staged_ref(), portraits[0].staged_ref()],
         DESCRIBE,
         None,
     )
@@ -721,6 +751,9 @@ async fn crop(req: &mut Request<'_>, input: CropInput) -> Result<Image> {
 const FRONT_VIEW: &str = "Single head-to-toe studio catalog photograph of one adult standing upright and square to the camera. Head upright and level, eyes straight at the lens, with a calm neutral resting facial expression, relaxed cheeks, and closed lips at rest even if a source photo smiles. Arms relaxed slightly clear of the sides, open hands, feet shoulder-width apart, full shoes and top of head visible with comfortable margin. Copy this person's exact facial identity, facial proportions, skin texture, hairline, coloring, and age from <image2>. Take their clothing and build from <image1>. Pose them afresh with all props and scenery removed on a plain solid pure white seamless studio background with soft even light. No extra figures, split panels, lettering, or borders.";
 
 const BACK_VIEW: &str = "Single head-to-toe studio catalog photograph of the exact same person from <image1> rotated 180 degrees to face directly away from the camera, showing strictly the rear view. Only the back of their head, hair, neck, shoulders, back of their outfit, back of their open hands, and heels and backs of their shoes are visible; do NOT show their face, eyes, nose, mouth, or front torso, and do not turn the head back toward the camera. Arms relaxed slightly clear of the sides and feet shoulder-width apart. Match the exact body proportions, height, head-to-toe framing, scale, footwear, outfit fabric and colors, soft even lighting, and plain solid pure white seamless studio background of <image1>. Full shoes and top of head visible with comfortable margin. No extra figures, split panels, lettering, or borders.";
+
+const HIDDEN: &str = r#"What hides this person's face? eyes if dark or mirrored glasses or something else hides the eyes; part if a mask, a cloth or something else hides the nose or the mouth; none if eyes, nose and mouth can be seen. Clear glasses, hair, beards, hats and scarves around the face hide nothing. Only JSON {"answer":"none"}."#;
+const WORN: &str = r#"Two portraits of the same person. Is anything worn on the head or face in only one of them, such as glasses, a hat or a scarf? first or second for the portrait that shows it; neither if both show the same things or nothing. Only JSON {"answer":"neither"}."#;
 
 const DESCRIBE: &str = "The front view in the first image, the back view in the second image, and the portrait in the third show the same person. Use the first two images for clothing and build, and the portrait for face details. In under 65 words describe distinguishing facial features, hair, build and clothing for use in other scenes. Omit uncertain details, background, expression, poses, props and page layout. Plain prose only.";
 
@@ -1203,5 +1236,95 @@ mod tests {
             "group shot in chosen.body must fail validation"
         );
         assert_eq!(group_body.locate_calls, vec![1, 2]);
+    }
+
+    /// Runs the whole of `prepare` on one photo or two, a calm and a smiling one, with what the vision model says of the finished portraits. Gives
+    /// the portraits' prompts and the hints on photos.
+    fn prepared(photos: usize, hidden: Result<&str>, worn: &str) -> (Vec<String>, Vec<String>) {
+        use std::sync::{Arc, Mutex};
+        use strassen::author::{CancelToken, ChildDispatcher, OperationRegistry, PendingChild};
+        use strassen_model::{HostAuthorSession, LocalRunHarness, PrepareMeta};
+
+        struct Children {
+            hidden: Result<String>,
+            worn: String,
+            portraits: Mutex<Vec<String>>,
+            pictures: Vec<(String, serde_json::Value)>,
+        }
+        impl ChildDispatcher for Children {
+            fn submit(&self, index: u64, _: &str, export: &str, payload: String, cancel: CancelToken) -> Result<PendingChild> {
+                let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                let asked = payload.get("payload").unwrap_or(&payload);
+                let says = |text: &str| Ok(json!({"texts": [text], "finish_reason": "stop"}).to_string());
+                let fields = &asked["schema"]["properties"];
+                let shown = |id: &str| payload.to_string().contains(id);
+                let answers = fields["answer"]["enum"].to_string();
+                let reply = match export {
+                    "ask" if answers.contains("eyes") => self.hidden.as_ref().map_err(invalid).and_then(|answer| says(answer)),
+                    "ask" if answers.contains("neither") => says(&self.worn),
+                    "ask" if fields["body"].is_object() => says(r#"{"ambiguous": false, "face": 1, "body": 1, "neutral": 1, "smile": 2}"#),
+                    "ask" if fields["head"].is_object() => {
+                        let expression = if shown(&self.pictures[0].0) { "neutral" } else { "smile" };
+                        says(&json!({"people": 1, "head": [100, 100, 900, 900], "expression": expression}).to_string())
+                    }
+                    "ask" => says("A person."),
+                    _ => {
+                        let text = asked["prompt"]["text"].as_str().unwrap_or_default();
+                        if text.contains("headshot") { self.portraits.lock().unwrap().push(text.to_owned()); }
+                        let (_, picture) = self.pictures.iter().find(|(id, _)| shown(id)).unwrap();
+                        Ok(picture.to_string())
+                    }
+                };
+                Ok(PendingChild::ready(index, cancel, reply))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut staged = cozy_plugin_spec::StagedInputs::new();
+        let pictures: Vec<_> = (0..photos).map(|n| {
+            let png = strassen_media::encode_png_rgba(&vec![200 + n as u8; 300 * 300 * 4], 300, 300).unwrap();
+            let id = format!("sha256:{}", cozytensors::sha256::hex_digest(&png));
+            let picture = Image::from_handle(&format!("source-{n}"), "image/png", 300, 300, cozytensors::sha256::digest(&png), png.len() as u64, None).unwrap();
+            let path = dir.path().join(n.to_string());
+            std::fs::write(&path, png).unwrap();
+            staged.insert(cozy_plugin_spec::ResolvedStagedMedia::from_path(id.clone(), cozy_plugin_spec::MediaKind::Image, path));
+            (id, serde_json::to_value(picture).unwrap())
+        }).collect();
+        let package = package();
+        let mut operations = OperationRegistry::new();
+        package.entrypoints.iter().for_each(|&entry| operations.register(entry).unwrap());
+        let hints = package.prepare_invocation("prepare", json!({"images": pictures.iter().map(|(id, _)| id).collect::<Vec<_>>()}), &PrepareMeta::default(), Some(&staged)).unwrap();
+        let children = Arc::new(Children { hidden: hidden.map(str::to_owned), worn: worn.to_owned(), portraits: Mutex::default(), pictures });
+        let mut harness = LocalRunHarness::new().with_child_dispatcher(Arc::clone(&children) as Arc<dyn ChildDispatcher>);
+        let mut host = HostAuthorSession::open_cpu(Arc::clone(&harness.engine), Arc::new(strassen::author::CheckpointWeightStore::new())).unwrap();
+        let ended = host.run_entrypoint(&mut harness.env(), &operations, "_/character", "prepare", None, &hints, Default::default()).unwrap();
+        let portraits = children.portraits.lock().unwrap().clone();
+        let hints = ended.meta.warnings.iter().filter(|said| said["field"] == "photos").map(|said| said["reason"].as_str().unwrap().to_owned()).collect();
+        (portraits, hints)
+    }
+
+    /// Nothing is taken off the face sheet, and no prompt names what could be worn: named, it's put on somebody who doesn't wear it (`cl-1811`).
+    #[test]
+    fn what_is_worn_stays_on_and_costs_a_hint_at_most() {
+        let said = |photos, hidden, worn| {
+            let (portraits, hints) = prepared(photos, hidden, worn);
+            assert_eq!(portraits.len(), 2);
+            for named in ["glasses", "hat", "cap", "scarf", "covering", "accessories", "bare-headed"] {
+                assert!(!portraits.iter().any(|prompt| prompt.split(|c: char| !c.is_alphabetic() && c != '-').any(|word| word == named)), "{named}: {portraits:?}");
+            }
+            hints
+        };
+        let (free, same) = (r#"{"answer":"none"}"#, r#"{"answer":"neither"}"#);
+        assert_eq!(said(1, Ok(r#"{"answer":"eyes"}"#), same), ["The eyes can't be seen. A photo without sunglasses gives a better likeness."]);
+        assert_eq!(said(1, Ok(r#"{"answer":"part"}"#), same), ["Part of the face can't be seen. A photo with the whole face gives a better likeness."]);
+        for nothing in [Ok(free), Ok(r#"{"answer":"both"}"#), Ok("not sure"), Err(invalid("no room"))] {
+            assert_eq!(said(1, nothing, same), Vec::<String>::new());
+        }
+        // Whether two photos agree is asked only of two.
+        assert_eq!(said(1, Ok(free), r#"{"answer":"first"}"#), Vec::<String>::new());
+        assert_eq!(said(2, Ok(free), same), Vec::<String>::new());
+        for (worn, face) in [(r#"{"answer":"first"}"#, "calm"), (r#"{"answer":"second"}"#, "smiling")] {
+            assert_eq!(said(2, Ok(free), worn), [format!("Only the photo with the {face} face shows something worn on the head or face, and so does the face sheet. Photos that agree make a better one.")]);
+        }
     }
 }
