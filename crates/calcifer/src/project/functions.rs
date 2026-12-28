@@ -720,37 +720,35 @@ pub(super) fn timeline_takes(
         return None;
     }
 
+    // All of them by name: whether the person asked for it is judged by this alone.
+    let all = |names: &[String]| match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [others @ .., last] => format!("{} and {last}", others.join(", ")),
+    };
     let mut parts: Vec<String> = Vec::new();
     if !deleted.is_empty() {
-        let refs: Vec<&str> = deleted.iter().map(String::as_str).collect();
-        parts.push(format!("delete {}", history::listing(&refs)));
+        parts.push(format!("delete {}", all(&deleted)));
     }
     if !overwritten.is_empty() {
-        let refs: Vec<&str> = overwritten.iter().map(String::as_str).collect();
-        parts.push(format!("write over the prompt of {}", history::listing(&refs)));
+        parts.push(format!("write over the prompt of {}", all(&overwritten)));
     }
     if !removed_clips.is_empty() {
-        let refs: Vec<&str> = removed_clips.iter().map(String::as_str).collect();
-        parts.push(format!("remove or replace clips {}", history::listing(&refs)));
+        parts.push(format!("remove or replace clips {}", all(&removed_clips)));
     }
     if !removed_sources.is_empty() {
-        let refs: Vec<&str> = removed_sources.iter().map(String::as_str).collect();
-        parts.push(format!("remove source video {}", history::listing(&refs)));
+        parts.push(format!("remove source video {}", all(&removed_sources)));
     }
     if !removed_audio.is_empty() {
-        let refs: Vec<&str> = removed_audio.iter().map(String::as_str).collect();
-        parts.push(format!("remove audio track {}", history::listing(&refs)));
+        parts.push(format!("remove audio track {}", all(&removed_audio)));
     }
     if !removed_refs.is_empty() {
-        let refs: Vec<&str> = removed_refs.iter().map(String::as_str).collect();
-        parts.push(format!("remove references from {}", history::listing(&refs)));
+        parts.push(format!("remove references from {}", all(&removed_refs)));
     }
     if !removed_keyframes.is_empty() {
-        let refs: Vec<&str> = removed_keyframes.iter().map(String::as_str).collect();
-        parts.push(format!("remove keyframes from {}", history::listing(&refs)));
+        parts.push(format!("remove keyframes from {}", all(&removed_keyframes)));
     }
 
-    let part_refs: Vec<&str> = parts.iter().map(String::as_str).collect();
     let prep = if overwritten.is_empty()
         && removed_refs.is_empty()
         && removed_keyframes.is_empty()
@@ -759,7 +757,7 @@ pub(super) fn timeline_takes(
     } else {
         "in"
     };
-    let does = format!("{} {prep}", history::listing(&part_refs));
+    let does = format!("{} {prep}", all(&parts));
     Some(Takes {
         does,
         name: box_name.to_owned(),
