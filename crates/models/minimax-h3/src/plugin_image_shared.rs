@@ -27,6 +27,7 @@ use strassen_model::diffusion::{
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, ImageDitPrepareSummary, TypedEntrypointPackage, WarmSessionKeySpec,
 };
+use strassen_model::geometry::keep_extension;
 use strassen_model::step_checkpoint::expect_tensor;
 use strassen_model::{
     FlowOutpaintHost, InPlaceEditSnapback, ModelError, ResolvedImageRef, Result as ModelResult,
@@ -320,6 +321,7 @@ pub(crate) struct H3ImagePausedState {
 
 fn build_h3_image_checkpoint_writer(
     kind: H3ImageCheckpointKind,
+    attempt: u64,
     paused: H3ImagePausedState,
     meta: H3ImageResumeMeta,
     outpaint_mask: Option<&[u8]>,
@@ -330,7 +332,8 @@ fn build_h3_image_checkpoint_writer(
         paused.next_step,
         paused.total_steps,
         meta,
-    );
+    )
+    .in_try(attempt);
     w.push_host_tensor("state", paused.state)?;
     w.push_opt_host_tensor("audio_state", paused.audio_state)?;
     w.push_host_tensor("refined_text", paused.refined_text)?;
@@ -343,12 +346,13 @@ fn build_h3_image_checkpoint_writer(
 pub(crate) fn finish_h3_image_paused(
     req: &mut Request<'_>,
     kind: H3ImageCheckpointKind,
+    attempt: u64,
     paused: H3ImagePausedState,
     meta: H3ImageResumeMeta,
     outpaint_mask: Option<&[u8]>,
     edit_source: Option<&SourceImage>,
 ) -> AuthorResult<Infallible> {
-    build_h3_image_checkpoint_writer(kind, paused, meta, outpaint_mask, edit_source)?
+    build_h3_image_checkpoint_writer(kind, attempt, paused, meta, outpaint_mask, edit_source)?
         .finish_paused(req)
 }
 
@@ -1086,6 +1090,8 @@ pub(crate) struct H3ImageDecodeSpec<'a> {
     /// Whether Workflow (1) pure outpaint pastes original interior pixels (`true`) or performs
     /// colour-only matching (`false`, when source was upscaled `> 1.25x`).
     pub(crate) outpaint_paste: bool,
+    /// Whether an extended picture is handed over even if its added sides weren't painted.
+    pub(crate) last_try: bool,
     /// Parameters for automatic drift-less localized edit snapback (`cr-667`) on in-place
     /// `<edit:name>` runs (non-upscale, non-outpaint).
     pub(crate) snapback: InPlaceEditSnapback<'a>,
@@ -1097,7 +1103,7 @@ pub(crate) async fn decode_and_finish_h3_image(
     raw_edit_source: Option<&SourceImage>,
     outpaint_mask: Option<&[u8]>,
     spec: &H3ImageDecodeSpec<'_>,
-) -> AuthorResult<Image> {
+) -> AuthorResult<Option<Image>> {
     req.stage("decoding");
     let mut cur_free = req.memory_phase(MemoryPhase::Inspect).free_vram_bytes;
     if spec.pre_relieve_if_tight && cur_free > 0 && cur_free < spec.relieve_bytes {
@@ -1127,7 +1133,11 @@ pub(crate) async fn decode_and_finish_h3_image(
         let mut rgba = strassen_media::image::rgb8_to_rgba8(&chunk.data);
         paste_original_rgba8(&mut rgba, src, mask, spec.outpaint_paste)
             .map_err(|e| invalid_op("paste_original_rgba8", e))?;
-        strassen_media::image::rgba8_to_rgb8(&rgba)
+        let rgb = strassen_media::image::rgba8_to_rgb8(&rgba);
+        if !keep_extension(req, &rgb, src, mask, spec.last_try, spec.snapback.model_label)? {
+            return Ok(None);
+        }
+        rgb
     } else {
         maybe_apply_in_place_edit_snapback_rgb8(req, chunk.data, out_w, out_h, spec.snapback).await?
     };
@@ -1139,7 +1149,7 @@ pub(crate) async fn decode_and_finish_h3_image(
         ImageFormat::Png => ImageEncode::png(),
         ImageFormat::Webp | ImageFormat::Jpeg => ImageEncode::webp(),
     };
-    req.image_from_host(HostImage::from_rgb8(out_w, out_h, rgb)?, &encode_cfg).await
+    req.image_from_host(HostImage::from_rgb8(out_w, out_h, rgb)?, &encode_cfg).await.map(Some)
 }
 
 pub(crate) fn unpatchify_h3_target_rows(
@@ -1304,6 +1314,7 @@ mod tests {
 
         let raw_h3 = build_h3_image_checkpoint_writer(
             H3ImageCheckpointKind::MinimaxH3Image,
+            0,
             H3ImagePausedState {
                 next_step: 2,
                 total_steps: 6,
@@ -1372,6 +1383,7 @@ mod tests {
         };
         let raw_ph3 = build_h3_image_checkpoint_writer(
             H3ImageCheckpointKind::PH3Image,
+            0,
             H3ImagePausedState {
                 next_step: 3,
                 total_steps: 6,
@@ -1410,6 +1422,7 @@ mod tests {
         let cond_1 = HostTensor::from_f32(&[0.75_f32; 4], [1, 4]).unwrap();
         let raw_wf2 = build_h3_image_checkpoint_writer(
             H3ImageCheckpointKind::MinimaxH3Image,
+            0,
             H3ImagePausedState {
                 next_step: 2,
                 total_steps: 6,
@@ -1438,6 +1451,7 @@ mod tests {
         bad_offset_meta.primary_ref_rope_offset = Some((0, 2)); // 2 + (2/2) = 3 > target_lat_w/2 (2)
         let raw_bad_off = build_h3_image_checkpoint_writer(
             H3ImageCheckpointKind::MinimaxH3Image,
+            0,
             H3ImagePausedState {
                 next_step: 2,
                 total_steps: 6,
@@ -1464,6 +1478,7 @@ mod tests {
         // Missing audio_state in CoupledAudio and unexpected audio_state in PddSingle fail closed.
         let raw_ph3_missing_a = build_h3_image_checkpoint_writer(
             H3ImageCheckpointKind::PH3Image,
+            0,
             H3ImagePausedState {
                 next_step: 3, total_steps: 6, state: ph3_v, audio_state: None,
                 refined_text: text.clone(), cond_rows: None, latent_blend: None,
@@ -1476,6 +1491,7 @@ mod tests {
         assert!(decode_h3_image_resume_checkpoint(&raw_ph3_missing_a, H3ImageCheckpointKind::PH3Image, &ph3_expect).is_err());
         let raw_h3_extra_a = build_h3_image_checkpoint_writer(
             H3ImageCheckpointKind::MinimaxH3Image,
+            0,
             H3ImagePausedState {
                 next_step: 2, total_steps: 6, state: state.clone(), audio_state: Some(ph3_a),
                 refined_text: text.clone(), cond_rows: Some(cond.clone()), latent_blend: None,
@@ -1491,6 +1507,7 @@ mod tests {
         let pack_h3 = |meta: H3ImageResumeMeta, txt: &HostTensor| {
             build_h3_image_checkpoint_writer(
                 H3ImageCheckpointKind::MinimaxH3Image,
+                0,
                 H3ImagePausedState {
                     next_step: 2,
                     total_steps: 6,
@@ -1754,6 +1771,7 @@ mod tests {
                         H3ImageSampleOutcome::Paused(paused) => match finish_h3_image_paused(
                             req,
                             H3ImageCheckpointKind::MinimaxH3Image,
+                            0,
                             paused,
                             H3ImageResumeMeta {
                                 first_step: 0,
@@ -1915,6 +1933,7 @@ mod tests {
                         H3ImageSampleOutcome::Paused(paused) => match finish_h3_image_paused(
                             req,
                             H3ImageCheckpointKind::PH3Image,
+                            0,
                             paused,
                             H3ImageResumeMeta {
                                 first_step: ph3_first,
