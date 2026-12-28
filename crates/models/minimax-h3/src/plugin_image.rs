@@ -535,13 +535,16 @@ async fn paint(req: &mut Request<'_>, layout: &ResolvedH3ImageLayout, attempt: u
             None
         };
 
-        let primary_ref_latent = should_apply_in_place_edit_snapback(
+        let primary_ref_latent = (should_apply_in_place_edit_snapback(
             norm.has_edit_target,
             false,
             interior_preserve,
             norm.edit_frame,
             !ref_latents_owned.is_empty(),
-        )
+        ) && !norm.edit_frame.is_some_and(|ef| ef.is_pure_crop())
+            && ref_vae_resized
+                .first()
+                .is_some_and(|&(vw, vh, _)| (vw, vh) == (target_width, target_height)))
         .then(|| ref_latents_owned.into_iter().next())
         .flatten()
         .and_then(|(lh, lw, vals)| ((lh, lw) == (target_lat_h, target_lat_w)).then_some(vals));

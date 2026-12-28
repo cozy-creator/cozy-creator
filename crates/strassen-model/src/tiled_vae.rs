@@ -202,9 +202,16 @@ impl TiledVaePlan {
     /// then halves `tile_size_px` snapped down to `spatial_ratio` if `policy.allow_tile_halving`
     /// is enabled. Returns `None` at the floor.
     pub fn step_down_on_oom(&self, policy: &TiledVaeOomPolicy) -> Option<Self> {
-        let num_tiles = self.num_tiles();
+        self.step_down_on_oom_for_tile_count(policy, self.num_tiles())
+    }
+
+    fn step_down_on_oom_for_tile_count(
+        &self,
+        policy: &TiledVaeOomPolicy,
+        executed_tiles: usize,
+    ) -> Option<Self> {
         let min_batch = policy.min_tile_batch.max(1);
-        let eff_cur = Self::balanced_tile_batch(num_tiles, self.tile_batch_size);
+        let eff_cur = Self::balanced_tile_batch(executed_tiles.max(1), self.tile_batch_size);
         if eff_cur > min_batch {
             let next_batch = (eff_cur / 2).max(min_batch);
             if next_batch < eff_cur {
@@ -501,12 +508,34 @@ where
         if attempt > 0 {
             on_reset(state, &cur_plan)?;
         }
-        match decode_spatial_clip_f32(req, &cur_plan, z_f32, shape, roi, state, &mut decode_tile_batch).await {
+        // Only apply `roi` while `cur_plan` retains the exact grid geometry `roi.active_tiles`
+        // was computed for (prevents stale masks after `allow_tile_halving` even if tile count
+        // stays equal).
+        let active_roi = roi.filter(|_| {
+            cur_plan.tile_size_px == plan.tile_size_px
+                && cur_plan.min_overlap_px == plan.min_overlap_px
+        });
+        match decode_spatial_clip_f32(req, &cur_plan, z_f32, shape, active_roi, state, &mut decode_tile_batch).await {
             Ok(out) => return Ok(out),
             Err(err) if is_cancelled_error(&err) => return Err(err),
             Err(err) if err.is_oom() && attempt < oom.max_retries => {
                 req.check_cancelled()?;
-                let stepped = cur_plan.step_down_on_oom(oom);
+                // Clamp OOM batch halving against the actually executed tile count (active ROI
+                // tiles when sparse, else full grid tiles) so every retry strictly reduces batch.
+                let executed_tiles = active_roi
+                    .and_then(|r| {
+                        let g = cur_plan.spatial_grid().ok().flatten()?;
+                        let valid_sparse = shape[0] == 1
+                            && (shape.len() == 4 || (shape.len() == 5 && shape[2] == 1))
+                            && g.num_tiles() > 1
+                            && g.all_tiles_same_size()
+                            && r.active_tiles.len() == g.num_tiles()
+                            && r.source_pixels.len()
+                                == cur_plan.out_channels * cur_plan.pix_h * cur_plan.pix_w;
+                        valid_sparse.then(|| r.active_tiles.iter().filter(|&&a| a).count().max(1))
+                    })
+                    .unwrap_or_else(|| cur_plan.num_tiles());
+                let stepped = cur_plan.step_down_on_oom_for_tile_count(oom, executed_tiles);
                 if stepped.is_none() && relieved {
                     return Err(err);
                 }
@@ -3234,5 +3263,153 @@ mod tests {
             max_edit_diff <= 1,
             "ROI-only decoded + snapped edited core drifted by {max_edit_diff} u8 vs full-frame"
         );
+    }
+
+    #[test]
+    fn sparse_roi_oom_retry_halves_active_batch_and_drops_stale_mask_on_equal_count_tile_halving() {
+        // 1. Active-batch clamping on OOM: 16-tile grid with 4 active tiles and initial
+        //    `tile_batch_size = 12` executes batch = 4; OOM MUST halve strictly to batch = 2 on
+        //    the very first retry (not a no-op step-down from 16 -> 6!).
+        let (pix_h, pix_w, ratio) = (32usize, 32usize, 2usize);
+        let (lat_h, lat_w) = (pix_h / ratio, pix_w / ratio);
+        let grid = TileGridPlan::build(pix_h, pix_w, 12, 4, ratio).unwrap();
+        assert_eq!(grid.num_tiles(), 16);
+        let mut active = vec![false; 16];
+        for i in [0, 1, 4, 5] {
+            active[i] = true;
+        }
+        let source_pixels = vec![0.25_f32; 3 * pix_h * pix_w];
+        let z_lat = vec![0.5_f32; 3 * lat_h * lat_w];
+
+        let batch_plan = TiledVaePlan {
+            pix_h,
+            pix_w,
+            out_channels: 3,
+            spatial_ratio: ratio,
+            tile_size_px: Some(12),
+            min_overlap_px: 4,
+            blend_mode: SpatialBlendMode::EndpointRamp,
+            tile_batch_size: 12,
+            temporal: None,
+            pixel_mean: [0.5, 0.5, 0.5],
+            pixel_std: [0.5, 0.5, 0.5],
+        };
+        let batch_oom = TiledVaeOomPolicy {
+            min_tile_batch: 1,
+            allow_tile_halving: false,
+            max_retries: 2,
+            vram_already_prepared: true,
+            ..Default::default()
+        };
+        let (batch_res, _, _, _) = run_gang(1, |_, req| {
+            let mut seen_batches = Vec::new();
+            let roi = SpatialRoiFallback {
+                active_tiles: &active,
+                source_pixels: &source_pixels,
+            };
+            let out = block_on(decode_spatial_tiled_with_oom_retry_roi(
+                req,
+                &batch_plan,
+                &batch_oom,
+                &z_lat,
+                &[1, 3, lat_h, lat_w],
+                Some(roi),
+                &mut seen_batches,
+                |_, _| Ok(()),
+                async |_, seen, tz, sh| {
+                    seen.push(sh[0]);
+                    if sh[0] > 2 {
+                        return Err(AuthorError::Exec(ExecError::OutOfMemory {
+                            location: "roi_batch_oom".into(),
+                            requested_bytes: 512 << 20,
+                            available_bytes: 64 << 20,
+                            short: Shortage::of(Memory::Gpu, ShortAt::Step),
+                        }));
+                    }
+                    let (b, c, lh, lw) = (sh[0], sh[1], sh[2], sh[3]);
+                    let _ = tz;
+                    Ok(HostTensor::from_f32(&vec![0.75_f32; b * c * lh * ratio * lw * ratio], [b, c, lh * ratio, lw * ratio]).unwrap())
+                },
+            ))
+            .unwrap();
+            (out, seen_batches)
+        });
+        let ((_, _), seen_batches) = batch_res.into_iter().next().unwrap();
+        // Attempt 0 tries batch 4 (OOMs) -> immediately steps to batch 2 (2 chunks of 2 = 4 tiles).
+        assert_eq!(seen_batches, vec![4, 2, 2]);
+
+        // 2. Equal-tile-count OOM tile halving: 24x24 with `tile_size_px = 20, min_overlap = 4`
+        //    has 2x2 = 4 tiles (starts [0, 4]). OOM halves `tile_size_px` to 14 (min_tile_px = 14)
+        //    which STILL has 2x2 = 4 tiles (starts [0, 10])! Verify the stale ROI mask is dropped
+        //    so ALL 4 tiles of the new 14x14 grid are decoded cleanly.
+        let (eh, ew, eratio) = (24usize, 24usize, 2usize);
+        let (elh, elw) = (eh / eratio, ew / eratio);
+        let g_before = TileGridPlan::build(eh, ew, 20, 4, eratio).unwrap();
+        let g_after = TileGridPlan::build(eh, ew, 14, 4, eratio).unwrap();
+        assert_eq!((g_before.num_tiles(), g_after.num_tiles()), (4, 4));
+        assert_ne!(g_before.y.starts, g_after.y.starts);
+
+        let eq_plan = TiledVaePlan {
+            pix_h: eh,
+            pix_w: ew,
+            out_channels: 3,
+            spatial_ratio: eratio,
+            tile_size_px: Some(20),
+            min_overlap_px: 4,
+            blend_mode: SpatialBlendMode::EndpointRamp,
+            tile_batch_size: 1,
+            temporal: None,
+            pixel_mean: [0.5, 0.5, 0.5],
+            pixel_std: [0.5, 0.5, 0.5],
+        };
+        let eq_oom = TiledVaeOomPolicy {
+            min_tile_batch: 1,
+            allow_tile_halving: true,
+            min_tile_px: 14,
+            max_retries: 2,
+            vram_already_prepared: true,
+            ..Default::default()
+        };
+        let eq_src = vec![0.1_f32; 3 * eh * ew];
+        let eq_z = vec![0.9_f32; 3 * elh * elw];
+        let eq_active = [true, false, false, false];
+        let (eq_res, _, _, _) = run_gang(1, |_, req| {
+            let mut decoded_shapes = Vec::new();
+            let roi = SpatialRoiFallback {
+                active_tiles: &eq_active,
+                source_pixels: &eq_src,
+            };
+            let out = block_on(decode_spatial_tiled_with_oom_retry_roi(
+                req,
+                &eq_plan,
+                &eq_oom,
+                &eq_z,
+                &[1, 3, elh, elw],
+                Some(roi),
+                &mut decoded_shapes,
+                |_, _| Ok(()),
+                async |_, seen, _, sh| {
+                    let (b, c, lh, lw) = (sh[0], sh[1], sh[2], sh[3]);
+                    let (oh, ow) = (lh * eratio, lw * eratio);
+                    seen.push((oh, ow));
+                    if oh > 14 {
+                        return Err(AuthorError::Exec(ExecError::OutOfMemory {
+                            location: "roi_tile_halve_oom".into(),
+                            requested_bytes: 512 << 20,
+                            available_bytes: 64 << 20,
+                            short: Shortage::of(Memory::Gpu, ShortAt::Step),
+                        }));
+                    }
+                    Ok(HostTensor::from_f32(&vec![0.9_f32; b * c * oh * ow], [b, c, oh, ow]).unwrap())
+                },
+            ))
+            .unwrap();
+            (out, decoded_shapes)
+        });
+        let ((eq_out, eq_sh), decoded_shapes) = eq_res.into_iter().next().unwrap();
+        assert_eq!(eq_sh, vec![1, 3, eh, ew]);
+        // Attempt 0 tried 1 tile at 20x20 (OOM), retry decoded ALL 4 tiles at 14x14 (stale mask dropped!).
+        assert_eq!(decoded_shapes, vec![(20, 20), (14, 14), (14, 14), (14, 14), (14, 14)]);
+        assert!(eq_out.iter().all(|&v| (v - 0.9).abs() < 1e-5));
     }
 }

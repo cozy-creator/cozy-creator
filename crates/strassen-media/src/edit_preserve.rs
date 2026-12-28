@@ -63,7 +63,7 @@ pub const KEEP_FEATHER_FRACTION: f64 = 2.0 * KEEP_GROW_FRACTION;
 /// Blur sigma applied before CIE76 Lab ΔE measurement (`keep.py`, `sigma = 2.0`).
 pub const KEEP_BLUR_SIGMA: f32 = 2.0;
 /// Low-pass Gaussian sigma (in measurement-grid pixels) used by 2-band frequency blending.
-const KEEP_TWO_BAND_LOWPASS_SIGMA: f32 = 1.5;
+pub(crate) const KEEP_TWO_BAND_LOWPASS_SIGMA: f32 = 1.5;
 /// High-frequency transition width as a fraction of the smoothstep feather radius (`~16 px` at 2K).
 const KEEP_HIGH_BAND_FEATHER_RATIO: f32 = 0.35;
 

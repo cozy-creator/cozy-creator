@@ -389,22 +389,59 @@ impl<'a> SparseTileRows<'a> {
                     }
                 }
                 if c + 1 == columns {
+                    let hidden = r.checked_sub(1).map_or(0, |up| self.grid.y.overlaps[up]);
                     let row = TileRow {
                         tiles: &self.row,
                         numbers: TileNumbers::F32,
                         planes,
                         tile: (th, tw),
-                        above: r.checked_sub(1).map(|up| (self.above.as_slice(), self.grid.y.overlaps[up])),
+                        above: r.checked_sub(1).map(|_| (self.above.as_slice(), hidden)),
                         below: th - shown,
                         width_overlaps: &self.grid.x.overlaps,
                     };
-                    let values = row.stitch().map_err(|e| tiled_err("sparse row of tiles", e))?;
+                    let mut values = row.stitch().map_err(|e| tiled_err("sparse row of tiles", e))?;
+                    // Restore bit-exact `source_pixels` on every pixel in this band whose
+                    // contributing tiles in `TileRow::stitch` are all inactive (eliminates
+                    // 1-ULP `a * x + b * x` rounding drift on inactive-inactive overlaps).
+                    let (all_h, all_w) = self.size();
+                    let top = self.grid.y.starts[r];
+                    let is_active = |row_idx: usize, col_idx: usize| {
+                        self.active_tiles[row_idx * columns + col_idx]
+                    };
+                    let shown_cols: Vec<usize> = (0..columns)
+                        .map(|col| tw - self.grid.x.overlaps.get(col).copied().unwrap_or(0))
+                        .collect();
+                    for y_local in 0..shown {
+                        let y_blends_above = r > 0 && y_local < hidden;
+                        let mut left = 0usize;
+                        for col in 0..columns {
+                            let col_shown = shown_cols[col];
+                            let self_act = is_active(r, col);
+                            let up_act = y_blends_above && is_active(r - 1, col);
+                            if !self_act && !up_act {
+                                let left_ov = col.checked_sub(1).map_or(0, |prev| self.grid.x.overlaps[prev]);
+                                let left_act = col > 0 && is_active(r, col - 1);
+                                let x_start = if left_act { left_ov.min(col_shown) } else { 0 };
+                                if x_start < col_shown {
+                                    let dst_x0 = left + x_start;
+                                    let copy_len = col_shown - x_start;
+                                    for p in 0..planes {
+                                        let dst_off = (p * shown + y_local) * all_w + dst_x0;
+                                        let src_off = (p * all_h + top + y_local) * all_w + dst_x0;
+                                        values[dst_off..dst_off + copy_len]
+                                            .copy_from_slice(&self.source_pixels[src_off..src_off + copy_len]);
+                                    }
+                                }
+                            }
+                            left += col_shown;
+                        }
+                    }
                     std::mem::swap(&mut self.above, &mut self.row);
                     self.row.clear();
                     self.above_had_active = self.row_has_active[r];
                     let mut shape = one.to_vec();
-                    (shape[rank - 2], shape[rank - 1]) = (shown, self.size().1);
-                    done(Band { top: self.grid.y.starts[r], values, shape })?;
+                    (shape[rank - 2], shape[rank - 1]) = (shown, all_w);
+                    done(Band { top, values, shape })?;
                 }
             } else if c + 1 == columns {
                 let band = self.extract_source_band(one, r, shown);
@@ -464,6 +501,11 @@ impl<'a> SparseTileRows<'a> {
         }
         if self.one_shape.is_empty() {
             self.one_shape.clone_from(&one);
+        } else if self.one_shape != one {
+            return Err(tiled_err(
+                "sparse tiles",
+                format!("inconsistent tile batch shape {one:?}, expected {:?}", self.one_shape),
+            ));
         }
         let tile_bytes = bytes.len() / count;
         for tile in bytes.chunks_exact(tile_bytes) {

@@ -944,6 +944,8 @@ fn prepare_h3_image_tiled_decode(
                         total_cells = stats.total_cells,
                         pad_px = stats.total_pad_px,
                         global_mean_shift = format_args!("{:.4}", stats.global_mean_shift),
+                        max_channel_mean_shift = format_args!("{:.4}", stats.max_channel_mean_shift),
+                        inactive_mean_energy = format_args!("{:.4}", stats.inactive_mean_energy),
                         max_cell_energy = format_args!("{:.4}", stats.max_cell_energy),
                         "ROI-only tiled VAE decode active (skipping untouched tiles)"
                     );
@@ -957,6 +959,8 @@ fn prepare_h3_image_tiled_decode(
                         active_tiles = stats.active_tiles,
                         bypass_reason = reason.as_str(),
                         global_mean_shift = format_args!("{:.4}", stats.global_mean_shift),
+                        max_channel_mean_shift = format_args!("{:.4}", stats.max_channel_mean_shift),
+                        inactive_mean_energy = format_args!("{:.4}", stats.inactive_mean_energy),
                         max_cell_energy = format_args!("{:.4}", stats.max_cell_energy),
                         "ROI tiled VAE decode bypassed to full-frame"
                     );
