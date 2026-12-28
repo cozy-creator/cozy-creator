@@ -2308,6 +2308,44 @@ unsafe impl Send for PinnedHostBuf {}
 unsafe impl Sync for PinnedHostBuf {}
 
 impl PinnedHostBuf {
+    /// Starts to copy `rows` pieces of `bytes` each, the first at `from` and every next one `pitch` bytes on, to `at` in `dst`, one
+    /// behind the other. This buffer has to stay until `stream` is done with that.
+    pub(crate) fn copy_rows_to_device_async(&self, rows: usize, pitch: usize, from: usize, bytes: usize, dst: &DeviceBuf, at: usize, stream: StreamHandle) -> Result<()> {
+        let end = |first: usize, step: usize| Some(first.checked_add(rows.checked_sub(1)?.checked_mul(step)?)?.checked_add(bytes)?);
+        if bytes == 0
+            || bytes > pitch
+            || end(from, pitch).is_none_or(|end| end > self.bytes)
+            || end(at, bytes).is_none_or(|end| end > dst.bytes)
+            || stream.raw().is_null()
+        {
+            return Err(Error::Kernel("copy_rows_to_device_async: invalid rows, pieces or stream".into()));
+        }
+        if stream.as_u64() != dst.stream {
+            dst.record_stream(stream)?;
+        }
+        let desc = CudaMemcpy2d {
+            src_x_in_bytes: from,
+            src_y: 0,
+            src_memory_type: CU_MEMORYTYPE_HOST,
+            src_host: self.ptr.cast(),
+            src_device: 0,
+            src_array: std::ptr::null_mut(),
+            src_pitch: pitch,
+            dst_x_in_bytes: 0,
+            dst_y: 0,
+            dst_memory_type: CU_MEMORYTYPE_DEVICE,
+            dst_host: std::ptr::null_mut(),
+            dst_device: dst.ptr + at as u64,
+            dst_array: std::ptr::null_mut(),
+            dst_pitch: bytes,
+            width_in_bytes: bytes,
+            height: rows,
+        };
+        // SAFETY: all pieces lie in this buffer and in `dst` by the check above, and the stream isn't null; the caller keeps this
+        // buffer until the stream is done.
+        check_cu("cuMemcpy2DAsync_v2", unsafe { (self.driver.cu_memcpy_2d_async)(&desc, stream.raw()) })
+    }
+
     /// Copies into rows of `pitch` bytes from the card: row `i` begins with row `i` of each of `parts`, an address and a
     /// row's bytes, side by side; what follows stays. Returns when the copies are done.
     pub(crate) fn copy_rows_from_device(

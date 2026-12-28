@@ -633,7 +633,7 @@ pub(crate) type PinnedDmaRing = DmaRing<CudaDmaOps>;
 /// Copies that the card makes by itself from page-locked RAM, which stays until it's done with them.
 #[cfg(feature = "cuda")]
 #[derive(Default)]
-pub(crate) struct LockedCopies(VecDeque<(SyncEvent, Arc<HostBytes>)>);
+pub(crate) struct LockedCopies(VecDeque<(SyncEvent, Arc<dyn std::any::Any + Send + Sync>)>);
 
 #[cfg(feature = "cuda")]
 impl LockedCopies {
@@ -641,16 +641,27 @@ impl LockedCopies {
     /// page-locked.
     pub(crate) fn start(&mut self, cuda: &CudaEngineInner, dst: &DeviceBuf, at: usize, from: &Arc<HostBytes>) -> Result<bool, ExecError> {
         let Some(locked) = from.locked() else { return Ok(false) };
-        let failed = |e| map_dma_err("dma_locked", locked.len() as u64, e);
+        self.start_with(cuda, Arc::clone(from) as _, locked.len(), |stream| dst.upload_at_from_pinned_async(at, locked, 0, locked.len(), stream))?;
+        Ok(true)
+    }
+
+    /// Starts a `copy` of so many bytes from page-locked RAM that belongs to `from`, behind what the copying stream has to do.
+    pub(crate) fn start_with(
+        &mut self,
+        cuda: &CudaEngineInner,
+        from: Arc<dyn std::any::Any + Send + Sync>,
+        bytes: usize,
+        copy: impl FnOnce(StreamHandle) -> crate::Result<()>,
+    ) -> Result<(), ExecError> {
+        let failed = |e| map_dma_err("dma_locked", bytes as u64, e);
         let (driver, stream) = (cuda.driver_arc(), cuda.copy_stream());
         let done = SyncEvent::new(Arc::clone(&driver), cuda.context_handle()).map_err(failed)?;
-        let started = dst.upload_at_from_pinned_async(at, locked, 0, locked.len(), stream).and_then(|()| done.record(stream));
-        if let Err(err) = started {
+        if let Err(err) = copy(stream).and_then(|()| done.record(stream)) {
             let _ = driver.synchronize_stream(stream);
             return Err(failed(err));
         }
-        self.0.push_back((done, Arc::clone(from)));
-        Ok(true)
+        self.0.push_back((done, from));
+        Ok(())
     }
 
     /// Waits until the card is done with all of them.

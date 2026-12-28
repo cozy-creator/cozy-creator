@@ -1200,6 +1200,8 @@ struct CudaExecState {
     expert_run: RunMark,
     // Experts of layers that are getting another number of slots, or are streamed for now.
     experts_in_ram: BTreeMap<WeightKey, Arc<experts::HostExperts>>,
+    // Layers that are streamed for now and whose experts have yet to go there.
+    experts_to_read: Vec<experts::ToRead>,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
     /// The merged copies in RAM that the running plan streams. While they're held here, nothing drops them.
     merged_copies: Vec<Arc<Vec<u8>>>,
@@ -1348,6 +1350,7 @@ impl CudaExecState {
             pinned_epoch: 1,
             expert_run: RunMark::default(),
             experts_in_ram: BTreeMap::new(),
+            experts_to_read: Vec::new(),
             staged: BTreeMap::new(),
             merged_copies: Vec::new(),
             merge_work: None,
@@ -2223,7 +2226,21 @@ impl LiveExecBackend {
         #[cfg(feature = "cuda")]
         if let Some(state) = self.cuda_state.as_mut().filter(|_| self.experts_streamed) {
             state.experts_in_ram.clear();
+            state.experts_to_read.clear();
         }
+    }
+
+    /// The experts of `layers`, which are streamed from now on, go into RAM with their first copy to the card if there's room for all
+    /// of them: from there they come back into slots without being read again.
+    pub(crate) fn stream_through_ram(&mut self, layers: &[ExpertLayer]) {
+        #[cfg(feature = "cuda")]
+        if self.has_ram_for_experts(layers) {
+            let missing = layers.iter().filter(|layer| !self.has_experts_in_ram(layer)).map(experts::ToRead::of).collect();
+            if let Some(state) = &mut self.cuda_state {
+                state.experts_to_read = missing;
+            }
+        }
+        let _ = layers;
     }
 
     /// The page-locked RAM that experts have, and what they could still get. Chats of models that aren't on the card make way for them.
@@ -3005,6 +3022,7 @@ impl LiveExecBackend {
         };
         #[cfg(feature = "cuda")]
         if let Some(state) = &mut self.cuda_state {
+            state.experts_to_read.clear();
             // Any part of a layer's experts may be another now, not only the one whose key they go by.
             state.experts_in_ram.retain(|key, _| match (replaced, changed_slots) {
                 (Some(binding), _) => key.0 != binding.0,
@@ -10189,21 +10207,10 @@ impl ExecBackend for LiveExecBackend {
             let mut places = Vec::with_capacity(inputs.len());
             let h2d_t0 = Instant::now();
             let merge_work = &mut state.merge_work;
+            let load = |w: &WeightRef| load_weight_for_dma_ref(&self.host_weights, self.weight_source.as_deref(), w);
             let loaded = dma_ring.load(|dma_ring| {
                 for w in weights {
-                    let payload = load_weight_for_dma_ref(
-                        &self.host_weights,
-                        self.weight_source.as_deref(),
-                        w,
-                    )?;
-                    let len = payload.len();
-                    if len as u64 != w.bytes {
-                        return Err(ExecError::ByteLengthMismatch {
-                            context: format!("streamed weight '{}'", w.key),
-                            expected: usize::try_from(w.bytes).unwrap_or(usize::MAX),
-                            actual: len,
-                        });
-                    }
+                    let len = w.bytes as usize;
                     // Kernels load weights (quantized parts included) with 16-byte vector reads;
                     // GGML weights reserve an extra 512-byte zeroed tail for `MATRIX_ROW_PADDING`.
                     let extra_tail = if w.encoding.is_ggml() {
@@ -10216,8 +10223,17 @@ impl ExecBackend for LiveExecBackend {
                     if end > staged.capacity_bytes {
                         return Err(ExecError::UnplannedAllocation { count: 1 });
                     }
-                    if len > 0 {
-                        payload.queue(cuda, dma_ring, merge_work, &staged.buf, cursor)?;
+                    experts::read_first(cuda, &mut state.experts_to_read, &mut state.experts_in_ram, w, load)?;
+                    if experts::stream_from_ram(cuda, &state.experts_in_ram, &mut state.locked_copies, w, &staged.buf, cursor)? {
+                        by_itself += w.bytes;
+                    } else {
+                        let payload = load(w)?;
+                        if payload.len() != len {
+                            return Err(ExecError::ByteLengthMismatch { context: format!("streamed weight '{}'", w.key), expected: len, actual: payload.len() });
+                        }
+                        if len > 0 {
+                            payload.queue(cuda, dma_ring, merge_work, &staged.buf, cursor)?;
+                        }
                     }
                     if extra_tail > 0 {
                         let tail_ptr = staged
@@ -11550,6 +11566,7 @@ impl LiveExecBackend {
                 if clear_pinned {
                     // An idle model's needn't wait there.
                     state.experts_in_ram.clear();
+                    state.experts_to_read.clear();
                 }
                 if clear_pinned && target == usize::MAX {
                     state.pinned.clear();

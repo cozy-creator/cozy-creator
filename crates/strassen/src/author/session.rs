@@ -1586,6 +1586,9 @@ impl AuthorSession {
             let layers = kept.iter().map(|(layer, slots)| (&layer.weights, layer.experts, slots.as_ref()));
             self.backend.experts_streamed = !fit.resident;
             self.backend.keep_experts(layers);
+            if !fit.resident {
+                self.backend.stream_through_ram(&fit.layers);
+            }
         }
         let (took_ms, slots, state) = (started.elapsed().as_millis() as u64, fit.slots, fit.state());
         tracing::info!(?slots, ?limits, state, took_ms, "experts on the card");

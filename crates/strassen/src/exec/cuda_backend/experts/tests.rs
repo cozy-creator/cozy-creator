@@ -319,6 +319,38 @@ fn experts_on_the_card_are_copied_when_they_get_slots() {
     assert!(!some.keeps_experts_in_ram());
 }
 
+/// A streamed layer's weights, put together by the card from a piece of each expert in RAM, are those of the file. Fails if a piece
+/// is taken from another place, or if they lie elsewhere in the slot.
+#[test]
+fn a_streamed_layer_comes_whole_from_the_experts_in_ram() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("a_streamed_layer_comes_whole_from_the_experts_in_ram") else { return };
+    let store = mixture();
+    let slots = graph(&store, 4).with_expert_slots(SlotLayers::every(SLOTS)).unwrap();
+    let be = backend(&engine, &store, false);
+    let cuda = engine.cuda_inner().unwrap();
+    cuda.bind_thread_context().unwrap();
+    let load = |w: &WeightRef| load_weight_for_dma_ref(&be.host_weights, Some(&*store), w);
+    let (_, (room, ..)) = slots.expert_rooms().into_iter().next().unwrap();
+    let (weights, ..) = slots.expert_weights().next().unwrap();
+    let (mut to_read, mut in_ram) = (vec![ToRead { weights: weights.clone(), slots: room.clone(), experts: EXPERTS }], BTreeMap::new());
+    let mut copies = LockedCopies::default();
+    for w in weights.parts() {
+        read_first(cuda, &mut to_read, &mut in_ram, w, load).unwrap();
+        assert!(to_read.is_empty() && in_ram.len() == 1);
+        let (at, stream) = (64, cuda.copy_stream());
+        let slot = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), at + w.bytes as usize, stream).unwrap();
+        assert!(stream_from_ram(cuda, &in_ram, &mut copies, w, &slot, at).unwrap());
+        copies.finish();
+        let mut there = vec![0; w.bytes as usize];
+        slot.download_at_sync(at, &mut there, stream).unwrap();
+        assert!(there == be.load_host_weight_ref(w).unwrap()[..], "{}", w.key);
+    }
+    let other = WeightRef::new("model", "another", 64, WeightEncoding::F32);
+    let slot = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), 64, cuda.copy_stream()).unwrap();
+    assert!(!stream_from_ram(cuda, &in_ram, &mut copies, &other, &slot, 0).unwrap(), "from its file");
+}
+
 /// Fails if the lack is only noticed when a step loads its weights as if it had what it asked for.
 #[test]
 fn experts_that_ram_has_no_room_for_are_not_taken_off_the_card() {

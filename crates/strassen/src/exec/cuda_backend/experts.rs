@@ -16,6 +16,15 @@ pub(super) struct HostExperts {
     buf: PinnedHostBuf,
     experts: usize,
     stride: u64,
+    /// The layer's weights, and an expert's bytes of each. In every slot they lie one behind the other.
+    parts: Vec<(WeightKey, usize)>,
+}
+
+/// A layer whose experts go into RAM with its first copy to the card, as it's streamed and there's room for them.
+pub(super) struct ToRead {
+    weights: MoeExpertWeights,
+    slots: ExpertSlots,
+    experts: usize,
 }
 
 /// What belongs to a layer's room on the card.
@@ -27,10 +36,64 @@ pub(super) struct SlotRoom {
     reported: AtomicU32,
 }
 
+impl ToRead {
+    pub(super) fn of(layer: &ExpertLayer) -> Self {
+        Self { weights: layer.weights.clone(), slots: layer.slots.clone(), experts: layer.experts }
+    }
+}
+
 impl HostExperts {
     pub(super) fn bytes(&self) -> u64 {
         self.stride * self.experts as u64
     }
+
+    /// Where the first expert's piece of `weight` lies, and its bytes.
+    fn part(&self, weight: &WeightKey) -> Option<(usize, usize)> {
+        let before = self.parts.iter().take_while(|(key, _)| key != weight).map(|(_, bytes)| bytes).sum();
+        self.parts.iter().find(|(key, _)| key == weight).map(|&(_, bytes)| (before, bytes))
+    }
+}
+
+/// Starts to copy all of `weight` to `at` in `dst` from the experts in RAM, for a layer that is streamed. The card puts it together
+/// itself, from a piece of each expert (cr-767). False if the experts of its layer aren't there.
+pub(super) fn stream_from_ram(
+    cuda: &CudaEngineInner,
+    in_ram: &BTreeMap<WeightKey, Arc<HostExperts>>,
+    copies: &mut LockedCopies,
+    weight: &WeightRef,
+    dst: &DeviceBuf,
+    at: usize,
+) -> Result<bool, ExecError> {
+    if in_ram.is_empty() {
+        return Ok(false);
+    }
+    let key = weight.scoped_cache_key();
+    let Some((all, (from, bytes))) = in_ram.values().find_map(|all| Some((all, all.part(&key)?))) else { return Ok(false) };
+    if weight.bytes != (bytes * all.experts) as u64 {
+        return Err(refused(format!("'{}' has {} bytes, not those of {} experts in RAM", weight.key, weight.bytes, all.experts)));
+    }
+    let copy = |stream| all.buf.copy_rows_to_device_async(all.experts, all.stride as usize, from, bytes, dst, at, stream);
+    copies.start_with(cuda, Arc::clone(all) as _, weight.bytes as usize, copy)?;
+    Ok(true)
+}
+
+/// Reads the experts that `weight` is of into RAM, if its layer waits for that.
+pub(super) fn read_first(
+    cuda: &CudaEngineInner,
+    to_read: &mut Vec<ToRead>,
+    in_ram: &mut BTreeMap<WeightKey, Arc<HostExperts>>,
+    weight: &WeightRef,
+    source: impl Fn(&WeightRef) -> Result<LoadedWeightBytes, ExecError>,
+) -> Result<(), ExecError> {
+    let Some(at) = to_read.iter().position(|layer| layer.weights.parts().any(|part| part == weight)) else { return Ok(()) };
+    let ToRead { weights, slots, experts } = to_read.swap_remove(at);
+    match read(cuda, &slots, &weights, experts, source) {
+        Ok(all) => _ = in_ram.insert(weights.up_proj.scoped_cache_key(), Arc::new(all)),
+        // Others took the RAM meanwhile. Then the layers are streamed from their files.
+        Err(ExecError::OutOfPinnedRam { .. }) => to_read.clear(),
+        Err(err) => return Err(err),
+    }
+    Ok(())
 }
 
 fn refused(detail: String) -> ExecError {
@@ -138,6 +201,7 @@ fn refused_by(bytes: usize, left: i64, budget: &varena::PinnedHostBudget) -> Sho
 fn in_locked_ram(
     cuda: &CudaEngineInner,
     slots: &ExpertSlots,
+    weights: &MoeExpertWeights,
     experts: usize,
     parts: &[(LoadedWeightBytes, usize)],
 ) -> Result<HostExperts, ExecError> {
@@ -146,7 +210,8 @@ fn in_locked_ram(
     let mut ram = RamToLock::try_alloc(bytes, varena::global_pinned_host_budget()).ok_or_else(|| no_ram(bytes))?;
     let filled = fill(parts, stride, ram.as_uninit())?;
     let buf = ram.lock(cuda.driver_arc(), filled).map_err(|e| map_strassen_err(&slots.room.key, bytes as u64, e))?;
-    Ok(HostExperts { buf, experts, stride: slots.stride })
+    let parts = weights.parts().map(|w| (w.scoped_cache_key(), w.bytes as usize / experts)).collect();
+    Ok(HostExperts { buf, experts, stride: slots.stride, parts })
 }
 
 /// Reads all experts of a layer into page-locked RAM.
@@ -169,19 +234,20 @@ pub(super) fn read(
         }
         parts.push((data, w.bytes as usize / experts));
     }
-    in_locked_ram(cuda, slots, experts, &parts)
+    in_locked_ram(cuda, slots, weights, experts, &parts)
 }
 
 /// Copies all experts of a layer from the card, where `held` has their parts, into page-locked RAM.
 fn copy_from_card(
     cuda: &CudaEngineInner,
     slots: &ExpertSlots,
+    weights: &MoeExpertWeights,
     experts: usize,
     held: &[CuDevicePtr],
 ) -> Result<HostExperts, ExecError> {
     let err = |e| map_strassen_err(&slots.room.key, slots.stride * experts as u64, e);
     cuda.bind_thread_context().map_err(err)?;
-    let mut all = in_locked_ram(cuda, slots, experts, &[])?;
+    let mut all = in_locked_ram(cuda, slots, weights, experts, &[])?;
     let parts: Vec<_> = held.iter().zip(slots.parts).map(|(&at, len)| (at, len as usize)).collect();
     all.buf.copy_rows_from_device(experts, slots.stride as usize, &parts, cuda.compute_stream()).map_err(err)?;
     Ok(all)
@@ -351,15 +417,15 @@ impl LiveExecBackend {
 
     /// Takes experts off the card where `layers` keeps them in another way: in that many slots, or all on the card. What
     /// new slots need is kept in RAM, copied from the card if it isn't there yet. While layers are streamed instead, those
-    /// in RAM stay there for when they come back, but only if as much again is free: streaming wants the files in RAM.
+    /// in RAM stay there: the layers are copied from them, and they're there when the slots come back (cr-767).
     /// Nothing had to leave for want of memory, so it isn't counted as evicted.
     pub(crate) fn keep_experts<'a>(
         &mut self,
         layers: impl Iterator<Item = (&'a MoeExpertWeights, usize, Option<&'a ExpertSlots>)>,
     ) {
-        let ram = if self.experts_streamed { self.ram_for_experts() } else { 0 };
+        let stay = self.experts_streamed;
         let Some(state) = self.cuda_state.as_mut() else { return };
-        let stay = ram / 2 > in_ram(state).map(|(_, all)| all.bytes()).sum::<u64>();
+        state.experts_to_read.clear();
         let mut leave = BTreeSet::new();
         let rooms = state.pinned.iter().filter_map(|(room, held)| Some((room, held.experts.as_ref()?)));
         let rooms: Vec<_> = rooms.collect();
@@ -384,7 +450,7 @@ impl LiveExecBackend {
             let held: Option<Vec<_>> = on_card.iter().map(|part| state.pinned.get(part).map(|held| held.ptr())).collect();
             if let Some(held) = held.filter(|_| !state.experts_in_ram.contains_key(&key)) {
                 let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("experts in RAM", 0, e));
-                match cuda.and_then(|cuda| copy_from_card(cuda, slots, experts, &held)) {
+                match cuda.and_then(|cuda| copy_from_card(cuda, slots, weights, experts, &held)) {
                     Ok(all) => drop(state.experts_in_ram.insert(key, Arc::new(all))),
                     Err(err) => tracing::warn!("experts have to be read from the file again: {err}"),
                 }
