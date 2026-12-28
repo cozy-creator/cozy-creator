@@ -941,11 +941,15 @@ fn prepare_h3_image_tiled_decode(
                         total_tiles = stats.total_tiles,
                         skipped_tiles = stats.total_tiles.saturating_sub(stats.active_tiles),
                         raw_active_cells = stats.raw_active_cells,
+                        dilated_active_cells = stats.dilated_active_cells,
                         total_cells = stats.total_cells,
                         pad_px = stats.total_pad_px,
                         global_mean_shift = format_args!("{:.4}", stats.global_mean_shift),
                         max_channel_mean_shift = format_args!("{:.4}", stats.max_channel_mean_shift),
                         inactive_mean_energy = format_args!("{:.4}", stats.inactive_mean_energy),
+                        p25_energy = format_args!("{:.4}", stats.p25_energy),
+                        p50_energy = format_args!("{:.4}", stats.p50_energy),
+                        p90_energy = format_args!("{:.4}", stats.p90_energy),
                         max_cell_energy = format_args!("{:.4}", stats.max_cell_energy),
                         "ROI-only tiled VAE decode active (skipping untouched tiles)"
                     );
@@ -957,10 +961,16 @@ fn prepare_h3_image_tiled_decode(
                         model = roi_spec.model_label,
                         total_tiles = stats.total_tiles,
                         active_tiles = stats.active_tiles,
+                        raw_active_cells = stats.raw_active_cells,
+                        dilated_active_cells = stats.dilated_active_cells,
+                        total_cells = stats.total_cells,
                         bypass_reason = reason.as_str(),
                         global_mean_shift = format_args!("{:.4}", stats.global_mean_shift),
                         max_channel_mean_shift = format_args!("{:.4}", stats.max_channel_mean_shift),
                         inactive_mean_energy = format_args!("{:.4}", stats.inactive_mean_energy),
+                        p25_energy = format_args!("{:.4}", stats.p25_energy),
+                        p50_energy = format_args!("{:.4}", stats.p50_energy),
+                        p90_energy = format_args!("{:.4}", stats.p90_energy),
                         max_cell_energy = format_args!("{:.4}", stats.max_cell_energy),
                         "ROI tiled VAE decode bypassed to full-frame"
                     );

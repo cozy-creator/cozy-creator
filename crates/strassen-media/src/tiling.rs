@@ -1755,22 +1755,36 @@ pub fn pad_temporal_latents_f32(
 
 /// Minimum receptive-field pixel halo dilated around active latent cells (`>= 64 px`).
 pub const DEFAULT_ROI_RECEPTIVE_FIELD_HALO_PX: usize = 64;
-/// Default conservative normalized RMS L2 per-latent-cell diff threshold (`0.20`).
-pub const DEFAULT_ROI_CELL_ENERGY_THRESHOLD: f32 = 0.20;
-/// Default lower hysteresis & subtle-drift per-cell energy threshold (`0.12`). Connected cells
-/// above this threshold expand active cores to capture soft cast shadows, while widespread
-/// background energy above this threshold triggers global-edit auto-bypass.
-pub const DEFAULT_ROI_SUBTLE_CELL_ENERGY_THRESHOLD: f32 = 0.12;
-/// Default maximum RMS channel mean shift before auto-bypassing to `AllTiles` (`0.35`).
-pub const DEFAULT_ROI_MAX_GLOBAL_MEAN_SHIFT: f32 = 0.35;
+/// Default minimum normalized RMS L2 per-latent-cell diff threshold (`0.50`) for strong active
+/// cores after subtracting per-channel 25%-trimmed mean (IQM) background DC bias.
+pub const DEFAULT_ROI_CELL_ENERGY_THRESHOLD: f32 = 0.50;
+/// Default minimum lower hysteresis & subtle-drift per-cell energy threshold (`0.25`). Connected
+/// cells above the effective subtle threshold expand active cores to capture soft cast shadows,
+/// while widespread background energy above it triggers global-edit auto-bypass.
+pub const DEFAULT_ROI_SUBTLE_CELL_ENERGY_THRESHOLD: f32 = 0.25;
+/// Default additive margin above the DC-centered median background noise floor (`p50_energy`)
+/// required for a cell to qualify as a strong active core (`0.30`).
+pub const DEFAULT_ROI_BG_CORE_MARGIN: f32 = 0.30;
+/// Default additive margin above the DC-centered median background noise floor (`p50_energy`)
+/// used for cast-shadow hysteresis expansion and inactive subtle-tail checks (`0.15`).
+pub const DEFAULT_ROI_BG_SUBTLE_MARGIN: f32 = 0.15;
+/// Default maximum RMS channel mean shift before auto-bypassing to `AllTiles` (`0.70`).
+/// Calibrated on live RTX 5090 `minimax-h3-image` 4 MP edits: 6-step distilled localized/no-edit
+/// runs exhibit `~0.45` intrinsic latent mean drift vs `H3VaeEncoder`, while global color/lighting
+/// shifts measure `1.15–1.35`.
+pub const DEFAULT_ROI_MAX_GLOBAL_MEAN_SHIFT: f32 = 0.70;
 /// Default maximum single-channel normalized mean shift before auto-bypassing to `AllTiles`
-/// (`0.60`), preventing 24/32-channel RMS dilution of 1-2 channel exposure/tint shifts.
-pub const DEFAULT_ROI_MAX_CHANNEL_MEAN_SHIFT: f32 = 0.60;
-/// Default maximum mean per-cell energy across skipped (`!dilated`) background cells (`0.12`).
-pub const DEFAULT_ROI_MAX_INACTIVE_MEAN_ENERGY: f32 = 0.12;
-/// Default maximum fraction of skipped (`!dilated`) background cells exceeding
-/// `subtle_cell_energy_threshold` before auto-bypassing to `AllTiles` (`0.20`).
-pub const DEFAULT_ROI_MAX_INACTIVE_SUBTLE_FRACTION: f64 = 0.20;
+/// (`1.60`), preventing 24/32-channel RMS dilution of 1-2 channel exposure/tint shifts while
+/// accommodating `~1.09` intrinsic distilled-DiT single-channel DC bias (vs `2.78–3.43` on global
+/// relights).
+pub const DEFAULT_ROI_MAX_CHANNEL_MEAN_SHIFT: f32 = 1.60;
+/// Default maximum DC-centered mean per-cell energy across skipped (`!dilated`) background cells
+/// (`0.45`), guarding against zero-mean global relights while tolerating distilled-DiT + stochastic
+/// VAE posterior background noise.
+pub const DEFAULT_ROI_MAX_INACTIVE_MEAN_ENERGY: f32 = 0.45;
+/// Default maximum fraction of skipped (`!dilated`) background cells exceeding the effective
+/// subtle energy threshold before auto-bypassing to `AllTiles` (`0.25`).
+pub const DEFAULT_ROI_MAX_INACTIVE_SUBTLE_FRACTION: f64 = 0.25;
 /// Default maximum active tile fraction before auto-bypassing to `AllTiles` (`0.60`).
 pub const DEFAULT_ROI_MAX_ACTIVE_TILE_FRACTION: f64 = 0.60;
 /// Default maximum raw active latent cell fraction before auto-bypassing to `AllTiles` (`0.50`).
@@ -1781,20 +1795,25 @@ pub const DEFAULT_ROI_IDENTITY_ENERGY_EPSILON: f32 = 1e-4;
 /// Configuration for latent-space ROI tile selection (`cr-744` Level 1).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LatentRoiConfig {
-    /// Per-latent-cell normalized RMS L2 diff energy threshold above which a cell is a strong core.
+    /// Minimum per-latent-cell DC-centered normalized RMS L2 diff energy threshold above which a
+    /// cell is a strong core (effective threshold is `max(cell_energy_threshold, bg_floor + bg_core_margin)`).
     pub cell_energy_threshold: f32,
-    /// Lower hysteresis threshold (`<= cell_energy_threshold`): 8-connected neighbors above this
-    /// threshold expand active cores (protecting soft cast shadows), and widespread cells above
-    /// this threshold bypass to `AllTiles`.
+    /// Minimum lower hysteresis threshold (`<= cell_energy_threshold`): 8-connected neighbors above
+    /// `max(subtle_cell_energy_threshold, bg_floor + bg_subtle_margin)` expand active cores
+    /// (protecting soft cast shadows), and widespread inactive cells above it bypass to `AllTiles`.
     pub subtle_cell_energy_threshold: f32,
+    /// Additive margin above the median background noise floor (`p50_energy`) for strong cores.
+    pub bg_core_margin: f32,
+    /// Additive margin above the median background noise floor (`p50_energy`) for subtle tails.
+    pub bg_subtle_margin: f32,
     /// Maximum normalized RMS channel mean shift before bypassing to `AllTiles` (relight guard).
     pub max_global_mean_shift: f32,
     /// Maximum single-channel normalized mean shift before bypassing to `AllTiles` (guards
     /// against `1/sqrt(C)` dilution on 24/32-channel VAEs).
     pub max_channel_mean_shift: f32,
-    /// Maximum mean per-cell energy across inactive (`!dilated`) cells before bypassing.
+    /// Maximum DC-centered mean per-cell energy across inactive (`!dilated`) cells before bypassing.
     pub max_inactive_mean_energy: f32,
-    /// Maximum fraction of inactive (`!dilated`) cells exceeding `subtle_cell_energy_threshold`
+    /// Maximum fraction of inactive (`!dilated`) cells exceeding the effective subtle threshold
     /// before bypassing to `AllTiles`.
     pub max_inactive_subtle_fraction: f64,
     /// Maximum dilated active tile fraction (`0.0..=1.0`) before bypassing to `AllTiles`.
@@ -1804,9 +1823,9 @@ pub struct LatentRoiConfig {
     /// Minimum receptive-field pixel halo dilated on top of `cr-667` Snapback's boundary ring
     /// (clamped to `>= 64 px` to protect decoder receptive fields).
     pub receptive_field_halo_px: usize,
-    /// Maximum per-cell energy below which `0` active cells counts as exact identity (skip all
-    /// tiles); between this epsilon and `cell_energy_threshold`, `0` active cells conservatively
-    /// bypasses to `AllTiles` so an ultra-subtle edit is never clipped.
+    /// Maximum per-cell energy (and global mean shift) below which `0` active cells counts as
+    /// exact identity (skip all tiles); above this epsilon, `0` active cells conservatively
+    /// bypasses to `AllTiles` so an ultra-subtle edit or tint is never clipped.
     pub identity_energy_epsilon: f32,
 }
 
@@ -1815,6 +1834,8 @@ impl Default for LatentRoiConfig {
         Self {
             cell_energy_threshold: DEFAULT_ROI_CELL_ENERGY_THRESHOLD,
             subtle_cell_energy_threshold: DEFAULT_ROI_SUBTLE_CELL_ENERGY_THRESHOLD,
+            bg_core_margin: DEFAULT_ROI_BG_CORE_MARGIN,
+            bg_subtle_margin: DEFAULT_ROI_BG_SUBTLE_MARGIN,
             max_global_mean_shift: DEFAULT_ROI_MAX_GLOBAL_MEAN_SHIFT,
             max_channel_mean_shift: DEFAULT_ROI_MAX_CHANNEL_MEAN_SHIFT,
             max_inactive_mean_energy: DEFAULT_ROI_MAX_INACTIVE_MEAN_ENERGY,
@@ -1874,6 +1895,9 @@ pub struct RoiTileSelectionStats {
     pub global_mean_shift: f32,
     pub max_channel_mean_shift: f32,
     pub inactive_mean_energy: f32,
+    pub p25_energy: f32,
+    pub p50_energy: f32,
+    pub p90_energy: f32,
     pub max_cell_energy: f32,
     pub total_pad_px: usize,
     pub pad_latent_cells: usize,
@@ -2078,6 +2102,57 @@ fn hysteresis_expand_2d(
     (active, count)
 }
 
+/// Exact `O(N)` 25%-trimmed interquartile mean (IQM) of a finite `f32` slice.
+///
+/// Discards the lowest 25% and highest 25% tails before averaging the middle 50% in FP64:
+/// immune to strong localized edits covering up to ~25% of either sign, cancels uniform DiT
+/// per-channel DC bias cleanly, and avoids the discontinuous jump of an unsmoothed median on
+/// zero-mean bimodal perturbations.
+pub fn trimmed_mean_f32_in_place(buf: &mut [f32]) -> f32 {
+    let n = buf.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n < 4 {
+        let sum: f64 = buf.iter().map(|&v| f64::from(v)).sum();
+        return (sum / n as f64) as f32;
+    }
+    let lo = n / 4;
+    let hi = (n * 3) / 4;
+    buf.select_nth_unstable_by(hi, f32::total_cmp);
+    buf[..hi].select_nth_unstable_by(lo, f32::total_cmp);
+    let mid = &buf[lo..hi];
+    let sum: f64 = mid.iter().map(|&v| f64::from(v)).sum();
+    (sum / mid.len() as f64) as f32
+}
+
+/// Exact `O(N)` `(p25, p50, p90)` order statistics of a finite per-cell energy slice.
+pub fn energy_percentiles_f32(energy: &[f32]) -> (f32, f32, f32) {
+    let n = energy.len();
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut buf = energy.to_vec();
+    let idx90 = (n.saturating_mul(9) / 10).min(n - 1);
+    let idx50 = (n / 2).min(idx90);
+    let idx25 = (n / 4).min(idx50);
+    let (lo90, p90_ref, _) = buf.select_nth_unstable_by(idx90, f32::total_cmp);
+    let p90 = *p90_ref;
+    let p50 = if idx50 == idx90 {
+        p90
+    } else {
+        let (_, p50_ref, _) = lo90.select_nth_unstable_by(idx50, f32::total_cmp);
+        *p50_ref
+    };
+    let p25 = if idx25 == idx50 {
+        p50
+    } else {
+        let (_, p25_ref, _) = buf[..idx50].select_nth_unstable_by(idx25, f32::total_cmp);
+        *p25_ref
+    };
+    (p25, p50, p90)
+}
+
 /// Select the minimal set of tiles in `grid` that must be decoded by the VAE given denoised
 /// latent `z_out` and same-resolution source latent `z_src` (`cr-744` Level 1).
 ///
@@ -2086,11 +2161,16 @@ fn hysteresis_expand_2d(
 ///   `[1, C, 1, H, W]` latents seamlessly.
 /// - **Strict Global-Edit Auto-Bypass:** returns [`RoiTileSelection::AllTiles`] whenever global
 ///   RMS or per-channel max mean shifts beyond threshold (relighting / color grade), active or
-///   subtle cells exceed `cfg.max_active_cell_fraction`, skipped-background mean/subtle energy
-///   exceeds threshold, dilated active tiles exceed `cfg.max_active_tile_fraction`, latents
-///   contain non-finite values, or subtle sub-threshold diffs exceed `cfg.identity_energy_epsilon`.
+///   subtle cells exceed `cfg.max_active_cell_fraction`, DC-centered background / inactive-cell
+///   energy exceeds safe thresholds, dilated active tiles exceed `cfg.max_active_tile_fraction`,
+///   latents contain non-finite values, or subtle sub-threshold diffs exceed
+///   `cfg.identity_energy_epsilon`.
+/// - **Robust DC-bias & noise-floor calibration:** after enforcing the global mean-shift guard,
+///   subtracts per-channel 25%-trimmed interquartile mean (IQM) diff (immune to strong localized
+///   edits, cancelling intrinsic distilled-DiT uniform DC offsets cleanly) and adapts active-core /
+///   hysteresis thresholds to the background median noise floor (`p50_energy`).
 /// - **Cast-shadow hysteresis + receptive-field & Snapback boundary-ring coverage:** expands
-///   strong active cores across 8-connected neighbors above `cfg.subtle_cell_energy_threshold`,
+///   strong active cores across 8-connected neighbors above the effective subtle threshold,
 ///   then dilates by `>= 64 px + snapback_boundary_ring_px(pix_h, pix_w)` and activates **every**
 ///   tile overlapping the dilated region so every pixel inside the edited ROI, connected cast
 ///   shadows, and `cr-667` CIE-Lab shade-match ring is decoded bit-identically to full-frame
@@ -2113,6 +2193,11 @@ pub fn select_active_tiles_from_latent_diff(
         || !cfg.subtle_cell_energy_threshold.is_finite()
         || cfg.subtle_cell_energy_threshold <= 0.0
         || cfg.subtle_cell_energy_threshold > cfg.cell_energy_threshold
+        || !cfg.bg_core_margin.is_finite()
+        || cfg.bg_core_margin < 0.0
+        || !cfg.bg_subtle_margin.is_finite()
+        || cfg.bg_subtle_margin < 0.0
+        || cfg.bg_subtle_margin > cfg.bg_core_margin
         || !cfg.max_global_mean_shift.is_finite()
         || cfg.max_global_mean_shift <= 0.0
         || !cfg.max_channel_mean_shift.is_finite()
@@ -2174,6 +2259,9 @@ pub fn select_active_tiles_from_latent_diff(
                       global_mean_shift,
                       max_channel_mean_shift,
                       inactive_mean_energy,
+                      p25_energy,
+                      p50_energy,
+                      p90_energy,
                       max_cell_energy| {
         RoiTileSelectionStats {
             total_tiles,
@@ -2184,6 +2272,9 @@ pub fn select_active_tiles_from_latent_diff(
             global_mean_shift,
             max_channel_mean_shift,
             inactive_mean_energy,
+            p25_energy,
+            p50_energy,
+            p90_energy,
             max_cell_energy,
             total_pad_px,
             pad_latent_cells,
@@ -2193,7 +2284,7 @@ pub fn select_active_tiles_from_latent_diff(
     if total_tiles <= 1 {
         return Ok(RoiTileSelection::AllTiles {
             reason: RoiBypassReason::SingleTile,
-            stats: make_stats(total_tiles, 0, 0, 0.0, 0.0, 0.0, 0.0),
+            stats: make_stats(total_tiles, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
         });
     }
 
@@ -2211,7 +2302,18 @@ pub fn select_active_tiles_from_latent_diff(
             if !s.is_finite() || !o.is_finite() {
                 return Ok(RoiTileSelection::AllTiles {
                     reason: RoiBypassReason::NonFiniteLatent,
-                    stats: make_stats(total_tiles, 0, 0, f32::NAN, f32::NAN, f32::NAN, f32::NAN),
+                    stats: make_stats(
+                        total_tiles,
+                        0,
+                        0,
+                        f32::NAN,
+                        f32::NAN,
+                        f32::NAN,
+                        f32::NAN,
+                        f32::NAN,
+                        f32::NAN,
+                        f32::NAN,
+                    ),
                 });
             }
             sum_s += f64::from(s);
@@ -2241,32 +2343,28 @@ pub fn select_active_tiles_from_latent_diff(
         max_channel_mean_shift = max_channel_mean_shift.max(dm.abs() as f32);
     }
     let global_mean_shift = (mean_shift_sq / (channels as f64)).sqrt() as f32;
-    if global_mean_shift > cfg.max_global_mean_shift
-        || max_channel_mean_shift > cfg.max_channel_mean_shift
-    {
-        return Ok(RoiTileSelection::AllTiles {
-            reason: RoiBypassReason::GlobalMeanShift,
-            stats: make_stats(total_tiles, 0, 0, global_mean_shift, max_channel_mean_shift, 0.0, 0.0),
-        });
-    }
 
-    // Pass 2: Per-latent-cell normalized RMS L2 diff energy.
+    // Pass 2: Per-channel 25%-trimmed-mean (IQM) DC-centered normalized RMS L2 diff energy +
+    // energy quantiles. Computing Pass 2 before the `GlobalMeanShift` bypass ensures real-GPU
+    // diagnostics always report exact `p25/p50/p90/max` and `raw_active_cells` even on global relights.
     let mut sum_sq = vec![0.0_f32; total_cells];
+    let mut diff_scratch = vec![0.0_f32; total_cells];
     for ch in 0..channels {
         let base = ch * total_cells;
         let inv_s = inv_scale[ch];
         let src_c = &z_src[base..base + total_cells];
         let out_c = &z_out[base..base + total_cells];
         for i in 0..total_cells {
-            let d = (out_c[i] - src_c[i]) * inv_s;
+            diff_scratch[i] = out_c[i] - src_c[i];
+        }
+        let dc_bias = trimmed_mean_f32_in_place(&mut diff_scratch);
+        for i in 0..total_cells {
+            let d = (out_c[i] - src_c[i] - dc_bias) * inv_s;
             sum_sq[i] += d * d;
         }
     }
     let inv_c = 1.0_f32 / (channels as f32);
     let mut energy = vec![0.0_f32; total_cells];
-    let mut raw_active = vec![false; total_cells];
-    let mut raw_active_cells = 0usize;
-    let mut subtle_active_cells = 0usize;
     let mut max_cell_energy = 0.0_f32;
     for (i, &sq) in sum_sq.iter().enumerate() {
         let e = (sq * inv_c).sqrt();
@@ -2274,13 +2372,74 @@ pub fn select_active_tiles_from_latent_diff(
         if e > max_cell_energy {
             max_cell_energy = e;
         }
-        if e > cfg.subtle_cell_energy_threshold {
-            subtle_active_cells += 1;
-        }
+    }
+    let (p25_energy, p50_energy, p90_energy) = energy_percentiles_f32(&energy);
+
+    let bg_floor = p50_energy.min(cfg.max_inactive_mean_energy);
+    let eff_core_threshold = cfg
+        .cell_energy_threshold
+        .max(bg_floor + cfg.bg_core_margin);
+    let eff_subtle_threshold = cfg
+        .subtle_cell_energy_threshold
+        .max(bg_floor + cfg.bg_subtle_margin)
+        .min(eff_core_threshold);
+
+    let mut raw_active = vec![false; total_cells];
+    let mut raw_active_cells = 0usize;
+    let mut base_core_cells = 0usize;
+    for (i, &e) in energy.iter().enumerate() {
         if e > cfg.cell_energy_threshold {
+            base_core_cells += 1;
+        }
+        if e > eff_core_threshold {
             raw_active[i] = true;
             raw_active_cells += 1;
         }
+    }
+
+    if global_mean_shift > cfg.max_global_mean_shift
+        || max_channel_mean_shift > cfg.max_channel_mean_shift
+    {
+        return Ok(RoiTileSelection::AllTiles {
+            reason: RoiBypassReason::GlobalMeanShift,
+            stats: make_stats(
+                total_tiles,
+                raw_active_cells,
+                0,
+                global_mean_shift,
+                max_channel_mean_shift,
+                p50_energy,
+                p25_energy,
+                p50_energy,
+                p90_energy,
+                max_cell_energy,
+            ),
+        });
+    }
+
+    if p50_energy > cfg.max_inactive_mean_energy {
+        let mean_all = (energy.iter().map(|&v| f64::from(v)).sum::<f64>() * inv_n) as f32;
+        let reason =
+            if (base_core_cells as f64 / total_cells as f64) > cfg.max_active_cell_fraction {
+                RoiBypassReason::ActiveCellFractionExceeded
+            } else {
+                RoiBypassReason::BackgroundEnergyExceeded
+            };
+        return Ok(RoiTileSelection::AllTiles {
+            reason,
+            stats: make_stats(
+                total_tiles,
+                base_core_cells,
+                0,
+                global_mean_shift,
+                max_channel_mean_shift,
+                mean_all,
+                p25_energy,
+                p50_energy,
+                p90_energy,
+                max_cell_energy,
+            ),
+        });
     }
 
     if (raw_active_cells as f64 / total_cells as f64) > cfg.max_active_cell_fraction {
@@ -2292,30 +2451,19 @@ pub fn select_active_tiles_from_latent_diff(
                 0,
                 global_mean_shift,
                 max_channel_mean_shift,
-                0.0,
-                max_cell_energy,
-            ),
-        });
-    }
-
-    if (subtle_active_cells as f64 / total_cells as f64) > cfg.max_active_cell_fraction {
-        let mean_all = (energy.iter().map(|&v| f64::from(v)).sum::<f64>() * inv_n) as f32;
-        return Ok(RoiTileSelection::AllTiles {
-            reason: RoiBypassReason::BackgroundEnergyExceeded,
-            stats: make_stats(
-                total_tiles,
-                raw_active_cells,
-                0,
-                global_mean_shift,
-                max_channel_mean_shift,
-                mean_all,
+                p50_energy,
+                p25_energy,
+                p50_energy,
+                p90_energy,
                 max_cell_energy,
             ),
         });
     }
 
     if raw_active_cells == 0 {
-        if max_cell_energy > cfg.identity_energy_epsilon {
+        if max_cell_energy > cfg.identity_energy_epsilon
+            || global_mean_shift > cfg.identity_energy_epsilon
+        {
             return Ok(RoiTileSelection::AllTiles {
                 reason: RoiBypassReason::SubtleBelowThreshold,
                 stats: make_stats(
@@ -2324,20 +2472,34 @@ pub fn select_active_tiles_from_latent_diff(
                     0,
                     global_mean_shift,
                     max_channel_mean_shift,
-                    0.0,
+                    p50_energy,
+                    p25_energy,
+                    p50_energy,
+                    p90_energy,
                     max_cell_energy,
                 ),
             });
         }
         return Ok(RoiTileSelection::Subset {
             active_tiles: vec![false; total_tiles],
-            stats: make_stats(0, 0, 0, global_mean_shift, max_channel_mean_shift, 0.0, max_cell_energy),
+            stats: make_stats(
+                0,
+                0,
+                0,
+                global_mean_shift,
+                max_channel_mean_shift,
+                0.0,
+                p25_energy,
+                p50_energy,
+                p90_energy,
+                max_cell_energy,
+            ),
         });
     }
 
     // Pass 3a: 8-connected hysteresis expansion from strong cores across soft cast-shadow tails.
     let (hysteresis_active, hysteresis_cells) =
-        hysteresis_expand_2d(&raw_active, &energy, h_lat, w_lat, cfg.subtle_cell_energy_threshold);
+        hysteresis_expand_2d(&raw_active, &energy, h_lat, w_lat, eff_subtle_threshold);
     if (hysteresis_cells as f64 / total_cells as f64) > cfg.max_active_cell_fraction {
         return Ok(RoiTileSelection::AllTiles {
             reason: RoiBypassReason::ActiveCellFractionExceeded,
@@ -2347,7 +2509,10 @@ pub fn select_active_tiles_from_latent_diff(
                 0,
                 global_mean_shift,
                 max_channel_mean_shift,
-                0.0,
+                p50_energy,
+                p25_energy,
+                p50_energy,
+                p90_energy,
                 max_cell_energy,
             ),
         });
@@ -2358,13 +2523,14 @@ pub fn select_active_tiles_from_latent_diff(
     let dilated_active_cells = dilated.iter().filter(|&&v| v).count();
 
     // Pass 3c: Background / inactive-cell subtle-relight energy guard across skipped `!dilated` cells.
-    let (mut inactive_count, mut inactive_subtle_count, mut inactive_energy_sum) = (0usize, 0usize, 0.0_f64);
+    let (mut inactive_count, mut inactive_subtle_count, mut inactive_energy_sum) =
+        (0usize, 0usize, 0.0_f64);
     for (i, &is_dil) in dilated.iter().enumerate() {
         if !is_dil {
             let e = energy[i];
             inactive_count += 1;
             inactive_energy_sum += f64::from(e);
-            if e > cfg.subtle_cell_energy_threshold {
+            if e > eff_subtle_threshold {
                 inactive_subtle_count += 1;
             }
         }
@@ -2391,6 +2557,9 @@ pub fn select_active_tiles_from_latent_diff(
                 global_mean_shift,
                 max_channel_mean_shift,
                 inactive_mean_energy,
+                p25_energy,
+                p50_energy,
+                p90_energy,
                 max_cell_energy,
             ),
         });
@@ -2435,6 +2604,9 @@ pub fn select_active_tiles_from_latent_diff(
         global_mean_shift,
         max_channel_mean_shift,
         inactive_mean_energy,
+        p25_energy,
+        p50_energy,
+        p90_energy,
         max_cell_energy,
     );
     if (active_tile_count as f64 / total_tiles as f64) > cfg.max_active_tile_fraction {
@@ -2936,7 +3108,7 @@ mod tests {
         assert!(sel_two.stats().active_tiles <= 4);
 
         // 5. Global-Edit Auto-Bypass: global relight / channel mean shift.
-        let z_relight: Vec<f32> = z_src.iter().map(|&v| v + 0.5).collect();
+        let z_relight: Vec<f32> = z_src.iter().map(|&v| v + 0.95).collect();
         let relight_sel = select_active_tiles_from_latent_diff(
             &z_relight,
             &z_src,
@@ -3075,7 +3247,7 @@ mod tests {
         ).is_err());
 
         // 11. Per-channel max mean shift catches 2-channel tint/exposure shift on 24-ch latent
-        //     even when RMS global_mean_shift is diluted by 1/sqrt(24) below 0.35!
+        //     even when RMS global_mean_shift is diluted by 1/sqrt(24) below max_global_mean_shift!
         let c24 = 24usize;
         let mut z24_src = vec![0.0_f32; c24 * h_lat * w_lat];
         for (i, slot) in z24_src.iter_mut().enumerate() {
@@ -3084,7 +3256,7 @@ mod tests {
         let mut z24_tint = z24_src.clone();
         for ch in 0..2 {
             for cell in 0..(h_lat * w_lat) {
-                z24_tint[ch * h_lat * w_lat + cell] += 0.90;
+                z24_tint[ch * h_lat * w_lat + cell] += 2.0;
             }
         }
         let tint_sel = select_active_tiles_from_latent_diff(
@@ -3100,7 +3272,8 @@ mod tests {
         assert!(tint_sel.stats().global_mean_shift < cfg.max_global_mean_shift);
         assert!(tint_sel.stats().max_channel_mean_shift > cfg.max_channel_mean_shift);
 
-        // 12a. Background / inactive-cell subtle-relight bypass (widespread > 50% subtle drift).
+        // 12a. Background / inactive-cell subtle-relight bypass (widespread > 50% subtle drift
+        //      between max_inactive_mean_energy=0.45 and cell_energy_threshold=0.50).
         let mut z_subtle_bg = z_corner.clone();
         for ch in 0..c {
             for y in 0..h_lat {
@@ -3108,7 +3281,7 @@ mod tests {
                     if y < 4 && x < 4 {
                         continue;
                     }
-                    let sign = if (y + x) % 2 == 0 { 0.15 } else { -0.15 };
+                    let sign = if (y + x) % 2 == 0 { 0.48 } else { -0.48 };
                     z_subtle_bg[(ch * h_lat + y) * w_lat + x] += sign;
                 }
             }
@@ -3130,7 +3303,7 @@ mod tests {
         for ch in 0..c {
             for y in 0..h_lat {
                 for x in 40..w_lat {
-                    let sign = if (y + x) % 2 == 0 { 0.15 } else { -0.15 };
+                    let sign = if (y + x) % 2 == 0 { 0.32 } else { -0.32 };
                     z_partial_bg[(ch * h_lat + y) * w_lat + x] += sign;
                 }
             }
@@ -3146,14 +3319,14 @@ mod tests {
         .unwrap();
         assert_eq!(partial_bg_sel.bypass_reason(), Some(RoiBypassReason::BackgroundEnergyExceeded));
 
-        // 13. Soft cast-shadow hysteresis expansion: a connected tail of `e = 0.16` cells extending
+        // 13. Soft cast-shadow hysteresis expansion: a connected tail of `e = 0.32` cells extending
         //     from the top-left core `[0..4, 0..4]` horizontally to `x = 20` (pixel 320, inside
         //     tile (0, 1) `[192..448)`) pulls tile (0, 1) into the active mask!
         let mut z_shadow = z_corner.clone();
         for ch in 0..c {
             for y in 0..2 {
                 for x in 4..21 {
-                    z_shadow[(ch * h_lat + y) * w_lat + x] += 0.16;
+                    z_shadow[(ch * h_lat + y) * w_lat + x] += 0.32;
                 }
             }
         }
@@ -3169,5 +3342,73 @@ mod tests {
         let shadow_mask = shadow_sel.active_tiles().expect("corner + soft shadow stays sparse");
         assert!(shadow_mask[0] && shadow_mask[1], "tile (0,1) covering cast shadow tail must be active");
         assert!(shadow_sel.stats().active_tiles > sel_4d.stats().active_tiles);
+
+        // 14. Real-GPU calibrated H3 4 MP scenario: 24-ch latent with intrinsic 6-step distilled
+        //     DiT per-channel DC bias (~0.45 RMS, ~1.09 max channel) + background regeneration
+        //     noise (~0.25 median) + localized bow-tie edit MUST activate sparse ROI and skip >70%
+        //     of the 121 tiles, while a pure uniform subtle global tint (+0.30, zero spatial edit)
+        //     must conservatively bypass via `SubtleBelowThreshold`.
+        let (h4, w4) = (128usize, 128usize);
+        let grid_4mp = TileGridPlan::build(h4 * ratio, w4 * ratio, 256, 64, ratio).unwrap();
+        assert_eq!(grid_4mp.num_tiles(), 121);
+        let mut z_h3_src = vec![0.0_f32; c24 * h4 * w4];
+        for (i, slot) in z_h3_src.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.23).sin() * 1.414;
+        }
+        let mut z_h3_bowtie = z_h3_src.clone();
+        for ch in 0..c24 {
+            // Channel 0 gets +1.08 DC offset, remaining channels get ±0.40 -> ~0.45 RMS, ~1.08 max.
+            let dc = if ch == 0 {
+                1.08
+            } else if ch % 2 == 0 {
+                0.40
+            } else {
+                -0.40
+            };
+            for y in 0..h4 {
+                for x in 0..w4 {
+                    let idx = (ch * h4 + y) * w4 + x;
+                    let noise = if (y + x + ch) % 2 == 0 { 0.24 } else { -0.24 };
+                    z_h3_bowtie[idx] += dc + noise;
+                    if (56..68).contains(&y) && (56..68).contains(&x) {
+                        z_h3_bowtie[idx] += if (y + x + ch) % 3 == 0 { 2.1 } else { -1.8 };
+                    }
+                }
+            }
+        }
+        let bowtie_sel = select_active_tiles_from_latent_diff(
+            &z_h3_bowtie,
+            &z_h3_src,
+            &[1, c24, h4, w4],
+            &grid_4mp,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            bowtie_sel.active_tiles().is_some(),
+            "H3 localized bow-tie edit with ~0.45 DC bias and ~0.24 bg noise must activate sparse ROI, got {bowtie_sel:?}"
+        );
+        assert!(
+            bowtie_sel.stats().active_tiles <= 36,
+            "expected >70% tile savings on 121-tile 4 MP bow-tie edit, got {}/121",
+            bowtie_sel.stats().active_tiles
+        );
+        assert!(bowtie_sel.stats().p50_energy > 0.15 && bowtie_sel.stats().max_cell_energy > 1.5);
+
+        let z_uniform_tint: Vec<f32> = z_src.iter().map(|&v| v + 0.30).collect();
+        let uniform_tint_sel = select_active_tiles_from_latent_diff(
+            &z_uniform_tint,
+            &z_src,
+            &[1, c, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            uniform_tint_sel.bypass_reason(),
+            Some(RoiBypassReason::SubtleBelowThreshold)
+        );
     }
 }
