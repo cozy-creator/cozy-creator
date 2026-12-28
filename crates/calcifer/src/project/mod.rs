@@ -7777,16 +7777,23 @@ impl Walk {
                     role.as_str() != format::CLEANED && lock.files.get(sha256).is_none_or(|file| self.folder().missing(file))
                 });
                 if gone {
-                    let of = &read.name;
+                    let its = &doc.assets[read.asset].name;
+                    let of = read.number.map_or_else(|| its.clone(), |number| format!("{its}.{number}"));
                     let what = match doc.assets[read.asset].kind.as_str() {
                         "image" => "picture",
                         "video" => "video",
                         "audio" => "sound",
                         _ => "file",
                     };
-                    let again = if doc.makes(read.asset) { format!("Render {of} again") } else { format!("Add {of}'s {what} again") };
+                    // A take named by its number, or approved, stays what's read though a newer one is made.
+                    let again = match stand[read.asset].state {
+                        _ if !doc.makes(read.asset) => format!("Add {its}'s {what} again"),
+                        _ if read.number.is_some() => format!("Render {its} again and use the new one in {name}"),
+                        Stand::Pinned { .. } => format!("Render {its} again and approve the new one"),
+                        _ => format!("Render {its} again"),
+                    };
                     return Err(cannot(&name, format!("{of}'s {what} isn't on this computer"))
-                        .remedy(format!("{again}, take it out of {name}, or bring the file back from a computer that still has it.")));
+                        .remedy(format!("{again}, take {of} out of {name}, or bring the file back from a computer that still has it.")));
                 }
             }
             let with = doc.target(i);
@@ -8234,8 +8241,7 @@ impl Walk {
             let fixed = input.contains_key("seed");
             let seeded = !fixed && maker.accepts.contains("seed");
             let holds = now
-                .asset(&name)
-                .and_then(|held| held.made_of(&inputs, seed, own_seed))
+                .made_of(&name, &inputs, seed, own_seed)
                 .map(|version| version.number);
             let going = now
                 .pending
