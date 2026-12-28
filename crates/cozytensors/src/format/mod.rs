@@ -85,6 +85,7 @@ pub const COZY_ARCH_QWEN3_VL_LM: &str = "cozy.qwen3_vl.lm/1";
 pub const COZY_ARCH_QWEN3_VL_VISION: &str = "cozy.qwen3_vl.vision/1";
 pub const COZY_ARCH_QWEN3_5_LM: &str = "cozy.qwen3_5.lm/1";
 pub const COZY_ARCH_QWEN4_LM: &str = "cozy.qwen4.lm/1";
+pub const COZY_ARCH_GEMMA4_LM: &str = "cozy.gemma4.lm/1";
 pub const COZY_ARCH_LORA: &str = "cozy.lora/1";
 pub const COZY_ARCH_TOKENIZER: &str = "cozy.tokenizer/1";
 pub const COZY_ARCH_SCHEDULER: &str = "cozy.scheduler/1";

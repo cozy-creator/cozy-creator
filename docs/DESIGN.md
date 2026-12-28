@@ -702,6 +702,7 @@ On a card the kernels read and write these buffers where they are. The recorded 
 
 - [Shared LLM entrypoints](../crates/strassen-model/src/llm_entrypoint.rs) handle conversations, interleaved media, video sampling, draft policy, streaming and completion metadata. Changes to chat preparation and streaming belong here.
 - [Qwen LM](../crates/models/qwen-lm/src/) owns Qwen3, Qwen3-VL, Qwen3.5 and Qwen4 architectures, checkpoint key mappings, reasoning defaults and three typed package registrations. Architecture tests and benchmarks live in that crate’s `tests/` and `examples/` directories. The former `strassen-llm` crate was removed. Its name remains in the response backend field for wire compatibility.
+- [Gemma LM](../crates/models/gemma-lm/src/) reads text with Gemma 4 for models that take its hidden states (LTX 2.5), through the same `encode_text`. It writes no answers.
 - FLUX.3 Klein, Qwen Image 2 and MiniMax H3 use the same Qwen text encoder. Each owns its layer selection and prompt rules. H3 registers its checkpoint prompt assets with the host.
 
 ### 7.2 Monolithic 1-Segment CUDA Graph Decode & Kernel Fusion
