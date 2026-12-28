@@ -316,17 +316,20 @@ fn canceled() -> Failure {
 /// A lookup the network could not answer for now: no name resolution, a link refused, reset or
 /// silent, the Hub's 5xx. A definite answer (absent, private, refused, malformed) is never this.
 pub(crate) const UNREACHABLE: &str = "hub_unreachable";
+/// On a person's own computer, a model that isn't here and [`UNREACHABLE`]: an answer, not waited on. A slot the call may never read
+/// stays unbound for it, until the next plan.
+pub(crate) const NEEDS_CONNECTION: &str = "model_needs_connection";
 
 /// `prepare` asked again while the network leaves it unanswered ([`UNREACHABLE`]), by the one retry rule
 /// (`tensorfs::fetch::Backoff`): its cancel ends the wait, and the run watchs each attempt and why. Nothing has executed, so
 /// asking again re-executes nothing, and what an earlier ask resolved is held. A hint (no run to
-/// stop) is asked once.
-pub(crate) fn patiently<T>(engine: &crate::execution::Engine, job: &Job, mut prepare: impl FnMut() -> Result<T, Failure>) -> Result<T, Failure> {
+/// stop) is asked once, and so is one that no connection came about for, `offline`: what's missing then is said at once.
+pub(crate) fn patiently<T>(engine: &crate::execution::Engine, job: &Job, offline: impl Fn() -> bool, mut prepare: impl FnMut() -> Result<T, Failure>) -> Result<T, Failure> {
     let Some(stop) = &job.stop else { return prepare() };
     let mut backoff = tensorfs::fetch::Backoff::call();
     loop {
         let why = match prepare() {
-            Err((UNREACHABLE, why)) => why,
+            Err((UNREACHABLE, why)) if !offline() => why,
             answered => return answered,
         };
         let Some((wait, said)) = backoff.again(&format!("can't connect: {why}"), false, None) else {
@@ -397,7 +400,7 @@ struct Answer {
 impl Answer {
     fn ask(machine: &Machine, source: &hub::Source, named: &Named, hardware: &Hardware) -> Result<Self, Failure> {
         let r = origin::resolve(machine, source, &named.model, &named.release, &named.lane, hardware)
-            .map_err(|e| unsigned(source, refused("model_resolution_failed", e.clone()), &e))?;
+            .map_err(|e| not_there(source, named, e))?;
         Ok(Self { release: r.release, lane: r.lane, checkpoint: r.checkpoint, header: r.header, reasons: r.reasons, hardware: hardware.clone() })
     }
     /// Free VRAM would pick another lane now: it lowered this one and more is free, or this one no longer fits.
@@ -481,7 +484,7 @@ impl Publisher {
             ..Default::default()
         };
         // A disk that can't hold it says what fills it and what would.
-        let mut prepared = patiently(&service.engine, &job, || self.work(service, actor, request, &job)).map_err(|(code, why)| match code {
+        let mut prepared = patiently(&service.engine, &job, || request.source.as_ref().is_some_and(|source| self.offline(source)), || self.work(service, actor, request, &job)).map_err(|(code, why)| match code {
             "machine_disk_full" => (code, crate::reclaim::advised(&why, &self.store, 0)),
             _ => (code, why),
         })?;
@@ -905,7 +908,8 @@ impl Publisher {
 
     /// The checkpoint `named` is: one by hash as given, a name as the Hub resolves its release and
     /// lane (or, with no lane, `hardware`); then that checkpoint's header. Anonymous answers are
-    /// journaled per GPUs; an answer older than `FRESH` is read again behind it (`refresh`).
+    /// journaled per GPUs; an answer older than `FRESH` is read again behind it (`refresh`). Where the Hub can't be reached, one
+    /// that's here serves (`kept`).
     /// A capability's frozen roots are checked at the origin before local bytes are reused.
     /// `kept`: a list item's (`ahead::item`), whose capability's answer is kept a while for it (`ASKED`); a call's is asked fresh,
     /// with the free VRAM its last was asked with while that answer isn't `dated`.
@@ -917,9 +921,22 @@ impl Publisher {
     fn resolve_by(&self, service: &Service, source: &hub::Source, named: Named, hardware: &Hardware, order: u64, caller: &str,
         ask: &dyn Fn(&Named, &Hardware) -> Result<Answer, Failure>) -> Result<Named, Failure> {
         if named.tree.is_some() {
-            return self.checkpoint(service, source, named, order, caller);
+            return self.checkpoint(service, source, named.clone(), order, caller).map_err(|failure| match failure {
+                (UNREACHABLE, why) => self.missing(source, &named, why),
+                failure => failure,
+            });
         }
-        let (named, forward) = forward(source, named, self.machine.ended());
+        // The release that's asked for is the one of its series that serves now: said in the answer, so a kept one asks nothing.
+        let ask = |named: &Named, hardware: &Hardware| {
+            let (forwarded, said) = forward(source, named.clone(), self.machine.own(), self.machine.ended())?;
+            let mut answer = ask(&forwarded, hardware)?;
+            answer.reasons.splice(0..0, said);
+            Ok(answer)
+        };
+        let without = |why: Failure| match why {
+            (UNREACHABLE, why) => self.kept(service, &named, hardware).ok_or_else(|| self.missing(source, &named, why)),
+            why => Err(why),
+        };
         let answer = if let Some(capability) = &source.capability {
             // An account's earlier read does not authorize this capability's frozen root set: what this one read is kept a while for it
             // alone, asked once however many plans want it at once (cl-1123: a list item's slots resolve while its code installs, and
@@ -939,7 +956,7 @@ impl Publisher {
                 // A call's may read less by now, so the Hub is asked again: with the same free VRAM, or a chat would change lanes.
                 (steady, _) if !crate::ahead::hidden(caller) => {
                     drop(asked);
-                    let answer = ask(&named, steady.as_ref().map_or(hardware, |answer| &answer.hardware))?;
+                    let answer = ask(&named, steady.as_ref().map_or(hardware, |answer| &answer.hardware)).or_else(without)?;
                     *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), answer.clone()));
                     answer
                 }
@@ -950,7 +967,7 @@ impl Publisher {
                         answer
                     }
                     (Err(failure), Some(answer)) => stays(answer, hardware, failure),
-                    (Err(failure), None) => return Err(failure),
+                    (Err(failure), None) => without(failure)?,
                 },
             }
         } else {
@@ -983,12 +1000,65 @@ impl Publisher {
                         return Err((code, format!("This copy of {} is from before its conversion on the Hub, and the new one couldn't be fetched: {why}", named.model)));
                     }
                     (Err(failure), Some((answer, _))) => stays(answer, hardware, failure),
-                    (Err(failure), None) => return Err(failure),
+                    (Err(failure), None) => without(failure)?,
                 },
             }
         };
-        let reasons = forward.into_iter().chain(answer.reasons).collect();
-        Ok(Named { release: answer.release, lane: answer.lane, tree: Some(answer.checkpoint), header: Some(answer.header), reasons, ..named })
+        if source.capability.is_none() {
+            service.engine.keep_public(caller, &answer.checkpoint.id()).map_err(io_failure)?;
+        }
+        Ok(Named { release: answer.release, lane: answer.lane, tree: Some(answer.checkpoint), header: Some(answer.header), reasons: answer.reasons, ..named })
+    }
+
+    /// `named` as this machine holds it, for when its Hub can't be reached: the newest release of its series, of its lanes one that's
+    /// here whole, the widest that fits free memory. Only what a Hub once served here to no sign-in: who may read another is the Hub's
+    /// to say, each time.
+    fn kept(&self, service: &Service, named: &Named, hardware: &Hardware) -> Option<Answer> {
+        let model = self.store.get_ref(&named.model).ok()??;
+        let public = |tree: &ObjectRef| service.engine.is_public(&tree.id());
+        let release = match named.release.is_empty() {
+            true => api::release::newest(model.releases.iter().map(|held| held.version.as_str()))?,
+            // A newer one of its series that isn't public is none that a run without a sign-in would get.
+            false => {
+                let served = || model.releases.iter().filter(|held| held.lanes.values().any(public)).map(|held| held.version.as_str());
+                api::release::newest_fix(&named.release, served()).or_else(|| served().find(|held| *held == named.release))?
+            }
+        };
+        let lanes = model.releases.iter().find(|held| held.version == release)?.lanes.iter();
+        lanes
+            .filter(|(lane, tree)| (named.lane.is_empty() || **lane == named.lane) && public(tree))
+            .filter_map(|(lane, tree)| {
+                let header = self.store.tree(tree).ok()?.header().ok()?.1.clone();
+                let read = storage::structure(&self.store, &header.id()).ok()?.1;
+                let plain = read.tensors().all(|(_, tensor)| matches!(tensor.body, tensorfs::format::Body::Data(_)));
+                let profile = crate::precision::Profile::of(&read);
+                let fits = hardware.free_vram.is_none_or(|free| profile.gpu_bytes <= free);
+                let whole = crate::access::whole(&self.store, &header.id(), &hardware.components);
+                let rank = (whole, fits, if fits { profile.gpu_bytes as i64 } else { -(profile.gpu_bytes as i64) });
+                let answer = Answer { release: release.into(), lane: lane.clone(), checkpoint: tree.clone(), header, reasons: vec![], hardware: hardware.clone() };
+                (!hardware.plain || plain).then_some((rank, answer))
+            })
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, answer)| answer)
+    }
+
+    /// On a person's own computer, whether no connection to `source`'s Hub came about just now. One that's reached but busy is waited for.
+    fn offline(&self, source: &hub::Source) -> bool {
+        self.machine.own() && tensorfs::fetch::just_unreached(source.origin.trim_end_matches('/'))
+    }
+
+    /// Why a run can't have `named`, which its Hub doesn't answer for, as `why` says.
+    fn missing(&self, source: &hub::Source, named: &Named, why: String) -> Failure {
+        if !self.offline(source) {
+            return (UNREACHABLE, why);
+        }
+        tracing::warn!("a model needs its Hub, and no connection came about");
+        let model = named.shown();
+        let held = self.store.get_ref(&named.model).ok().flatten().is_some_and(|model| !model.releases.is_empty() || !model.checkpoints.is_empty());
+        (NEEDS_CONNECTION, match held {
+            true => format!("Without a connection Cozy can't tell whether you may use {model}: it's private, or this computer only has another version of it. Connect to the internet, then run it again."),
+            false => format!("{model} isn't on this computer, and Cozy can't reach the Hub to download it. Connect to the internet, then run it again."),
+        })
     }
 
     /// Reads held name `name` again at its Hub on a thread of its own, once at a time. An answer
@@ -1009,7 +1079,9 @@ impl Publisher {
         let (mut source, named, done, unspawned) = (source.clone(), named.clone(), key.clone(), key);
         source.capability = None;
         let read = move || -> Result<(), String> {
-            let answer = Answer::ask(&machine, &source, &named, &hardware).map_err(|(_, why)| why)?;
+            let (named, said) = forward(&source, named, machine.own(), machine.ended()).map_err(|(_, why)| why)?;
+            let mut answer = Answer::ask(&machine, &source, &named, &hardware).map_err(|(_, why)| why)?;
+            answer.reasons.splice(0..0, said);
             if answer.release.is_empty() {
                 return Err("it has no release now, and its reader's own answer is not every reader's".into());
             }
@@ -1066,6 +1138,7 @@ impl Publisher {
         };
         let served = |held: &Held| source.capability.is_none() && held.readers.contains(PUBLIC);
         if let Some(held) = held.as_ref().filter(|held| served(held)) {
+            service.engine.keep_public(caller, &tree.id()).map_err(io_failure)?;
             return Ok(Named { tree: held.tree.clone(), lane: held.lane.clone(), header: Some(held.header.clone()), ..named });
         }
         tracing::info!("a commit asked of the Hub as the request's own reader");
@@ -1087,6 +1160,9 @@ impl Publisher {
         };
         // A capability whose account cannot be read now (refused since) is served, not recorded.
         if let Some(reader) = reader {
+            if reader == PUBLIC {
+                service.engine.keep_public(caller, &tree.id()).map_err(io_failure)?;
+            }
             held.readers.insert(reader);
             let answer = serde_json::to_string(&held).map_err(|e| io_failure(io::Error::other(e)))?;
             service.engine.keep_named(caller, &key, answer).map_err(io_failure)?;
@@ -1144,7 +1220,7 @@ impl Publisher {
         let some = |text: &str| (!text.is_empty()).then(|| text.to_owned());
         let want = Wanted::Model { name: named.model.clone(), release: some(&named.release), lane: some(&named.lane),
             hardware: hardware.clone(), structure };
-        let failed = |e: Refusal| unsigned(source, refused("model_resolution_failed", e.clone()), &e);
+        let failed = |e: Refusal| not_there(source, named, e);
         let remote = origin::remote(&self.machine, source, Some(want)).map_err(failed)?;
         let listing = self.machine.listing(&remote, &stop.cloned().unwrap_or_default()).map_err(failed)?;
         let Some(resolved) = listing.and_then(|listing| listing.resolved.clone()) else {
@@ -1347,7 +1423,7 @@ impl Publisher {
                 return Ok(None);
             }
         };
-        if plan.generation != installation.generation {
+        if plan.generation != installation.generation || plan.unbound.values().any(|(code, _)| code == NEEDS_CONNECTION) {
             return Ok(None);
         }
         // Its structure may have been reclaimed since; then the model resolves again. Held from here (tfs-302). An
@@ -2238,31 +2314,35 @@ struct Granted {
 /// A named release as the newest of its series (xs-183): a model republished complete as a patch
 /// serves whatever names the old release, as cargo's `^` and PEP 440's `~=` read a version. The
 /// series is the release's prefix (`0.1` of `0.1.0`), and a prerelease is taken only for one. Its
-/// public releases are read at most once a minute; unread, the release stands. `stop` ends the read.
-fn forward(source: &hub::Source, named: Named, stop: &Stop) -> (Named, Option<String>) {
+/// public releases are read at most once a minute; unread, the release stands, but on a person's `own` computer a Hub that can't be
+/// reached isn't asked the next thing. `stop` ends the read.
+fn forward(source: &hub::Source, named: Named, own: bool, stop: &Stop) -> Result<(Named, Option<String>), Failure> {
     static READ: Mutex<BTreeMap<(String, String), (Instant, Vec<String>)>> = Mutex::new(BTreeMap::new());
     let Some((org, name)) = named.model.split_once('/').filter(|_| !named.release.is_empty() && !named.model.starts_with("local/")) else {
-        return (named, None);
+        return Ok((named, None));
     };
     let key = (source.origin.clone(), named.model.clone());
     let held = READ.lock().unwrap().get(&key).filter(|(at, _)| at.elapsed() < Duration::from_secs(60)).map(|(_, r)| r.clone());
     let releases = match held {
         Some(releases) => releases,
         None => {
-            let card = hub::Catalog::new(source, stop).ok().and_then(|catalog| catalog.model(org, name).ok());
-            let Some(card) = card else { return (named, None) };
+            let card = match hub::Catalog::new(source, stop).map(|catalog| catalog.at_once(own).model(org, name)) {
+                Ok(Ok(card)) => card,
+                Ok(Err(::api::hub::Error::Unreached(why))) if own => return Err((UNREACHABLE, why)),
+                _ => return Ok((named, None)),
+            };
             let releases: Vec<String> = card.releases.into_iter().map(|r| r.version).collect();
             READ.lock().unwrap().insert(key, (Instant::now(), releases.clone()));
             releases
         }
     };
-    match api::release::newest_fix(&named.release, releases.iter().map(String::as_str)).map(str::to_owned) {
+    Ok(match api::release::newest_fix(&named.release, releases.iter().map(String::as_str)).map(str::to_owned) {
         Some(newer) => {
             let said = format!("{} resolves to {newer}, its newest fix", named.release);
             (Named { release: newer, ..named }, Some(said))
         }
         None => (named, None),
-    }
+    })
 }
 
 fn holds_lora(slot: &Value) -> bool {
@@ -2624,6 +2704,24 @@ fn unsigned(source: &hub::Source, failure: Failure, refusal: &tensorfs::err::Ref
         true => (failure.0, format!("{}; this run carried no sign-in, and a private model reads only under one: `cozy login <email>` on the computer that sent it", failure.1)),
         false => failure,
     }
+}
+
+/// Why its Hub didn't resolve `named`, for a person: a model or release it doesn't have is said by its name (cl-1849). To who isn't signed in,
+/// a private one reads as absent too. Where a lane was asked for, that may be what's missing, and the Hub's own words say which.
+fn not_there(source: &hub::Source, named: &Named, refusal: tensorfs::err::Refusal) -> Failure {
+    use tensorfs::err::Code;
+    if !named.lane.is_empty() || !matches!(refusal.code, Code::REF_NOT_FOUND | Code::REPOSITORY_ABSENT) {
+        return unsigned(source, refused("model_resolution_failed", refusal.clone()), &refusal);
+    }
+    let what = match named.release.as_str() {
+        "" => format!("model {}", named.model),
+        release => format!("release {release} of {}", named.model),
+    };
+    let private = match source.capability.is_none() {
+        true => " If it's private, sign in first on the computer that sent this run: `cozy login <email>`.",
+        false => "",
+    };
+    ("model_resolution_failed", format!("There's no {what} on the Hub.{private}"))
 }
 
 /// `failure` of `named`, a checkpoint by hash, read with no sign-in: it is private (or absent).
@@ -4033,6 +4131,20 @@ mod tests {
     use crate::native_executor::NativeExecutor;
 
     #[test]
+    fn a_model_the_hub_doesnt_have_is_said_by_its_name() {
+        let source = hub::Source { origin: "https://hub.example".into(), ca_der: None, capability: None };
+        let absent = Refusal { code: tensorfs::err::Code::REF_NOT_FOUND, detail: "POST https://hub.example/v1/models/grants: not_found: no release".into() };
+        let said = |release: &str, lane: &str| {
+            let named = Named { model: "acme/big".into(), release: release.into(), lane: lane.into(), tree: None, header: None, reasons: vec![] };
+            not_there(&source, &named, absent.clone()).1
+        };
+        let private = " If it's private, sign in first on the computer that sent this run: `cozy login <email>`.";
+        assert_eq!(said("", ""), format!("There's no model acme/big on the Hub.{private}"));
+        assert_eq!(said("0.1.2", ""), format!("There's no release 0.1.2 of acme/big on the Hub.{private}"));
+        assert!(said("0.1.2", "fp8").contains("not_found"));
+    }
+
+    #[test]
     fn a_part_the_person_names_goes_by_its_own_list() {
         let slot = json!({"archs": {"*": ["acme.a/1"], "vae": ["acme.b/1"]}});
         let loads = |part: &str| Loads::of(&slot, &[part.to_owned()]).archs;
@@ -5304,6 +5416,48 @@ mod tests {
             "",
         );
         assert!(tampered.is_err(), "mismatched declared release_digest must be rejected");
+    }
+
+    /// A person's own computer without a network, installed there and never run. Who may read what no Hub ever served to no sign-in
+    /// isn't guessed.
+    #[test]
+    fn what_a_computer_holds_that_is_public_serves_without_its_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = storage::open(&dir.path().join("store")).unwrap();
+        let service = Service::open(&dir.path().join("service"), &dir.path().join("gens"), 1, store.clone()).unwrap();
+        let publisher = Publisher::new(Machine::with(store.clone(), None, true).unwrap());
+        let held = |release: &str, weights: &[u8]| {
+            let weights = store.put_bytes(weights).unwrap();
+            let header = tensorfs::format::Header::new(vec![weights], None, vec![], Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = store.put_tree(&tensorfs::format::Tree::of("bf16", header, &Default::default()).unwrap()).unwrap();
+            crate::held_models::Pulled { model: "acme/demo".into(), release: release.into(), lane: "bf16".into(), tree: tree.clone() }.record(&store).unwrap();
+            tree
+        };
+        let source = hub::Source { origin: "https://nobody-holds-this.invalid".into(), ca_der: None, capability: None };
+        let ask = |model: &str, release: &str, lane: &str| {
+            let named = Named { model: model.into(), release: release.into(), lane: lane.into(), ..Named::default() };
+            publisher.resolve(&service, &source, named, &Hardware::default(), 0, "").map(|named| (named.release, named.tree.unwrap()))
+        };
+        let refused = |asked: Result<_, Failure>| { let (code, why): Failure = asked.map(|(release, _): (String, ObjectRef)| release).unwrap_err(); assert_eq!(code, NEEDS_CONNECTION, "{why}"); why };
+
+        let (public, private) = (held("1.0.1", b"public"), held("2.0.0", b"private"));
+        assert!(refused(ask("acme/demo", "1.0.0", "")).contains("whether you may use acme/demo@1.0.0"), "nobody said yet that it's public");
+        service.engine.keep_public("", &public.id()).unwrap();
+        assert_eq!(ask("acme/demo", "1.0.0", "").unwrap(), ("1.0.1".into(), public.clone()), "the newest of its series that's here");
+        held("1.0.2", b"private too");
+        assert_eq!(ask("acme/demo", "1.0.0", "").unwrap(), ("1.0.1".into(), public.clone()), "kept as it was answered");
+        assert_eq!(ask("acme/demo", "1.0.1", "bf16").unwrap(), ("1.0.1".into(), public), "not a newer one that isn't public");
+        assert!(refused(ask("acme/demo", "1.0.1", "int8")).contains("whether you may use"));
+        for private in [ask("acme/demo", "2.0.0", ""), ask("acme/demo", "", "")] {
+            assert!(refused(private).contains("whether you may use"));
+        }
+        // By its hash, as an account's own run names one.
+        let by_hash = Named { model: "acme/demo".into(), tree: Some(private.clone()), ..Named::default() };
+        let by_hash = publisher.resolve(&service, &source, by_hash, &Hardware::default(), 0, "").map(|named| (named.release, named.tree.unwrap()));
+        assert!(refused(by_hash).contains("whether you may use"));
+        assert!(!service.engine.is_public(&private.id()));
+        assert!(refused(ask("acme/other", "1.0.0", "")).contains("acme/other@1.0.0 isn't on this computer"));
     }
 
     #[test]

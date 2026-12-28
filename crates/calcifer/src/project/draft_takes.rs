@@ -19,7 +19,7 @@ use axum::{
 };
 use rusqlite::{Connection, Transaction, params};
 
-use super::{Folder, Project, purge, unseen::id_of};
+use super::{Folder, Project, purge, unseen::{id_of, key_of}, written::Boxed};
 use crate::{
     api::{Api, Refusal, parse},
     store,
@@ -63,10 +63,13 @@ pub(super) fn read(folder: &Folder) -> Result<Kept, Error> {
     Ok(found.into_iter().map(|(held, takes)| (held, Drafts { rev: rev(), takes })).collect())
 }
 
-/// Every draft on record as it's stored, one that can't be read too, and those of a deleted box that Undo can bring back.
-pub(super) fn stored(folder: &Folder) -> Result<Vec<String>, Error> {
-    let records = |conn: &Connection| Ok(conn.prepare("SELECT record FROM project_drafts")?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?);
-    folder.journal_read(records).map_err(|_| unavailable())
+/// Every draft on record as it's stored, one that can't be read too, and those of a deleted box that Undo can bring back; but for those of the boxes
+/// `gone`, each by its id and name.
+pub(super) fn stored(folder: &Folder, gone: &[(String, String)]) -> Result<Vec<String>, Error> {
+    let gone: Vec<String> = gone.iter().map(|(id, name)| key_of(id, name)).collect();
+    let records = |conn: &Connection| Ok(conn.prepare("SELECT box, record FROM project_drafts")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<(String, String)>>>()?);
+    let kept = folder.journal_read(records).map_err(|_| unavailable())?;
+    Ok(kept.into_iter().filter(|(held, _)| !gone.contains(held)).map(|(_, record)| record).collect())
 }
 
 fn write(project: &Project, name: &str, write: impl FnOnce(&Transaction<'_>, &str) -> store::Result<()>) -> Result<Drafts, Error> {
@@ -144,6 +147,15 @@ pub(super) fn settle(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
         }).map_err(|_| unavailable())?;
     }
     Ok(kept.iter().filter(|(held, _)| !there.contains(held)).map(|(_, gone)| due(gone.unwrap_or(now))).filter(|at| *at > now).min())
+}
+
+/// Box `ended` is gone for good, and its drafts with it.
+pub(super) fn end(project: &Project, ended: &Boxed) {
+    let held = id_of(ended);
+    match project.folder.journal_write(|tx| tx.execute("DELETE FROM project_drafts WHERE box = ?1", [&held]).map(drop).map_err(Into::into)) {
+        Ok(()) => drop(project.draft_takes.lock().expect("drafts lock").remove(&held)),
+        Err(_) => tracing::warn!("a deleted box's drafts stay until its time ends"),
+    }
 }
 
 /// A box of `project` was deleted, or put back.

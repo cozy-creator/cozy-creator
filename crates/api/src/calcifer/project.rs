@@ -1936,15 +1936,8 @@ pub struct Leftover {
     pub run: String,
 }
 
-/// `POST /v1/projects/{id}/leftovers/delete`: these of them, by their sha256, for good. Answered with the `Leftovers` that went.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct DeleteLeftovers {
-    pub files: Vec<String>,
-}
-
 /// `POST /v1/projects/{id}/reclaim`: lists what it would delete: orphans' versions, and any file nothing else names. With
-/// `yes` it deletes them. Never automatic.
+/// `yes` it's refused for now, as one of them may be a take that its box lost.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reclaim {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2231,6 +2224,51 @@ pub struct Undone {
     /// The boxes in which something of it stayed, as it was changed since: a chat's edits go back without those.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub except: Vec<String>,
+}
+
+/// `GET /v1/projects/{id}/deleted`: what was deleted and can still come back, newest first (cl-1860).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Deleted {
+    pub items: Vec<DeletedItem>,
+    /// Another computer has a copy of the project (`cozy vault sync`): what's deleted for good here stays there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synced: bool,
+}
+
+/// A deleted box, or with `take` one take of a box that's there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DeletedItem {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noun: Option<String>,
+    pub at_ms: i64,
+    /// When its files go for good; none for a take, which stays until the project's space is freed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_ms: Option<i64>,
+    /// What it shows, by hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// How many takes come back with it.
+    pub takes: u32,
+    /// The start of a box's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+}
+
+/// `POST /v1/projects/{id}/deleted/{item}`: what came back, and what it was called if another has its name by now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Restored {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<u32>,
 }
 
 /// `GET /v1/projects/{id}/history`: newest first, and the entries undo and redo would take now.

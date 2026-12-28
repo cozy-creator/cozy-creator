@@ -5940,6 +5940,32 @@ impl StrassenKernelOps {
         self.sidecar.has_svdq()
     }
 
+    /// Whether the loaded sidecar unpacks W4A8 weights for INT8's product.
+    #[inline]
+    pub fn has_w4a8_unpack(&self) -> bool {
+        self.sidecar.has_w4a8_unpack() && self.has_int8_convrot()
+    }
+
+    /// Unpacks the 4-bit codes of a `w4a8.convrot` weight `[n, k]` into the INT8 values its product reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4a8_unpack(
+        &self,
+        codes: CuDevicePtr,
+        group_scales: CuDevicePtr,
+        codebook: CuDevicePtr,
+        out: CuDevicePtr,
+        n: i32,
+        k: i32,
+        sms: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().w4a8_unpack.ok_or_else(|| Error::Kernel("loaded sidecar does not export w4a8_unpack".into()))?;
+        // SAFETY: Caller supplies device pointers matching `(n, k)` on `stream`.
+        check_cu("w4a8_unpack", unsafe {
+            func(codes as *const u8, group_scales as *const u8, codebook as *const f32, out as *mut i8, n, k, sms, stream.raw())
+        })
+    }
+
     /// Whether the kernel library has what an NVFP4 linear needs besides cuBLASLt.
     #[inline]
     pub fn has_nvfp4(&self) -> bool {
@@ -7980,6 +8006,39 @@ impl StrassenKernelOps {
                 src_scale as *const f32,
                 dst_weight as *mut i8,
                 dst_scale as *mut f32,
+                rows,
+                cols,
+                &c_delta,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Bake a change into some rows of a `w4a8.convrot` weight, in place (`cols % 256 == 0`). `codebook` stays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_bake_w4a8(
+        &self,
+        weight: CuDevicePtr,
+        group_scale: CuDevicePtr,
+        scale: CuDevicePtr,
+        codebook: CuDevicePtr,
+        rows: i32,
+        cols: i32,
+        delta: &LoraBakeDeltaArgs,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().lora_bake_w4a8.ok_or_else(|| Error::Unsupported("loaded sidecar does not export lora_bake_w4a8".into()))?;
+        let c_delta = delta.to_abi();
+        // SAFETY: Caller supplies the parts of `WeightEncoding::W4a8`'s layout from one row on, `rows` of them.
+        check_cu("lora_bake_w4a8", unsafe {
+            func(
+                weight as *const u8,
+                group_scale as *const u8,
+                scale as *const f32,
+                codebook as *const f32,
+                weight as *mut u8,
+                group_scale as *mut u8,
+                scale as *mut f32,
                 rows,
                 cols,
                 &c_delta,

@@ -3,6 +3,7 @@ import type { By } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
+import { RecentlyDeleted } from "./RecentlyDeleted"
 
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform)
 const UNDO_KEY = MAC ? "⌘Z" : "Ctrl+Z"
@@ -38,6 +39,7 @@ export function HistoryControls({ onAddFiles }: { onAddFiles: () => void }) {
       <button type="button" className="tb" aria-label="Redo" title={redo ? `Redo: ${redo.words} (${REDO_KEY})` : emptyRedo} disabled={!redo} onClick={() => store.redo()}>
         <Icon name="redo" />
       </button>
+      <RecentlyDeleted />
       <button type="button" className="tb" aria-label="Import files" title="Import files" onClick={onAddFiles}>
         <Icon name="upload" />
       </button>

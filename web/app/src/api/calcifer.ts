@@ -860,9 +860,34 @@ export type Cut = { cut: string, path: string, fps: number, cut_at_ms?: number |
 without?: Array<string>, };
 
 /**
- * `POST /v1/projects/{id}/leftovers/delete`: these of them, by their sha256, for good. Answered with the `Leftovers` that went.
+ * `GET /v1/projects/{id}/deleted`: what was deleted and can still come back, newest first (cl-1860).
  */
-export type DeleteLeftovers = { files: Array<string>, };
+export type Deleted = { items: Array<DeletedItem>,
+/**
+ * Another computer has a copy of the project (`cozy vault sync`): what's deleted for good here stays there.
+ */
+synced?: boolean, };
+
+/**
+ * A deleted box, or with `take` one take of a box that's there.
+ */
+export type DeletedItem = { id: string, name: string, take?: number | null, noun?: string | null, at_ms: number,
+/**
+ * When its files go for good; none for a take, which stays until the project's space is freed.
+ */
+gone_ms?: number | null,
+/**
+ * What it shows, by hash.
+ */
+file?: string | null,
+/**
+ * How many takes come back with it.
+ */
+takes: number,
+/**
+ * The start of a box's words.
+ */
+words?: string | null, };
 
 /**
  * A dev build by content: a wheel named `<distribution>-<version>-….whl`, or a `cozy` binary and
@@ -2614,6 +2639,11 @@ sha256?: Digest | null,
  */
 url?: string | null,
 /**
+ * The file in its project's folder that holds them, by its path there (`files/<sha256>.webp`). None of an encrypted project, whose
+ * files are readable only while it's open.
+ */
+file?: string | null,
+/**
  * A picture's or video's size, measured as this revision landed.
  */
 width?: number | null, height?: number | null,
@@ -2815,7 +2845,12 @@ preview?: number | null,
  * The downloads and installs it waits on (cl-1205, cl-1218), by their `Operation::id` in its machine's `status.activity`,
  * installs first: its box and row say it waits and link there, and show no bytes of their own.
  */
-waiting_on?: Array<string>, };
+waiting_on?: Array<string>,
+/**
+ * The bytes those downloads have fetched of what they have to, together (0: nobody knows yet), for who follows only the run: a
+ * terminal. The page's rows say each download's own.
+ */
+fetched?: number, to_fetch?: number, };
 
 /**
  * `GET /v1/projects/{id}/address`: project identity without evaluating its assets; accepts a containing directory.
@@ -3421,6 +3456,11 @@ checkpoints: Array<string>, gpus: Array<number>,
  * `host` or `gpu`.
  */
 level: string, };
+
+/**
+ * `POST /v1/projects/{id}/deleted/{item}`: what came back, and what it was called if another has its name by now.
+ */
+export type Restored = { name: string, was?: string | null, take?: number | null, };
 
 /**
  * A run sent again, its machine lost under it or its GPU failed (cl-1132, cl-935): "attempt 2 of 3: stand-r shut down".

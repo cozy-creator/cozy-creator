@@ -117,6 +117,7 @@ async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refu
     let Some(gpus) = gpus(api) else { return Ok(Fit { estimates: estimating.await, ..Fit::default() }) };
     let largest = gpus.iter().map(|gpu| gpu.1).max();
     let display = gpus.iter().any(|gpu| gpu.2);
+    let unusable = api.machines.frame("local").filter(|_| gpus.is_empty()).map(|frame| frame.node.gpu_problems.clone()).unwrap_or_default();
     let judging = targets.into_iter().map(|(target, assets)| {
         let (api, hub, dir) = (api.clone(), hub.clone(), dir.clone());
         async move {
@@ -133,7 +134,11 @@ async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refu
     let (needs, estimates) = futures_util::future::join(futures_util::future::join_all(judging), estimating).await;
     let mut fit = Fit { estimates, ..Fit::default() };
     for (need, names) in needs.into_iter().flatten() {
-        let Some(line) = said(&need, largest, display) else { continue };
+        let line = match unusable.is_empty() {
+            true => said(&need, largest, display),
+            false => Some(format!("This computer can't use its GPU: {}.", unusable.join("; "))),
+        };
+        let Some(line) = line else { continue };
         fit.tools.push(ToolFit { tool: need.tool, label: need.label, names, line, bytes: need.bytes });
     }
     Ok(fit)
@@ -189,14 +194,14 @@ async fn estimate(api: &Arc<Api>, dir: &FsPath, hub: &str, asked: Boxed, on: Vec
     if run_ms.is_none() && !job.gpu {
         return None;
     }
-    let faster = faster(api, hub, &job, &chosen.machine, &gpu, run_ms).await;
+    let faster = faster(api, hub, &job, &chosen, &gpu, run_ms).await;
     Some(BoxEstimate { name, machine: chosen.machine.to_string(), card: card(&gpu), run_ms, basis: chosen.basis, faster })
 }
 
-/// What a rented card takes (`compared`) when `machine`, whose `gpu` (empty: none) takes `run_ms` (none: unknown), runs `job` far slower,
+/// What a rented card takes (`compared`) when the machine of `on`, whose `gpu` (empty: none) takes `run_ms` (none: unknown), runs `job` far slower,
 /// or has no GPU for a job that loads a model on one: its time there, and both times and its cost a render in a line. None: a project's
 /// own code, or no measured card qualifies.
-async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, machine: &On, gpu: &str, run_ms: Option<u64>) -> Option<Faster> {
+async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, on: &placement::Offer, gpu: &str, run_ms: Option<u64>) -> Option<Faster> {
     // A packages checkout's first-party package from source (`_/pkg/fn`) is timed by its source's benchmarks; a project's own code
     // (`local/pkg/fn`), by nothing.
     if job.target.starts_with("local/") {
@@ -211,11 +216,10 @@ async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, machine: &On, g
     let references = crate::placement::references_for(api, [job], vec![]);
     let (offer, away) = compared(&references, &job.function, &job.size, api::estimate::runs_of(&job.models), &offers, here)?;
     let there = format!("a rented {}, {} and {} a render", offer.card, about(away / 1e3), per_render(offer.usd_micros_per_hour, away));
-    let line = match (cpu, machine.is_local()) {
-        (true, true) => format!("This computer has no GPU, so this would run on its CPU, slowly. On {there}."),
-        (true, false) => format!("{machine} has no GPU, so this would run on its CPU, slowly. On {there}."),
+    let line = match (cpu, on.machine.is_local()) {
+        (true, _) => format!("{}. On {there}.", placement::no_gpu_why(on)),
         (false, true) => format!("On this computer's {} this takes {}; on {there}.", card(gpu), about(here? / 1e3)),
-        (false, false) => format!("On {machine}'s {} this takes {}; on {there}.", card(gpu), about(here? / 1e3)),
+        (false, false) => format!("On {}'s {} this takes {}; on {there}.", on.machine, card(gpu), about(here? / 1e3)),
     };
     Some(Faster { run_ms: away as u64, line })
 }
@@ -252,7 +256,7 @@ fn said(need: &Need, largest: Option<u64>, display: bool) -> Option<String> {
     let slow = need.took_s.zip(need.away.as_ref()).is_some_and(|(here, (_, away))| here > SLOWER * away && here - away > LONGER_S);
     let label = &need.label;
     let mut line = match largest {
-        None => format!("This computer has no GPU, so {label} would run on its CPU, slowly."),
+        None => format!("This computer has no GPU, and {label} needs one."),
         Some(largest) if need.bytes > 0 && need.bytes * 4 > largest * 3 => {
             format!("This computer's GPU has {}, and {label} needs about {}, so it would run slowly here.", gb(largest), gb(need.bytes * 4 / 3))
         }

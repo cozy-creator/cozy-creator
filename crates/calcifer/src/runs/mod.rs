@@ -1320,9 +1320,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         _ => (false, 1),
     };
     let mut offers = vec![];
-    // A machine the run names that has no GPU, where nothing measured says it runs without one: it goes there, warned, as asked (the
-    // release session, 11-18: fix, don't refuse); the refusal is placement's, for a run naming none.
-    let mut named_gpuless = false;
     // Placed among machines here rather than named: one of several.
     let placed = set.len() > 1;
     // One machine is quoted too, for its disk's room (cl-1175): a run whose weights it has no room for never starts to download them.
@@ -1330,7 +1327,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
             let (chosen, offered, said, weighed) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, cost, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
-            named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
                 notes.extend(said.into_iter().map(|message| Note { level: NoteLevel::Info, message }));
@@ -1346,11 +1342,15 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             }
             // None of them can run it (no room for its weights; no GPU, and nothing measured says it runs without one;
             // or fewer GPUs in service than explicitly asked): refused before anything downloads, with the rental its asker may choose instead.
+            // So is a run that names its machine: no model runs on a CPU, and it would say so only after its download (cr-760).
             if let Err(e) = &chosen
-                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
+                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | "machine_gpu_unusable" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
                 && !estimates
-                && !named_gpuless
             {
+                // A new driver costs nothing, a rental does.
+                if e.code == "machine_gpu_unusable" {
+                    return Err(e.clone());
+                }
                 return Err(e.clone().next(format!("cozy run {} … --on new:<card>", ask.target)).next("cozy machine rent"));
             }
             if set.len() > 1 {
@@ -1361,7 +1361,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                         chosen
                     }
                     // An estimate shows each machine's refusal; a run nothing can take is refused, naming them.
-                    Err(_) if estimates || named_gpuless => on,
+                    Err(_) if estimates => on,
                     Err(e) => return Err(e),
                 };
                 // Held for a machine on its way that finishes it sooner, it says so (cl-915).
@@ -1430,13 +1430,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         let offer = offers.first().and_then(|offers| offers.iter().find(|offer| offer.machine == submit.on));
         let ms = offer.and_then(|offer| Some(offer.finish_at_ms? - offer.start_at_ms?));
         notes.extend(ms.map(|ms| Note { level: NoteLevel::Info, message: format!("The whole shot takes {}.", crate::project::fit::takes(api, &submit.on, ms)) }));
-    }
-    // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named
-    // for it, go where named, warned.
-    if (offers.is_empty() || named_gpuless)
-        && let Some(warning) = gpuless(api, &submit.on, gpu, &named).await.filter(|_| ask.warm.is_none())
-    {
-        notes.push(Note { level: NoteLevel::Warning, message: warning });
     }
     // A GPU this computer would run it poorly on, said as a render's box says it, never asked (cl-897).
     if submit.on.is_local() && gpu && ask.warm.is_none() {
@@ -1995,25 +1988,6 @@ pub(crate) async fn cancel_prefetch(
         .into_response())
 }
 
-/// Warns that a GPU function sent to a ready machine with no supported GPU (an NVIDIA GPU, or an
-/// Apple Silicon Mac's own) runs on its CPU, slowly, or is refused there, and how to rent one.
-async fn gpuless(api: &Api, on: &On, gpu: bool, target: &str) -> Option<String> {
-    let On::Machine(name) = on else { return None };
-    if !gpu {
-        return None;
-    }
-    // What its open Status stream last said, else asked now (cl-1172: a round trip a GPU run).
-    let gpuless = match api.machines.named(name).ok().flatten().and_then(|row| api.machines.live_frame(&row.name)) {
-        Some(frame) => frame.node.phase == v1::NodePhase::Ready && frame.gpus.is_empty(),
-        None => api.machines.show(name).await.ok()?.status.is_some_and(|s| s.node.phase == v1::NodePhase::Ready && s.gpus.is_empty()),
-    };
-    gpuless.then(|| {
-        format!(
-            "{name} has no supported GPU, so {target} runs on its CPU: slowly, or not at all if it loads a model. Rent a GPU to run it properly."
-        )
-    })
-}
-
 /// The function `asked` names: exact, else the one name equal with `-` as `_`.
 pub(crate) fn callable<'a>(package: &str, interface: &'a Interface, asked: &str) -> Result<&'a Callable, Error> {
     let fold = |name: &str| name.replace('-', "_").to_ascii_lowercase();
@@ -2462,6 +2436,35 @@ pub(crate) mod tests {
 
     const REWRITTEN: &str = "A tabby cat on a sunlit sill.";
 
+    /// What another machine finished is a file in its project's folder on this computer, whole, on every system (cl-1849).
+    #[test]
+    fn a_finished_picture_is_on_this_computers_disk() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, base, film) = film_of(offline(dir.path()), dir.path()).await;
+            up(&api, dir.path(), "rental");
+            let body = serde_json::json!({"target": "flux.3-klein/image", "on": ["rental"], "input": {"prompt": "a cat"}, "no_enhance": true});
+            let asked = reqwest::Client::new().post(format!("{base}/v1/projects/{film}/runs/submit")).header("idempotency-key", "cat").json(&body).send().await.unwrap();
+            assert!(asked.status().is_success(), "{}", asked.text().await.unwrap());
+            let run = run_that(&api, &film, "is sent", |row| row.state == crate::store::State::Accepted).await;
+            let picture = b"output-bytes";
+            let made = ::api::machine::Product { output: "image".into(), rev: 1, length: picture.len() as u64, digest: ::api::ids::Digest::of(picture).to_string(),
+                media_type: "image/webp".into(), ..Default::default() };
+            let store = || api.calcifer.run_store(run.id.as_str()).unwrap();
+            store().settle(run.id.as_str(), &::api::machine::Outcome { status: "succeeded".into(), outputs: vec![made], ..Default::default() }, 1).unwrap();
+            api.calcifer.export(&run.id);
+            for _ in 0..500 {
+                if store().outputs_to_export(run.id.as_str()).unwrap().is_empty() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let row = store().run(run.id.as_str()).unwrap().unwrap();
+            let path = api.calcifer.record(&row).unwrap().output[0].path.clone().expect("nothing landed");
+            assert!(path.starts_with(platform::durable::canonical(&dir.path().join("film")).unwrap().join("files")), "{}", path.display());
+            assert_eq!(std::fs::read(path).unwrap(), picture);
+            api.down().await.unwrap();
+        });
+    }
+
     /// A run whose prompt is to be rewritten is answered and listed at once, and its machine gets the rewriter's words, or its own if the
     /// rewriter failed. Asked again meanwhile, it's the same run.
     #[test]
@@ -2480,13 +2483,22 @@ pub(crate) mod tests {
                     assert!(status.is_success(), "{said}");
                     said
                 };
-                let waits = async |run: &str, what: &str| loop {
-                    let shown: serde_json::Value = client.get(format!("{runs}/{run}")).send().await.unwrap().json().await.unwrap();
-                    if shown["waiting"] == what {
-                        break shown;
+                // Its machine says its `downloads` again and again, as a real one does: a frame of its Status without them may come between.
+                let hears = async |run: &str, downloads: Option<&[::api::machine::Operation]>, what: &str| {
+                    let began = std::time::Instant::now();
+                    loop {
+                        if let Some(downloads) = downloads {
+                            api.calcifer.observe_downloads("rental", downloads);
+                        }
+                        let shown: serde_json::Value = client.get(format!("{runs}/{run}")).send().await.unwrap().json().await.unwrap();
+                        if shown["waiting"] == what {
+                            break shown;
+                        }
+                        assert!(began.elapsed().as_secs() < 60, "not {what:?}: {shown}");
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 };
+                let waits = async |run: &str, what: &str| hears(run, None, what).await;
                 let said = tokio::time::timeout(std::time::Duration::from_secs(60), ask()).await.expect("no answer before its rewrite");
                 assert!(said["notes"].to_string().contains("Its prompt is rewritten first"), "{said}");
                 let run = said["run"]["id"].as_str().unwrap().to_owned();
@@ -2499,6 +2511,12 @@ pub(crate) mod tests {
                 let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
                 assert_eq!((rewrite.machine.as_deref(), rewrite.pinned), (Some("rental"), true));
                 assert_eq!(waits(&run, "waiting for its prompt to be rewritten").await["status"], "queued");
+                // What its rewriter downloads is said there, and no longer once it's here; another run's download isn't.
+                let download = |runs: &str, done: u64| ::api::machine::Operation { id: format!("download {runs}"), kind: "download".into(), subject: "openuncensored/qwen4".into(),
+                    bytes_done: done, bytes_total: 40_000_000_000, runs: vec![runs.to_owned()], ..Default::default() };
+                let both = [download(rewrite.id.as_str(), 12_100_000_000), download("another", 0)];
+                hears(&run, Some(&both), "waiting for its prompt to be rewritten, downloading qwen4: 12GB of 40GB").await;
+                hears(&run, Some(&both[1..]), "waiting for its prompt to be rewritten").await;
                 let again = ask().await;
                 assert_eq!((again["run"]["id"].as_str(), &again["replay"]), (Some(run.as_str()), &true.into()));
 
@@ -2519,6 +2537,61 @@ pub(crate) mod tests {
                 assert!(log.contains(if fails { "It wrote nothing." } else { "Prompt enhanced by" }), "{log}");
                 api.down().await.unwrap();
             }
+        });
+    }
+
+    /// Two projects' renders wait on one machine for the same rewriter: each names the download of its own rewrite alone (cl-1849), and what the
+    /// machine says is taken in while one of the projects is being locked.
+    #[test]
+    fn a_render_names_the_download_of_its_own_rewrite() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, base, film) = film_of(offline(dir.path()), dir.path()).await;
+            let client = reqwest::Client::new();
+            let made = serde_json::json!({"path": dir.path().join("other"), "unencrypted": true});
+            let made: serde_json::Value = client.post(format!("{base}/v1/projects")).json(&made).send().await.unwrap().json().await.unwrap();
+            let projects = [film, made["id"].as_str().unwrap().to_owned()];
+            api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+            let mut renders = vec![];
+            for project in &projects {
+                let body = serde_json::json!({"target": "flux.3-klein/image", "on": ["rental"], "input": {"prompt": "a cat"}});
+                let asked = client.post(format!("{base}/v1/projects/{project}/runs/submit")).header("idempotency-key", "cat").json(&body).send().await.unwrap();
+                let said = asked.json::<serde_json::Value>().await.unwrap();
+                renders.push(crate::RunId::try_from(said["run"]["id"].as_str().unwrap_or_else(|| panic!("{said}")).to_owned()).unwrap());
+            }
+            up(&api, dir.path(), "rental");
+            let mut downloads = vec![];
+            let mut root = None;
+            for (project, (model, total)) in projects.iter().zip([("acme/one", 10_000_000_000), ("acme/two", 20_000_000_000)]) {
+                let rewrite = run_that(&api, project, "rewrites its prompt", rewrites).await;
+                downloads.push(::api::machine::Operation { id: format!("download {model}"), kind: "download".into(), subject: model.into(),
+                    bytes_done: total / 5, bytes_total: total, runs: vec![rewrite.id.to_string()], ..Default::default() });
+                root = rewrite.project_root;
+            }
+            let says = || renders.iter().map(|id| crate::lock(&api.calcifer.live)[id].waiting.clone().unwrap_or_default()).collect::<Vec<_>>();
+            let own = ["one: 2GB of 10GB", "two: 4GB of 20GB"].map(|which| format!("waiting for its prompt to be rewritten, downloading {which}"));
+            for _ in 0..500 {
+                api.calcifer.observe_downloads("rental", &downloads);
+                if says() == own { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(says(), own);
+
+            let (root, held) = (root.unwrap(), api.clone());
+            let taken_in = tokio::task::spawn_blocking(move || {
+                let gate = (0..).find_map(|_| { std::thread::yield_now(); crate::project::vault::try_transition(&root) }).unwrap();
+                let hears = std::thread::spawn(move || held.calcifer.observe_downloads("rental", &downloads));
+                for _ in 0..300 {
+                    if hears.is_finished() { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let taken_in = hears.is_finished();
+                drop(gate);
+                hears.join().unwrap();
+                taken_in
+            });
+            assert!(taken_in.await.unwrap(), "it waited for a project that's being locked");
+            api.down().await.unwrap();
         });
     }
 
@@ -3270,10 +3343,10 @@ pub(crate) mod tests {
         });
     }
 
-    /// Files of a shot whose take is gone, as an older Cozy left them, are listed and go only as somebody asks. What a take still uses isn't
-    /// among them, nor what a person added, renamed, moved or changed.
+    /// A shot's take is gone and its files stay, as a box that lost what it made has them (cl-1873), or an older Cozy left them. They are listed,
+    /// and asked to delete them, Cozy refuses: each is still there. What a take uses isn't listed, nor what a person added, renamed or moved.
     #[test]
-    fn leftover_files_are_named_and_go_when_asked() {
+    fn leftover_files_are_named_and_none_goes() {
         deep(async {
             let dir = tempfile::tempdir().unwrap();
             let shot = Shooting::begun_by(dir.path(), false, true, &[]).await;
@@ -3306,13 +3379,16 @@ pub(crate) mod tests {
             let named = |texts: &[&str]| texts.iter().map(|text| Shooting::hash(text)).collect::<std::collections::BTreeSet<_>>();
             assert_eq!(hashes(&listed), named(&["film 5", "latents 3", "latents 4", "latents 5"]));
             assert_eq!(listed.bytes, 6 + 3 * 9);
-            // One is left out, and one it never listed is asked for.
-            let asked: Vec<_> = named(&["film 5", "latents 3", "latents 4", "latents 1"]).into_iter().collect();
-            let gone = http.post(format!("{at}/delete")).header("idempotency-key", "leftovers").json(&serde_json::json!({"files": asked})).send().await.unwrap();
-            assert!(gone.status().is_success(), "{}", gone.text().await.unwrap());
-            assert_eq!(hashes(&gone.json().await.unwrap()), named(&["film 5", "latents 4"]));
-            assert_eq!(traces(&files, &files, &["film 5", "latents 4"]), []);
-            for (path, bytes) in [(files.join("mine.txt"), "my own"), (files.join("kept.bin"), "latents 1"), (files.join("mine").join("kept.bin"), "latents 2"), (changed, "latents X"), (of("latents 5"), "latents 5")] {
+            let asked: Vec<_> = hashes(&listed).into_iter().collect();
+            for (key, at, body) in [("delete", format!("{at}/delete"), serde_json::json!({"files": asked})), ("reclaim", at.replace("/leftovers", "/reclaim"), serde_json::json!({"yes": true}))] {
+                let refused = http.post(&at).header("idempotency-key", key).json(&body).send().await.unwrap();
+                assert_eq!(refused.status(), 409, "{at}");
+                assert_eq!(refused.json::<serde_json::Value>().await.unwrap()["error"]["code"], "leftovers_kept", "{at}");
+            }
+            assert_eq!(left().await, listed);
+            for (path, bytes) in [(files.join("mine.txt"), "my own"), (files.join("kept.bin"), "latents 1"), (files.join("mine").join("kept.bin"), "latents 2"), (changed, "latents X")]
+                .into_iter().chain(["film 5", "latents 4", "latents 5"].map(|bytes| (of(bytes), bytes)))
+            {
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
             }
             shot.api.down().await.unwrap();
@@ -4073,6 +4149,60 @@ pub(crate) mod tests {
             let refused = super::priced(&api, ask(20)).await.map(drop).unwrap_err();
             assert_eq!((refused.code.as_str(), refused.message.as_str()), ("invalid_request", "up to 12 seconds"));
             assert_ne!(super::priced(&api, ask(6)).await.map(drop).map_err(|refused| refused.code.clone()), Err("invalid_request".into()));
+            api.down().await.unwrap();
+        });
+    }
+
+    /// cr-760: a run that named a machine without a GPU downloaded its model there, and only then heard that it needs one.
+    #[test]
+    fn a_run_that_names_a_machine_without_a_gpu_is_refused() {
+        use api::machine as v1;
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            crate::project::files_room_tests::rental(&api, "bare", 1, Some(1 << 40));
+            let with_a_card = api.machines.live_frame("bare").unwrap();
+            for (target, input) in [("qwen3/ask", serde_json::json!({"prompt": "Hi"})), ("flux.3-klein/image", serde_json::json!({"prompt": "A cat"}))] {
+                let ask = RunRequest {
+                    target: target.into(), on: vec![super::On::Machine("bare".into())], project: Some(id.clone()), no_enhance: true,
+                    input: input.as_object().cloned(), ..Default::default()
+                };
+                let mut code = async |frame: &v1::StatusFrame| {
+                    api.machines.stream_test_frame("bare", frame.clone());
+                    super::prepare(&api, target, &ask, super::For::Run).await.map(drop).map_err(|refused| (refused.code.clone(), refused.message.clone()))
+                };
+                let refused = code(&v1::StatusFrame { gpus: vec![], serving_gpus: 0, ..with_a_card.clone() }).await.unwrap_err();
+                assert_eq!((refused.0.as_str(), refused.1.as_str()), ("machine_no_gpu", "bare has no GPU, and this needs one: run it on a new rental."), "{target}");
+                assert_eq!(code(&with_a_card).await, Ok(()), "{target}");
+            }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// Somebody whose driver is too old was told that they have no GPU, and to rent one. A new driver costs nothing.
+    #[test]
+    fn a_driver_that_is_too_old_is_named_and_no_rental() {
+        use api::machine as v1;
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            crate::project::files_room_tests::rental(&api, "bare", 1, Some(1 << 40));
+            let with_a_card = api.machines.live_frame("bare").unwrap();
+            let node = v1::NodeStatus { gpu_problems: vec![platform::gpu::below_floor("535.54").unwrap()], ..with_a_card.node.clone() };
+            let old = v1::StatusFrame { node, gpus: vec![], serving_gpus: 0, ..with_a_card };
+            // Named, and as the only machine of a run that names none.
+            for (machine, on) in [("bare", vec![super::On::Machine("bare".into())]), ("local", vec![])] {
+                api.machines.stream_test_frame(machine, old.clone());
+                let ask = RunRequest {
+                    target: "qwen3/ask".into(), on, project: Some(id.clone()), no_enhance: true,
+                    input: serde_json::json!({"prompt": "Hi"}).as_object().cloned(), ..Default::default()
+                };
+                let refused = super::prepare(&api, machine, &ask, super::For::Run).await.map(drop).unwrap_err();
+                let here = if machine == "local" { "This computer" } else { machine };
+                let says = format!("{here} can't use its GPU: the NVIDIA driver 535.54 is too old, update it to {} or newer.", platform::gpu::DRIVER_FLOOR);
+                assert_eq!((refused.code.as_str(), refused.message.as_str()), ("machine_gpu_unusable", says.as_str()));
+                assert!(!serde_json::to_string(&refused).unwrap().contains("new:"), "{refused:?}");
+            }
             api.down().await.unwrap();
         });
     }

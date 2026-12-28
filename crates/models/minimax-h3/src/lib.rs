@@ -1507,6 +1507,31 @@ mod tests {
         assert!(calculated.iter().flatten().zip(on_a_card.iter().flatten()).all(|(calculated, card): (&u64, &u64)| calculated.abs_diff(*card) <= 4));
     }
 
+    /// W4A8 is INT8 with each weight unpacked first: the same steps are merged, and a step needs no more than room for its largest
+    /// layer on top. `least` checks every plan, whole and by groups of heads.
+    #[test]
+    fn a_step_in_w4a8_is_int8s_and_one_unpacked_layer() {
+        let largest = MinimaxH3Config::fl2va();
+        let largest = WeightEncoding::Int8.device_bytes(&[2 * largest.ffn_dim as usize, largest.hidden_size as usize]).unwrap();
+        for ((four, _, kernel), (eight, ..)) in steps_in(WeightEncoding::W4a8, 124, 0, 8).into_iter().zip(steps(124, 0, 8)) {
+            let merged = |graph: &strassen::exec::graph::OpGraph| {
+                let budget = HardwareBudget { usable_vram_bytes: 60 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
+                let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, PlanSearchPolicy::default(), |node, _| Ok(room_of_its_own(graph, node))).unwrap();
+                let plans = &ladder.primary().unwrap().segment_opts;
+                plans.iter().map(|seg| (seg.plan.fused_mod_quant.clone(), seg.plan.split_linear_in.clone(), seg.plan.swiglu_linear_out.len(), seg.plan.skip_ops.clone())).collect::<Vec<_>>()
+            };
+            let in_eight = merged(&eight);
+            assert!(in_eight.iter().any(|(norms, ..)| !norms.is_empty()));
+            assert_eq!(merged(&four), in_eight);
+            for tight in [false, true] {
+                let (four, eight) = (least(&four, kernel, tight, 60 << 30), least(&eight, kernel, tight, 60 << 30));
+                eprintln!("{kernel}, tight {tight}: {} MiB in W4A8, {} in INT8", four >> 20, eight >> 20);
+                assert!(four <= eight + largest, "{four} against {eight}");
+            }
+            least_in_groups(&four, kernel, 8);
+        }
+    }
+
     /// On a card that has 160 MiB less than it says, where the count leaves the step nothing to spare (cr-741): whole, in 2 or in
     /// 4 groups of heads. It gets through in finer ones, with Sol and without.
     #[test]

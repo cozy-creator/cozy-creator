@@ -111,7 +111,7 @@ pub(super) fn bind(ask: &mut Ask, doc: &Doc, lock: &Lock, board: &Board, walk: &
         .next("cozy run ls"));
     };
     lines.extend(group.iter().map(|take| joined(take)));
-    ask.takes.clear();
+    ask.planned_without(|_| true);
     Ok(group.iter().map(|take| take.key.clone()).collect())
 }
 
@@ -192,11 +192,11 @@ pub(super) fn join(ask: &mut Ask, doc: &Doc, lock: &Lock, board: &Board, walk: &
     let free = |held: &Take, job| goes(job, &held.target, &ask.target) || takes_over(held, &ask.target, stuck);
     let going: Vec<&Take> = going(board, walk).filter(|(held, job)| free(held, *job)).map(|(held, _)| held).collect();
     let (found, mut ids) = (answers(ask, doc, lock, going), vec![]);
-    ask.takes.retain(|take| {
-        let Some(held) = found.get(&take.key) else { return true };
+    ask.planned_without(|take| {
+        let Some(held) = found.get(&take.key) else { return false };
         lines.push(joined(held));
         ids.push(held.key.clone());
-        false
+        true
     });
     ids
 }

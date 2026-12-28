@@ -2168,7 +2168,8 @@ fn verify_segment_opts(
             else {
                 return Ok(());
             };
-            let in_scratch = scratch.is_some_and(|(_, need)| plan.quant_act_scratch_bytes >= need);
+            let unpacks = node_at(op_i)?.op.unpacks().is_some();
+            let in_scratch = !unpacks && scratch.is_some_and(|(_, need)| plan.quant_act_scratch_bytes >= need);
             let results = output_slices
                 .iter()
                 .map(|(v, s)| opt.alias_slice.get(v).copied().unwrap_or(*s));

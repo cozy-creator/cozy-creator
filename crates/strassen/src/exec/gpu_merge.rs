@@ -214,7 +214,7 @@ impl WeightAdapters {
                         merge.int8_one_by_one(d, self.rounding(pass, nth))?;
                     }
                 }
-                WeightEncoding::Fp8 | WeightEncoding::NvFp4 => {
+                WeightEncoding::Fp8 | WeightEncoding::NvFp4 | WeightEncoding::W4a8 => {
                     reject_refit_dora(deltas, self.name())?;
                     merge.quantized(pass)?;
                 }
@@ -308,6 +308,13 @@ impl OnCard {
         let (_, cols) = self.adapters.shape_i32()?;
         let rows = i32::try_from(count).map_err(|_| self.err(crate::Error::Config("too many rows".into())))?;
         let ops = self.cuda.ops();
+        if self.adapters.encoding() == WeightEncoding::W4a8 {
+            // From row `first` on: two codes a byte, a scale for 16 of them, and one for the row.
+            let at = |part: &str, row: usize| self.weight_ptr(self.part(part)? + (first * row) as u64);
+            let (cols_, codebook) = (cols as usize, self.weight_ptr(self.part("codebook")?)?);
+            let parts = (at("weight", cols_ / 2)?, at("group_scale", cols_ / 16)?, at("scale", 4)?);
+            return ops.lora_bake_w4a8(parts.0, parts.1, parts.2, codebook, rows, cols, args, self.stream).map_err(|e| self.err(e));
+        }
         // One byte for each element, except for NVFP4, which is never taken by parts.
         let w = self.weight_ptr(self.part("weight")? + (first * cols as usize) as u64)?;
         let s = self.weight_ptr(self.part("scale")? + (first * 4) as u64)?;

@@ -385,7 +385,7 @@ impl InProcessHost {
             if holder.is_some() {
                 crate::serve::take_over_install_locks(&generations);
             }
-            let origin = crate::origin::Machine::new(store.clone(), layout.cache.as_deref())?;
+            let origin = crate::origin::Machine::with(store.clone(), layout.cache.as_deref(), true)?;
             // Before the sweep: earlier executor scopes are found where this machine's go.
             if mode == ::api::config::MachineMode::Shared {
                 group_apart(&engine);
@@ -446,7 +446,7 @@ impl InProcessHost {
                 .first()
                 .and_then(|gpu| platform::gpu::below_floor(&gpu.driver_version))
             {
-                gpu_problems.push(format!("{why}; until then this machine runs on its CPU"));
+                gpu_problems.push(why);
                 gpus.clear();
             }
             gpu_problems
@@ -3233,6 +3233,17 @@ mod tests {
         drop(records);
         let next = InProcessMachine::boot_local(options()).await.unwrap();
         says("needs_access", format!(" run={}", numbers[2])).await;
+        // A LoRA is asked for by its name; nothing answers, and a moment later that isn't tried again.
+        let runs = next.live().unwrap().runs.clone();
+        let source = crate::hub::Source { origin: origin.clone(), ca_der: None, capability: None };
+        for _ in 0..2 {
+            let named = crate::published::Named { model: format!("{MARK}/lora"), ..Default::default() };
+            let asked = tokio::task::block_in_place(|| runs.publisher.resolve(&runs.service, &source, named, &Default::default(), 0, ""));
+            let (code, why) = asked.unwrap_err();
+            assert!(code == crate::published::NEEDS_CONNECTION && why.contains(MARK), "{code}: {why}");
+        }
+        says("a model needs its Hub", String::new()).await;
+        drop(runs);
         stop(next);
 
         let log = log();

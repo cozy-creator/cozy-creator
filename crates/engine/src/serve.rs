@@ -287,7 +287,7 @@ fn run_machine(
     // The machine's one downloader, held for its life: it reads the datacenter volume before the
     // Hub and fills it. A variable naming no mount point (the volume was not delivered) is none.
     boot.at("cache");
-    let machine = Machine::new(store.clone(), layout.cache.as_deref())?;
+    let machine = Machine::with(store.clone(), layout.cache.as_deref(), lifecycle.is_local())?;
     boot.at("journal");
     // Before the sweep: earlier executor scopes are found where this machine's go.
     if mode == api::config::MachineMode::Shared {
@@ -374,7 +374,7 @@ fn run_machine(
     let (mut gpus, mut gpu_problems, opened) = receipt::gpus(visible_devices.as_deref(), !stuck.is_empty());
     // A driver below CUDA 13.0's floor serves no GPU; the machine stays for CPU work.
     if let Some(why) = gpus.first().and_then(|gpu| platform::gpu::below_floor(&gpu.driver_version)) {
-        gpu_problems.push(format!("{why}; until then this machine runs on its CPU"));
+        gpu_problems.push(why);
         gpus.clear();
     }
     gpu_problems.iter().for_each(|problem| tracing::error!("{problem}"));

@@ -57,8 +57,30 @@ pub(crate) struct Access {
 pub(crate) enum Denied {
     /// For good: the run fails with this.
     Refused(Reason),
-    /// The Hub did not answer: try again.
+    /// The Hub or the machine did not answer: try again.
     Unreachable(String),
+    /// No connection to the Hub came about: try again, but for what this computer runs of what it holds (`Machines::access_here`).
+    NoConnection(String),
+}
+
+impl Denied {
+    /// `error`, a call's to the Hub at `origin`.
+    fn by_hub(origin: &Origin, error: ::api::hub::Error) -> Self {
+        let connected = !matches!(error, ::api::hub::Error::Unreached(_));
+        let error = hub_refusal(origin, error);
+        match error.kind {
+            Kind::Unavailable if connected => Self::Unreachable(error.into_message()),
+            Kind::Unavailable => Self::NoConnection(error.into_message()),
+            _ => refused(error),
+        }
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Refused(reason) => reason.message,
+            Self::Unreachable(message) | Self::NoConnection(message) => message,
+        }
+    }
 }
 
 /// What a Hub says of this computer's account there, read once per device key: a login as
@@ -232,14 +254,7 @@ impl Needs {
         for (model, release) in &self.named_releases {
             requested.entry(model).or_default().push(release);
         }
-        let failure = |error| {
-            let error = hub_refusal(origin, error);
-            if error.kind == Kind::Unavailable {
-                Denied::Unreachable(error.into_message())
-            } else {
-                refused(error)
-            }
-        };
+        let failure = |error| Denied::by_hub(origin, error);
         let known = |model: &str, version: &str| {
             let key = (origin.to_string(), model.to_owned(), version.to_owned());
             lock(&PUBLIC).get(&key).is_some_and(|said| said.elapsed() < PUBLIC_FOR)
@@ -331,6 +346,11 @@ impl Machines {
                 ..Default::default()
             });
         };
+        if run.machine.as_deref() == Some("local") && spec.tensorfs.is_none() {
+            let mut needs = self.needs(&origin, "local", Some(run));
+            needs.add(spec);
+            return Ok(Access { hub: Some(self.access_here(&origin, needs, !destination(spec).is_empty()).await?), providers });
+        }
         let facts = self.hubs.facts(&origin).await?;
         // An explicit endpoint's own TensorFS options get none.
         let capability = match (spec.tensorfs.is_none(), &run.machine) {
@@ -347,6 +367,26 @@ impl Machines {
         })
     }
 
+    /// The Hub access of what this computer's own machine is sent, which may have no network: only what publishes waits for a connection.
+    /// Without one the machine is sent no sign-in, runs what it holds that's public, and says what else is missing. A Hub that's reached
+    /// but busy is waited for: only it can say what a sign-in reads.
+    async fn access_here(&self, origin: &Origin, needs: Needs, publishes: bool) -> Result<v1::HubAccess, Denied> {
+        let signed = async {
+            let facts = self.hubs.facts(origin).await?;
+            let capability = self.sign_capability(origin, &facts, "local", needs).await?;
+            Ok(v1::HubAccess { origin: facts.reads, ca_der: facts.ca_der, capability })
+        };
+        match signed.await {
+            Err(Denied::NoConnection(why)) if !publishes => {
+                tracing::info!("what runs here goes without a sign-in: {why}");
+                let facts = lock(&self.hubs.facts).get(origin).cloned();
+                let (origin, ca_der) = facts.map_or_else(|| (origin.to_string(), vec![]), |facts| (facts.reads, facts.ca_der));
+                Ok(v1::HubAccess { origin, ca_der, ..Default::default() })
+            }
+            signed => signed,
+        }
+    }
+
     /// The Hub access a machine's list (`PUT /v1/upcoming`, `/v1/prepare`) of `specs` at `hub` carries: what this computer's
     /// unsettled runs there and they read, signed for its workload key; signed out, the Hub's origin alone, as a run's.
     pub(crate) async fn list_access(&self, hub: &str, machine: &str, specs: &[v1::RunSpec]) -> Result<Option<v1::HubAccess>, String> {
@@ -357,14 +397,14 @@ impl Machines {
         if self.hubs.client(&origin).is_err() {
             return Ok(Some(v1::HubAccess { origin: origin.to_string(), ..Default::default() }));
         }
-        let denied = |denied: Denied| match denied {
-            Denied::Refused(reason) => reason.message,
-            Denied::Unreachable(message) => message,
-        };
-        let facts = self.hubs.facts(&origin).await.map_err(denied)?;
         let mut needs = self.needs(&origin, machine, None);
         specs.iter().for_each(|spec| needs.add(spec));
-        let capability = self.sign_capability(&origin, &facts, machine, needs).await.map_err(denied)?;
+        if machine == "local" {
+            let publishes = specs.iter().any(|spec| !destination(spec).is_empty());
+            return self.access_here(&origin, needs, publishes).await.map(Some).map_err(Denied::message);
+        }
+        let facts = self.hubs.facts(&origin).await.map_err(Denied::message)?;
+        let capability = self.sign_capability(&origin, &facts, machine, needs).await.map_err(Denied::message)?;
         Ok(Some(v1::HubAccess { origin: facts.reads, ca_der: facts.ca_der, capability }))
     }
 
@@ -528,17 +568,7 @@ impl Hubs {
     /// This computer's account at `origin` and where machines read it: read once per device
     /// key, so a login, logout or account switch is seen at the next run with no Hub read.
     pub(crate) async fn facts(&self, origin: &Origin) -> Result<Facts, Denied> {
-        self.facts_of(origin)
-            .await
-            .map_err(|error| match error.kind {
-                Kind::Unavailable => Denied::Unreachable(error.into_message()),
-                _ => refused(error),
-            })
-    }
-
-    /// `facts`, refused in the Hub's own words.
-    async fn facts_of(&self, origin: &Origin) -> Result<Facts, Error> {
-        let client = self.client(origin)?;
+        let client = self.client(origin).map_err(refused)?;
         let Credential::User(session) = client.credential() else {
             unreachable!("a signed-in client speaks as its user")
         };
@@ -549,7 +579,7 @@ impl Hubs {
         {
             return Ok(facts.clone());
         }
-        let hub = |error| hub_refusal(origin, error);
+        let hub = |error| Denied::by_hub(origin, error);
         let account = client.get_current_account().await.map_err(hub)?;
         let environment = client
             .get_execution_environment()
@@ -762,6 +792,61 @@ mod provider_tests {
             let sent = sent.providers.as_ref().map(|sent| (sent.huggingface.as_str(), sent.civitai.as_str()));
             assert_eq!(sent, given, "{machine:?}: {:?} {:?}", spec.models, spec.payload);
         }
+    }
+}
+
+#[cfg(test)]
+mod here_tests {
+    use super::*;
+
+    /// Signed in, with no network: a run here waited for its account's facts for as long as there was none. A Hub that answers that
+    /// it's busy is waited for as before, or a private model's run would go without the sign-in that reads it.
+    #[tokio::test]
+    async fn a_run_on_this_computer_waits_for_no_network() {
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy = format!("http://{}", listen.local_addr().unwrap());
+        let answer = || async { (axum::http::StatusCode::SERVICE_UNAVAILABLE, "deploying") };
+        let serving = tokio::spawn(async move { axum::serve(listen, axum::Router::new().fallback(answer)).await.unwrap() });
+        let access = |hub: String, publishes| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let home = platform::paths::Home::under(dir.path());
+            home.open().unwrap();
+            let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+            let hub = Origin::parse(&hub).unwrap();
+            crate::runs::tests::signed_in(&home, &hub);
+            let config = ::api::config::Config { hub_url: hub.clone(), ..Default::default() };
+            let machines = Machines::start_with_resume(calcifer, home, dir.path(), &config, false);
+            let mut needs = Needs::default();
+            let model = v1::ModelChoice { model: "author/model".into(), release: "1.0.0".into(), ..Default::default() };
+            needs.add(&v1::RunSpec { models: vec![model], ..Default::default() });
+            machines.access_here(&hub, needs, publishes).await
+        };
+        let none = "https://nobody-at-home.invalid";
+        let sent = access(none.into(), false).await.unwrap_or_else(|denied| panic!("{}", denied.message()));
+        assert_eq!((sent.origin.as_str(), sent.capability.as_str()), (none, ""));
+        assert!(matches!(access(none.into(), true).await, Err(Denied::NoConnection(_))), "a publish waits");
+        assert!(matches!(access(busy, false).await, Err(Denied::Unreachable(_))));
+        serving.abort();
+    }
+
+    /// Another call that just found no network doesn't hold up the end of a rental, which bills until its Hub hears of it.
+    #[tokio::test]
+    async fn the_end_of_a_rental_is_asked_for_right_after_a_failed_connection() {
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+        let answer = || async { axum::http::StatusCode::SERVICE_UNAVAILABLE };
+        let serving = tokio::spawn(async move { axum::serve(listen, axum::Router::new().fallback(answer)).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        crate::runs::tests::signed_in(&home, &hub);
+        let hubs = Hubs::new(&home, hub.clone());
+        tensorfs::fetch::unreached(hub.as_str(), true);
+        let others = hubs.client(&hub).unwrap().release_rental("rental-1", false).await;
+        assert!(matches!(others, Err(::api::hub::Error::Unreached(_))));
+        let ends = hubs.insisting(&hub).unwrap().release_rental("rental-1", false).await;
+        assert!(matches!(ends, Err(::api::hub::Error::Hub { status: 503, .. })));
+        serving.abort();
     }
 }
 

@@ -1063,6 +1063,14 @@ impl Client {
             // startup opening many projects or migrating DB at 60 s (`START_DEADLINE` deleted).
             if reported.elapsed() >= REPORT {
                 reported = Instant::now();
+                // Its manager knows of an end that left no refusal: a crash, a kill.
+                if started_service
+                    && self.lock_free()
+                    && let Some(how) = services.ended(&spec)
+                {
+                    let said = format!("Calcifer ended before startup completed: {how}");
+                    return Err(refusal(&refused).unwrap_or_else(|| Error::new(Kind::Unavailable, "calcifer_start_failed", said).next("cozy machine logs local calcifer")));
+                }
                 self.say(&format!(
                     "waiting for Calcifer to start ({}s so far); `cozy machine logs local calcifer` shows what it is doing",
                     began.elapsed().as_secs()

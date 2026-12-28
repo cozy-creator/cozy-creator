@@ -4965,11 +4965,12 @@ mod model_need_tests {
         let (other, runs_here) = ("cozy.qwen4_hf.mm/1", "cozy.qwen4.lm/1");
         // Two whose experts Cozy stored otherwise before 0.1.0.
         let (apart, from_a_gguf) = ("cozy.qwen3_5.lm/1", "cozy.qwen3_5_moe.lm/1");
-        let releases: [(&str, &[(&str, &str, bool)]); 10] = [
+        let releases: [(&str, &[(&str, &str, bool)]); 12] = [
             ("1.0", &[("model", other, true)]), ("2.0", &[("model", runs_here, true)]), ("3.0", &[("model", "cozy.unrecognized/1", true)]),
             ("4.0", &[("model", "cozy.metadata/1", false), ("text_encoder", runs_here, true)]), ("5.0", &[("model", other, true), ("text_encoder", runs_here, true)]),
             ("6.0", &[("model", other, true), ("mmproj", "cozy.qwen3_vl.vision/1", true)]), ("7.0", &[("model", other, true), ("text_encoder", runs_here, true)]),
             ("8.0", &[("model", apart, true)]), ("9.0", &[("model", apart, true), ("text_encoder", runs_here, true)]), ("10.0", &[("model", from_a_gguf, true)]),
+            ("11.0", &[("model", "cozy.qwen5.lm/1", true)]), ("12.0", &[("model", "cozy.qwen5.lm/1", true), ("mmproj", "cozy.qwen3_vl.vision/1", true)]),
         ];
         let [(header, weights), ..] = releases.map(|(release, parts)| {
             let weights = hub.put_bytes(release.repeat(4096).get(..4096).unwrap().as_bytes()).unwrap();
@@ -5006,6 +5007,11 @@ mod model_need_tests {
         assert!(refused.message.starts_with(says) && refused.message.ends_with(" instead"), "{}", refused.message);
         let store = runs.publisher.store();
         assert!(store.holds(&header) && !store.holds(&weights));
+        // A language model of a kind that this version doesn't know may run in a newer one.
+        for release in ["11.0", "12.0"] {
+            let refused = ask(release, &[]).unwrap_err().message;
+            assert!(refused.contains(" here. A newer Cozy may run it (`cozy update`). Take openuncensored/qwen4-"), "{refused}");
+        }
         ask("2.0", &[]).unwrap();
         ask("3.0", &[]).unwrap();
         // Only parts with weights count. Qwen4's chat takes whichever part it can load, unless the person names one; Qwen3's takes `model`.
