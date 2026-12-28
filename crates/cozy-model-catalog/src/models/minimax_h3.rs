@@ -693,7 +693,7 @@ pub struct GenerateInput {
     pub first_frame: Option<StagedMedia>,
     #[cozy(staged_media(image))]
     pub last_frame: Option<StagedMedia>,
-    #[cozy(default, hidden, max_length = 16, type_json = "{\"list\":{\"fields\":[{\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"constraints\":{\"ge\":0},\"name\":\"at_s\",\"type\":\"float\"}]}}", extra_json = "{\"label\":\"Keyframes\",\"description\":\"Pictures the video shows at moments of their own, each with its seconds from the start: it moves towards each one and on from it. The first and last frame are such pictures too, with a field each. For one shot of up to 15 seconds.\"}")]
+    #[cozy(default, hidden, max_length = 16, type_json = "{\"list\":{\"fields\":[{\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"constraints\":{\"ge\":0},\"name\":\"at_s\",\"type\":\"float\"}]}}", extra_json = "{\"label\":\"Keyframes\",\"description\":\"Pictures the video shows at moments of their own, each with its seconds from the start, in a pickup from the start of the new part: it moves towards each one and on from it. The first and last frame are such pictures too, with a field each. For one shot of up to 15 seconds.\"}")]
     pub keyframes: Vec<H3KeyframeInput>,
     #[cozy(default = true)]
     pub turbo: bool,

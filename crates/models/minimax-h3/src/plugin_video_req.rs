@@ -126,16 +126,18 @@ impl PinnedPicture {
         }
     }
 
-    /// `keyframes` by their times in a video of `frames`, which begins after `carried` frames of the take it goes on from. Each by its
-    /// number, also one at an end: that a request has any means Ref2VA, and `GENERATE_CALLS` brings its model by that alone.
+    /// `keyframes` by their times in a video that really has `frames`, the first `carried` of them from the take it goes on from. Each by
+    /// its number, also one at an end: that a request has any means Ref2VA, and `GENERATE_CALLS` brings its model by that alone.
     fn at_times(keyframes: &[H3KeyframeInput], frames: u32, carried: u32) -> ModelResult<Vec<Self>> {
+        let last = frames.saturating_sub(1 + carried);
         keyframes.iter().enumerate().map(|(n, keyframe)| {
-            let frame = carried + (keyframe.at_s * f64::from(H3_FPS)).round() as u32;
-            if frame >= frames {
-                let most = f64::from(frames - 1 - carried) / f64::from(H3_FPS);
-                return Err(ModelError::InvalidInput(format!("`keyframes[{n}].at_s`: {} s is past the video's last picture, at {most:.2} s", keyframe.at_s)));
+            let frame = (keyframe.at_s * f64::from(H3_FPS)).round();
+            if frame > f64::from(last) {
+                let part = if carried > 0 { "new part" } else { "video" };
+                let most = f64::from(last) / f64::from(H3_FPS);
+                return Err(ModelError::InvalidInput(format!("`keyframes[{n}].at_s`: {} s is past the {part}'s last picture, at {most:.2} s", keyframe.at_s)));
             }
-            Ok(Self { at: KeyframeAnchor::At(frame), picture: MediaSource::from_staged_media(&format!("keyframes[{n}].image"), &keyframe.image) })
+            Ok(Self { at: KeyframeAnchor::At(carried + frame as u32), picture: MediaSource::from_staged_media(&format!("keyframes[{n}].image"), &keyframe.image) })
         }).collect()
     }
 }
@@ -272,6 +274,16 @@ impl PickupRequest {
     /// How many of `there` frames before the pickup are carried in; `None` if they're fewer than H3 can carry.
     pub(crate) fn frames_carried(&self, there: usize) -> Option<u32> {
         CONTEXT_FRAMES.into_iter().filter(|&c| c <= self.carry_frames && c as usize <= there).max()
+    }
+
+    /// How many come from the take's video.
+    pub(crate) fn frames_from_video(&self) -> u32 {
+        self.frames_carried(self.frames_before()).unwrap_or(CONTEXT_FRAMES[0])
+    }
+
+    /// How many the new part begins after: its `latents` hold them, or they come from the take's video.
+    fn frames_at_its_start(&self, latents: bool) -> u32 {
+        if self.take_video.is_none() || (latents && CONTEXT_FRAMES.contains(&self.carry_frames)) { self.carry_frames } else { self.frames_from_video() }
     }
 
     /// Whether a take's latents hold its picture at the size the pickup works at. Sound that they lack, as an edit's that keeps
@@ -878,9 +890,12 @@ fn build_standard_h3_request(mut plan: StandardH3Plan<'_>) -> ModelResult<Minima
         guide_video.as_ref(),
         &mut warnings,
     )?;
-    let carried = plan.pickup.as_ref().map_or(0, |pickup| pickup.carry_frames);
-    plan.keyframes.extend(PinnedPicture::at_times(plan.timed_keyframes, num_frames, carried)?);
-    if (1..plan.keyframes.len()).any(|n| plan.keyframes[..n].iter().any(|earlier| earlier.frame(num_frames) == plan.keyframes[n].frame(num_frames))) {
+    let carried = plan.pickup.as_ref().map_or(0, |pickup| pickup.frames_at_its_start(plan.continuation.is_some()));
+    // A clip that's edited says how long the video is.
+    let clip = guide_video.as_ref().filter(|_| plan.retake.is_none());
+    let frames = clip.map_or(num_frames, |clip| H3GuideWindow::resolve(num_frames, clip.video_frames_at_24fps(), false).target_frames);
+    plan.keyframes.extend(PinnedPicture::at_times(plan.timed_keyframes, frames, carried)?);
+    if (1..plan.keyframes.len()).any(|n| plan.keyframes[..n].iter().any(|earlier| earlier.frame(frames) == plan.keyframes[n].frame(frames))) {
         return Err(ModelError::InvalidInput("two pictures are pinned to the same moment: `keyframes`, `first_frame` and `last_frame` count together".into()));
     }
 
@@ -2901,6 +2916,40 @@ mod tests {
         assert!(asked(json!([{ "image": "door_img", "at_s": 9 }])).unwrap_err().contains("past the video's last picture, at 5.12 s"));
         assert_eq!(asked(json!([{ "image": "door_img", "at_s": 0 }])).unwrap().target_trunk(), MinimaxH3Variant::Ref2va);
         assert_eq!(asked(json!([])).unwrap().target_trunk(), MinimaxH3Variant::Fl2va);
+    }
+
+    /// By the length and the carried frames that the video really has: a clip to edit may be shorter than what's asked for, and a take may
+    /// have fewer frames before the pickup than are asked for.
+    #[test]
+    fn a_picture_with_a_time_goes_by_the_videos_real_length() {
+        use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs};
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mp4");
+        let mut writer = Mp4StreamWriter::start(Mp4StreamWriterConfig::new(&clip, 64, 64).with_fps(24), None).unwrap();
+        writer.push_rgb8_chunk(&vec![90; 64 * 64 * 3 * 124], 124).unwrap();
+        writer.finish().unwrap();
+        let asked = |mut wire: serde_json::Value, at_s: f64| {
+            wire["keyframes"] = json!([{ "image": "door_img", "at_s": at_s }]);
+            let mut input = GenerateInput::from_wire_value(wire).unwrap();
+            let staged = StagedInputs::new()
+                .with(ResolvedStagedMedia::from_path("clip", MediaKind::Video, clip.clone()))
+                .with(ResolvedStagedMedia::from_path("door_img", MediaKind::Image, dir.path().join("door.png")));
+            input.resolve_staged(&staged).unwrap();
+            match prepare_generate_request(&input, (None, None)) {
+                Ok(MinimaxH3PreparedRequest::Standard(req)) => Ok(req.keyframes[0].at),
+                Ok(_) => unreachable!(),
+                Err(refused) => Err(refused.to_string()),
+            }
+        };
+        // Ten seconds are asked for, and the clip has 124 frames.
+        let edit = json!({ "prompt": { "text": "The door of <Plate> is red.", "references": [{ "key": "Plate", "type": "video", "file": "clip", "role": "edit" }] }, "duration_s": 10 });
+        assert_eq!(asked(edit.clone(), 5.0).unwrap(), KeyframeAnchor::At(120));
+        assert!(asked(edit, 8.0).unwrap_err().contains("past the video's last picture, at 5.12 s"));
+        // 56 are to be carried in: before frame 30 there are 22 that H3 can take, before 60 all of them.
+        let pickup = |out_frame: u32| json!({ "prompt": "She goes on.", "duration_s": 5, "carried_frames": 56, "pickup": { "take": { "type": "video", "file": "clip", "own": true }, "out_frame": out_frame } });
+        assert_eq!(asked(pickup(30), 2.0).unwrap(), KeyframeAnchor::At(22 + 48));
+        assert_eq!(asked(pickup(60), 2.0).unwrap(), KeyframeAnchor::At(56 + 48));
+        assert!(asked(pickup(60), 1e9).unwrap_err().contains("past the new part's last picture"));
     }
 
     /// One turn, pinned to its picture at both ends, under its caption alone. Its sound is computed with it: without that the picture is another.

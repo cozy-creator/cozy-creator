@@ -10,7 +10,7 @@ use super::av_context::read_media_raw_bytes;
 use super::{h3_vae_latent_pixel_ranges, invalid_op};
 use super::upscale::resolve_upscale_draft_hw;
 use crate::continuation::{
-    AVContext, CONTEXT_FRAMES, RETAKE_PREFIX_FRAMES, RETAKE_SUFFIX_FRAMES, RetakePlan,
+    AVContext, RETAKE_PREFIX_FRAMES, RETAKE_SUFFIX_FRAMES, RetakePlan,
 };
 use crate::orbit::ORBIT_GENERATED_FRAMES;
 use crate::plugin_video_req::{
@@ -233,7 +233,7 @@ impl MinimaxH3Request {
             }
             (None, Some(redo), _) => taken(redo.prefix_frames),
             (None, None, Some(pickup)) if pickup.take_video.is_some() => {
-                taken(pickup.frames_carried(pickup.frames_before()).unwrap_or(CONTEXT_FRAMES[0]))
+                taken(pickup.frames_from_video())
             }
             _ => 0,
         };
