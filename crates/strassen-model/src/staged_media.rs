@@ -6,8 +6,15 @@ use std::path::{Path, PathBuf};
 use cozy_plugin_spec::{MediaKind, PromptInput, StagedMedia};
 use serde_json::{Value, json};
 use strassen::prelude::{AuthorError, AuthorResult, EncodedVideoOutput, RationalFps, Request, Video};
+use strassen_media::aspect::{
+    ResolutionTier, fit_video_canvas, fit_video_canvas_by_area, parse_reduced_aspect_ratio,
+};
+use strassen_media::async_mux::ThreadedMp4Muxer;
+use strassen_media::image::RgbImage;
+use strassen_media::mux::DecodedAudioStereoF32;
 
-use crate::{ModelError, Result, WORK_DIR_RESOURCE_KEY};
+use crate::weights::WORK_DIR_RESOURCE_KEY;
+use crate::{ModelError, Result, media_err};
 
 pub fn staged_image_path(media: &StagedMedia) -> Result<&Path> {
     let resolved = media.resolved().ok_or_else(|| {
@@ -73,7 +80,7 @@ pub fn staged_media_digest(media: &StagedMedia) -> String {
 }
 
 /// Decode a `"sha256:<64 hex>"` or bare 64-character hex string into raw 32-byte SHA-256 digest bytes.
-pub fn parse_sha256_bytes(raw: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_sha256_bytes(raw: &str) -> Option<[u8; 32]> {
     let trimmed = raw.trim();
     let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
     if hex.len() != 64 || !hex.is_ascii() {
@@ -307,6 +314,201 @@ pub fn emit_mp4_video(
     })
 }
 
+/// Probed source video geometry resolved during VSR prepare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbedVideoUpscaleSource {
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: Option<u64>,
+    pub canvas: (usize, usize),
+    pub is_bypass: bool,
+}
+
+/// Parsed `(resolution, aspect_ratio)` and optional probed source metadata for VSR prepare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoUpscalePrepare {
+    pub resolution: ResolutionTier,
+    pub aspect_ratio: Option<(u32, u32)>,
+    pub probed: Option<ProbedVideoUpscaleSource>,
+}
+
+fn fit_upscale_canvas(
+    w: usize,
+    h: usize,
+    res: ResolutionTier,
+    ar: Option<(u32, u32)>,
+    fit_by_area: bool,
+) -> strassen_media::Result<((usize, usize), (usize, usize))> {
+    if fit_by_area {
+        fit_video_canvas_by_area(w, h, res, ar)
+    } else {
+        fit_video_canvas(w, h, res, ar)
+    }
+}
+
+/// Parse `(resolution, aspect_ratio)` and probe an optional resolved staged video header + fitted
+/// canvas geometry (`fit_by_area = true` preserves total pixel area for SeedVR2).
+pub fn probe_video_upscale_prepare(
+    model_name: &str,
+    video: &StagedMedia,
+    resolution_raw: &str,
+    default_if_empty: Option<ResolutionTier>,
+    aspect_ratio_raw: Option<&str>,
+    fit_by_area: bool,
+) -> Result<VideoUpscalePrepare> {
+    let resolution = if resolution_raw.trim().is_empty() && default_if_empty.is_some() {
+        default_if_empty.unwrap()
+    } else {
+        ResolutionTier::parse(resolution_raw).ok_or_else(|| {
+            ModelError::InvalidInput(format!(
+                "unsupported {model_name} `resolution` {resolution_raw:?} (expected `1080p`, `1440p`, or `2160p`)"
+            ))
+        })?
+    };
+    let aspect_ratio = aspect_ratio_raw
+        .map(|ar| {
+            parse_reduced_aspect_ratio(ar, 0.25, 4.0)
+                .map_err(|e| ModelError::InvalidInput(format!("invalid {model_name} `aspect_ratio`: {e}")))
+        })
+        .transpose()?
+        .flatten();
+    let probed = video
+        .resolved()
+        .and_then(|r| r.path())
+        .and_then(|p| strassen_media::mux::Mp4Reader::probe(p).ok())
+        .filter(|p| p.width > 0 && p.height > 0)
+        .and_then(|p| {
+            let (fitted, canvas) =
+                fit_upscale_canvas(p.width as usize, p.height as usize, resolution, aspect_ratio, fit_by_area).ok()?;
+            let frame_count = p.frame_count.filter(|&n| n > 0).or_else(|| {
+                let (dur, fps) = (p.duration_secs.filter(|d| d.is_finite() && *d > 0.0)?, p.fps());
+                (fps.is_finite() && fps > 0.0).then(|| (dur * fps).round().max(1.0) as u64)
+            });
+            let is_bypass = fitted.0 <= p.width as usize && fitted.1 <= p.height as usize && canvas == fitted;
+            Some(ProbedVideoUpscaleSource { width: p.width, height: p.height, frame_count, canvas, is_bypass })
+        });
+    Ok(VideoUpscalePrepare { resolution, aspect_ratio, probed })
+}
+
+/// What [`run_streaming_video_mp4`] has to know of the source. The model reads its frames itself, all at once or as it gets to them:
+/// a minute at 1080p is 9 GB.
+pub struct VideoUpscaleSource<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub fps: f64,
+    pub fps_rational: Option<(u32, u32)>,
+    /// `None` where nobody knows how long the picture is. Its sound isn't cut then.
+    pub frames: Option<usize>,
+    pub audio: Option<&'a DecodedAudioStereoF32>,
+}
+
+/// Configuration for [`run_streaming_video_mp4`].
+pub struct VideoUpscaleMuxConfig<'a> {
+    pub model_name: &'a str,
+    pub resolution: ResolutionTier,
+    pub aspect_ratio: Option<(u32, u32)>,
+    pub fit_by_area: bool,
+    pub allow_bypass: bool,
+    pub mux_queue_frames: usize,
+    pub seed: u64,
+}
+
+/// Round odd frame dimensions up to even H.264 `yuv420p`-safe dimensions and symmetrically pad
+/// `frame_data` when needed (used on the re-encode fallback path for odd-dimension non-MP4 inputs).
+pub fn pad_odd_bypass_rgb8(
+    frame_data: Vec<u8>,
+    src_w: usize,
+    src_h: usize,
+    dst_w: u32,
+    dst_h: u32,
+) -> AuthorResult<Vec<u8>> {
+    if src_w == dst_w as usize && src_h == dst_h as usize {
+        return Ok(frame_data);
+    }
+    strassen_media::resize::pad_rgb8(
+        &frame_data,
+        (src_w as u32, src_h as u32),
+        (dst_w, dst_h),
+        (0, 0),
+        strassen_media::resize::PadMode::Symmetric,
+    )
+    .map_err(media_err)
+}
+
+/// Run an overlapped [`ThreadedMp4Muxer`] fed via `push_frame`, finalize the MP4 (recording `video.frame0`/`video.frame_last` taps
+/// when active), and emit [`Video`].
+pub async fn run_streaming_video_mp4<'r, F>(
+    req: &mut Request<'r>,
+    source: VideoUpscaleSource<'_>,
+    cfg: VideoUpscaleMuxConfig<'_>,
+    produce: F,
+) -> AuthorResult<Video>
+where
+    F: AsyncFnOnce(
+        &mut Request<'r>,
+        &mut dyn FnMut(RgbImage) -> AuthorResult<()>,
+    ) -> AuthorResult<BTreeMap<String, Value>>,
+{
+    let (src_w, src_h) = (source.width, source.height);
+    let (fitted, canvas) =
+        fit_upscale_canvas(src_w, src_h, cfg.resolution, cfg.aspect_ratio, cfg.fit_by_area)
+            .map_err(media_err)?;
+    let is_bypass = cfg.allow_bypass && fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted;
+    let (out_w, out_h) = if is_bypass {
+        // Re-encode fallback for non-MP4 bypass inputs (e.g. odd-dimension WebM/MOV): round odd
+        // dimensions up to even so H.264 yuv420p mux validation never crashes (`cr-711`).
+        ((src_w + (src_w & 1)) as u32, (src_h + (src_h & 1)) as u32)
+    } else {
+        (canvas.0 as u32, canvas.1 as u32)
+    };
+
+    let mp4_path = resolve_work_dir(req)?.join(format!("{}_out.mp4", cfg.model_name));
+    let mut muxer = ThreadedMp4Muxer::start(
+        &mp4_path,
+        out_w,
+        out_h,
+        source.fps,
+        source.fps_rational,
+        source.frames.unwrap_or(usize::MAX),
+        source.audio,
+        cfg.mux_queue_frames,
+    )
+    .map_err(media_err)?;
+    let (has_audio, exact_fps, taps_enabled) = (muxer.has_audio(), muxer.exact_fps(), req.tap_enabled());
+    let (mut pushed, mut first_tap, mut last_tap) = (0u32, None, None);
+    let mut push_frame = |frame: RgbImage| -> AuthorResult<()> {
+        let (fw, fh) = (frame.width, frame.height);
+        let packed = pad_odd_bypass_rgb8(frame.data, fw, fh, out_w, out_h)?;
+        if taps_enabled {
+            if pushed == 0 {
+                first_tap = Some((out_w as usize, out_h as usize, packed.clone()));
+            }
+            last_tap = Some((out_w as usize, out_h as usize, packed.clone()));
+        }
+        muxer.push_rgb8_frame(packed).map_err(media_err)?;
+        pushed += 1;
+        Ok(())
+    };
+    let mut extra_meta = produce(req, &mut push_frame).await?;
+    drop(push_frame);
+
+    req.check_cancelled()?;
+    req.stage("muxing");
+    let mp4_bytes = muxer.finish_bytes().map_err(media_err)?;
+    req.progress(1, 1, "");
+    for (tag, idx, tap) in [
+        ("video.frame0", 0usize, first_tap),
+        ("video.frame_last", (pushed as usize).saturating_sub(1), last_tap),
+    ] {
+        if let Some((w, h, rgb)) = tap {
+            let vals: Vec<f32> = rgb.iter().map(|&b| f32::from(b) / 255.0).collect();
+            req.tap_host_f32(tag, Some(idx), vec![h, w, 3], &vals);
+        }
+    }
+    extra_meta.entry("resolution".into()).or_insert_with(|| json!(cfg.resolution.as_str()));
+    emit_mp4_video(req, mp4_bytes, out_w, out_h, pushed, exact_fps, source.fps_rational, has_audio, cfg.seed, extra_meta)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,5 +599,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!((one.width, one.height, one.num_frames, one.rgb_frames.len()), (16, 16, 1, 16 * 16 * 3));
+
+        // Shared VSR prepare probes real MP4 dimensions, frame count, and bypass status.
+        let mut media = StagedMedia::new("vid0").unwrap();
+        let mut inputs = StagedInputs::new();
+        inputs.insert(cozy_plugin_spec::ResolvedStagedMedia::from_path(
+            "vid0",
+            MediaKind::Video,
+            clip,
+        ));
+        media.resolve("vid0", MediaKind::Video, &inputs).unwrap();
+        let prep = probe_video_upscale_prepare(
+            "test-vsr",
+            &media,
+            "",
+            Some(ResolutionTier::R1080p),
+            Some("21:9"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(prep.resolution, ResolutionTier::R1080p);
+        assert_eq!(prep.aspect_ratio, Some((7, 3)));
+        let p = prep.probed.expect("probed real MP4");
+        assert_eq!((p.width, p.height, p.frame_count, p.is_bypass), (32, 32, Some(12), false));
+        assert_eq!(p.canvas, (1920, 822));
+        let prep_area = probe_video_upscale_prepare(
+            "test-vsr",
+            &media,
+            "1080p",
+            None,
+            Some("21:9"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(prep_area.probed.expect("probed area").canvas, (2200, 942));
+        assert!(probe_video_upscale_prepare("test-vsr", &media, "bogus", None, None, false).is_err());
     }
 }

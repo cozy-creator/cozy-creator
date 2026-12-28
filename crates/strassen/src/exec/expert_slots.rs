@@ -2,7 +2,8 @@
 //!
 //! All of a layer's experts stay in page-locked RAM. The card has room for `count` of them, one to a slot, behind a
 //! table of who is where and when each slot was last used. A step of up to eight tokens changes the table and copies
-//! what it lacks with two kernels, inside the captured graph (`csrc/custom/moe_expert_slots.cu`). A prompt can pick more
+//! what it lacks with two kernels, inside the captured graph (`csrc/custom/moe_expert_slots.cu`). Where RAM can't be page-locked for
+//! enough layers, a function on the host reads what a step lacks from the model's file, between the two. A prompt can pick more
 //! experts than there are slots, so the table is read back and the prompt planned here, by the same rule, in waves.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +21,29 @@ const SLOT_EXPERT: usize = 0;
 const LAST_USE: usize = 1;
 const EXPERT_SLOT: usize = 2;
 const LISTS: usize = 5;
+
+/// The copies that a step planned are the lists behind those: the experts, and the slots they go to.
+const PLANNED: usize = 3;
+/// How many it planned, in the header.
+const COPIES: usize = 2;
+
+/// Most experts that a captured step can lack in one layer: eight tokens of eight each.
+pub(crate) const MOST_LACKED: usize = 64;
+
+/// The words of the small table with which the copy kernel takes experts from the first pieces of locked RAM, one behind the other.
+pub(crate) const SMALL_TABLE: usize = HEADER + LISTS * MOST_LACKED;
+
+/// The experts that a step planned to copy, by its layer's `table`. `small` gets the table for the copy kernel.
+pub(crate) fn lacked(table: &[i32], experts: usize, small: &mut [i32]) -> Vec<usize> {
+    let n = usize::try_from(table[COPIES]).unwrap_or(0).min(MOST_LACKED);
+    let list = |at: usize| &table[HEADER + at * experts..][..n];
+    small[COPIES] = n as i32;
+    for (i, slot) in list(PLANNED + 1).iter().enumerate() {
+        small[HEADER + PLANNED * MOST_LACKED + i] = i as i32;
+        small[HEADER + (PLANNED + 1) * MOST_LACKED + i] = *slot;
+    }
+    list(PLANNED).iter().map(|&expert| expert as usize).collect()
+}
 
 /// Most experts a layer can have; the kernel plans in shared memory.
 const MAX_EXPERTS: usize = 1024;
@@ -220,6 +244,11 @@ pub(crate) struct ExpertFit {
     pub loaded: bool,
     /// `None` for all experts, or for a card that is too small for the fewest.
     pub slots: Option<SlotLayers>,
+    /// Whether what isn't in the slots is read from the model's file, as RAM can't be page-locked for enough layers. It stays so until
+    /// the model is loaded another time, or other programs give RAM back that was asked for.
+    pub in_file: bool,
+    /// Whether it can be.
+    pub can_read_file: bool,
     chosen: bool,
     /// Whether all experts, or those in the slots, are on the card, rather than streamed with their layers.
     pub resident: bool,
@@ -439,49 +468,55 @@ impl ExpertFit {
         if streamed && self.steps >= self.wait {
             (self.uncounted, self.ram_for) = (self.uncounted / 2, None);
         }
-        let before = self.slots;
+        let before = (self.slots, self.in_file);
         if self.chosen && !come_back && !self.reads_slowly() && self.fits(limits, self.slots, 0) {
             // Also if they were streamed while there was too little room for them.
             self.resident = true;
         } else {
-            let slots = match self.fits(limits, None, SPARE_BYTES_WITH_ALL) {
-                true => None,
-                false => self.slots_that_fit(limits, ram),
+            let (slots, in_file) = match self.fits(limits, None, SPARE_BYTES_WITH_ALL) {
+                true => (None, false),
+                false => self.slots_that_fit(limits, ram).map_or((None, self.chosen && self.in_file), |(slots, in_file)| (Some(slots), in_file)),
             };
             if come_back && !(self.within_answer && self.worth_it(limits, slots)) {
                 return false;
             }
-            self.slots = slots;
+            (self.slots, self.in_file) = (slots, in_file);
             self.resident = self.slots.is_some() || self.fits(limits, None, 0);
             self.chosen = true;
         }
         if streamed && self.resident {
             self.steps = 0;
         }
-        if self.slots != before {
+        let changed = (self.slots, self.in_file) != before;
+        if changed {
             (self.since, self.ask_at, self.copied_before) = (self.steps, self.steps + FIRST_ASKED, None);
         }
-        self.slots != before
+        changed
     }
 
-    fn slots_that_fit(&self, limits: ExpertLimits, mut ram: impl FnMut(&[ExpertLayer]) -> bool) -> Option<SlotLayers> {
+    /// And whether the experts are read from the file.
+    fn slots_that_fit(&self, limits: ExpertLimits, mut ram: impl FnMut(&[ExpertLayer]) -> bool) -> Option<(SlotLayers, bool)> {
         let all = self.layers.len();
         let half = self.layers.iter().map(|layer| layer.experts / 2).max()?.max(self.fewest());
-        let fits = |layers, slots, spare| self.fits(limits, Some(SlotLayers { layers, slots }), spare);
+        let fits = &|layers, slots, spare| self.fits(limits, Some(SlotLayers { layers, slots }), spare);
         // A layer that gets slots later has to be read into page-locked RAM first, 0.1 s each, while somebody waits. So there's
         // room for as much again as the chat grows by now, and for what the driver takes once the model runs.
         let ahead = self.grows.min(SPARE_BYTES) + if self.loaded { 0 } else { BESIDE_BYTES };
         let needed = (1..=all).find(|&layers| fits(layers, half, SPARE_BYTES + ahead)).unwrap_or(all);
-        let needed = needed.min(self.ram_for.unwrap_or(all));
         // Idle weights make way for the experts in RAM, so it is asked for only what the card has room for.
         // The fewest stay even with nothing to spare, and fewer still if they don't fit: streaming is many times slower.
         let least = if matches!(self.reads, Reads::Piece { .. }) { self.fewest() } else { self.bare_least() };
-        let (layers, fewest) = [self.fewest(), least].into_iter().find_map(|fewest| {
-            let mut layers = (1..=needed).rev().take_while(|&layers| fits(layers, fewest, 0));
-            Some((layers.find(|&layers| ram(&self.layers[..layers]))?, fewest))
-        })?;
+        let fitting = |fewest| (1..=needed).rev().take_while(move |&layers| fits(layers, fewest, 0)).map(move |layers| (layers, fewest));
+        let mut fitting = [self.fewest(), least].into_iter().flat_map(fitting);
+        let most = fitting.clone().next()?;
+        // Once they're read from there it stays so: locking all of them would hold up an answer.
+        let stay = self.chosen && self.in_file;
+        let locked = fitting.find(|&(layers, _)| !stay && layers <= self.ram_for.unwrap_or(all) && ram(&self.layers[..layers]));
+        // Reading them from the file takes longer than copying them, but far less than streaming whole layers.
+        let file = || self.can_read_file.then_some((most, true));
+        let ((layers, fewest), in_file) = locked.map(|locked| (locked, false)).or_else(file)?;
         let slots = (fewest..=half).rev().find(|&slots| fits(layers, slots, SPARE_BYTES)).unwrap_or(fewest);
-        Some(SlotLayers { layers, slots })
+        Some((SlotLayers { layers, slots }, in_file))
     }
 
     /// Whether experts can make way for a step of this kind before any weight has to.
@@ -534,7 +569,7 @@ impl ExpertFit {
         (owed, needed): (u64, u64),
         ram: impl FnMut(&[ExpertLayer]) -> bool,
     ) -> bool {
-        let Some(now) = self.slots.filter(|_| self.resident) else { return false };
+        let Some(now) = self.slots.filter(|_| self.resident && !self.in_file) else { return false };
         self.state = state;
         let (mut layers, mut given) = (now.layers, 0);
         // With fewer slots than usual only for what others have to have.
@@ -561,6 +596,13 @@ impl ExpertFit {
         (self.ram_for, self.chosen, self.gave_back) = (None, false, None);
     }
 
+    /// The file can't be used now, as there is no RAM even for its small way. So the layers are streamed, and it's tried again as after
+    /// any lack of memory.
+    pub(crate) fn give_up_file(&mut self) {
+        (self.slots, self.in_file, self.resident, self.steps) = (None, false, false, 0);
+        (self.wait, self.lacked_with) = ((2 * self.wait).clamp(1, MOST_STREAMED), self.state);
+    }
+
     /// How each layer keeps its experts: in these slots, or all on the card.
     pub(crate) fn kept(&self) -> Vec<(&ExpertLayer, Option<ExpertSlots>)> {
         let slots = |i, layer: &ExpertLayer| Some(layer.slots.with_count(self.slots?.of(i, layer.experts)?));
@@ -585,8 +627,10 @@ impl ExpertFit {
     fn fewest_bytes(&self, ram: u64) -> u64 {
         let now = self.slots.map_or(0, |s| s.layers);
         let in_ram = |layers| self.layers.iter().take(layers).map(ExpertLayer::bytes_in_ram).sum::<u64>();
-        let most = self.ram_for.unwrap_or(self.layers.len()).max(now);
-        let layers = (now..=most).rev().find(|&layers| layers == now || in_ram(layers) <= ram).unwrap_or(now);
+        // What RAM has no room for is read from the file.
+        let all = self.layers.len();
+        let most = if self.can_read_file { all } else { self.ram_for.unwrap_or(all).max(now) };
+        let layers = (now..=most).rev().find(|&layers| layers == now || self.can_read_file || in_ram(layers) <= ram).unwrap_or(now);
         self.bytes(Some(SlotLayers { layers, slots: self.fewest() }))
     }
 }
@@ -823,6 +867,24 @@ pub(crate) mod tests {
         Net::record(&[("x", x)], store, |net, xs| net.moe("", xs[0], &moe_of(dim))).unwrap()
     }
 
+    /// Two mixtures whose experts differ in size: the second has twice as wide ones.
+    pub(crate) fn two_mixtures() -> Arc<CheckpointWeightStore> {
+        let store = mixture();
+        insert_mixture_of(&store, "wide", 2 * DIM, WeightEncoding::F32);
+        store
+    }
+
+    /// `store` as [`two_mixtures`] makes it.
+    pub(crate) fn graph_of_two(store: &CheckpointWeightStore, tokens: usize) -> OpGraph {
+        let x = TensorDesc::contiguous(vec![1, tokens, DIM], DType::F32);
+        fn both<'p>(net: &Net<'p>, x: crate::author::Value<'p>) -> crate::author::AuthorResult<crate::author::Value<'p>> {
+            // Not one behind the other: random weights twice over make numbers that are too large.
+            let (first, wide) = (net.moe("", x, &moe_of(DIM))?, net.concat(&[x, x], 2)?);
+            net.concat(&[first, net.slot("wide")?.moe("", wide, &moe_of(2 * DIM))?], 2)
+        }
+        Net::record(&[("x", x)], store, |net, xs| both(net, xs[0])).unwrap()
+    }
+
     #[test]
     fn the_plan_has_room_for_the_slots_and_not_for_all_experts() {
         let whole = graph(&mixture(), 1);
@@ -885,6 +947,86 @@ pub(crate) mod tests {
     /// Page-locked RAM for the experts of so many layers.
     fn ram_for(layers: usize) -> impl FnMut(&[ExpertLayer]) -> bool {
         move |of| of.len() <= layers
+    }
+
+    /// Where RAM can't be page-locked for the fewest layers that do. Not where the card is what's too small.
+    #[test]
+    fn experts_that_ram_has_no_room_for_are_read_from_the_file() {
+        let from_file = |card: u64, ram| {
+            let mut fit = ExpertFit { can_read_file: true, ..qwen4() };
+            fit.choose(card_of(card), GIB / 4, ram_for(ram));
+            (fit.slots.map(|s| (s.layers, s.slots)), fit.in_file, fit.resident)
+        };
+        assert_eq!(from_file(13 * GIB / 2, 40), (Some((40, 26)), false, true), "locked RAM is faster");
+        assert_eq!(from_file(13 * GIB / 2, 39), (Some((39, 16)), false, true), "with fewer slots, too");
+        assert_eq!(from_file(13 * GIB / 2, 30), (Some((40, 26)), true, true));
+        assert_eq!(from_file(15 * GIB, 30), (Some((30, 101)), false, true), "fewer layers do, too");
+        assert_eq!(from_file(15 * GIB, 0), (Some((37, 128)), true, true));
+        assert_eq!(from_file(6 * GIB, 0), (Some((40, 16)), true, true), "a card without room for a tenth");
+        assert_eq!(from_file(5 * GIB, 0), (None, false, false), "nor for what two tokens pick");
+    }
+
+    /// Locking them would hold up an answer, so a choice made anew asks for no RAM: neither when a chat has grown, nor when it's short again.
+    #[test]
+    fn experts_from_the_file_stay_there() {
+        let (mut fit, card) = (ExpertFit { can_read_file: true, ..qwen4() }, card_of(15 * GIB));
+        assert!(fit.choose(card, GIB / 4, ram_for(0)));
+        for state in [3 * GIB, GIB / 4] {
+            assert!(fit.choose(card, state, |_| panic!("asked for RAM")), "{state} bytes");
+            assert!(fit.in_file && fit.resident);
+        }
+        // Nor after a long prompt, read with the layers streamed as the card has no room for a tenth.
+        fit.reads = Reads::Piece { first: true };
+        assert!(fit.choose(card_of(6 * GIB), GIB / 4, |_| panic!("asked for RAM")));
+        assert!(fit.slots.is_none() && !fit.resident);
+        (fit.reads, fit.steps) = (Reads::Words, MOST_STREAMED);
+        fit.prompt_is_read();
+        assert!(fit.choose(card_of(6 * GIB), GIB / 4, |_| panic!("asked for RAM")));
+        assert_eq!((fit.slots, fit.in_file, fit.resident), (Some(SlotLayers { layers: 40, slots: 16 }), true, true));
+    }
+
+    /// Other programs take the RAM of the experts: they go on from the file, in as many slots. That is a change, or the RAM would stay
+    /// locked. And they return.
+    #[test]
+    fn experts_go_on_from_the_file_when_they_give_their_ram_back() {
+        let (mut fit, card, state) = (ExpertFit { can_read_file: true, ..qwen4() }, card_of(13 * GIB / 2), GIB / 4);
+        assert!(fit.choose(card, state, ram_for(40)));
+        let (slots, layer) = (fit.slots, fit.layers[0].bytes_in_ram());
+        assert!(fit.give_back(card, state, (40 * layer, 40 * layer), ram_for(40)));
+        assert_eq!((fit.slots, fit.in_file, fit.resident), (slots, true, true));
+        assert!(!fit.give_back(card, state, (layer, layer), ram_for(40)), "nothing more to give");
+        assert!(!fit.choose(card, state, ram_for(40)), "it stays so by itself");
+        fit.take_back();
+        assert!(fit.choose(card, state, ram_for(40)));
+        assert_eq!((fit.slots, fit.in_file), (slots, false));
+    }
+
+    #[test]
+    fn without_ram_even_for_the_way_from_the_file_layers_are_streamed() {
+        let (mut fit, card) = (ExpertFit { can_read_file: true, ..qwen4() }, card_of(13 * GIB / 2));
+        assert!(fit.choose(card, GIB / 4, ram_for(0)));
+        fit.give_up_file();
+        assert_eq!((fit.slots, fit.in_file, fit.resident), (None, false, false));
+        assert!(!fit.choose(card, GIB / 4, ram_for(0)), "not at once");
+        fit.steps = MOST_STREAMED;
+        assert!(fit.choose(card, GIB / 4, ram_for(0)));
+        assert!(fit.in_file && fit.resident, "later");
+    }
+
+    /// The copy kernel's table names the first pieces instead of the experts, with the slots as they were planned.
+    #[test]
+    fn the_small_table_takes_the_experts_one_behind_the_other() {
+        let mut table = vec![-1i32; HEADER + LISTS * EXPERTS];
+        table[COPIES] = 3;
+        table[HEADER + PLANNED * EXPERTS..][..3].copy_from_slice(&[41, 7, 12]);
+        table[HEADER + (PLANNED + 1) * EXPERTS..][..3].copy_from_slice(&[5, 0, 2]);
+        let mut small = vec![0i32; SMALL_TABLE];
+        assert_eq!(lacked(&table, EXPERTS, &mut small), [41, 7, 12]);
+        assert_eq!(small[COPIES], 3);
+        assert_eq!(small[HEADER + PLANNED * MOST_LACKED..][..3], [0, 1, 2]);
+        assert_eq!(small[HEADER + (PLANNED + 1) * MOST_LACKED..][..3], [5, 0, 2]);
+        table[COPIES] = 0;
+        assert!(lacked(&table, EXPERTS, &mut small).is_empty() && small[COPIES] == 0);
     }
 
     #[test]

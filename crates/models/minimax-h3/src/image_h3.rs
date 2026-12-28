@@ -4,14 +4,18 @@
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use strassen::adapter::AttentionPolicy;
+#[cfg(test)]
 use strassen::author::{ProbeWeightResolver, derive_manifest_from_graphs};
 use strassen::prelude::*;
+#[cfg(test)]
 use strassen::manifest::WeightManifest;
 use tensorfs::format::Component;
 
 use crate::pdd::AdalnTableLayout;
 use crate::ref2va::{GaussianRng, frame_position_grid};
+#[cfg(test)]
 use crate::runner::{
     H3DitBlockSpec, H3PackRun, H3PackedSegment, H3Ref2VaStepSpec, forward_h3_adaln_block_proj,
     forward_h3_adaln_time_embed, forward_h3_ref2va_dit_velocities, forward_h3_token_refiner,
@@ -1124,6 +1128,7 @@ pub async fn encode_h3_image_reference_rgb8(
 /// Derive the single-source-of-truth [`WeightManifest`] for `MiniMaxH3ImageTransformer2DModel`
 /// purely from `Ops::record` using the shared [`forward_h3_ref2va_dit_velocities`] forward pass
 /// (with `fold_norm_weights: false` so `norm1.weight`/`norm2.weight` stay in the derived manifest).
+#[cfg(test)]
 pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<WeightManifest> {
     config.validate()?;
     let probe = ProbeWeightResolver;
