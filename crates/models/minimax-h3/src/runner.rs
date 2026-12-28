@@ -1490,7 +1490,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         let given = [("text", &text_dev_opt), ("clip", &cond_v_dev), ("sound", &cond_a_dev)];
         let inputs: Vec<_> = given.iter().filter_map(|&(name, tensor)| Some((name, tensor.as_ref()?.desc().clone()))).collect();
         let there = given.map(|(_, tensor)| tensor.is_some());
-        let at_once = req.fits_whole(&inputs, |ops, values| {
+        let at_once = req.fits(&inputs, |ops, values| {
             let mut values = values.iter().copied();
             let [text, clip, sound] = there.map(|there| there.then(|| values.next()).flatten());
             Ok(vec![forward_h3_project_static_rows(ops, cfg, &static_runs, DType::Bf16, text, clip, sound, usize::MAX)?])

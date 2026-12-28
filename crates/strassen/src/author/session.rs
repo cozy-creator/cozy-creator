@@ -2160,6 +2160,19 @@ impl AuthorSession {
         Ok(whole.primary()?.peak_total_vram_bytes.saturating_add(ends))
     }
 
+    /// Whether `graph` has room beside the run's tensors, whole or in the pieces that a step without room is cut into: by the count
+    /// and by what other programs leave just now. The run keeps to this answer: if they take more later, it ends unless its steps
+    /// can go finer still.
+    pub(crate) fn fits(&self, graph: &OpGraph) -> AuthorResult<bool> {
+        let now = self.backend.room_for_model().unwrap_or(u64::MAX).saturating_sub(self.kept_beside(graph, 0));
+        let room = self.room_beside(graph, 0).min(now);
+        match self.plans_for(graph, room) {
+            Ok((plans, _)) => Ok(plans.least_bytes()? <= room),
+            Err(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Evict just enough pinned weight slabs to free at least `target_bytes` (evicting auxiliary
     /// non-`"model"` slots first so hot DiT blocks stay resident across warm prompts on 24 GiB GPUs).
     pub fn evict_pinned_to_free_bytes(&mut self, target_bytes: u64) -> u64 {
@@ -2234,11 +2247,15 @@ impl AuthorSession {
         }
     }
 
-    /// What a step of `graph` may take: beside it the card holds the run's tensors, but for the `planned` bytes that its plans
-    /// have themselves, and what the step gives out.
+    /// What the card holds beside a step of `graph`: the run's tensors, but for the `planned` bytes that its plans have
+    /// themselves, and what the step gives out.
+    fn kept_beside(&self, graph: &OpGraph, planned: u64) -> u64 {
+        self.backend.tensor_store().resident_tensor_bytes().saturating_sub(planned) + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs())
+    }
+
+    /// What a step of `graph` may take beside what is [kept](Self::kept_beside).
     fn room_beside(&self, graph: &OpGraph, planned: u64) -> u64 {
-        let kept = self.backend.tensor_store().resident_tensor_bytes().saturating_sub(planned) + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs());
-        let counted = self.backend.limit_for_model().unwrap_or(u64::MAX).min(self.spec.hw_budget.effective_cap_bytes()).saturating_sub(kept);
+        let counted = self.backend.limit_for_model().unwrap_or(u64::MAX).min(self.spec.hw_budget.effective_cap_bytes()).saturating_sub(self.kept_beside(graph, planned));
         counted.saturating_sub(self.miscounted.get(&graph.fingerprint).copied().unwrap_or(0))
     }
 
@@ -2267,8 +2284,12 @@ impl AuthorSession {
 
     /// The plans of `graph` for the room there is, whole or in pieces, and the room for which they are the right ones.
     fn plans_that_fit(&self, graph: &OpGraph, planned: u64) -> Result<(PlanLadder, Range<u64>), PlanError> {
+        self.plans_for(graph, self.room_beside(graph, planned))
+    }
+
+    fn plans_for(&self, graph: &OpGraph, room: u64) -> Result<(PlanLadder, Range<u64>), PlanError> {
         let policy = self.spec.plan_search_policy_for(graph);
-        finer::plans_that_fit(graph, self.room_beside(graph, planned), self.may_go_in_parts, |graph, pieces| {
+        finer::plans_that_fit(graph, room, self.may_go_in_parts, |graph, pieces| {
             let policy = match pieces {
                 Some(pieces) => PlanSearchPolicy { tight: true, over_operands: pieces != Pieces::Heads, ..policy },
                 None => policy,
