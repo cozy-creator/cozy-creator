@@ -130,8 +130,7 @@ mod tests {
         let good = plan(&cut);
         verify_schedule(&cut, &good).unwrap();
         let kept: Vec<ValId> = cut.values.iter().map(|value| value.id).filter(|&value| cut.in_ram(value)).collect();
-        let place = |plan: &mut CompiledPlan, value: ValId, change: &dyn Fn(u64) -> u64| {
-            plan.arena.value_slices.get_mut(&value).unwrap().offset = change(plan.arena.value_slices[&value].offset);
+        let in_steps = |plan: &mut CompiledPlan, value: ValId, change: &dyn Fn(u64) -> u64| {
             for op in &mut plan.schedule {
                 if let ScheduleOp::ComputeNode { input_slices, output_slices, .. } = op {
                     for (_, slice) in input_slices.iter_mut().chain(output_slices).filter(|(at, _)| *at == value) {
@@ -139,6 +138,10 @@ mod tests {
                     }
                 }
             }
+        };
+        let place = |plan: &mut CompiledPlan, value: ValId, change: &dyn Fn(u64) -> u64| {
+            plan.arena.value_slices.get_mut(&value).unwrap().offset = change(plan.arena.value_slices[&value].offset);
+            in_steps(plan, value, change);
         };
 
         let node_of = |op: &ScheduleOp| if let ScheduleOp::ComputeNode { node_id, .. } = op { Some(*node_id) } else { None };
@@ -152,13 +155,17 @@ mod tests {
         place(&mut shared, kept[1], &|_| first);
         assert!(matches!(verify_schedule(&cut, &shared), Err(CheckError::OverlappingArenaSlice { hazard: AliasHazard::War, .. })), "written over what is still to be read");
 
-        let mut beyond = good.clone();
-        place(&mut beyond, kept[0], &|at| at + good.arena.ram_bytes);
-        assert!(matches!(verify_schedule(&cut, &beyond), Err(CheckError::BackingOutOfBounds { .. })), "past the RAM that the plan takes");
+        // Where the plan says it, and also where only the steps do.
+        type Change<'a> = &'a dyn Fn(&mut CompiledPlan, ValId, &dyn Fn(u64) -> u64);
+        for change in [&place as Change, &in_steps] {
+            let mut beyond = good.clone();
+            change(&mut beyond, kept[0], &|at| at + good.arena.ram_bytes);
+            assert!(matches!(verify_schedule(&cut, &beyond), Err(CheckError::BackingOutOfBounds { .. })), "past the RAM that the plan takes");
 
-        let mut on_the_card = good.clone();
-        place(&mut on_the_card, kept[0], &|_| 0);
-        assert!(matches!(verify_schedule(&cut, &on_the_card), Err(CheckError::InvalidVmmReservation { .. })), "kept on the card");
+            let mut on_the_card = good.clone();
+            change(&mut on_the_card, kept[0], &|_| 0);
+            assert!(matches!(verify_schedule(&cut, &on_the_card), Err(CheckError::InvalidVmmReservation { .. })), "kept on the card");
+        }
 
         let mut read_by_others = cut.clone();
         let reader = read_by_others.nodes.iter().position(|node| matches!(node.op, OpKind::FromRam { .. })).unwrap();

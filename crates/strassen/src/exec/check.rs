@@ -322,6 +322,17 @@ fn check_output_in_backing(
     }
 }
 
+/// What waits in RAM lies in the step's own page-locked RAM, within the bytes that the plan takes, and nothing else does.
+fn check_place_in_ram(graph: &OpGraph, plan: &CompiledPlan, val: ValId, slice: &ArenaSlice) -> Result<(), CheckError> {
+    if slice.in_ram().is_some() != graph.in_ram(val) {
+        return Err(CheckError::InvalidVmmReservation { context: format!("{val} is planned in RAM, or elsewhere, and the graph says the other") });
+    }
+    if let Some(at) = slice.in_ram() {
+        check_slice_in_backing(&ArenaSlice { offset: at, ..*slice }, plan.arena.ram_bytes, &format!("{val} in RAM"))?;
+    }
+    Ok(())
+}
+
 /// Only [`OpKind::FromRam`] reads what waits in RAM, and it reads one piece of it. That nobody reads a place there before it's
 /// written, or writes one that is still to be read, is what the check of the arena finds: the places in RAM are compared like
 /// all others, in the order of the computing stream, on which these copies run.
@@ -627,12 +638,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 context: format!("{val_id} is planned in the arena or in place, and the graph says the other"),
             });
         }
-        // What waits in RAM lies in the step's own page-locked RAM, and nothing else does.
-        if slice.in_ram().is_some() != graph.in_ram(val_id) || (graph.in_ram(val_id) && graph.outputs.contains(&val_id)) {
-            return Err(CheckError::InvalidVmmReservation { context: format!("{val_id} is planned in RAM, or elsewhere, and the graph says the other") });
-        }
-        if let Some(at) = slice.in_ram() {
-            check_slice_in_backing(&ArenaSlice { offset: at, ..*slice }, plan.arena.ram_bytes, &format!("{val_id} in RAM"))?;
+        check_place_in_ram(graph, plan, val_id, slice)?;
+        if graph.in_ram(val_id) && graph.outputs.contains(&val_id) {
+            return Err(CheckError::InvalidVmmReservation { context: format!("{val_id} waits in RAM, and the graph gives it out") });
         }
         let _ = check_input_in_backing(
             slice,
@@ -1410,6 +1418,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     });
                 }
                 check_copies_to_and_from_ram(graph, node)?;
+                for (val, slice) in input_slices.iter().chain(output_slices) {
+                    check_place_in_ram(graph, plan, *val, slice)?;
+                }
                 if is_tiled && active_tile.is_none() {
                     return Err(CheckError::InvalidTileSchedule {
                         context: ctx.clone(),
