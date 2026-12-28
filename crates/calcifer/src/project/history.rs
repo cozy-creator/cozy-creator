@@ -540,14 +540,15 @@ impl Named {
 
 /// None: an edit on record is one that only a newer Cozy can read, so what it names can't be told.
 pub(super) fn named(folder: &Folder) -> Result<Option<Named>, Error> {
-    if folder.ops_unread()? {
-        return Ok(None);
-    }
+    if folder.ops_unread()? { Ok(None) } else { Ok(named_by(folder.ops()?)) }
+}
+
+fn named_by(rows: impl IntoIterator<Item = db::OpRow>) -> Option<Named> {
     let mut named = Named::default();
-    for row in folder.ops()? {
+    for row in rows {
         // As it's stored: a field that a newer Cozy added to a change it knows may name a file too.
         named.add("", &Value::String(row.changes.clone()));
-        let Some(entry) = Entry::of(row) else { return Ok(None) };
+        let entry = Entry::of(row)?;
         for change in &entry.changes {
             match change {
                 Change::Asset { before, after, .. } => [before, after].into_iter().flatten().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value)),
@@ -556,7 +557,20 @@ pub(super) fn named(folder: &Folder) -> Result<Option<Named>, Error> {
             }
         }
     }
-    Ok(Some(named))
+    Some(named)
+}
+
+/// The files that `gone`, changes that left the history, named, and that nothing in the project does any more: no edit in `left`, box or draft.
+fn only_in(folder: &Folder, gone: &[Change], left: &[Entry]) -> Result<BTreeSet<String>, Error> {
+    let mut files: BTreeSet<String> = gone.iter().flat_map(super::media_refs::of_change).collect();
+    if files.is_empty() || folder.ops_unread()? {
+        return Ok(BTreeSet::new());
+    }
+    let Some(mut named) = named_by(left.iter().map(Entry::row)) else { return Ok(BTreeSet::new()) };
+    folder.written()?.boxes.iter().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value));
+    super::draft_takes::stored(folder)?.into_iter().for_each(|draft| named.add("", &draft.into()));
+    files.retain(|file| !named.has(file));
+    Ok(files)
 }
 
 /// `changes`, made by `by`, in `entries`: one more entry, or onto what `edits` began, if one did and it stands. The rows that change.
@@ -660,16 +674,18 @@ pub(super) fn documented(folder: &Folder, back: Boxed) -> Result<Boxed, Error> {
 
 /// The history without `ended`, so that neither Undo nor Redo nor the list brings it back: a box with each time it was made, deleted or brought back and
 /// all that was done in it, a take with each time it came and went. An entry of nothing else goes. In the act that ends it; `committed` once that has.
-pub(super) fn without(folder: &Folder, ended: &Gone) -> Result<Vec<Entry>, Error> {
+/// And the files that only these named.
+pub(super) fn without(folder: &Folder, ended: &Gone) -> Result<(Vec<Entry>, BTreeSet<String>), Error> {
     let (of_box, of_take, inside) = match ended {
         Gone::Box { back, .. } => (Some(box_key(&back.name, &back.id)), None, Some(node_scope(&back.id, &back.name))),
         Gone::Take { name, id, number, .. } => (None, Some(take_key(name, id, *number)), None),
     };
     let mut entries = Vec::clone(&book(folder).entries());
-    let (mut rows, mut gone) = (vec![], vec![]);
+    let (mut rows, mut gone, mut out) = (vec![], vec![], vec![]);
     entries.retain_mut(|entry| {
         if inside.as_ref() == Some(&entry.scope) {
             gone.push((entry.uid.clone(), entry.number));
+            out.append(&mut entry.changes);
             return false;
         }
         let is = |held: &Boxed| of_box.as_ref() == Some(&box_key(&held.name, &held.id));
@@ -682,6 +698,7 @@ pub(super) fn without(folder: &Folder, ended: &Gone) -> Result<Vec<Entry>, Error
         let names = |going: bool| -> Vec<String> { entry.changes.iter().filter(|change| matches!(change, Change::Asset { .. }) && goes(change) == going).map(|change| name_key(change.name())).collect() };
         let (going, staying) = (names(true), names(false));
         let was = entry.changes.len();
+        out.extend(entry.changes.iter().filter(|change| goes(change)).cloned());
         entry.changes.retain(|change| match change {
             Change::Card { name, .. } => !going.contains(&name_key(name)) || staying.contains(&name_key(name)),
             change => !goes(change),
@@ -698,7 +715,8 @@ pub(super) fn without(folder: &Folder, ended: &Gone) -> Result<Vec<Entry>, Error
         true
     });
     folder.write_ops(rows, gone)?;
-    Ok(entries)
+    let files = only_in(folder, &out, &entries)?;
+    Ok((entries, files))
 }
 
 /// The entries after the one `uid` names.

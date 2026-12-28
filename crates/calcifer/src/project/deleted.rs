@@ -164,11 +164,12 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, item)): Path<(
         if is.take.is_some() && lock.asset(&is.name).is_some_and(|held| purge::Used::of(folder, &lock).uses(held)) {
             return Err(Error::new(Kind::Conflict, "deleted_in_use", format!("A render that waits or runs may still read {}. Delete it once that's over.", is.name)));
         }
+        let (entries, files) = history::without(folder, &of.gone)?;
         folder.update_lock(|lock| match &of.gone {
-            Gone::Box { back, .. } => lock.end(&back.name, &back.id, ended),
+            Gone::Box { back, .. } => lock.end(&back.name, &back.id, files, ended),
             Gone::Take { .. } => lock.end_take(&is.name, is.take.unwrap_or_default(), ended),
         })?;
-        history::without(folder, &of.gone)
+        Ok(entries)
     });
     history::committed(folder, Some(entries.map_err(Refusal)?));
     purge::deleted(&project.id, now_ms());

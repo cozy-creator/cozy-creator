@@ -1,5 +1,5 @@
 //! Keep project-owned references independently of their original boxes.
-use super::{Doc, Lock, Value, folder, written::Boxed};
+use super::{Doc, Lock, Value, folder, history::Change, written::Boxed};
 use std::collections::BTreeSet;
 
 fn digests<'a>(character: Option<&'a Value>, timeline: Option<&'a Value>) -> impl Iterator<Item = &'a str> {
@@ -32,6 +32,19 @@ fn digests<'a>(character: Option<&'a Value>, timeline: Option<&'a Value>) -> imp
 
 pub(super) fn of_box(held: &Boxed) -> BTreeSet<String> {
     digests(held.get("character"), held.get(super::format::VIDEO_TIMELINE)).map(str::to_owned).collect()
+}
+
+/// The files that its box named itself before or after `change`.
+pub(super) fn of_change(change: &Change) -> BTreeSet<String> {
+    match change {
+        Change::Asset { before, after, .. } => before.iter().chain(after).flat_map(of_box).collect(),
+        Change::Fields { fields, .. } => {
+            let (character, timeline) = (fields.get("character"), fields.get(super::format::VIDEO_TIMELINE));
+            let before = digests(character.map(|(was, _)| was), timeline.map(|(was, _)| was));
+            before.chain(digests(character.map(|(_, is)| is), timeline.map(|(_, is)| is))).map(str::to_owned).collect()
+        }
+        Change::Card { .. } | Change::Take { .. } | Change::Metadata { .. } | Change::Renamed { .. } => BTreeSet::new(),
+    }
 }
 
 /// The files that a box as it was asked names itself.
