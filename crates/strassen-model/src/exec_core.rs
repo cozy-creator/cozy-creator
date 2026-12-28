@@ -551,6 +551,18 @@ pub(crate) fn reclaim_idle_session(
     0
 }
 
+/// Lets go of the weights with a LoRA worked in that an idle session keeps in RAM: they can be made again. Says whether there were any.
+fn give_idle_ram(session: &Mutex<AuthorSession>, copies: &BakedWeightCache) -> bool {
+    let Ok(_idle) = session.try_lock() else {
+        return false;
+    };
+    let gave = copies.give_ram(u64::MAX);
+    if gave > 0 {
+        tracing::info!(gave_mib = gave >> 20, "an idle model's weights with a LoRA worked in make way in RAM");
+    }
+    gave > 0
+}
+
 fn compute_companion_slices_digest(
     slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
     slot_config: Option<&(&str, Option<Value>)>,
@@ -703,7 +715,8 @@ impl ExecHostCore {
         let est_sess = weak_sess.clone();
         let est_res = Arc::clone(&self.residency);
         let reclaim_res = Arc::clone(&self.residency);
-        self.engine.register_warm_cache_reclaim_hook(
+        let (ram_sess, copies) = (weak_sess.clone(), Arc::downgrade(&self.baked_cache));
+        self.engine.register_idle_model(
             format!("gpu{dev}:{tag}"),
             move || est_sess.upgrade().map_or(0, |sess| idle_session_bytes(&sess, &est_res)),
             move |target_bytes| {
@@ -712,6 +725,7 @@ impl ExecHostCore {
                 };
                 reclaim_idle_session(target_bytes, &sess_arc, &reclaim_res)
             },
+            move || ram_sess.upgrade().zip(copies.upgrade()).is_some_and(|(sess, copies)| give_idle_ram(&sess, &copies)),
         )
     }
 
@@ -1120,6 +1134,23 @@ pub(crate) fn initial_request_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_idle_session_gives_its_merged_weights() {
+        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let spec = RequestSpec::new(1, OperationId::new("test", "idle"), budget);
+        let session = Mutex::new(AuthorSession::new(Engine::cpu(strassen::SmArch::Sm89), spec));
+        let copies = BakedWeightCache::new(64);
+        let key = strassen::exec::BakedWeightKey::new(1, 1, "model", "proj", 0, [0; 32], strassen::exec::graph::WeightEncoding::Int8, 0);
+        copies.insert(key, Arc::new(vec![0; 8]));
+        let runs = session.lock().unwrap();
+        assert!(!give_idle_ram(&session, &copies));
+        assert_eq!(copies.stats().current_bytes, 8);
+        drop(runs);
+        assert!(give_idle_ram(&session, &copies));
+        assert_eq!(copies.stats().current_bytes, 0);
+        assert!(!give_idle_ram(&session, &copies), "nothing is left to give");
+    }
 
     #[test]
     fn large_pictures_are_decoded_one_by_one() {
