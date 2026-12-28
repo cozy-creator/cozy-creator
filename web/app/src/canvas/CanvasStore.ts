@@ -4373,12 +4373,13 @@ export class CanvasStore {
   }
 
   private async sayLanded() {
-    const landed = this.landedNow.splice(0).filter(({ id, number }) => {
+    const landed = this.landedNow.splice(0)
+    const read = await Promise.all(landed.map(async (one) => ({ one, remarks: await this.remarksOn(one) })))
+    // As it is once they're read: a box can be gone by then, or its take looked at.
+    const told = read.filter(({ one: { id, number } }) => {
       const rec = this.getById(id)
       return Boolean(rec && !this.lookedAt(rec.localName, number))
     })
-    if (!landed.length) return
-    const told = await Promise.all(landed.map(async (one) => ({ one, remarks: await this.remarksOn(one) })))
     for (const { one, remarks } of told) if (remarks.length) this.sayReady(one, remarks)
     const plain = told.filter(({ remarks }) => !remarks.length).map(({ one }) => one)
     if (plain.length === 1) return this.sayReady(plain[0])

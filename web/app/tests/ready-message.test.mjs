@@ -25,10 +25,11 @@ const RUNS = {
 }
 
 /** The boxes `names`, each with take 1 on its way from the run of that number, and what the page says as they land. */
-async function said(boxes) {
+async function said(boxes, meanwhile) {
   notes.clearHistory()
   const client = { run: async ({ run }) => {
     if (run === 9) throw new Error("away")
+    meanwhile?.(store)
     return { number: run, adjustments: RUNS[run] }
   } }
   const store = new CanvasStore(client, { add() {} }, "p")
@@ -56,4 +57,8 @@ it("says a finished picture with what its tool told the person, and not what's f
 
 it("says those with a remark one by one, and the others that come with them in one line", async () => {
   assert.deepEqual(await said({ a: 1, look: 2, b: 1 }), [["Nearly the same. (look, version 1)", undefined], ["2 renders are ready: a, b", undefined]])
+})
+
+it("says nothing of a take that's looked at by the time its run is read", async () => {
+  assert.deepEqual(await said({ look: 2 }, (store) => store.focusedName.set("look")), [])
 })
