@@ -26,8 +26,24 @@ def over(name, n, secs=900):
     return until(f"{name}'s models are here", lambda: len(ran(s.runs())) >= n, secs)
 over("boat", 1); had = held(h); say("here", {k: round(v["total_bytes"] / 1e9, 1) for k, v in had.items()}, f"{gone():.1f} GB")
 say(said(h.cozy("config", "set", "machine.models_budget", "40GB"))); time.sleep(5)
-s.box("pier"); s.render(); words = notice("budget-5-small-asks", "Before it downloads"); check("below 100 GB it asks for each", "Download " in words and " and render" in words and "of the 40 GB" in words, words)
-p.get_by_role("button", name=re.compile("^Download .* and render")).first.click(); over("pier", 2); now = held(h); say("here", {k: round(v["total_bytes"] / 1e9, 1) for k, v in now.items()}, f"{gone():.1f} GB")
+def disk(why):
+    st = (h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}); say(why, {k: round(v / 1e9, 1) for k, v in st.items() if k.startswith("disk_") and isinstance(v, (int, float)) and v})
+def leases(): return [(json.loads(f.read_text()).get("worker_id"), len(json.loads(f.read_text()).get("digests", []))) for f in (s.vol.at / "store").rglob("leases/*") if f.is_file() and f.suffix in ("", ".json")]
+def lines(*of):
+    for f in (h.dir / ".cozy").rglob("*.log*"):
+        for line in f.read_text(errors="replace").splitlines():
+            if any(w in line for w in of): print("   LOG", line[:330])
+disk("before pier"); say("leases", leases()); s.box("pier"); s.render(); words = notice("budget-5-small-asks", "Before it downloads"); check("below 100 GB it asks for each", "Download " in words and " and render" in words and "of the 40 GB" in words, words)
+asked = float(re.search(r"Download ([\d.]+) GB and render", words).group(1)) if "Download" in words else 0; full = 0; t0 = time.time()
+while time.time() - t0 < 90:
+    b = p.get_by_role("button", name=re.compile("^Download .* and render"))
+    if b.count():
+        try: b.first.click(timeout=3000); say(f"agreed after {time.time() - t0:.0f} s"); break
+        except Exception as e: say("not yet:", str(e)[:80])
+    elif s.says() and not full: full = time.time(); say("no room:", s.says()); disk("then"); say("leases", leases()); s.shot("budget-5-no-room")
+    time.sleep(1)
+check("it can be agreed to, with no word of missing room", not full, s.says()); disk("after"); lines("a download may take", "room check", "list item", "so Cozy removed")
+over("pier", 2); now = held(h); say("here", {k: round(v["total_bytes"] / 1e9, 1) for k, v in now.items()}, f"{gone():.1f} GB, asked for {asked}")
 check("what was unused longest went by itself", bool(set(had) - set(now)), sorted(now)); check("the models are within the budget", gone() < 40.5, f"{gone():.1f} GB"); s.shot("budget-6-room-made")
 try: p.mouse.click(27, 870); p.wait_for_timeout(700); s.shot("budget-6-bell")
 except Exception as e: say("bell:", str(e)[:150])
