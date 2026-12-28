@@ -147,7 +147,7 @@ async fn priced_scoped(api: &Arc<Api>, key: Option<&str>, mut ask: RunRequest) -
     }
     let bound = match prepare(api, "quote", &ask, For::Quote).await? {
         Prepared::Run { submit, .. } => submit,
-        Prepared::Install(_) | Prepared::Cozy(..) => unreachable!("a published target installs nothing first"),
+        Prepared::Install(_) => unreachable!("a published target installs nothing first"),
     };
     if !matches!(bound.on, On::New(_)) {
         return Ok(None);
@@ -365,14 +365,6 @@ async fn request_inner(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool,
             let mut notes: Vec<Note> = updating(api, &run, ask.project.is_some()).await.into_iter().collect();
             if let Some(note) = auto_note {
                 notes.insert(0, note);
-            }
-            Ok(Submitted { run, replay: false, notes, preparing: true })
-        }
-        // The run waits behind cozy's own update: its client follows it, then asks again (cl-978).
-        Prepared::Cozy(run, note) => {
-            let mut notes = vec![note];
-            if let Some(auto) = auto_note {
-                notes.insert(0, auto);
             }
             Ok(Submitted { run, replay: false, notes, preparing: true })
         }
@@ -1105,8 +1097,6 @@ enum Prepared {
     Run { submit: SubmitRun, notes: Vec<Note>, offers: Vec<Vec<crate::placement::Offer>>, unwritten: Option<Unwritten> },
     /// Local code's install, still running.
     Install(api::calcifer::Run),
-    /// cozy's own update for the release the run takes (cl-978), and the line it says.
-    Cozy(api::calcifer::Run, Note),
 }
 
 /// What a client following `run` before its ask goes again is told, when it is its machine's update to this cozy's minor or the open RC.
@@ -1206,15 +1196,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let resolved = match purpose {
         For::Run => Box::pin(target::resolve(api, &hub, &ask.target, ask.code.as_ref(), &on, given)).await?,
         For::Quote | For::Estimate(_) => Box::pin(target::foreseen(api, &hub, &ask.target, ask.code.as_ref(), &on)).await?,
-    };
-    // cozy updates itself first for a release only a newer cozy's line runs (cl-978); a quote or an estimate says so.
-    let cozy = match &resolved {
-        Resolved::Release { cozy: Some(wanted), .. } if purpose == For::Run => {
-            let (run, note) = crate::cozy::update(api, wanted).await?;
-            return Ok(Prepared::Cozy(run, note));
-        }
-        Resolved::Release { cozy: Some(wanted), .. } => Some(Note { level: NoteLevel::Info, message: wanted.said() }),
-        _ => None,
     };
     let (package, function, interface, release, summary, has_wasm, card_doc) = {
         let Resolved::Release { package, function, card, wasm, .. } = &resolved;
@@ -1465,7 +1446,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         return Ok(Prepared::Install(update));
     }
     notes.extend(resolved.moved(api, &submit.on));
-    notes.extend(cozy);
     Ok(Prepared::Run { submit, notes, offers, unwritten })
 }
 

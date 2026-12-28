@@ -43,8 +43,10 @@ fn main() -> std::process::ExitCode {
     match words.as_slice() {
         [role] if *role == "calcifer" => calcifer::serve::main(),
         [role, flag, dir] if *role == "calcifer" && *flag == "--home" => {
-            calcifer::serve::main_with_home(Some(std::path::PathBuf::from(dir)))
+            calcifer::serve::main_with_home(Some(std::path::PathBuf::from(dir)), false)
         }
+        // How the cozy before an update tries this one (cl-978); not for people.
+        [role, once, flag, dir] if *role == "calcifer" && *once == "--once" && *flag == "--home" => calcifer::serve::once(std::path::PathBuf::from(dir)),
         [role, rest @ ..] if *role == "calcifer" => {
             println!("Run the local controller. Cozy starts it automatically; use `cozy doctor` for repairs.");
             match rest.iter().all(|arg| *arg == "--help" || *arg == "-h") {

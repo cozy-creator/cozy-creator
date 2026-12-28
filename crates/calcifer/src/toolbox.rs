@@ -33,7 +33,7 @@ use api::{
     builtins,
     calcifer::tool::{
         self, Browsed, BrowsedPackage, CatalogCheckpoint, CatalogLora, CatalogTool,
-        CatalogToolField, CatalogToolSlot, InstallPackageRequest, InstalledPackage,
+        CatalogToolField, CatalogToolSlot, InstallAnswer, InstallPackageRequest, InstalledPackage,
         InstalledPackages, Tool, ToolCatalog, Tools, UninstalledPackage,
     },
     choices::{self, Choices},
@@ -469,6 +469,10 @@ pub(crate) async fn browse(
                 || crate::packages_store::validate_package_name(&package)
                     .is_ok_and(|canonical| installed_wasm.contains(&canonical));
             let is_wasm = card.has_wasm_artifact();
+            let needs_cozy = match api::interface::lacked_cozy(card.interface_document()).filter(|_| is_wasm && !is_installed) {
+                Some(cozy) if !older_fits(&api, &hub, &package).await => cozy,
+                _ => String::new(),
+            };
             let summary = card.summary().to_owned();
             (!tools.is_empty()).then(|| BrowsedPackage {
                 package: shown(&package),
@@ -478,6 +482,8 @@ pub(crate) async fn browse(
                 installed: is_installed,
                 builtin: is_builtin,
                 wasm: is_wasm,
+                updates_cozy: !needs_cozy.is_empty() && !crate::cozy::by_hand(&api),
+                needs_cozy,
             })
         }
     });
@@ -491,6 +497,14 @@ pub(crate) async fn browse(
     Ok(Json(Browsed { packages, older }))
 }
 
+/// Whether some release of `package` runs on this cozy.
+async fn older_fits(api: &Arc<Api>, hub: &str, package: &str) -> bool {
+    let Ok(reader) = api.machines.hubs.reader(hub) else { return false };
+    let Ok(read) = cards::releases(&reader, package).await else { return false };
+    let candidates: Vec<String> = api::release::candidates(read.open()).into_iter().map(str::to_owned).collect();
+    runs::target::fitting(api, hub, package, &candidates, &[]).await.is_ok()
+}
+
 /// `GET /v1/packages/installed`: every built-in Strassen/LLM package and locally installed `.wasm`
 /// package under `~/.cozy/packages/<sha256>/`.
 pub(crate) async fn installed_packages(
@@ -502,15 +516,28 @@ pub(crate) async fn installed_packages(
 
 /// `POST /v1/packages/install`: validate and install a `.wasm` package from a local file path,
 /// inline base64 bytes, or a TensorHub release carrying a `.wasm` artifact, then emit
-/// `tools.changed`.
+/// `tools.changed`. One from the Hub of which no release runs on this cozy updates cozy first (`cozy::update`).
 pub(crate) async fn install_package(
     State(api): State<Arc<Api>>,
     body: Result<Bytes, BytesRejection>,
-) -> Result<Json<InstalledPackage>, Refusal> {
+) -> Result<Json<InstallAnswer>, Refusal> {
     let asked: InstallPackageRequest = parse(&body?)?;
+    let given = |field: &Option<String>| field.as_deref().is_some_and(|field| !field.trim().is_empty());
+    let from_hub = (!given(&asked.path) && !given(&asked.wasm_base64)).then(|| asked.clone());
+    match (install(&api, asked).await, from_hub) {
+        (Err(e), Some(asked)) if e.code == crate::cozy::LACKING => {
+            let (cozy, run) = crate::cozy::update(&api, &shown(&asked.package), e, Some(asked)).await.map_err(Refusal)?;
+            Ok(Json(InstallAnswer::Updating { cozy, run }))
+        }
+        (installed, _) => Ok(Json(InstallAnswer::Installed(installed.map_err(Refusal)?))),
+    }
+}
+
+/// Installs the package `asked`, on this cozy as it is.
+pub(crate) async fn install(api: &Arc<Api>, asked: InstallPackageRequest) -> Result<InstalledPackage, Error> {
     let row = crate::doing::Listed::of(api.calcifer.clone(), "local", None, ::api::calcifer::OperationKind::Install, &shown(&asked.package), 0);
     let mut note = None;
-    let install_input = resolve_install_input(&api, asked, &mut note).await.map_err(Refusal)?;
+    let install_input = resolve_install_input(api, asked, &mut note).await?;
     let packages = api.packages.clone();
     // It finishes when its caller leaves, so it's what tells the pages.
     let mut installed = tokio::task::spawn_blocking(move || {
@@ -518,10 +545,9 @@ pub(crate) async fn install_package(
         packages.install(install_input).inspect(|_| crate::events::tools_changed())
     })
         .await
-        .map_err(|e| Refusal(Error::internal("package_install_task", e.to_string())))?
-        .map_err(Refusal)?;
+        .map_err(|e| Error::internal("package_install_task", e.to_string()))??;
     installed.note = note;
-    Ok(Json(installed))
+    Ok(installed)
 }
 
 /// `DELETE /v1/packages/installed/{org}/{name}`: uninstall a `.wasm` package and garbage-collect
@@ -863,12 +889,11 @@ async fn download_wasm_bounded(url: &str) -> Result<Vec<u8>, Error> {
         .get(parsed)
         .send()
         .await
-        .map_err(|e| Error::unavailable("wasm_download_failed", format!("Failed to fetch .wasm artifact: {e}")))?;
+        .map_err(|e| Error::unavailable("wasm_download_failed", format!("Cozy couldn't reach the Hub for its file: {e}")))?;
+    let status = response.status().as_u16();
     if !response.status().is_success() {
-        return Err(Error::unavailable(
-            "wasm_download_failed",
-            format!("Hub returned HTTP {} while fetching .wasm artifact.", response.status()),
-        ));
+        let said = if matches!(status, 404 | 410) { "The Hub doesn't have its file any more" } else { "The Hub didn't give out its file" };
+        return Err(Error::unavailable("wasm_download_failed", format!("{said} (HTTP {status}).")));
     }
     if let Some(len) = response.content_length()
         && len > MAX_WASM_BYTES as u64
@@ -886,7 +911,7 @@ async fn download_wasm_bounded(url: &str) -> Result<Vec<u8>, Error> {
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| {
-            Error::unavailable("wasm_download_failed", format!("Interrupted while reading .wasm artifact: {e}"))
+            Error::unavailable("wasm_download_failed", format!("Its download broke off: {e}"))
         })?;
         if out.len().saturating_add(chunk.len()) > MAX_WASM_BYTES {
             return Err(Error::validation(
@@ -1213,9 +1238,9 @@ mod tests {
             "path": wasm_path.to_string_lossy(),
         }))
         .unwrap();
-        let Json(installed) = install_package(State(api.clone()), Ok(Bytes::from(body)))
-            .await
-            .unwrap();
+        let Json(InstallAnswer::Installed(installed)) = install_package(State(api.clone()), Ok(Bytes::from(body))).await.unwrap() else {
+            panic!("it updates cozy")
+        };
         assert_eq!(installed.package, "acme/filter");
         assert_eq!(installed.source, tool::PackageSource::Wasm);
         assert_eq!(installed.tools, vec!["acme/filter/apply"]);

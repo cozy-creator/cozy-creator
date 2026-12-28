@@ -319,7 +319,7 @@ impl Host {
     }
 
     /// A published package, by `[org/]package[@release]`, for a call on one of `machines`, which moves to a Runtime that runs it
-    /// first, as cozy updates itself for a release only a newer cozy runs; none: as this computer knows it, for a read that runs nothing.
+    /// first; none: as this computer knows it, for a read that runs nothing.
     pub(crate) async fn published(&self, hub: &str, with: &str, machines: &[On]) -> Result<Package, Error> {
         let on = machines.first();
         let at = (hub.to_owned(), with.to_owned(), on.map(On::to_string).unwrap_or_default());
@@ -331,30 +331,14 @@ impl Host {
         let resolved = crate::stages::stage("release", target::published(&self.api, &hub, with, on, true)).await?;
         // Which of several it runs on isn't known yet.
         let moved = resolved.moved(&self.api, if let [one] = machines { one } else { &On::Any });
-        let Resolved::Release { package, function, card, cozy, wasm, .. } = resolved;
-        // cozy updates itself first for a release only a newer cozy's line runs (cl-978): the render waits behind it, and Calcifer
-        // restarts on the new cozy, whose walk takes it up again.
-        if let Some(wanted) = &cozy {
-            let (run, note) = match crate::cozy::update(&self.api, wanted).await {
-                // Installed already: this Calcifer restarts on it.
-                Err(e) if e.code == api::error::STOPPING => return std::future::pending().await,
-                updating => updating?,
-            };
-            tracing::info!("{}: the render waits for run {}", note.message, run.number);
-            let ended = self.own_ended(&run.id).await?;
-            if ended.status != RunStatus::Completed {
-                return Err(crate::cozy::update(&self.api, wanted).await.err().unwrap_or_else(|| Error::new(Kind::Unavailable, "cozy_update_failed", note.message)));
-            }
-            // Its walk ends with this Calcifer, which restarts on the updated cozy; the next takes the render up where it stands.
-            return std::future::pending().await;
-        }
+        let Resolved::Release { package, function, card, wasm, .. } = resolved;
         let found = Package::of_card(package, function, &card, wasm.is_some());
         self.packages.lock().expect("packages lock").insert(at, found.clone());
         Ok(Package { moved, ..found })
     }
 
     /// A published package by `[org/]package[@release]` as a run `on` its machine would bind it, read only: that machine as it last
-    /// said, none started for it, no Runtime moved and cozy not updated (`published` does those, for a call). Read once a walk.
+    /// said, none started for it, no Runtime moved (`published` does that, for a call). Read once a walk.
     pub(crate) async fn read_published(&self, hub: &str, with: &str, on: &On) -> Result<Package, Error> {
         let at = (hub.to_owned(), with.to_owned(), format!("read {on}"));
         if let Some(found) = self.packages.lock().expect("packages lock").get(&at) {
@@ -429,21 +413,6 @@ impl Host {
     /// The run once it ended on its machine, whatever of its outputs is still on its way here.
     pub(crate) async fn ended(&self, id: &RunId) -> Result<Run, Error> {
         self.until(id, |_| true).await
-    }
-
-    /// Calcifer's own run `id` once it ended: cozy's update (cl-978), kept in no project's journal.
-    async fn own_ended(&self, id: &RunId) -> Result<Run, Error> {
-        let calcifer = &self.api.calcifer;
-        let mut tail = calcifer.subscribe();
-        loop {
-            let row = calcifer.maintenance_store().run(id.as_str()).map_err(|e| refused(e.into()))?;
-            let row = row.ok_or_else(|| Error::new(Kind::NotFound, "run_not_found", format!("Cozy has no run {id}.")))?;
-            let run = calcifer.record(&row).map_err(refused)?;
-            if matches!(run.status, RunStatus::Completed | RunStatus::Failed | RunStatus::Canceled) {
-                return Ok(run);
-            }
-            crate::Calcifer::moved(&mut tail, id).await;
-        }
     }
 
     async fn until(&self, id: &RunId, and: impl Fn(&Run) -> bool) -> Result<Run, Error> {

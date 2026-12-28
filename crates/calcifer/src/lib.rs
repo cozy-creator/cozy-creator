@@ -135,6 +135,8 @@ pub(crate) struct Calcifer {
     /// Runs a lock settled here because their machine didn't answer (cl-1064): their drivers, blocked on it, write nothing, so they
     /// hold no lock (`writing_into`). Each goes as its driver ends.
     let_go: Mutex<HashSet<RunId>>,
+    /// Its own runs that can't be canceled any more (`past_cancel`).
+    past_cancel: Mutex<HashSet<RunId>>,
     /// Runs told to cancel whose request is still to be kept: a project's edit held its writer when it asked.
     canceling: Mutex<HashSet<String>>,
     /// Queued runs told to cancel on their machine to go to another that finishes them sooner (cl-1073), by id: where each goes.
@@ -695,6 +697,7 @@ impl Calcifer {
             drivers: Mutex::default(),
             driving: Mutex::default(),
             let_go: Mutex::default(),
+            past_cancel: Mutex::default(),
             canceling: Mutex::default(),
             moving: Mutex::default(),
             left_behind: Mutex::default(),
@@ -1811,6 +1814,16 @@ impl Calcifer {
         Ok((submitted, fresh.then(|| row.id.clone())))
     }
 
+    /// Calcifer's own run `id` can't be canceled any more. False: somebody has canceled it.
+    pub(crate) fn past_cancel(&self, id: &RunId) -> bool {
+        let mut past = lock(&self.past_cancel);
+        if self.store.run(id.as_str()).is_ok_and(|row| row.is_none_or(|row| row.cancel_requested)) {
+            return false;
+        }
+        past.insert(id.clone());
+        true
+    }
+
     /// Asks for the run's cancellation: unsent, it ends here; sent, its machine ends it.
     pub(crate) fn cancel(self: &Arc<Self>, id: &RunId) -> Result<Option<Run>, Error> {
         if let store::RunStore::Project(store) = self.run_store(id.as_str())? && store.acting() {
@@ -1827,7 +1840,12 @@ impl Calcifer {
                 return Ok(None);
             }
         }
+        let past = lock(&self.past_cancel);
+        if past.contains(id) {
+            return Err(Error::Refused(::api::error::Error::conflict("operation_goes_on", "This can't be stopped once it began.")));
+        }
         let events = self.with_run_store(id.as_str(), |store| store.request_cancel(id.as_str()))?;
+        drop(past);
         self.publish(id, events);
         self.wake(id);
         let row = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;

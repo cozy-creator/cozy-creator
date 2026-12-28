@@ -1276,7 +1276,8 @@ pub(crate) fn validate_wasm_bytes(
 /// says (Paul: "It should be a standing rule that we allow version skew").
 pub(crate) fn fits_this_cozy(package: &str, release: &str, interface: &Value) -> Result<(), Error> {
     let Some(cozy) = api::interface::lacked_cozy(interface) else { return Ok(()) };
-    let error = Error::conflict("cozy_version_incompatible", format!("{}.", api::interface::uninstallable(package, release, &cozy)));
+    let error = Error::conflict(crate::cozy::LACKING, format!("{}.", api::interface::uninstallable(package, release, &cozy)));
+    let error = error.with_metadata(Some(serde_json::json!({ "cozy": api::interface::cozy_req(interface) })));
     Err(error.remedy("Update Cozy, then install it again.").next("cozy update"))
 }
 

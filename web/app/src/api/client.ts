@@ -35,7 +35,7 @@ import type {
   Import,
   Imported,
   InstallPackageRequest,
-  InstalledPackage,
+  InstallAnswer,
   InstalledPackages,
   JsonValue,
   Keepalive,
@@ -880,8 +880,9 @@ export class Client {
     return this.json("/v1/packages/installed", { signal })
   }
 
-  /** Install a `.wasm` package from TensorHub or a local `.wasm` path into `~/.cozy/packages/<sha256>/`. */
-  installPackage(request: InstallPackageRequest, once?: AbortSignal): Promise<InstalledPackage> {
+  /** Install a `.wasm` package from TensorHub or a local `.wasm` path into `~/.cozy/packages/<sha256>/`, or, answered with a run, update
+   *  Cozy first. */
+  installPackage(request: InstallPackageRequest, once?: AbortSignal): Promise<InstallAnswer> {
     return this.write("POST", "/v1/packages/install", request, undefined, { once })
   }
 
@@ -964,6 +965,11 @@ export class Client {
   /** Stops what Calcifer itself does, an operation that `stops`. */
   stopOperation(id: string): Promise<null> {
     return this.json(`/v1/operations/${encodeURIComponent(id)}`, { method: "DELETE" })
+  }
+
+  /** A Calcifer maintenance job, by its run id. */
+  jobRun(id: string, signal?: AbortSignal): Promise<Run> {
+    return this.json(namedRun(id), { signal })
   }
 
   /** Cancels a Calcifer maintenance job (or named run) by its run id or name (`POST /v1/runs/{id}/cancel`). */

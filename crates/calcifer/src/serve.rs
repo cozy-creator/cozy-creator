@@ -52,12 +52,20 @@ pub(crate) enum Stopped {
 /// `cozy calcifer`: exits 0 unless Calcifer could not start, which `refused.json` then says.
 /// Its persistent diagnostics are the closed events in `health.log`.
 pub fn main() -> ExitCode {
-    main_with_home(None)
+    main_with_home(None, false)
+}
+
+/// `cozy calcifer --once --home <DIR>`: how the cozy before an update sees that this one comes up on what it has (`cozy::try_out`, cl-978), so
+/// every later release answers to it. In `DIR`, a copy made for that, Calcifer starts away from its port, answers one request of its own, and
+/// stops; it exits 0 if it did. Nothing goes out from it: it asks no Hub, no provider, no machine and no other computer anything, starts no
+/// engine and opens no project.
+pub fn once(home: PathBuf) -> ExitCode {
+    main_with_home(Some(home), true)
 }
 
 /// `cozy calcifer [--home <DIR>]`: daemon entrypoint accepting an explicit home on argv instead
 /// of `COZY_HOME` (`cl-1379`, `cl-1380`).
-pub fn main_with_home(explicit_home: Option<PathBuf>) -> ExitCode {
+pub fn main_with_home(explicit_home: Option<PathBuf>, once: bool) -> ExitCode {
     // Sanitize the daemon environment before any thread starts (cl-1379): retired security env
     // vars fail loudly; on Unix, off-allowlist vars trigger one clean re-exec.
     let pre_warnings = match ::api::env::sanitize_daemon_process("calcifer", false) {
@@ -95,7 +103,7 @@ pub fn main_with_home(explicit_home: Option<PathBuf>) -> ExitCode {
                     diagnostics.then(|| loaded.home.logs_dir().join("vault-provider.log")),
                 );
                 let engine_logs = loaded.config.machine.root(&loaded.home).join("var/lib/cozy/machine/logs");
-                crate::health::install(&loaded.home, diagnostics, Some(&engine_logs))
+                crate::health::install(&loaded.home, diagnostics, Some(engine_logs.as_path()).filter(|_| !once))
             })
             .and_then(|()| {
                 for warning in pre_warnings.iter().chain(loaded.warnings.iter()) {
@@ -107,7 +115,7 @@ pub fn main_with_home(explicit_home: Option<PathBuf>) -> ExitCode {
             // Stopped, Calcifer exits now: nothing left on the runtime holds the process (or its
             // service) past `down`.
             Ok(runtime) => {
-                let served = runtime.block_on(serve(&loaded));
+                let served = runtime.block_on(serve(&loaded, once));
                 runtime.shutdown_background();
                 served
             }
@@ -129,6 +137,7 @@ pub fn main_with_home(explicit_home: Option<PathBuf>) -> ExitCode {
     };
     match served {
         Ok(Stopped::Updated) => successor(explicit_home.as_deref()),
+        Ok(Stopped::AnotherHolds) if once => ExitCode::FAILURE,
         Ok(_) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
@@ -339,8 +348,8 @@ fn hold(home: &Home) -> platform::Result<Option<Held>> {
     LockFile::new(home.calcifer_lock()).claim()
 }
 
-/// Serves `loaded.home` on `127.0.0.1`, at [`listen`]'s port, until `POST /v1/down`.
-pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
+/// Serves `loaded.home` on `127.0.0.1`, at [`listen`]'s port, until `POST /v1/down`. `once`: until it has answered itself ([`once`]).
+pub(crate) async fn serve(loaded: &Loaded, once: bool) -> Result<Stopped, Error> {
     // What Calcifer makes is its account's alone: a project's database and files, and what its children write (calcifer-access.md).
     #[cfg(unix)]
     let _ = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
@@ -371,10 +380,17 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     }
     steps.done("home");
 
-    crate::project::vault::sweep_views(home);
+    if !once {
+        crate::project::vault::sweep_views(home);
+        crate::cozy::forget_trials(home);
+    }
     let calcifer = Calcifer::open(&home.calcifer()).map_err(|e| failed(Error::new(Kind::Internal, "calcifer_store", e.to_string())))?;
     steps.done("store");
-    let listener = match listen(port, PORT).await {
+    let listening = match once {
+        true => TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await,
+        false => listen(port, PORT).await,
+    };
+    let listener = match listening {
         Ok(listener) => listener,
         Err(e) => {
             calcifer.close();
@@ -408,7 +424,10 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     let mut token = [0; 32];
     getrandom::fill(&mut token).expect("the OS provides randomness");
     let token = hex::encode(token);
-    let machines = Machines::start_serving(calcifer.clone(), home.clone(), &loaded.user_home, &loaded.config);
+    let machines = match once {
+        true => Machines::start_still(calcifer.clone(), home.clone(), &loaded.user_home, &loaded.config),
+        false => Machines::start_serving(calcifer.clone(), home.clone(), &loaded.user_home, &loaded.config),
+    };
     steps.done("machines");
     let api = Api::new(calcifer.clone(), machines.clone(), &token);
     api.browser_address.set(address).expect("listener address set once");
@@ -427,14 +446,20 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     }
     // Adopt live detached vault supervisors from an earlier Calcifer before publishing readiness
     // so the very first request sees unlocked vaults immediately (Owner decision 2026-12-13, #4398).
-    tokio::task::block_in_place(|| crate::project::vault::adopt_live(&api));
+    if !once {
+        tokio::task::block_in_place(|| crate::project::vault::adopt_live(&api));
+    }
     steps.done("vaults");
-    tokio::spawn(drop_old_measurements(api.clone()));
+    if !once {
+        tokio::spawn(drop_old_measurements(api.clone()));
+    }
     // Unlocked projects claim their pending rental order digest keys BEFORE `resume_asks` forgets
     // unclaimed project orders (cl-1367). Locked vaults are never touched and only follow pods
     // already placed on the Hub.
-    api.projects.claim_boot_orders(&api).await;
-    machines.resume_asks();
+    if !once {
+        api.projects.claim_boot_orders(&api).await;
+        machines.resume_asks();
+    }
     steps.done("asks");
     // The record before the first answer (cl-885): a client that reconnects across a restart with the last Calcifer's bearer is
     // refused, and finds this one's record, never none. Served first, a record that was slow to land (a busy disk) ended a watch.
@@ -447,7 +472,8 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     };
     let mut record = serde_json::to_vec(&holder).expect("serializes");
     record.push(b'\n');
-    if let Err(e) = held.publish(&record) {
+    // Nobody but itself is to find one that runs `once`.
+    if !once && let Err(e) = held.publish(&record) {
         api.stop();
         machines.close();
         calcifer.close();
@@ -477,26 +503,31 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     });
     crate::health::service_health(crate::health::HealthEvent::Started);
     info!(%address, ms = began.elapsed().as_millis() as u64, "Calcifer serves");
-    // What an earlier Calcifer left is taken up beside the answers, never ahead of them: a big store's reads take what they
-    // take on a cold, busy disk (cl-1010).
-    let resuming = calcifer.clone();
-    calcifer.spawn_task(async move {
-        let began = Instant::now();
-        let pruning = resuming.clone();
-        match tokio::task::spawn_blocking(move || resuming.resume()).await {
-            Ok(Ok(_)) => info!(target: "cozy.service_health", step = "resume", ms = began.elapsed().as_millis() as u64, "started"),
-            Ok(Err(e)) => warn!("resuming what an earlier Calcifer left: {e}"),
-            Err(e) => warn!("resuming what an earlier Calcifer left: {e}"),
-        }
-        let _ = tokio::task::spawn_blocking(move || pruning.prune_ended_machines()).await;
-    });
-    tokio::spawn(crate::hub::jobs::resume(api.clone()));
-    crate::events::tell(api.clone());
-    crate::tools::install_at_start(api.machines.hubs.home().clone());
-    crate::gpu_use::start(api.clone());
-    crate::project::previews(api.clone());
-    crate::project::resume(&api);
-    crate::project::purge::start(api.clone());
+    if once {
+        answers(address, &holder.token).await.map_err(failed)?;
+        api.stop();
+    } else {
+        // What an earlier Calcifer left is taken up beside the answers, never ahead of them: a big store's reads take what they
+        // take on a cold, busy disk (cl-1010).
+        let resuming = calcifer.clone();
+        calcifer.spawn_task(async move {
+            let began = Instant::now();
+            let pruning = resuming.clone();
+            match tokio::task::spawn_blocking(move || resuming.resume()).await {
+                Ok(Ok(_)) => info!(target: "cozy.service_health", step = "resume", ms = began.elapsed().as_millis() as u64, "started"),
+                Ok(Err(e)) => warn!("resuming what an earlier Calcifer left: {e}"),
+                Err(e) => warn!("resuming what an earlier Calcifer left: {e}"),
+            }
+            let _ = tokio::task::spawn_blocking(move || pruning.prune_ended_machines()).await;
+        });
+        tokio::spawn(crate::hub::jobs::resume(api.clone()));
+        crate::events::tell(api.clone());
+        crate::tools::install_at_start(api.machines.hubs.home().clone());
+        crate::gpu_use::start(api.clone());
+        crate::project::previews(api.clone());
+        crate::project::resume(&api);
+        crate::project::purge::start(api.clone());
+    }
 
     api.stopped().await;
     crate::health::service_health(crate::health::HealthEvent::Stopping);
@@ -504,7 +535,10 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     // What the stop waits for, each in order, is bounded by its deadline (`stop_deadline` ends what's left past it).
     let until = Instant::now() + STOP_WITHIN;
     let explicit_home = loaded.home.is_explicit().then(|| loaded.home.root().to_path_buf());
-    stop_deadline(api.clone(), explicit_home);
+    // Who tries this one waits for its end.
+    if !once {
+        stop_deadline(api.clone(), explicit_home);
+    }
     stop_step(StopStep::Answers);
     if let Ok(Err(e)) = server.await {
         warn!("the API server ended: {e}");
@@ -530,6 +564,13 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     drop(held);
     crate::health::service_health(crate::health::HealthEvent::Stopped);
     Ok(if api.updated() { Stopped::Updated } else { Stopped::Down })
+}
+
+/// Whether the Calcifer at `address` answers a request.
+async fn answers(address: std::net::SocketAddr, token: &str) -> Result<(), Error> {
+    let unanswered = |e: reqwest::Error| Error::new(Kind::Unavailable, "calcifer_unanswered", e.to_string());
+    let client = reqwest::Client::builder().no_proxy().build().map_err(unanswered)?;
+    client.get(format!("http://{address}/v1/status")).bearer_auth(token).send().await.and_then(reqwest::Response::error_for_status).map(drop).map_err(unanswered)
 }
 
 /// How long a stop may take once it's under way: no step waits on what may never come (an answer or a lock a stuck task holds) past

@@ -14,6 +14,11 @@ use super::{
 };
 
 pub(super) fn build_test_api(root: &std::path::Path) -> std::sync::Arc<crate::api::Api> {
+    build_test_api_updated_from(root, None)
+}
+
+/// `build_test_api`, whose cozy finds its releases at `download_url`.
+pub(super) fn build_test_api_updated_from(root: &std::path::Path, download_url: Option<url::Url>) -> std::sync::Arc<crate::api::Api> {
     let home = platform::paths::Home::under(&root.join("cozy"));
     home.open().unwrap();
     std::fs::create_dir_all(home.calcifer()).unwrap();
@@ -24,6 +29,7 @@ pub(super) fn build_test_api(root: &std::path::Path) -> std::sync::Arc<crate::ap
     let config = api::config::Config {
         hub_url: api::config::Origin::parse(&format!("http://127.{}.{}.{}:9", of[0], of[1], of[2])).unwrap(),
         machine: api::config::MachineConfig { root: Some(root.join("engine")), visible_devices: Some(String::new()), ..Default::default() },
+        download_url,
         ..Default::default()
     };
     let machines = crate::machines::Machines::start(calcifer.clone(), home, root, &config);

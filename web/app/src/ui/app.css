@@ -2859,6 +2859,37 @@ button:disabled {
   flex-basis: 100%;
   color: var(--ood);
 }
+/* A tool to install: what it is, a line each, beside its button. */
+.toolrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 8px;
+}
+.toolrow > div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.toolrow small {
+  color: var(--faint);
+  font-size: var(--small);
+}
+.toolrow small:not(.nm + small) {
+  display: block;
+}
+.toolrow .state {
+  color: var(--ink);
+}
+.toolrow > .confirm-wrap {
+  flex: 0 0 100%;
+}
+.toolrow > button,
+.toolrow > .pill {
+  flex: none;
+  width: auto;
+}
 .runrow.trying {
   display: flex;
   align-items: flex-start;
