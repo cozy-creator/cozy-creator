@@ -28,7 +28,7 @@ use crate::author::pipeline::{
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
 use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats, step_bytes};
-use crate::exec::expert_slots::{ExpertFit, ExpertFitted, ExpertLayer, ExpertLimits, SlotLayers};
+use crate::exec::expert_slots::{ExpertFit, ExpertFitted, ExpertLayer, ExpertLimits, Reads, SlotLayers};
 use crate::exec::executor::{
     ExecBackend, ExecError, ExecOutput, Fit, OomStepDownRunner, StepDownReceipt, planned_tensors, surviving_bytes,
     tensors_of,
@@ -1382,11 +1382,12 @@ impl AuthorSession {
     /// What the expert slots were chosen for; everything if they are fixed, or there are none. Asked before each step:
     /// while layers are streamed nothing is, so that the experts come back as soon as they fit. With slots it's now and then
     /// `due` to ask, so that they come back within an answer that is long enough for it.
-    pub(crate) fn expert_fitted(&self, step: GraphFingerprint) -> ExpertFitted {
+    pub(crate) fn expert_fitted(&mut self, step: GraphFingerprint, reads: Reads) -> ExpertFitted {
+        self.expert_fit.reads = reads;
         let (fit, fixed) = (&self.expert_fit, self.expert_slots_are_fixed());
         let current = fit.weights == self.weights_revision_pair();
         let counted = |it: bool| fixed || (current && it);
-        let stays = fit.layers.is_empty() || fit.resident;
+        let stays = fit.layers.is_empty() || (fit.resident && !fit.reads_slowly());
         let owed = !fixed && self.backend.tensor_store().host_ram_budget().owed_bytes().0 > 0;
         let step = counted(stays && fit.has_counted(&step)) && !(owed && fit.slots.is_some());
         ExpertFitted { step, due: !fixed && fit.is_due(), draft_head: counted(fit.draft_head) }
@@ -1402,16 +1403,16 @@ impl AuthorSession {
     /// Counts what `steps` of a language model, each with whether it is its draft head's, need on the card beside what the
     /// running chats keep, `kept` now and `more` with these steps, and chooses the expert slots anew if that no longer
     /// fits. True if they changed.
-    pub(crate) fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], prompt: bool, kept: u64, more: u64) -> AuthorResult<bool> {
+    pub(crate) fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], kept: u64, more: u64) -> AuthorResult<bool> {
         let state = kept + more;
         let Some(limits) = self.expert_limits() else { return Ok(false) };
         self.sync_store_if_mutated();
         let (loaded, weights) = (self.backend.resident_pinned_bytes() > 0, self.weights_revision_pair());
         if self.expert_fit.weights != weights || (self.expert_fit.loaded && !loaded) {
-            self.expert_fit = ExpertFit::of(Vec::new(), weights);
+            self.expert_fit.begin_anew(Vec::new(), weights);
         }
         self.expert_fit.loaded = loaded;
-        if !prompt {
+        if self.expert_fit.reads == Reads::Words {
             self.expert_fit.prompt_is_read();
         }
         // Then nothing asks for memory, so no experts leave: another program may have it just now.
@@ -1424,7 +1425,7 @@ impl AuthorSession {
             // Another model in the same session.
             let layers = if draft_head { Vec::new() } else { self.experts_that_can_leave(graph) };
             if !layers.is_empty() && self.expert_fit.layers != layers {
-                self.expert_fit = ExpertFit::of(layers, weights);
+                self.expert_fit.begin_anew(layers, weights);
                 self.expert_fit.loaded = loaded;
             }
             if self.expert_fit.layers.is_empty() {
@@ -1441,7 +1442,7 @@ impl AuthorSession {
                 }
                 Err(err) => return Err(err),
             };
-            self.expert_fit.count(graph, step, draft_head, prompt);
+            self.expert_fit.count(graph, step, draft_head);
         }
         if self.expert_fit.layers.is_empty() {
             return Ok(false);

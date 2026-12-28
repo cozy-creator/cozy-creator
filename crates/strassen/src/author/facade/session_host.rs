@@ -31,7 +31,7 @@ use crate::author::text::{EncodedHostOutput, TextEncode, TextEncoderRole};
 use crate::exec::GraphFingerprint;
 use crate::exec::TapSink;
 use crate::exec::executor::ExecError;
-use crate::exec::expert_slots::{ExpertFitted, SlotLayers};
+use crate::exec::expert_slots::{ExpertFitted, Reads, SlotLayers};
 use crate::exec::graph::{DType, OpGraph, TensorDesc, ValId};
 use crate::exec::kv_cache::{
     KvCacheConfig, KvCacheStats, KvExecContext, KvLayerInfo, KvTier, TieredKvStore,
@@ -1558,21 +1558,21 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.expert_slots(slot)
     }
 
-    fn expert_fit(&self, step: GraphFingerprint) -> ExpertFitted {
-        self.session.expert_fitted(step)
+    fn expert_fit(&mut self, step: GraphFingerprint, reads: Reads) -> ExpertFitted {
+        self.session.expert_fitted(step, reads)
     }
 
     fn fewer_expert_slots(&mut self, err: &AuthorError) -> bool {
         self.session.fewer_expert_slots(err)
     }
 
-    fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], prompt: bool, more: u64) -> AuthorResult<bool> {
+    fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], more: u64) -> AuthorResult<bool> {
         self.reclaim_dropped_handles();
         // What running chats keep; saved prefixes nobody reads have no handle, and leave the card before experts do.
         let mut live: Vec<_> = self.handles.values().map(|t| (t.id(), t.byte_len())).collect();
         live.sort_unstable();
         live.dedup();
-        self.session.fit_experts(steps, prompt, live.iter().map(|&(_, bytes)| bytes).sum(), more)
+        self.session.fit_experts(steps, live.iter().map(|&(_, bytes)| bytes).sum(), more)
     }
 
     fn lookup_recorded_lm_graph(
