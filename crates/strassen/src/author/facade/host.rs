@@ -161,10 +161,12 @@ pub enum MemoryPhase {
 /// Host memory snapshot returned by [`Request::memory_phase`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemorySnapshot {
-    /// Configured effective VRAM budget in bytes (`0` when unbounded/CPU).
+    /// Configured effective VRAM budget in bytes (`0` when unbounded).
     pub vram_budget_bytes: u64,
     /// Live free GPU VRAM bytes bounded by active cap after applying the requested phase (`0` on CPU).
     pub free_vram_bytes: u64,
+    /// Whether `free_vram_bytes` reflects a live GPU memory query (`true` on CUDA/Metal; `false` on CPU).
+    pub has_live_vram: bool,
     /// Planner-recommended FFN row stripes (`>= 1`; computed for [`MemoryPhase::PreDenoise`], else `1`).
     pub ffn_row_stripes: usize,
 }

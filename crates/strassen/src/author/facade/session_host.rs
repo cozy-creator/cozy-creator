@@ -2610,7 +2610,10 @@ impl RequestHost for SessionRequestHost<'_> {
             cb(phase);
         }
         let ffn_row_stripes = match phase {
-            MemoryPhase::Inspect => 1,
+            MemoryPhase::Inspect => {
+                self.reclaim_dropped_handles();
+                1
+            }
             MemoryPhase::NeedsRam { bytes } => {
                 let short = varena::live_host_shortage(bytes);
                 // Chats of models that aren't on the card first: nothing that runs is slower without them.
@@ -2629,8 +2632,9 @@ impl RequestHost for SessionRequestHost<'_> {
                 ffn_dim,
             ),
             MemoryPhase::ReleaseEphemera => {
+                self.reclaim_dropped_handles();
                 self.session.drain_ephemeral_keep_pinned();
-                let _ = self.session.backend().engine().trim_device_graph_mempool();
+                self.session.backend().engine().trim_vram();
                 if let Some(cb) = self.release_ephemera_cb.as_mut() {
                     cb();
                 }
@@ -2640,12 +2644,13 @@ impl RequestHost for SessionRequestHost<'_> {
                 min_free_bytes,
                 aggressive,
             } => {
+                self.reclaim_dropped_handles();
                 if aggressive {
                     self.session.drain_ephemeral();
                 } else {
                     self.session.drain_ephemeral_keep_pinned();
                 }
-                let _ = self.session.backend().engine().trim_device_graph_mempool();
+                self.session.backend().engine().trim_vram();
                 if let Some(cb) = self.relieve_vram_cb.as_mut() {
                     cb(min_free_bytes, aggressive);
                 }
@@ -2664,7 +2669,9 @@ impl RequestHost for SessionRequestHost<'_> {
             (Some(a), Some(b)) => a.min(b),
             (a, b) => a.or(b).unwrap_or(0),
         };
-        let free_vram_bytes = eng.mem_info_for_run().map_or(0, |(used, total)| {
+        let mem_info = eng.mem_info_for_run();
+        let has_live_vram = mem_info.is_some();
+        let free_vram_bytes = mem_info.map_or(0, |(used, total)| {
             let ceiling = if vram_budget_bytes > 0 {
                 total.min(vram_budget_bytes)
             } else {
@@ -2675,6 +2682,7 @@ impl RequestHost for SessionRequestHost<'_> {
         MemorySnapshot {
             vram_budget_bytes,
             free_vram_bytes,
+            has_live_vram,
             ffn_row_stripes,
         }
     }

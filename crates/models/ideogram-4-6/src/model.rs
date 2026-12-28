@@ -257,6 +257,51 @@ pub fn ideogram46_tokens_to_latent_nchw_ops<'g>(
     ops.reshape(p5, [1, c_ae, grid_h * p, grid_w * p])
 }
 
+/// Normalize raw Flux2 KL VAE latent NCHW `[1, 32, grid_h * 2, grid_w * 2]` in strict FP32
+/// using Ideogram 4.6's 2×2 `(ph=2, pw=2, C=32)` `LATENT_SHIFT`/`LATENT_SCALE` and pack into
+/// output-space FP32 tokens `[1, grid_h * grid_w, 128]` (exact inverse of
+/// [`ideogram46_tokens_to_latent_nchw_ops`], providing same-grid `z_src` for `cr-767` RegionE).
+pub(crate) fn ideogram46_latent_nchw_to_output_tokens_ops<'g>(
+    ops: &Ops<'g>,
+    raw_nchw: Value<'g>,
+    shift: Value<'g>,
+    inv_scale: Value<'g>,
+) -> Result<Value<'g>> {
+    let c_ae = IDEOGRAM46_VAE_CHANNELS;
+    let p2 = IDEOGRAM46_PATCH_SIZE; // 2
+    let shape = ops.shape(raw_nchw)?;
+    let &[1, c, h_lat, w_lat] = shape.as_slice() else {
+        return Err(AuthorError::InvalidShape {
+            op: "ideogram46_latent_nchw_to_output_tokens_ops".into(),
+            detail: format!("expected [1, {c_ae}, H_lat, W_lat], got {shape:?}"),
+        });
+    };
+    if c != c_ae || h_lat == 0 || w_lat == 0 || !h_lat.is_multiple_of(p2) || !w_lat.is_multiple_of(p2)
+    {
+        return Err(AuthorError::InvalidShape {
+            op: "ideogram46_latent_nchw_to_output_tokens_ops".into(),
+            detail: format!(
+                "expected [1, {c_ae}, H_lat, W_lat] with H_lat/W_lat positive multiples of {p2}, got {shape:?}"
+            ),
+        });
+    }
+    let f32_nchw = if ops.dtype(raw_nchw)? == DType::F32 {
+        raw_nchw
+    } else {
+        ops.cast(raw_nchw, DType::F32)?
+    };
+    let (h2, w2) = (h_lat / p2, w_lat / p2);
+    let n2 = h2 * w2;
+    let packed2_c = p2 * p2 * c_ae; // 128
+    let r6 = ops.reshape(f32_nchw, [1, c_ae, h2, p2, w2, p2])?;
+    let p6 = ops.permute(r6, &[0, 2, 4, 3, 5, 1])?;
+    let packed2 = ops.reshape(p6, [n2, packed2_c])?;
+    let sh = ops.expand(shift, &[n2, packed2_c])?;
+    let isc = ops.expand(inv_scale, &[n2, packed2_c])?;
+    let normed2 = ops.mul(ops.subtract(packed2, sh)?, isc)?;
+    ops.reshape(normed2, [1, n2, packed2_c])
+}
+
 /// Normalize raw Flux2 KL VAE posterior mean NCHW `[1, 32, latent_h, latent_w]` in strict FP32
 /// using Ideogram 4.6's tiled 2×2 `(ph2, pw2, C=32)` `LATENT_SHIFT`/`LATENT_SCALE`, then pack
 /// into 4×4 `(ph4, pw4, C=32)` BF16 reference tokens `[1, (latent_h/4) * (latent_w/4), 512]`.
@@ -486,7 +531,9 @@ pub fn ideogram46_conditioning_forward<'g>(
     }
 }
 
-/// One Ideogram 4.6 single-stream transformer block (`layers.{idx}`):
+/// One Ideogram 4.6 single-stream transformer block (`layers.{idx}`) with optional frozen
+/// background KV (`kv_bg`, for pruned steps) or post-RoPE background KV capture
+/// (`capture_bg = Some((cond_len, frozen_img_indices))`, for transition / mid-schedule refresh):
 /// - `adaln_modulation (adaln_dim -> 4*D, bias)` -> `(scale_msa, gate_msa, scale_mlp, gate_mlp)`
 /// - Fused F32 sandwich RMSNorm + `(1 + scale)` via `blk.modulate(..., Norm::rms(Plain(...)))`
 /// - Consecutive split (`to_q/k/v` + `to_out.0`) OR fused (`qkv` + `o`) QKV with per-head Q/K
@@ -494,16 +541,18 @@ pub fn ideogram46_conditioning_forward<'g>(
 /// - Exact F32 `tanh(gate)` residual gating (`blk.gate_residual(..., GateMode::Tanh)`)
 /// - Bias-free SwiGLU (`w2(silu(w1(x)) * w3(x))`) with post-norm `ffn_norm2`.
 #[allow(clippy::too_many_arguments)]
-fn ideogram46_block<'g>(
+fn ideogram46_block_inner<'g>(
     blk: &Ops<'g>,
     x: Value<'g>,
     adaln_input: Value<'g>,
     cos: Value<'g>,
     sin: Value<'g>,
+    kv_bg: Option<(Value<'g>, Value<'g>)>,
+    capture_bg: Option<(usize, Value<'g>)>,
     layer: usize,
     attention: &DenseAttention,
     cfg: &Ideogram46Config,
-) -> Result<Value<'g>> {
+) -> Result<(Value<'g>, Option<(Value<'g>, Value<'g>)>)> {
     let x_shape = blk.shape(x)?;
     let (b, seq, d) = (x_shape[0], x_shape[1], cfg.emb_dim);
     let (heads, hd, ff) = (cfg.num_heads, cfg.head_dim(), cfg.intermediate_size);
@@ -548,7 +597,26 @@ fn ideogram46_block<'g>(
     );
     let (q, k) =
         attn.qk_norm_rope_named(q_raw, k_raw, cos, sin, "norm_q", "norm_k", cfg.norm_eps, false)?;
-    let attended = attention.apply(&attn, layer, q, &[(k, v_raw)])?;
+    let captured_bg = match capture_bg {
+        Some((cond_len, frozen_idx)) => {
+            let num_img = seq.checked_sub(cond_len).ok_or_else(|| AuthorError::InvalidShape {
+                op: "ideogram46_block_capture_bg_kv".into(),
+                detail: format!("cond_len ({cond_len}) exceeds sequence length ({seq})"),
+            })?;
+            let k_img = attn.slice(k, 1, cond_len, num_img)?;
+            let v_img = attn.slice(v_raw, 1, cond_len, num_img)?;
+            let k_bg = attn.gather_rows(k_img, frozen_idx, 1)?;
+            let v_bg = attn.gather_rows(v_img, frozen_idx, 1)?;
+            Some((k_bg, v_bg))
+        }
+        None => None,
+    };
+    let attended = match kv_bg {
+        Some((k_bg, v_bg)) if attn.shape(k_bg)?[1] > 0 => {
+            attention.apply(&attn, layer, q, &[(k, v_raw), (k_bg, v_bg)])?
+        }
+        _ => attention.apply(&attn, layer, q, &[(k, v_raw)])?,
+    };
     let attn_flat = attn.reshape(attended, [b, seq, d])?;
     let attn_out = if cfg.fused_qkv {
         attn.linear("o", attn_flat, d)?
@@ -574,7 +642,8 @@ fn ideogram46_block<'g>(
     let w3 = ff_net.linear("w3", ffn_in, ff)?;
     let ffn_out = ff_net.linear("w2", ff_net.silu_mul(w1, w3)?, d)?;
     let ffn_post = blk.rms_norm_weighted("ffn_norm2", ffn_out, cfg.norm_eps)?;
-    blk.gate_residual(x_mid, ffn_post, gate_mlp, Rows::PerBatch, GateMode::Tanh)
+    let x_out = blk.gate_residual(x_mid, ffn_post, gate_mlp, Rows::PerBatch, GateMode::Tanh)?;
+    Ok((x_out, captured_bg))
 }
 
 /// Final projection with **double `silu`** (`modeling_ideogram4_6.py:256-266, 381, 405`):
@@ -602,20 +671,15 @@ pub fn ideogram46_final_layer_forward<'g>(
     fl.linear_bias("linear", modulated, cfg.in_channels)
 }
 
-/// Per-step Ideogram 4.6 denoising forward consuming precomputed `cond_tokens` (`[B, cond_len, D]`):
-/// timestep MLP + `adaln_proj` + `input_proj` + output indicator (`img[1] + ref[0]`) +
-/// 34 single-stream blocks + double-SiLU final head.
-#[allow(clippy::too_many_arguments)]
-pub fn ideogram46_step_forward<'g>(
+/// Per-step Ideogram 4.6 input + timestep prologue returning `[x0, adaln_input]`, where
+/// `x0: [B, cond_len + num_img, D]` and `adaln_input: [B, adaln_dim]`.
+pub(crate) fn ideogram46_step_embed<'g>(
     ops: &Ops<'g>,
     cfg: &Ideogram46Config,
     image_tokens: Value<'g>,
     cond_tokens: Value<'g>,
     t_sin: Value<'g>,
-    cos: Value<'g>,
-    sin: Value<'g>,
-    attention: &DenseAttention,
-) -> Result<Value<'g>> {
+) -> Result<Vec<Value<'g>>> {
     let act_dtype = ops.dtype(cond_tokens)?;
     let img_in = if ops.dtype(image_tokens)? == act_dtype {
         image_tokens
@@ -624,7 +688,6 @@ pub fn ideogram46_step_forward<'g>(
     };
     let img_shape = ops.shape(img_in)?;
     let (b, num_img) = (img_shape[0], img_shape[1]);
-    let cond_len = ops.shape(cond_tokens)?[1];
     let d = cfg.emb_dim;
 
     let te = ops.sub("t_embedding");
@@ -639,13 +702,132 @@ pub fn ideogram46_step_forward<'g>(
     let img_tag = expand_indicator(ops, img1, ref0, b, num_img, d)?;
     let img_proj = ops.add(ops.linear_bias("input_proj", img_in, d)?, img_tag)?;
 
-    let mut x = ops.concat(&[cond_tokens, img_proj], 1)?;
+    let x0 = ops.concat(&[cond_tokens, img_proj], 1)?;
+    Ok(vec![x0, adaln_input])
+}
+
+/// Single-block full-canvas Ideogram 4.6 pass capturing post-RoPE frozen background `(k_bg, v_bg)`
+/// at `frozen_img_indices: [N_frozen] I32` (indexed within the image tail starting at `cond_len`)
+/// for `cr-767` RegionE transition and mid-schedule refresh steps. Returns `[x_next, k_bg, v_bg]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ideogram46_step_block_capture_bg_kv<'g>(
+    ops: &Ops<'g>,
+    idx: usize,
+    x: Value<'g>,
+    adaln_input: Value<'g>,
+    cos: Value<'g>,
+    sin: Value<'g>,
+    cond_len: usize,
+    frozen_img_indices: Value<'g>,
+    attention: &DenseAttention,
+    cfg: &Ideogram46Config,
+) -> Result<Vec<Value<'g>>> {
+    ops.block(idx, "layers", |blk| {
+        let (x_next, captured) = ideogram46_block_inner(
+            blk,
+            x,
+            adaln_input,
+            cos,
+            sin,
+            None,
+            Some((cond_len, frozen_img_indices)),
+            idx,
+            attention,
+            cfg,
+        )?;
+        let (k_bg, v_bg) = captured.expect("capture_bg always returns (k_bg, v_bg)");
+        Ok(vec![x_next, k_bg, v_bg])
+    })
+}
+
+/// Final projection fused with Ideogram 4.6's exact FP32 increasing-time Euler velocity update
+/// `x_f32_prev + v_pred_f32 * dt_f32` (`dt = t_next - t > 0`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ideogram46_step_out_and_euler<'g>(
+    ops: &Ops<'g>,
+    cfg: &Ideogram46Config,
+    x_f32_prev: Value<'g>,
+    h_seq: Value<'g>,
+    cond_len: usize,
+    adaln_input: Value<'g>,
+    dt_f32: Value<'g>,
+) -> Result<Value<'g>> {
+    let num_img = ops.shape(x_f32_prev)?[1];
+    let h_img = ops.slice(h_seq, 1, cond_len, num_img)?;
+    let v_pred = ideogram46_final_layer_forward(ops, cfg, h_img, adaln_input)?;
+    let v_f32 = if ops.dtype(v_pred)? == DType::F32 {
+        v_pred
+    } else {
+        ops.cast(v_pred, DType::F32)?
+    };
+    let delta = ops.scale_by(v_f32, dt_f32)?;
+    ops.add(x_f32_prev, delta)
+}
+
+/// Per-step Ideogram 4.6 denoising forward consuming precomputed `cond_tokens` (`[B, cond_len, D]`):
+/// timestep MLP + `adaln_proj` + `input_proj` + output indicator (`img[1] + ref[0]`) +
+/// 34 single-stream blocks + double-SiLU final head.
+#[allow(clippy::too_many_arguments)]
+pub fn ideogram46_step_forward<'g>(
+    ops: &Ops<'g>,
+    cfg: &Ideogram46Config,
+    image_tokens: Value<'g>,
+    cond_tokens: Value<'g>,
+    t_sin: Value<'g>,
+    cos: Value<'g>,
+    sin: Value<'g>,
+    attention: &DenseAttention,
+) -> Result<Value<'g>> {
+    ideogram46_step_forward_with_bg_kv(
+        ops,
+        cfg,
+        image_tokens,
+        cond_tokens,
+        t_sin,
+        cos,
+        sin,
+        &[],
+        attention,
+    )
+}
+
+/// Whole-graph RegionE pruned Ideogram 4.6 denoising step executing Q/K/V, AdaLN, and SwiGLU FFN
+/// ONLY on `[cond_tokens | active_img_tokens]` (`cond_len + K_bucket` rows) while attending over
+/// `[K_cond, K_active, K_bg_frozen]` and `[V_cond, V_active, V_bg_frozen]` at every block
+/// (`cr-767`). When `bg_kv` is empty, records the exact bit-identical full-canvas step graph.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ideogram46_step_forward_with_bg_kv<'g>(
+    ops: &Ops<'g>,
+    cfg: &Ideogram46Config,
+    image_tokens: Value<'g>,
+    cond_tokens: Value<'g>,
+    t_sin: Value<'g>,
+    cos: Value<'g>,
+    sin: Value<'g>,
+    bg_kv: &[(Value<'g>, Value<'g>)],
+    attention: &DenseAttention,
+) -> Result<Value<'g>> {
+    if !bg_kv.is_empty() && bg_kv.len() != cfg.num_layers {
+        return Err(AuthorError::InvalidShape {
+            op: "ideogram46_step_forward_with_bg_kv".into(),
+            detail: format!(
+                "bg_kv len ({}) must be 0 or match num_layers ({})",
+                bg_kv.len(),
+                cfg.num_layers
+            ),
+        });
+    }
+    let cond_len = ops.shape(cond_tokens)?[1];
+    let num_img = ops.shape(image_tokens)?[1];
+    let embedded = ideogram46_step_embed(ops, cfg, image_tokens, cond_tokens, t_sin)?;
+    let (mut x, adaln_input) = (embedded[0], embedded[1]);
     for idx in 0..cfg.num_layers {
+        let kv_bg = bg_kv.get(idx).copied();
         x = ops.block(idx, "layers", |blk| {
-            ideogram46_block(blk, x, adaln_input, cos, sin, idx, attention, cfg)
+            ideogram46_block_inner(blk, x, adaln_input, cos, sin, kv_bg, None, idx, attention, cfg)
+                .map(|(h, _)| h)
         })?;
     }
-
     let h_img = ops.slice(x, 1, cond_len, num_img)?;
     ideogram46_final_layer_forward(ops, cfg, h_img, adaln_input)
 }
@@ -1146,7 +1328,7 @@ mod tests {
         .unwrap();
         let got_ref = run_cpu_graph(
             &g_ref,
-            empty_src,
+            Arc::clone(&empty_src),
             vec![
                 encode_f32_slice(&raw_lat, DType::Bf16).unwrap(),
                 sh_ht.bytes().to_vec(),
@@ -1155,6 +1337,187 @@ mod tests {
         );
         let max_ref = ref_toks.iter().zip(&got_ref).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
         assert!(max_ref < 0.03, "4x4 ref patchify BF16 round-trip max diff {max_ref}");
+
+        // Exact FP32 round-trip: output_tokens -> raw_nchw -> output_tokens (`z_src` for RegionE).
+        let g_zsrc = Ops::record(
+            &[
+                ("raw", TensorDesc::contiguous([1, 32, gh * 2, gw * 2], DType::F32)),
+                ("sh", TensorDesc::contiguous([1, 128], DType::F32)),
+                ("isc", TensorDesc::contiguous([1, 128], DType::F32)),
+            ],
+            &empty,
+            |ops, ins| ideogram46_latent_nchw_to_output_tokens_ops(ops, ins[0], ins[1], ins[2]),
+        )
+        .unwrap();
+        let got_toks = run_cpu_graph(
+            &g_zsrc,
+            empty_src,
+            vec![
+                encode_f32_slice(&got_nchw, DType::F32).unwrap(),
+                sh_ht.bytes().to_vec(),
+                isc_ht.bytes().to_vec(),
+            ],
+        );
+        let max_rt = toks.iter().zip(&got_toks).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        assert!(max_rt < 1e-5, "output_tokens <-> raw_nchw FP32 round-trip max diff {max_rt}");
+    }
+
+    #[test]
+    fn regione_capture_and_pruned_step_with_bg_kv_match_full_canvas_exact_on_active_tokens() {
+        for fused_qkv in [false, true] {
+            let cfg = tiny_cfg(fused_qkv);
+            let (resolver, src) = build_synthetic_weights(&cfg, 2026 ^ u64::from(fused_qkv), DType::F32);
+            let attention = DenseAttention::from_policy(strassen::adapter::AttentionPolicy::default());
+
+            let (cond_len, num_img) = (3usize, 6usize);
+            let active_idx: Vec<i32> = vec![1, 4];
+            let frozen_idx: Vec<i32> = vec![0, 2, 3, 5];
+            let mut active_seq_idx: Vec<i32> = (0..cond_len as i32).collect();
+            active_seq_idx.extend(active_idx.iter().map(|&a| cond_len as i32 + a));
+
+            let pos = ideogram46_sequence_position_ids(1, &[(1, 2)], 2, 3);
+            let (cos_ht, sin_ht) = ideogram46_rope_host_tensors(&cfg, &pos).unwrap();
+            let half_hd = cfg.head_dim() / 2;
+            let img_vals = det_f32(11, num_img * cfg.in_channels, 0.5);
+            let cond_vals = det_f32(22, cond_len * cfg.emb_dim, 0.5);
+            let t_vals = ideogram46_sinusoidal_embedding_f32(&[0.245], cfg.emb_dim);
+
+            let img_b = encode_f32_slice(&img_vals, DType::F32).unwrap();
+            let cond_b = encode_f32_slice(&cond_vals, DType::F32).unwrap();
+            let t_b = encode_f32_slice(&t_vals, DType::F32).unwrap();
+
+            // 1. Reference full-canvas step.
+            let g_full = record_ideogram46_step_graph(&cfg, 1, cond_len, num_img, DType::F32, &resolver).unwrap();
+            let v_full = run_cpu_graph(
+                &g_full,
+                Arc::clone(&src),
+                vec![
+                    img_b.clone(),
+                    cond_b.clone(),
+                    t_b.clone(),
+                    cos_ht.bytes().to_vec(),
+                    sin_ht.bytes().to_vec(),
+                ],
+            );
+
+            // 2. Capture step (`embed` + L x `ideogram46_step_block_capture_bg_kv`) capturing exact bg_kv.
+            let g_cap = Ops::record_multi(
+                &[
+                    ("img", TensorDesc::contiguous([1, num_img, cfg.in_channels], DType::F32)),
+                    ("cond", TensorDesc::contiguous([1, cond_len, cfg.emb_dim], DType::F32)),
+                    ("t_sin", TensorDesc::contiguous([1, cfg.emb_dim], DType::F32)),
+                    ("cos", TensorDesc::contiguous([cond_len + num_img, half_hd], DType::F32)),
+                    ("sin", TensorDesc::contiguous([cond_len + num_img, half_hd], DType::F32)),
+                    ("frozen_idx", TensorDesc::contiguous([frozen_idx.len()], DType::I32)),
+                ],
+                &resolver,
+                |ops, ins| {
+                    let emb = ideogram46_step_embed(ops, &cfg, ins[0], ins[1], ins[2])?;
+                    let (mut x, adaln) = (emb[0], emb[1]);
+                    let mut outs = Vec::with_capacity(1 + 2 * cfg.num_layers);
+                    for idx in 0..cfg.num_layers {
+                        let bo = ideogram46_step_block_capture_bg_kv(
+                            ops, idx, x, adaln, ins[3], ins[4], cond_len, ins[5], &attention, &cfg,
+                        )?;
+                        x = bo[0];
+                        outs.push(bo[1]);
+                        outs.push(bo[2]);
+                    }
+                    let h_img = ops.slice(x, 1, cond_len, num_img)?;
+                    let v = ideogram46_final_layer_forward(ops, &cfg, h_img, adaln)?;
+                    outs.insert(0, v);
+                    Ok(outs)
+                },
+            )
+            .unwrap();
+            let budget = HardwareBudget {
+                usable_vram_bytes: 1 << 30,
+                vram_cap_bytes: None,
+                pcie_h2d_gbps: 25.0,
+                steps: 1,
+                block_compute_ms_hint: 1.0,
+            };
+            let ladder = compile_plan_ladder_prepared(&g_cap, ExecTarget::CpuRef, &budget, |_, _| Ok(1 << 20)).unwrap();
+            let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm90));
+            let src_dyn: Arc<dyn WeightByteSource> = src.clone();
+            backend.bind_weight_source(src_dyn);
+            let frozen_idx_bytes: Vec<u8> = frozen_idx.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let cap_in_bytes = [
+                img_b,
+                cond_b.clone(),
+                t_b.clone(),
+                cos_ht.bytes().to_vec(),
+                sin_ht.bytes().to_vec(),
+                frozen_idx_bytes,
+            ];
+            let cap_inputs: BTreeMap<_, _> = g_cap.inputs.iter().copied().zip(cap_in_bytes).collect();
+            let cap_out = execute_plan(&g_cap, ladder.primary().unwrap(), &mut backend, &cap_inputs).unwrap();
+            let v_cap = decode_f32_slice(&cap_out.outputs[&g_cap.outputs[0]], DType::F32).unwrap();
+            let max_cap = v_full.iter().zip(&v_cap).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            assert!(max_cap < 1e-5, "fused={fused_qkv} capture step mismatch {max_cap}");
+
+            // 3. Pruned step on active tokens only + captured bg_kv MUST match full-canvas active slice!
+            let active_img_vals: Vec<f32> = active_idx
+                .iter()
+                .flat_map(|&a| {
+                    let off = (a as usize) * cfg.in_channels;
+                    img_vals[off..off + cfg.in_channels].iter().copied()
+                })
+                .collect();
+            let cos_f32 = cos_ht.to_f32().unwrap();
+            let sin_f32 = sin_ht.to_f32().unwrap();
+            let cos_act: Vec<f32> = active_seq_idx
+                .iter()
+                .flat_map(|&s| {
+                    let off = (s as usize) * half_hd;
+                    cos_f32[off..off + half_hd].iter().copied()
+                })
+                .collect();
+            let sin_act: Vec<f32> = active_seq_idx
+                .iter()
+                .flat_map(|&s| {
+                    let off = (s as usize) * half_hd;
+                    sin_f32[off..off + half_hd].iter().copied()
+                })
+                .collect();
+
+            let kv_desc = TensorDesc::contiguous([1, frozen_idx.len(), cfg.num_heads, cfg.head_dim()], DType::F32);
+            let mut p_descs = vec![
+                ("img".to_owned(), TensorDesc::contiguous([1, active_idx.len(), cfg.in_channels], DType::F32)),
+                ("cond".to_owned(), TensorDesc::contiguous([1, cond_len, cfg.emb_dim], DType::F32)),
+                ("t_sin".to_owned(), TensorDesc::contiguous([1, cfg.emb_dim], DType::F32)),
+                ("cos".to_owned(), TensorDesc::contiguous([active_seq_idx.len(), half_hd], DType::F32)),
+                ("sin".to_owned(), TensorDesc::contiguous([active_seq_idx.len(), half_hd], DType::F32)),
+            ];
+            for i in 0..(2 * cfg.num_layers) {
+                p_descs.push((format!("bg{i}"), kv_desc.clone()));
+            }
+            let p_refs: Vec<(&str, TensorDesc)> = p_descs.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+            let g_pruned = Ops::record(&p_refs, &resolver, |ops, ins| {
+                let bg_pairs: Vec<_> = ins[5..].chunks_exact(2).map(|c| (c[0], c[1])).collect();
+                ideogram46_step_forward_with_bg_kv(
+                    ops, &cfg, ins[0], ins[1], ins[2], ins[3], ins[4], &bg_pairs, &attention,
+                )
+            })
+            .unwrap();
+            let mut p_inputs = vec![
+                encode_f32_slice(&active_img_vals, DType::F32).unwrap(),
+                cond_b,
+                t_b,
+                encode_f32_slice(&cos_act, DType::F32).unwrap(),
+                encode_f32_slice(&sin_act, DType::F32).unwrap(),
+            ];
+            for out_id in &g_cap.outputs[1..] {
+                p_inputs.push(cap_out.outputs[out_id].clone());
+            }
+            let v_pruned = run_cpu_graph(&g_pruned, Arc::clone(&src), p_inputs);
+            for (k, &a) in active_idx.iter().enumerate() {
+                let want = &v_full[(a as usize) * cfg.in_channels..(a as usize + 1) * cfg.in_channels];
+                let got = &v_pruned[k * cfg.in_channels..(k + 1) * cfg.in_channels];
+                let diff = want.iter().zip(got).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max);
+                assert!(diff < 1e-5, "fused={fused_qkv} pruned active token {a} max diff {diff}");
+            }
+        }
     }
 
     #[test]
