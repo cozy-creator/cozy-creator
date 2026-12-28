@@ -110,7 +110,7 @@ cozy status
 cozy get
 ```
 
-`cozy get` lists the boxes, one a line. `cozy get shot_2 > shot_2.yaml` writes one whole into a file, and `cozy apply -f shot_2.yaml` merges your changes in; `cozy diff -f shot_2.yaml` only shows them.
+`cozy get` lists the boxes, one a line. `cozy get shot_2 -o shot_2.yaml` writes one whole into a file, and `cozy apply -f shot_2.yaml` merges your changes in; `cozy diff -f shot_2.yaml` only shows them.
 
 `cozy new <directory>` accepts a relative or absolute path. Use `.` for the current directory.
 `cozy open`, `cozy run` and `cozy status` use an existing project for the current directory.
