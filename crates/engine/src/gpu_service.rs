@@ -4673,13 +4673,13 @@ impl Pool {
         let last = engine.get(id)?.needs_vram.unwrap_or(0);
         let gpus = || {
             let mut overlays = self.scheduler.gpu_status_overlays();
-            ordinals.iter().filter_map(|&ordinal| Some((ordinal as usize, overlays.remove(self.gpu_ids.get(ordinal as usize)?)?))).collect::<Vec<_>>()
+            ordinals.iter().filter_map(|&ordinal| overlays.remove(self.gpu_ids.get(ordinal as usize)?)).collect::<Vec<_>>()
         };
         Ok(match reply.needs_free_bytes {
             // Each refusal asks for more than the last. Where the driver doesn't say what other programs hold, nobody knows whether
             // more than a run usually asks can come back.
             Some(needs) => Some(needs.saturating_add(beside).max(last.saturating_add(MORE)))
-                .filter(|&needs| needs <= usual || gpus().iter().all(|(_, gpu)| gpu.others_told)),
+                .filter(|&needs| needs <= usual || gpus().iter().all(|gpu| gpu.others_told)),
             // It ran on less than a run usually asks, and that was too little: once more, with that. Or idle models were beside it, which may
             // have given less than they could: they leave whole before the next try (cr-745).
             None if last < usual
@@ -4691,8 +4691,16 @@ impl Pool {
                 // A permanent worker says what it has right before it answers, and that goes to the scheduler by another way.
                 self.scheduler.caught_up();
                 let gpus = gpus();
-                let others = gpus.iter().any(|(ordinal, gpu)| gpu.warm_models.iter().any(|model| !self.share_a_session(*ordinal, model, construction)));
-                let has = gpus.iter().map(|(_, gpu)| gpu).filter(|gpu| gpu.telemetry_reported).map(|gpu| gpu.nvml_free_bytes.saturating_add(gpu.varena_reclaimable_bytes)).min();
+                // Also one that has given all its weights: it holds more than those (cr-777). Not the run's own model under another name.
+                let occupied = self.scheduler.gpu_occupancy();
+                let others = occupied.iter().any(|on| {
+                    let ordinal = ordinals.iter().map(|&ordinal| ordinal as usize).find(|&ordinal| self.gpu_ids.get(ordinal) == Some(&on.gpu));
+                    ordinal.is_some_and(|ordinal| {
+                        let beside = self.resident_constructions_for_permanent_rank(&on.gpu, on.worker_incarnation, on.worker_pid, ordinal, Some(construction));
+                        beside.iter().any(|model| !self.share_a_session(ordinal, model, construction))
+                    })
+                });
+                let has = gpus.iter().filter(|gpu| gpu.telemetry_reported).map(|gpu| gpu.nvml_free_bytes.saturating_add(gpu.varena_reclaimable_bytes)).min();
                 (others || has.is_some_and(|has| has < usual)).then_some(usual)
             }
             None => None,
@@ -11365,6 +11373,12 @@ mod option_b_pool_tests {
             }
             assert_eq!(ends_as(&run, "its other name", "device_out_of_memory"), waits, "session {session}: a run's own second name can't make way for it");
         }
+        let (held, worker) = (own(), pool.scheduler().gpu_occupancy()[0].worker_incarnation);
+        pool.scheduler().update_warm_models(one.clone(), worker, Vec::new());
+        pool.scheduler().caught_up();
+        assert_eq!(own(), "", "it gave all its weights");
+        assert_eq!(ends_as(&run, "another model", "device_out_of_memory"), Some(8 * GIB), "it holds more than those");
+        assert_eq!(ends_as(&run, &held, "device_out_of_memory"), None, "the run's own model");
         machine.reads(4 * GIB, Some(0));
         machine.short.lock().unwrap().push((GIB, 8 * GIB));
         let run = machine.asks("again", OneGpu::GENERATION);
