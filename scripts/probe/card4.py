@@ -59,6 +59,11 @@ o, *_ = render("wide", 3); run("model", "uninstall", next(k for k in have if "fl
 for name, other in (("sea", "wide"), ("wide", "sea")):
     before = held(); say(f"  {name} needs what {other} takes; loaded now: {card()}"); o, took, digest = render(name, 5); after = held(); say("   ", words(o)); say("    gone by themselves:", sorted(set(before) - set(after)), "| here:", after, f"| {taken():.1f} GB, within {budget}:", "PASS" if taken() <= budget + .5 else "FAIL", "| made:", "PASS" if digest != "-" else "FAIL", "| went:", "PASS" if set(before) - set(after) else "FAIL")
     say("    said:", [(a.get("kind"), a.get("display_label") or a.get("subject")) for a in local().get("finished") or []][:6])
+say("  sea is asked for while wide renders, whose model has to go for it: it waits, then comes; now", card())
+before = len(runs()); w = subprocess.Popen([cozy, "render", "wide", "--seed", "6", "--on", "local"], cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL); time.sleep(2.5); o, took, digest = render("sea", 6)
+try: told = w.communicate(timeout=30)[0]
+except subprocess.TimeoutExpired: w.kill(); told = w.communicate()[0]
+more = runs()[: len(runs()) - before]; say("   ", words(o)); say("    wide ended with", w.returncode, "| runs:", [(r.get("name"), r.get("status")) for r in more], "| both:", "PASS" if w.returncode == 0 and digest != "-" else "FAIL", "| not sent again and again:", "PASS" if len(more) <= 4 else "FAIL")
 run("config", "set", "machine.models_budget", "5GB"); time.sleep(4)
 p = subprocess.Popen([cozy, "render", "sea", "--seed", "7", "--on", "local"], cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT); time.sleep(15); p.kill(); text = re.sub(r"\s+", " ", p.communicate()[0]); say("  with 5 GB:", text[-900:]); say("    says what's missing:", "PASS" if "Cozy's models may use 5 GB here" in text else "FAIL")
 for log in Path(HOME, ".cozy").rglob("*.log*"):
