@@ -2160,6 +2160,15 @@ impl AuthorSession {
         Ok(whole.primary()?.peak_total_vram_bytes.saturating_add(ends))
     }
 
+    /// Whether the smallest plan of all of `graph` has room beside the run's tensors.
+    pub(crate) fn fits_whole(&self, graph: &OpGraph) -> AuthorResult<bool> {
+        match compile_plan_for_with_policy(graph, &self.backend, &self.spec.hw_budget, self.spec.plan_search_policy_for(graph)) {
+            Ok(plans) => Ok(plans.least_bytes()? <= self.room_beside(graph, 0)),
+            Err(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Evict just enough pinned weight slabs to free at least `target_bytes` (evicting auxiliary
     /// non-`"model"` slots first so hot DiT blocks stay resident across warm prompts on 24 GiB GPUs).
     pub fn evict_pinned_to_free_bytes(&mut self, target_bytes: u64) -> u64 {

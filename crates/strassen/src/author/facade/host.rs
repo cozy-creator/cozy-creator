@@ -183,6 +183,8 @@ pub(crate) trait RequestHost {
     fn weight_resolver(&self) -> &dyn WeightResolver;
     /// What the card has beside the tensors there are and a run of `graph` with all it needs, if everything else leaves.
     fn most_beside(&self, graph: &OpGraph) -> AuthorResult<u64>;
+    /// Whether a run of `graph` has room beside the tensors there are without being cut into pieces.
+    fn fits_whole(&self, graph: &OpGraph) -> AuthorResult<bool>;
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,

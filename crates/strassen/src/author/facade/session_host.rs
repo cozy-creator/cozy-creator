@@ -1382,6 +1382,10 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(most.saturating_sub(whole.saturating_add(backend.tensor_store().resident_tensor_bytes())))
     }
 
+    fn fits_whole(&self, graph: &OpGraph) -> AuthorResult<bool> {
+        self.session.fits_whole(graph)
+    }
+
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,

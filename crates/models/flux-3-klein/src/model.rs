@@ -270,13 +270,14 @@ fn embed_timestep<'g>(ops: &Ops<'g>, t_sin: Value<'g>, t_target_sin: Option<Valu
 #[allow(clippy::too_many_arguments)]
 fn klein_parallel_block<'g>(
     blk: &Ops<'g>, x: Value<'g>, mod3: ModTriple<'g>, cos: Value<'g>, sin: Value<'g>,
-    layer: usize, attention: &DenseAttention, cfg: &Flux3KleinConfig,
+    batch: usize, layer: usize, attention: &DenseAttention, cfg: &Flux3KleinConfig,
 ) -> Result<Value<'g>> {
-    let seq = blk.shape(x)?[0];
+    let total_rows = blk.shape(x)?[0];
+    let seq = total_rows / batch;
     let (d, h, hd, ff) = (cfg.dim, cfg.num_heads, cfg.head_dim, cfg.ff_inner_dim());
     let adaln = Mod { shift: Some(mod3.shift), scale: mod3.scale, rows: mod3.rows };
     let normed = if matches!(mod3.rows, Rows::PerBatch) {
-        blk.reshape(blk.modulate(blk.reshape(x, [1, seq, d])?, &adaln, Norm::LAYER, cfg.eps)?, [seq, d])?
+        blk.reshape(blk.modulate(blk.reshape(x, [batch, seq, d])?, &adaln, Norm::LAYER, cfg.eps)?, [total_rows, d])?
     } else {
         blk.modulate(x, &adaln, Norm::LAYER, cfg.eps)?
     };
@@ -285,12 +286,12 @@ fn klein_parallel_block<'g>(
     let ffn = blk.sub("ff");
     let h_ff = ffn.linear("linear_in", normed, 2 * ff)?;
     let ff_out = ffn.linear("linear_out", ffn.silu_mul(ffn.slice(h_ff, 1, 0, ff)?, ffn.slice(h_ff, 1, ff, ff)?)?, d)?;
-    let (q, k, v) = (attn.reshape(q_lin, [1, seq, h, hd])?, attn.reshape(k_lin, [1, seq, h, hd])?, attn.reshape(v_lin, [1, seq, h, hd])?);
+    let (q, k, v) = (attn.reshape(q_lin, [batch, seq, h, hd])?, attn.reshape(k_lin, [batch, seq, h, hd])?, attn.reshape(v_lin, [batch, seq, h, hd])?);
     let (q, k) = attn.qk_norm_rope(q, k, cos, sin, cfg.eps)?;
     let attended = attention.apply(&attn, layer, q, &[(k, v)])?;
-    let combined = blk.add(attn.sub("to_out").linear("0", attn.reshape(attended, [seq, d])?, d)?, ff_out)?;
+    let combined = blk.add(attn.sub("to_out").linear("0", attn.reshape(attended, [total_rows, d])?, d)?, ff_out)?;
     if matches!(mod3.rows, Rows::PerBatch) {
-        blk.reshape(blk.gate_residual(blk.reshape(x, [1, seq, d])?, blk.reshape(combined, [1, seq, d])?, mod3.gate, mod3.rows, GateMode::Linear)?, [seq, d])
+        blk.reshape(blk.gate_residual(blk.reshape(x, [batch, seq, d])?, blk.reshape(combined, [batch, seq, d])?, mod3.gate, mod3.rows, GateMode::Linear)?, [total_rows, d])
     } else {
         blk.gate_residual(x, combined, mod3.gate, mod3.rows, GateMode::Linear)
     }
@@ -303,12 +304,13 @@ fn run_mode_blocks<'g>(
 ) -> Result<Value<'g>> {
     let mod3 = slice_mod(ops, mod_row, cfg.dim)?;
     for idx in 0..cfg.num_mode_blocks {
-        h = ops.block(idx, collection, |blk| klein_parallel_block(blk, h, mod3, cos, sin, idx, attention, cfg))?;
+        h = ops.block(idx, collection, |blk| klein_parallel_block(blk, h, mod3, cos, sin, 1, idx, attention, cfg))?;
     }
     Ok(h)
 }
 
 /// What one pass reads beside the picture: its text, its references, and the positions of all of it.
+#[derive(Clone, Copy)]
 struct Pass<'g> {
     txt_h: Value<'g>,
     single_mod_txt: Value<'g>,
@@ -317,35 +319,40 @@ struct Pass<'g> {
     sin: Value<'g>,
 }
 
-/// The joint blocks and the head for each of `passes`, such as with the prompt and with the negative one. All passes go
-/// through a block before the next block: its weights are read once, and only one pass's attention is there at a time.
+/// The joint blocks and the head for each of `passes`, such as with the prompt and with the negative one. `together` they're one
+/// batch, for which their texts have to be equally long. Otherwise one pass's attention is there at a time, which needs far less
+/// memory. Either way all passes go through a block before the next one, so its weights are read once.
 fn run_joint_blocks_and_head<'g, const N: usize>(
-    ops: &Ops<'g>, img_h: Value<'g>, single_mod_img: Value<'g>, mod_final: Value<'g>, passes: [Pass<'g>; N],
+    ops: &Ops<'g>, img_h: Value<'g>, single_mod_img: Value<'g>, mod_final: Value<'g>, passes: [Pass<'g>; N], together: bool,
     attention: &DenseAttention, cfg: &Flux3KleinConfig,
 ) -> Result<[Value<'g>; N]> {
     let (d, img_tokens) = (cfg.dim, ops.shape(img_h)?[0]);
+    let batch = if together { N } else { 1 };
     let mut joints = Vec::with_capacity(N);
-    for pass in &passes {
-        // The picture, the text and the references, each with one shift, scale and gate for all of its rows.
-        let parts = [Some((img_h, single_mod_img)), Some((pass.txt_h, pass.single_mod_txt)), pass.ref_pair];
-        let rows = parts.iter().flatten().map(|&(h, _)| h).collect::<Vec<_>>();
-        let mods = parts.iter().flatten().map(|&(h, row)| Ok((slice_mod(ops, row, d)?, ops.shape(h)?[0]))).collect::<Result<Vec<_>>>()?;
-        joints.push((ops.concat(&rows, 0)?, mods));
+    for passes in passes.chunks(batch) {
+        // The picture, the text and the references of each pass, each with one shift, scale and gate for all of its rows.
+        let parts = passes.iter().flat_map(|pass| [Some((img_h, single_mod_img)), Some((pass.txt_h, pass.single_mod_txt)), pass.ref_pair]);
+        let parts = parts.flatten().collect::<Vec<_>>();
+        let rows = parts.iter().map(|&(h, _)| h).collect::<Vec<_>>();
+        let mods = parts.iter().map(|&(h, row)| Ok((slice_mod(ops, row, d)?, ops.shape(h)?[0]))).collect::<Result<Vec<_>>>()?;
+        joints.push((ops.concat(&rows, 0)?, mods, passes[0]));
     }
     for idx in 0..cfg.num_single_blocks {
         ops.block(idx, "single_transformer_blocks", |blk| {
-            for ((h, mods), pass) in joints.iter_mut().zip(&passes) {
+            for (h, mods, pass) in &mut joints {
                 // Spread over the rows here and not once for all blocks, or they'd take room on the card throughout.
                 let spread = mods.iter().map(|&(one, rows)| expand_mod(blk, one, d, rows)).collect::<Result<Vec<_>>>()?;
-                *h = klein_parallel_block(blk, *h, concat_mods(blk, &spread)?, pass.cos, pass.sin, idx, attention, cfg)?;
+                *h = klein_parallel_block(blk, *h, concat_mods(blk, &spread)?, pass.cos, pass.sin, batch, idx, attention, cfg)?;
             }
             Ok(())
         })?;
     }
     let final_mod = Mod { scale: ops.slice(mod_final, 1, 0, d)?, shift: Some(ops.slice(mod_final, 1, d, d)?), rows: Rows::PerBatch };
     let mut out = [img_h; N];
-    for (out, (h, _)) in out.iter_mut().zip(joints) {
-        let target_img = ops.reshape(ops.slice(h, 0, 0, img_tokens)?, [1, img_tokens, d])?;
+    for (at, out) in out.iter_mut().enumerate() {
+        let h = joints[at / batch].0;
+        let begin = ops.shape(h)?[0] / batch * (at % batch);
+        let target_img = ops.reshape(ops.slice(h, 0, begin, img_tokens)?, [1, img_tokens, d])?;
         *out = ops.linear("proj_out", ops.reshape(ops.modulate(target_img, &final_mod, Norm::LAYER, cfg.eps)?, [img_tokens, d])?, cfg.out_channels)?;
     }
     Ok(out)
@@ -409,7 +416,7 @@ pub fn flux3_klein_forward_preprojected<'g>(
     };
     let txt_h = run_mode_blocks(ops, "txt_mode_blocks", txt_in, early_mod_txt, ops.slice(cos_joint, 0, img_tokens, txt_tokens)?, ops.slice(sin_joint, 0, img_tokens, txt_tokens)?, attention, cfg)?;
     let pass = Pass { txt_h, single_mod_txt, ref_pair, cos: cos_joint, sin: sin_joint };
-    let [v] = run_joint_blocks_and_head(ops, img_h, single_mod_img, mod_final, [pass], attention, cfg)?;
+    let [v] = run_joint_blocks_and_head(ops, img_h, single_mod_img, mod_final, [pass], false, attention, cfg)?;
     Ok(v)
 }
 
@@ -450,12 +457,13 @@ pub fn flux3_klein_cached_step_forward<'g>(
     let img_in = ops.sub("x_embedders").linear("image", latent, d)?;
     let img_h = run_mode_blocks(ops, "mode_blocks.image", img_in, early_mod_img, ops.slice(cos_joint, 0, 0, img_tokens)?, ops.slice(sin_joint, 0, 0, img_tokens)?, attention, cfg)?;
     let pass = Pass { txt_h: txt_hidden, single_mod_txt, ref_pair: ref_cached, cos: cos_joint, sin: sin_joint };
-    let [v] = run_joint_blocks_and_head(ops, img_h, single_mod_img, mod_final, [pass], attention, cfg)?;
+    let [v] = run_joint_blocks_and_head(ops, img_h, single_mod_img, mod_final, [pass], false, attention, cfg)?;
     Ok(v)
 }
 
 /// The predictions with the prompt and with the negative one for [`Request::sample`] with [`Guided<T>`]
-/// (`Branches<(txt_hidden, single_mod_txt, cos_joint, sin_joint, ref_cached)>`). Both share `mode_blocks.image`.
+/// (`Branches<(txt_hidden, single_mod_txt, cos_joint, sin_joint, ref_cached)>`). Both share `mode_blocks.image`. `together` as in
+/// [`run_joint_blocks_and_head`].
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn flux3_klein_cached_step_pair<'g>(
     ops: &Ops<'g>,
@@ -463,6 +471,7 @@ pub fn flux3_klein_cached_step_pair<'g>(
     latent: Value<'g>,
     t_sin: Value<'g>,
     branches: Branches<(Value<'g>, Value<'g>, Value<'g>, Value<'g>, Option<(Value<'g>, Value<'g>)>)>,
+    together: bool,
     attention: &DenseAttention,
 ) -> Result<Preds<'g>> {
     let (d, img_tokens) = (cfg.dim, ops.shape(latent)?[0]);
@@ -485,7 +494,7 @@ pub fn flux3_klein_cached_step_pair<'g>(
         cfg,
     )?;
 
-    let [cond_v, uncond_v] = run_joint_blocks_and_head(ops, img_h, single_mod_img, mod_final, passes, attention, cfg)?;
+    let [cond_v, uncond_v] = run_joint_blocks_and_head(ops, img_h, single_mod_img, mod_final, passes, together, attention, cfg)?;
     Ok(Preds::joint(cond_v, uncond_v))
 }
 
@@ -656,7 +665,7 @@ mod tests {
             r.insert_shaped("model", &t.key, shape, enc).unwrap();
         }
         let (img, refs) = (16_384, 5 * 4_096);
-        let step = |texts: &[usize]| {
+        let step = |texts: &[usize], together: bool| {
             let half = cfg.head_dim / 2;
             let bf16 = |rows, wide| TensorDesc::contiguous(vec![rows, wide], DType::Bf16);
             let mut descs = vec![("latent", bf16(img, cfg.in_channels)), ("t_sin", bf16(1, cfg.timestep_channels)), ("refs", bf16(refs, cfg.dim)), ("mod_refs", bf16(1, 3 * cfg.dim))];
@@ -671,7 +680,7 @@ mod tests {
                     let (txt, mod_txt, cos, sin, refs) = pass(4);
                     return flux3_klein_cached_step_forward(ops, &cfg, ins[0], ins[1], txt, mod_txt, cos, sin, refs, &DenseAttention::default());
                 }
-                let both = flux3_klein_cached_step_pair(ops, &cfg, ins[0], ins[1], Branches { cond: pass(4), uncond: pass(8) }, &DenseAttention::default())?;
+                let both = flux3_klein_cached_step_pair(ops, &cfg, ins[0], ins[1], Branches { cond: pass(4), uncond: pass(8) }, together, &DenseAttention::default())?;
                 ops.concat(&[both.cond, both.uncond.unwrap()], 0)
             })
             .unwrap()
@@ -683,7 +692,7 @@ mod tests {
         };
         // Shift, scale and gate of each block, spread where they're used and not written out.
         for texts in [&[512][..], &[512, 512], &[512, 77]] {
-            let ladder = plans(&step(texts), false);
+            let ladder = plans(&step(texts, false), false);
             let spread = ladder.primary().unwrap().segment_opts.iter().map(|segment| segment.plan.segmented_broadcast.len()).sum::<usize>();
             assert_eq!(spread, 3 * cfg.num_single_blocks * texts.len(), "{texts:?}");
         }
@@ -691,7 +700,7 @@ mod tests {
         let waits = ((img + 512 + refs) * cfg.dim * 2) as u64;
         let needs = [1, 2, 4, 8].map(|groups| {
             let needs = [&[512][..], &[512, 512], &[512, 77]].map(|texts| {
-                let graph = step(texts);
+                let graph = step(texts, false);
                 assert_eq!(graph.blocks.iter().filter(|block| block.name.contains("single_transformer_blocks")).count(), 3);
                 match groups {
                     1 => least(&graph, false),
@@ -704,6 +713,10 @@ mod tests {
         for [one, same, other] in needs {
             assert!(same.max(other) <= one + 2 * waits, "{same} and {other} for both, {one} for one");
         }
+        // Together they need more than twice the attention, and groups of heads don't help a batch. The model asks before.
+        let together = least(&step(&[512, 512], true), false);
+        eprintln!("together {} MiB", together >> 20);
+        assert!(together > needs[0][1] + 2 * waits);
     }
 
     #[test]
