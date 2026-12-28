@@ -1811,90 +1811,6 @@ pub fn mux_video_with_source_audio(
     mux(&mixed(probe.to_common_layout()), &["-c:a", "aac", "-b:a", "192k"])
 }
 
-/// Re-encode an intermediate H.264 MP4 (such as a CRF 8 `for_splicing()` render whose `xs-293`
-/// compositor pass bypassed) using `config`'s `libx264` preset, CRF, BT.709 color range, and
-/// container metadata while stream-copying any existing audio track (`-c:a copy`) (`cr-710`).
-#[cfg(feature = "ffmpeg")]
-pub fn transcode_mp4_video_copy_audio(
-    input_path: &Path,
-    config: &Mp4StreamWriterConfig,
-) -> Result<()> {
-    config.validate()?;
-    validate_local_path_no_nul(input_path)?;
-    validate_local_path_no_nul(&config.output_path)?;
-    reject_if_symlink(input_path)?;
-    reject_if_symlink(&config.output_path)?;
-    if comparable_path_key(&config.output_path)? == comparable_path_key(input_path)? {
-        return Err(MediaError::Config(format!(
-            "{} cannot overwrite its own input during MP4 transcode",
-            config.output_path.display()
-        )));
-    }
-    if let Some(parent) = config.output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| {
-            MediaError::Io(std::io::Error::new(
-                e.kind(),
-                format!("failed to create output directory {}: {e}", parent.display()),
-            ))
-        })?;
-    }
-
-    let (vf_range, range_flag) = match config.color_range {
-        VideoColorRange::Full => ("full", "pc"),
-        VideoColorRange::Limited => ("limited", "tv"),
-    };
-    let vf = format!(
-        "scale=out_range={vf_range}:out_color_matrix=bt709,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range={vf_range}"
-    );
-    let crf_s = config.crf.to_string();
-    let mut args: Vec<OsString> = ["-y", "-loglevel", "error", "-nostdin"].map(Into::into).into();
-    args.extend(ffmpeg_input_args(input_path, false, true)?);
-    args.extend(
-        [
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a?",
-            "-vf",
-            vf.as_str(),
-            "-c:v",
-            "libx264",
-            "-preset",
-            config.preset.as_str(),
-            "-crf",
-            crf_s.as_str(),
-            "-pix_fmt",
-            "yuv420p",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_range",
-            range_flag,
-            "-c:a",
-            "copy",
-        ]
-        .map(Into::into),
-    );
-    if let Some(gop) = config.keyframe_interval {
-        let gop_s = gop.to_string();
-        args.extend(["-g", gop_s.as_str(), "-keyint_min", gop_s.as_str()].map(Into::into));
-        if gop == 1 {
-            args.extend(["-bf", "0"].map(Into::into));
-        }
-    }
-    args.extend(["-movflags", "+faststart+use_metadata_tags"].map(Into::into));
-    for (k, v) in &config.metadata {
-        args.extend(["-metadata".into(), format!("{k}={v}").into()]);
-    }
-    args.push(ffmpeg_file_arg(&config.output_path)?);
-    run_ffmpeg_checked(&args.iter().map(OsString::as_os_str).collect::<Vec<&OsStr>>())
-}
-
 #[cfg(feature = "ffmpeg")]
 impl Drop for Mp4StreamWriter {
     fn drop(&mut self) {
@@ -2159,6 +2075,25 @@ impl Mp4Probe {
         } else {
             f64::from(self.fps_num) / f64::from(self.fps_den)
         }
+    }
+
+    /// `true` when the probed video stream carries HDR transfer/colorimetry metadata (PQ
+    /// `smpte2084`, HLG `arib-std-b67`, BT.2020 primaries, or BT.2020 matrix coefficients).
+    #[inline]
+    pub fn is_hdr(&self) -> bool {
+        let has_hdr_trc = self.color_transfer.as_deref().is_some_and(|s| {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("smpte2084") || t.eq_ignore_ascii_case("arib-std-b67")
+        });
+        let has_bt2020_primaries = self
+            .color_primaries
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("bt2020"));
+        let has_bt2020_space = self.color_space.as_deref().is_some_and(|s| {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("bt2020nc") || t.eq_ignore_ascii_case("bt2020c")
+        });
+        has_hdr_trc || has_bt2020_primaries || has_bt2020_space
     }
 
     /// What an untagged clip's colours are read as: BT.709 from 720 lines up and BT.601 below, as browsers do.

@@ -36,6 +36,9 @@ pub const VRAM_BUDGET_BYTES_RESOURCE_KEY: &str = "vram_budget_bytes";
 /// Host-attached resource key storing the optional explicit software VRAM cap in bytes (`u64`).
 pub const VRAM_CAP_BYTES_RESOURCE_KEY: &str = "vram_cap_bytes";
 
+/// Host-attached resource key of the LoRAs merged into this run's weights, the caller's among them (`LoraSet`).
+pub const LORAS_RESOURCE_KEY: &str = "loras";
+
 /// Host-attached resource key storing the optional request-scoped scratch working directory (`PathBuf`).
 pub(crate) const WORK_DIR_RESOURCE_KEY: &str = "work_dir";
 
