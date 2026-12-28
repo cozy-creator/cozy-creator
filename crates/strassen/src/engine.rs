@@ -727,10 +727,27 @@ impl Engine {
         R: Fn() -> usize + Send + Sync + 'static,
         F: Fn(usize) -> usize + Send + Sync + 'static,
     {
+        self.register_idle_model(name, reclaimable_fn, reclaim_fn, || 0)
+    }
+
+    /// The same for a model that keeps some of itself in page-locked RAM: `ram_fn` lets go of that and says how many bytes it was.
+    pub fn register_idle_model<R, F, M>(
+        &self,
+        name: impl Into<String>,
+        reclaimable_fn: R,
+        reclaim_fn: F,
+        ram_fn: M,
+    ) -> WarmCacheReclaimGuard
+    where
+        R: Fn() -> usize + Send + Sync + 'static,
+        F: Fn(usize) -> usize + Send + Sync + 'static,
+        M: Fn() -> usize + Send + Sync + 'static,
+    {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(c) = &self.backend {
             let hook = varena::FnReclaimHook::new(name, varena::HookPriority::WarmCache, reclaim_fn)
                 .with_reclaimable(reclaimable_fn)
+                .with_ram(ram_fn)
                 // Pre-invoke relief protects engines belonging to the incoming
                 // construction. Its idle session is about to be used again.
                 .with_owner_id(c.varena_owner.id());
@@ -739,10 +756,19 @@ impl Engine {
                 _guard: Some(guard),
             };
         }
-        let _ = (name, reclaimable_fn, reclaim_fn);
+        let _ = (name, reclaimable_fn, reclaim_fn, ram_fn);
         WarmCacheReclaimGuard {
             #[cfg(feature = "cuda")]
             _guard: None,
+        }
+    }
+
+    /// The model on this engine runs now: when the GPU lacks memory, every other idle one gives its own first
+    /// ([`varena::GpuMemoryManager::used`]).
+    pub fn is_used(&self) {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend {
+            c.varena_device.used(c.varena_owner.id());
         }
     }
 

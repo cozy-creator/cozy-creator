@@ -13863,6 +13863,13 @@ impl LiveExecBackend {
                 .and_then(|buf| buf.record_stream(compute_stream).map(|()| Arc::new(buf)))
                 .map_err(|e| map_strassen_err(what, bytes as u64, e))
         };
+        // Idle models are asked once for all that these need. Else each weight asks for its own few bytes, hundreds of times.
+        let in_slabs = slab_groups.iter().flat_map(|(members, _)| members);
+        let to_load = missing_keys.iter().chain(in_slabs).map(|(_, bytes)| *bytes).chain(rooms.values().map(|(slots, ..)| slots.room.bytes));
+        if let (Some(pool), Ok(bytes)) = (varena::GpuMemoryManager::get(self.engine.device_ordinal()), usize::try_from(to_load.sum::<u64>())) {
+            // If that isn't enough, the first one without room says so.
+            let _ = pool.ensure_free_vram(bytes);
+        }
         let upload_t0 = Instant::now();
         let signs = self.engine.signs();
         let mut loaded: Vec<(WeightKey, (PinnedWeightBuf, u64))> = Vec::new();

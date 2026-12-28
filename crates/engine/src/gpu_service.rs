@@ -2125,6 +2125,12 @@ impl Pool {
             .and_modify(|e| { if e.pid.is_none() && pid.is_some() { e.pid = pid; } if e.vram_bytes == 0 && vram_bytes > 0 { e.vram_bytes = vram_bytes; } })
             .or_insert(ResidentAccounting { pid, last_used_seq: 0, vram_bytes });
     }
+    /// What a model holds, as its worker says: less than it did once it gave room to another (cr-745).
+    pub(super) fn resident_vram_is(&self, ordinal: usize, construction: &str, vram_bytes: u64) {
+        if let Some(held) = self.resident_accounting.lock().unwrap().get_mut(&ConstructionLaneKey::new(construction, ordinal)) {
+            held.vram_bytes = vram_bytes;
+        }
+    }
     pub(super) fn remove_resident_vram_on(&self, ordinal: usize, pid: Option<u32>, construction: &str) {
         let key = ConstructionLaneKey::new(construction, ordinal);
         let mut map = self.resident_accounting.lock().unwrap();
@@ -5214,14 +5220,16 @@ impl Pool {
         }
         self.record_gpu_grant(engine, id, &grant);
 
-        // Surgically reclaim VRAM on the selected grant GPU(s) ONLY when free VRAM is insufficient
-        // for the incoming model (preserving warm residents whenever both fit, `#5158`, perf §5).
-        let incoming_bytes = plan_gpu_bytes_for_executor(&plan, held.record.native_executor.as_ref());
-        let released_permanent = self.evict_idle_for_grant(
-            &grant,
-            Some(&plan.construction),
-            EvictTarget::FitIncoming(incoming_bytes),
-        );
+        // On one GPU its worker has idle models give the run what it lacks and no more (`varena`'s `reclaim`, cr-745). They leave whole
+        // only once that wasn't enough for it, or on several GPUs, whose workers don't agree on what gives.
+        let lacked = engine.get(id)?.needs_vram;
+        let released_permanent = if width > 1 || lacked.is_some() {
+            let incoming_bytes = plan_gpu_bytes_for_executor(&plan, held.record.native_executor.as_ref());
+            let target = EvictTarget::FitIncoming(incoming_bytes.max(lacked.unwrap_or(0)));
+            self.evict_idle_for_grant(&grant, Some(&plan.construction), target)
+        } else {
+            0
+        };
         if released_permanent > 0 {
             let _ = engine.append_log(id, "info", &format!(
                 "preempted idle GPU preload before execution (released_permanent={released_permanent})"
@@ -12178,6 +12186,7 @@ mod option_b_pool_tests {
         let writer = open_active_writer(&dir.path().join("store"));
         let h = writer.lock().unwrap().handle();
         let (ba, bb, bc, bg1) = (h.put_bytes(&[0x11u8; 4096]).unwrap(), h.put_bytes(&[0x22u8; 8192]).unwrap(), h.put_bytes(&[0x33u8; 2048]).unwrap(), h.put_bytes(&[0x44u8; 1024]).unwrap());
+        let bd = h.put_bytes(&[0x55u8; 512]).unwrap();
         let store = Arc::new(writer.lock().unwrap().store().clone());
         let (g0, g1) = (PhysicalGpuId::new("GPU-surg-0"), PhysicalGpuId::new("GPU-surg-1"));
         let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" })).unwrap();
@@ -12198,12 +12207,19 @@ mod option_b_pool_tests {
         let catalog = crate::catalog::Catalog::new(&gens).unwrap();
         fn wait_pred(mut pred: impl FnMut() -> bool) { let dl = Instant::now() + std::time::Duration::from_secs(4); while Instant::now() < dl && !pred() { std::thread::sleep(std::time::Duration::from_millis(10)); } assert!(pred()); }
         wait_pred(|| pool.scheduler().gpu_occupancy().len() == 2 && pool.scheduler().gpu_occupancy().iter().all(|o| !o.out_of_service && !o.busy && o.worker_pid.is_some()));
+        let lacked = std::cell::Cell::new(None);
         let run_on = |id: &str, model: &str, sha: &str, bytes: u64, target_gpu: &PhysicalGpuId| {
             let held = catalog.resolve("88888888888888888888888888888888").unwrap();
             let rec = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 1, ..Default::default() }, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
             let mut plan = Plan { id: format!("p-{model}"), construction: model.into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, adapted: None, view: None }], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
             plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
-            let rec = engine.bind_prepared(&rec.id, rec.invocation.clone(), &plan.id, Default::default(), None).unwrap();
+            let mut rec = engine.bind_prepared(&rec.id, rec.invocation.clone(), &plan.id, Default::default(), None).unwrap();
+            if let Some(needs) = lacked.take() {
+                // Its worker had too little memory for it once already.
+                engine.with_journal(|journal| journal.claim(&rec.id, 1)).unwrap();
+                engine.wait_for_vram(&rec.id, needs).unwrap();
+                rec = engine.get(&rec.id).unwrap();
+            }
             let mut spec = pool.build_job_spec(&engine, &rec, &held, &plan);
             spec.preferred_gpus = vec![target_gpu.clone()];
             pool.submit_gpu_run(&engine, &rec, held, plan, spec, None).unwrap();
@@ -12225,24 +12241,30 @@ mod option_b_pool_tests {
         // A computer short of RAM gets none back from a card's own memory, so both stay (cr-514).
         assert!(pool.give_host_ram(false).is_none() && sp.released.lock().unwrap().is_empty());
 
-        // (b) Unrelated warm resident on GPU 1 stays untouched when GPU 0 needs space (LRU evicts only model-b).
+        // (b) A run for which there's too little room sends nobody away: its worker has idle models give what lacks (cr-745). Only once that
+        // wasn't enough does the model used longest ago leave whole. A resident of GPU 1 stays untouched.
         run_on("r-g1", "model-gpu1", &bg1.sha256, 3 * GIB, &g1);
         wait_pred(|| pool.scheduler().gpu_status_overlays().get(&g1).is_some_and(|ov| ov.warm_models.iter().any(|m| m == "model-gpu1")));
         let inc0 = pool.scheduler().gpu_occupancy()[0].worker_incarnation;
-        pool.scheduler().residency_report(g0.clone(), inc0, executor_api::GpuResidency {
-            gpu: g0.clone(), local_ordinal: 0, worker_incarnation: inc0, nvml_free_bytes: 2 * GIB, varena_reclaimable_bytes: 5 * GIB,
-            resident_models: vec![
-                executor_api::ResidentModel { construction: "model-a".into(), gpu: 0, tier: executor_api::ResidencyTier::Gpu, ..Default::default() },
-                executor_api::ResidentModel { construction: "model-b".into(), gpu: 0, tier: executor_api::ResidencyTier::Gpu, ..Default::default() },
-            ], ..Default::default()
-        });
-        wait_pred(|| pool.scheduler().gpu_status_overlays().get(&g0).is_some_and(|ov| ov.nvml_free_bytes == 2 * GIB));
+        let full = |models: &[&str]| {
+            let resident = |model: &&str| executor_api::ResidentModel { construction: (*model).into(), gpu: 0, tier: executor_api::ResidencyTier::Gpu, ..Default::default() };
+            pool.scheduler().residency_report(g0.clone(), inc0, executor_api::GpuResidency {
+                gpu: g0.clone(), local_ordinal: 0, worker_incarnation: inc0, nvml_free_bytes: 2 * GIB, varena_reclaimable_bytes: 5 * GIB,
+                resident_models: models.iter().map(resident).collect(), ..Default::default()
+            });
+            wait_pred(|| pool.scheduler().gpu_status_overlays().get(&g0).is_some_and(|ov| ov.nvml_free_bytes == 2 * GIB));
+        };
+        full(&["model-a", "model-b"]);
         sp.nvml_free.lock().unwrap().insert(g0.clone(), 8 * GIB);
         run_on("r-c1", "model-c", &bc.sha256, 4 * GIB, &g0);
+        assert!(sp.released.lock().unwrap().is_empty(), "nobody leaves beforehand");
+        full(&["model-a", "model-b", "model-c"]);
+        lacked.set(Some(4 * GIB));
+        run_on("r-d1", "model-d", &bd.sha256, 4 * GIB, &g0);
         let rels = sp.released.lock().unwrap().clone();
         assert!(rels.iter().any(|(g, v)| *g == g0 && v.iter().any(|c| c == "model-b")) && !rels.iter().any(|(_, v)| v.iter().any(|c| c == "model-a")));
         assert!(!rels.iter().any(|(g, _)| *g == g1) && pool.scheduler().gpu_status_overlays()[&g1].warm_models.iter().any(|m| m == "model-gpu1"));
-        assert_eq!(lease_counts(&writer), (3, 4096 + 2048 + 1024));
+        assert_eq!(lease_counts(&writer), (4, 4096 + 2048 + 1024 + 512));
 
         // (c) Failed/ignored release_constructions keeps resident accounting & bytes charged intact.
         let occ1 = pool.scheduler().gpu_occupancy()[1].clone();
@@ -12253,7 +12275,7 @@ mod option_b_pool_tests {
         assert_eq!(pool.tracked_resident_bytes_on(1, Some(pid1)), 3 * GIB);
         assert!(pool.models.lock().unwrap()[&pid1].constructions.contains_key("model-gpu1") && pool.levels.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-gpu1", 1)));
         assert!(pool.scheduler().gpu_status_overlays()[&g1].warm_models.iter().any(|m| m == "model-gpu1"));
-        assert_eq!(lease_counts(&writer), (3, 4096 + 2048 + 1024));
+        assert_eq!(lease_counts(&writer), (4, 4096 + 2048 + 1024 + 512));
         sp.ignore_release.lock().unwrap().remove(&g1);
         pool.evict_idle().expect("final evict");
         assert_eq!(lease_counts(&writer), (0, 0));

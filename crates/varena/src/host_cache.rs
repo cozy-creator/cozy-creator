@@ -143,6 +143,8 @@ pub struct PinnedHostBudget {
     /// Some was given back, and nothing could return since.
     given: AtomicBool,
     frees_spare: OnceLock<fn(usize) -> usize>,
+    /// Has idle models let go of theirs, once nothing spare is left to make way (cr-745).
+    frees_idle: OnceLock<fn(usize) -> usize>,
 }
 
 /// RAII reservation crediting `bytes` back to [`PinnedHostBudget`] on drop.
@@ -191,6 +193,7 @@ impl PinnedHostBudget {
             owed: Mutex::default(),
             given: AtomicBool::new(false),
             frees_spare: OnceLock::new(),
+            frees_idle: OnceLock::new(),
         })
     }
 
@@ -230,6 +233,11 @@ impl PinnedHostBudget {
     fn makes_way(&self, bytes: usize, spare: bool, free: i64) -> bool {
         let lacking = self.lacking(bytes, spare, free).filter(|&lacking| (1..=self.spare_bytes()).contains(&lacking));
         lacking.zip(self.frees_spare.get()).is_some_and(|(lacking, frees)| frees(lacking) >= lacking)
+    }
+
+    /// Whether idle models let go of any for `bytes` that lack.
+    fn idle_makes_way(&self, bytes: usize) -> bool {
+        self.frees_idle.get().is_some_and(|frees| frees(bytes) > 0)
     }
 
     fn owed(&self) -> MutexGuard<'_, Owed> {
@@ -331,9 +339,10 @@ impl PinnedHostBudget {
         Some(reserved)
     }
 
-    /// Atomically reserve `bytes` if `used + bytes <= limit`, where what is spare isn't counted and makes way.
+    /// Atomically reserve `bytes` if `used + bytes <= limit`, where what is spare isn't counted and makes way, and then idle models do.
     pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<PinnedHostReservation> {
-        self.reserve(bytes, false).or_else(|| self.makes_way(bytes, false, i64::MAX).then(|| self.reserve(bytes, false))?)
+        let reserve = || self.reserve(bytes, false);
+        reserve().or_else(|| self.makes_way(bytes, false, i64::MAX).then(reserve)?).or_else(|| self.idle_makes_way(bytes).then(reserve)?)
     }
 
     /// The same, but nothing makes way.
@@ -374,7 +383,7 @@ impl PinnedHostBudget {
     ) -> Option<(PinnedHostReservation, host_ledger::HostPinReservation)> {
         let pin = || host_ledger::try_reserve_pin(bytes as u64, 0);
         let free = || host_ledger::admission(&host_ledger::budget());
-        let host_guard = pin().or_else(|| self.makes_way(bytes, false, free()).then(pin)?)?;
+        let host_guard = pin().or_else(|| self.makes_way(bytes, false, free()).then(pin)?).or_else(|| self.idle_makes_way(bytes).then(pin)?)?;
         let Some(budget_guard) = self.try_reserve(bytes) else {
             drop(host_guard);
             return None;
@@ -404,7 +413,9 @@ pub fn global_pinned_host_budget() -> &'static Arc<PinnedHostBudget> {
     static BUDGET: OnceLock<Arc<PinnedHostBudget>> = OnceLock::new();
     BUDGET.get_or_init(|| {
         let limit = compute_host_cache_limit_bytes(detect_total_host_ram_bytes(), None);
-        PinnedHostBudget::with_limit(limit)
+        let budget = PinnedHostBudget::with_limit(limit);
+        let _ = budget.frees_idle.set(crate::manager::idle_models_give_ram);
+        budget
     })
 }
 
@@ -420,6 +431,18 @@ mod tests {
         for (ram, reserve) in [(32, 8), (64, 16), (128, 16)] {
             assert_eq!(most_pinned_bytes(Some(ram * GIB)) as u64, (ram - reserve) * GIB * 70 / 100, "{ram} GiB");
         }
+    }
+
+    #[test]
+    fn idle_models_make_way_before_a_reservation_is_refused() {
+        static EXPERTS: Mutex<Option<PinnedHostReservation>> = Mutex::new(None);
+        let budget = PinnedHostBudget::with_limit(8 * MIB);
+        *EXPERTS.lock().unwrap() = budget.try_reserve(7 * MIB);
+        assert!(budget.try_reserve(4 * MIB).is_none(), "nobody gives");
+        budget.frees_idle.set(|_| EXPERTS.lock().unwrap().take().map_or(0, |experts| experts.bytes())).unwrap();
+        assert!(budget.try_reserve_beside_spare(4 * MIB).is_none(), "nor for what is worth less");
+        let _needs = budget.try_reserve(4 * MIB).expect("the idle model's experts go");
+        assert!(budget.try_reserve(5 * MIB).is_none(), "it has no more");
     }
 
     #[test]

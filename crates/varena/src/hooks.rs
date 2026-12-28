@@ -47,6 +47,11 @@ pub trait ReclaimHook: Send + Sync + 'static {
         0
     }
 
+    /// Lets go of what it keeps in page-locked RAM while it's idle, and says how many bytes that were. It mustn't reserve any.
+    fn reclaim_ram(&self) -> usize {
+        0
+    }
+
     /// Reclaim up to `target_bytes` (or all idle bytes when `target_bytes == usize::MAX`).
     ///
     /// Returns the number of VRAM bytes freed (best-effort; `0` if busy or nothing to free).
@@ -63,6 +68,7 @@ where
     priority: HookPriority,
     owner_id: Option<u64>,
     reclaimable_fn: Option<Box<dyn Fn() -> usize + Send + Sync>>,
+    ram_fn: Option<Box<dyn Fn() -> usize + Send + Sync>>,
     reclaim_fn: F,
 }
 
@@ -77,6 +83,7 @@ where
             priority,
             owner_id: None,
             reclaimable_fn: None,
+            ram_fn: None,
             reclaim_fn,
         }
     }
@@ -84,6 +91,12 @@ where
     /// Says how much the hook could give back now, 0 while it is busy.
     pub fn with_reclaimable(mut self, reclaimable: impl Fn() -> usize + Send + Sync + 'static) -> Self {
         self.reclaimable_fn = Some(Box::new(reclaimable));
+        self
+    }
+
+    /// How it [lets go of its page-locked RAM](ReclaimHook::reclaim_ram).
+    pub fn with_ram(mut self, lets_go: impl Fn() -> usize + Send + Sync + 'static) -> Self {
+        self.ram_fn = Some(Box::new(lets_go));
         self
     }
 
@@ -114,6 +127,10 @@ where
         self.reclaimable_fn.as_ref().map_or(0, |bytes| bytes())
     }
 
+    fn reclaim_ram(&self) -> usize {
+        self.ram_fn.as_ref().map_or(0, |lets_go| lets_go())
+    }
+
     fn reclaim(&self, target_bytes: usize) -> usize {
         (self.reclaim_fn)(target_bytes)
     }
@@ -135,6 +152,8 @@ impl HookRef {
 
 struct RegisteredHook {
     id: u64,
+    /// When it was last [used](HookRegistry::used), as `next_id` counts; at first when it was registered.
+    used: u64,
     priority: HookPriority,
     hook: HookRef,
 }
@@ -173,6 +192,7 @@ impl HookRegistry {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.push(RegisteredHook {
             id,
+            used: id,
             priority,
             hook: HookRef::Strong(hook),
         });
@@ -193,6 +213,7 @@ impl HookRegistry {
         guard.retain(|entry| entry.hook.upgrade().is_some());
         guard.push(RegisteredHook {
             id,
+            used: id,
             priority,
             hook: HookRef::Weak(hook),
         });
@@ -205,8 +226,20 @@ impl HookRegistry {
         guard.retain(|entry| entry.id != id);
     }
 
-    /// Snapshot live hooks at `priority` (pruning expired weak hooks) so callers invoke them
-    /// strictly **outside** every `varena` Mutex.
+    /// The hooks of `owner_id` are used now, so all others are asked before them.
+    pub(crate) fn used(&self, owner_id: u64) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        for entry in entries.iter_mut() {
+            if entry.hook.upgrade().is_some_and(|hook| hook.owner_id() == Some(owner_id)) {
+                entry.used = now;
+            }
+        }
+        entries.sort_by_key(|entry| entry.used);
+    }
+
+    /// Snapshot live hooks at `priority` (pruning expired weak hooks), the one used longest ago first, so callers invoke
+    /// them strictly **outside** every `varena` Mutex.
     pub(crate) fn snapshot(&self, priority: HookPriority) -> Vec<Arc<dyn ReclaimHook>> {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();

@@ -768,6 +768,10 @@ pub struct ResidentModel {
     /// into there, or its GPU has no memory of its own.
     #[serde(skip_serializing_if = "is_false")]
     pub holds_ram: bool,
+    /// What its weights hold of that GPU's memory now: less than when it ran, once it gave room to another (cr-745). None: it's running, or
+    /// nobody can say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_bytes: Option<u64>,
 }
 
 /// Evict all in-memory transient caches associated with an encrypted/private project
