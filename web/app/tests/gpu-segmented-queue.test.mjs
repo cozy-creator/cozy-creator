@@ -547,6 +547,19 @@ describe("this computer's own operations (cl-1761)", () => {
     assert.match(operationWords(own({ id: "d", kind: "download", project: "harbour", runs: [3], names: ["KEY-3"] })), /for run KEY-3$/)
   })
 
+  it("says that a rental is ending, and what it waits for", () => {
+    const ending = (more) => doingOf(makeMachine(0, { kind: "rental", state: "ending", ...more }), null).map((one) => [one.kind, one.name, one.words])
+    assert.deepEqual(ending({}), [["boot", "Ending", "Costs money until the Hub confirms it has ended"]])
+    assert.deepEqual(ending({ ending: "run KEY-3" }), [["boot", "Ending", "Ending once this finishes: run KEY-3"]])
+  })
+
+  it("says how much of an Edit's film is done, where no bytes move", () => {
+    const film = own({ id: "edit 1", kind: "edit", display_label: "harbour", project: "harbour", share: 0.4, eta_s: 12 })
+    assert.equal(operationWords(film), "40% · 12s left")
+    assert.equal(operationWords({ ...film, share: 0.999, eta_s: undefined }), "99%")
+    assert.equal(operationWords(own({ id: "edit of another 0", kind: "edit", unnamed: 1 })), "")
+  })
+
   it("lists a file this page sends while it's sent, and stops it", async () => {
     const { listed, moving, stopMoving } = await import("../src/api/moving.ts")
     const { withFiles } = await import("../src/panels/machines/activity.ts")

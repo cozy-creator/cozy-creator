@@ -1015,6 +1015,9 @@ pub struct VersionPrefix {
     /// A Character's: the face sheet for this version (including when inherited from an earlier Look/version).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face: Option<MainFile>,
+    /// What its run said of it, a line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<String>,
     /// The shape its render asked for, `16:9`, whatever size its model made: what its box says of it. None: Auto, or no render's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,

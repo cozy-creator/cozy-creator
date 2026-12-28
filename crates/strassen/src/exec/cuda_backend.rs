@@ -2901,9 +2901,9 @@ impl LiveExecBackend {
         inv
     }
 
-    /// The bytes of `weight` after a GPU merge of its adapters.
+    /// The bytes of `weight` after a GPU merge of its adapters. Without `room` as on a card that has none for the product of the factors.
     #[cfg(feature = "cuda")]
-    pub fn merged_weight_bytes(&self, weight: &WeightRef) -> Result<Vec<u8>, ExecError> {
+    pub fn merged_weight_bytes(&self, weight: &WeightRef, room: bool) -> Result<Vec<u8>, ExecError> {
         let cuda = self
             .engine
             .cuda_inner()
@@ -2917,7 +2917,11 @@ impl LiveExecBackend {
         let loaded =
             load_weight_for_dma_ref(&self.host_weights, self.weight_source.as_deref(), weight)?;
         let staging = merge_staging(cuda, loaded.len())?;
-        ring.load(|ring| loaded.queue(cuda, ring, &mut None, &staging, 0))?;
+        let mut work = match &loaded {
+            LoadedWeightBytes::Spans { adapters: Some(merge), .. } if !room => Some(Arc::new(MergeWork::least_for(cuda, merge)?)),
+            _ => None,
+        };
+        ring.load(|ring| loaded.queue(cuda, ring, &mut work, &staging, 0))?;
         read_back(&staging, loaded.len(), cuda.copy_stream())
     }
 

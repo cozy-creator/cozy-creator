@@ -31,6 +31,14 @@ it("says whether the GPU's or the machine's memory ran out", async () => {
     assert.equal(headline("host_out_of_memory", technical), "Shot 1 didn't render — the machine ran out of RAM.")
     assert.equal(headline("device_out_of_memory", technical), "Shot 1 didn't render — the GPU ran out of memory.")
     assert.equal(formatErrorNotice("Couldn't render", new Error(technical)).headline, "Couldn't render — the GPU ran out of memory.")
+
+    // A function's own no comes out as it's written, and a retry can't change it (cl-1827).
+    const long = "Use photos of the same person with one clear foreground subject in each. Crop group photos before adding them. ".repeat(3).trim()
+    for (const no of ["Describe the new Look.", "This photo is forbidden here: its download timed out, and the GPU ran out of memory.", long]) {
+      const shown = formatRenderFailure("Ari", { kind: "unavailable", code: "version_failed", cause: "request_refused", message: `Ari: ${no}` })
+      assert.equal(shown.headline, `Ari didn't render: ${no}`)
+      assert.equal(shown.retryable, false)
+    }
   } finally {
     await vite.close()
   }

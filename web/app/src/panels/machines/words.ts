@@ -53,6 +53,14 @@ export function stateWords(machine: Machine, now: number): string {
   }
 }
 
+/** What a rental that's ending waits for, and that it still costs money. */
+export const endingWords = (machine: Machine) =>
+  machine.end_unconfirmed
+    ? `The Hub hasn't confirmed it has ended: ${machine.end_unconfirmed}`
+    : machine.ending
+      ? `Ending once this finishes: ${machine.ending}`
+      : "Costs money until the Hub confirms it has ended"
+
 /** Why nothing runs on it, and what becomes of it (cl-977). */
 export function brokenWords(machine: Machine): string {
   const broken = machine.broken

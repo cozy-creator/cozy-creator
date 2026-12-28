@@ -532,13 +532,18 @@ impl WeightAdapters {
                 let mut bytes = base()?;
                 if self.one_refit() {
                     let deltas = &self.passes()[0];
-                    return bake_quantized_stack(self.encoding, deltas, &self.module, &bytes)
+                    return bake_quantized_stack(self.encoding, deltas, &self.module, &bytes, self.rounding(0, 0))
                         .map_err(|e| self.explain(e));
                 }
                 let spec = DenseWeightSpec::new(self.encoding, self.shape.0, self.shape.1);
-                for set in &self.sets {
-                    bytes = bake_weight_bytes(set, &self.module, &bytes, spec)
-                        .map_err(|e| self.explain(e))?;
+                for (pass, set) in self.sets.iter().enumerate() {
+                    bytes = if self.encoding == WeightEncoding::Int8 {
+                        let (rows, cols) = self.shape;
+                        bake_int8_convrot_cpu(set, &self.module, &bytes, rows, cols, self.rounding(pass, 0))
+                    } else {
+                        bake_weight_bytes(set, &self.module, &bytes, spec)
+                    }
+                    .map_err(|e| self.explain(e))?;
                 }
                 Ok(bytes)
             })
@@ -584,7 +589,12 @@ impl WeightAdapters {
         }
     }
 
-    /// FP8 and NVFP4 fit new scales, so all their adapters are added before one requantization.
+    /// How `pass` rounds, and in it the rewrite by `delta` alone if there is one for each.
+    pub(crate) fn rounding(&self, pass: usize, delta: usize) -> MergeRounding {
+        MergeRounding::new(&self.module, pass, delta)
+    }
+
+    /// All of FP8's and NVFP4's adapters are added before one requantization.
     fn one_refit(&self) -> bool {
         matches!(self.encoding, WeightEncoding::Fp8 | WeightEncoding::NvFp4)
     }
@@ -609,6 +619,7 @@ impl WeightAdapters {
     pub(crate) fn encoding(&self) -> WeightEncoding {
         self.encoding
     }
+
 
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
@@ -684,7 +695,6 @@ pub const INT8_CONVROT_BLOCK: usize = 256;
 /// Block size of canonical `nvfp4` group-16 E2M1 block scaling.
 pub const NVFP4_BLOCK: usize = 16;
 const INT8_CONVROT_SCALE_FLOOR: f32 = 1e-12;
-const INT8_CONVROT_FEEDBACK_RUN: usize = 32;
 const FP8_E4M3_MAX: f32 = 448.0;
 const FP8_ROW_SCALE_FLOOR: f32 = 1e-12;
 const NVFP4_LEVELS: f32 = FP8_E4M3_MAX * 6.0;
@@ -1202,12 +1212,24 @@ pub fn decode_int8_convrot_packed(
     Ok(out)
 }
 
+/// Merges `loras` into canonical packed `int8.convrot` bytes on the CPU.
 pub fn bake_int8_convrot_weight_bytes(
     loras: &LoraSet,
     module_key: &str,
     base_packed_bytes: &[u8],
     out_features: usize,
     in_features: usize,
+) -> Result<Vec<u8>, ExecError> {
+    bake_int8_convrot_cpu(loras, module_key, base_packed_bytes, out_features, in_features, MergeRounding::new(module_key, 0, 0))
+}
+
+fn bake_int8_convrot_cpu(
+    loras: &LoraSet,
+    module_key: &str,
+    base_packed_bytes: &[u8],
+    out_features: usize,
+    in_features: usize,
+    rounding: MergeRounding,
 ) -> Result<Vec<u8>, ExecError> {
     let ctx_name = format!("int8_convrot_lora_bake({module_key})");
     if in_features == 0 || !in_features.is_multiple_of(INT8_CONVROT_BLOCK) {
@@ -1318,21 +1340,94 @@ pub fn bake_int8_convrot_weight_bytes(
         let new_scale = (row_amax / 127.0).max(INT8_CONVROT_SCALE_FLOOR);
         out[scale_off + r * 4..scale_off + (r + 1) * 4].copy_from_slice(&new_scale.to_le_bytes());
 
-        // 32-column deterministic error-feedback quantization (verbatim parity with `lora_bake.cu`).
         let dst_row = &mut out[r * in_features..(r + 1) * in_features];
-        for run_start in (0..in_features).step_by(INT8_CONVROT_FEEDBACK_RUN) {
-            let run_end = (run_start + INT8_CONVROT_FEEDBACK_RUN).min(in_features);
-            let mut carry = 0.0_f32;
-            for col in run_start..run_end {
-                let want = (merged_rot[col] / new_scale) + carry;
-                let qf = want.round_ties_even().clamp(-127.0, 127.0);
-                dst_row[col] = (qf as i8) as u8;
-                carry = want - qf;
-            }
+        for (col, dst) in dst_row.iter_mut().enumerate() {
+            let draw = unit(rounding.bits(WeightEncoding::Int8, (out_features, in_features), r, col));
+            *dst = (merged_rot[col] / new_scale + draw).floor().clamp(-127.0, 127.0) as i8 as u8;
         }
     }
 
     Ok(out)
+}
+
+/// Rounds a merged quantized weight up as often as the value is near the next step, so a change much smaller than a step arrives on
+/// average; to the nearest step it would be lost, as the weight lies on the steps already.
+///
+/// The numbers come from the weight's name and the place in it alone, the same on every card, and here as in `lora_bake.cu`. Not from the
+/// LoRAs: a weight stays merged when a LoRA for others joins, and would then differ from the same request's in a new process.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MergeRounding {
+    seed: u32,
+}
+
+impl MergeRounding {
+    /// For a rewrite of the weight `module`. Two with the same numbers would add up their errors.
+    pub(crate) fn new(module: &str, pass: usize, delta: usize) -> Self {
+        let digest = cozytensors::sha256::digest(module.as_bytes());
+        let seed = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
+        Self { seed: seed ^ (pass as u32).wrapping_mul(0xBB67_AE85) ^ (delta as u32).wrapping_mul(0x85EB_CA77) }
+    }
+
+    /// The rows one launch of the kernel takes: it counts a place from the first of them. NVFP4 has one scale for all rows, so it goes in one.
+    pub(crate) fn rows_at_once(encoding: WeightEncoding, rows: usize, cols: usize) -> usize {
+        if encoding == WeightEncoding::NvFp4 { rows.max(1) } else { (MERGED_AT_ONCE / (cols.max(1) * 4)).max(16) }
+    }
+
+    /// For the launch that begins at row `first`.
+    pub(crate) fn seed(self, first: usize) -> u32 {
+        self.seed.wrapping_add((first as u32).wrapping_mul(0x9E37_79B9))
+    }
+
+    /// The random bits of an element, as the kernel draws them (Philox-4x32-10).
+    fn bits(self, encoding: WeightEncoding, (rows, cols): (usize, usize), row: usize, col: usize) -> u32 {
+        let first = row - row % Self::rows_at_once(encoding, rows, cols);
+        let place = ((row - first) * cols + col) as u64;
+        philox([place as u32, (place >> 32) as u32, 0, 0], [self.seed(first), self.seed(first) ^ 0x9E37_79B9])
+    }
+}
+
+/// The first word of Philox-4x32-10.
+fn philox(mut c: [u32; 4], mut k: [u32; 2]) -> u32 {
+    for _ in 0..10 {
+        let (a, b) = (u64::from(c[0]) * 0xD251_1F53, u64::from(c[2]) * 0xCD9E_8D57);
+        c = [(b >> 32) as u32 ^ c[1] ^ k[0], b as u32, (a >> 32) as u32 ^ c[3] ^ k[1], a as u32];
+        k = [k[0].wrapping_add(0x9E37_79B9), k[1].wrapping_add(0xBB67_AE85)];
+    }
+    c[0]
+}
+
+/// Bytes of `up @ down` in FP32 that are made at a time. The rounding counts from here: another size gives every picture with a LoRA other numbers.
+const MERGED_AT_ONCE: usize = 8 * 1024 * 1024;
+
+/// [0, 1), as `lora_bake.cu::noise_to_unit_f32`.
+fn unit(bits: u32) -> f32 {
+    (bits >> 8) as f32 * (1.0 / 16_777_216.0)
+}
+
+/// As `lora_bake.cu::encode_e4m3_stochastic`.
+fn encode_e4m3_stochastic(val: f32, bits: u32) -> u8 {
+    if val.is_nan() {
+        return 0;
+    }
+    let mag = val.abs().min(FP8_E4M3_MAX);
+    let small = mag < 0.015_625;
+    let lifted = if small { mag + 0.015_625 } else { mag };
+    let code = (((lifted.to_bits() + (bits >> 12)) >> 20) - if small { 968 } else { 960 }).min(126) as u8;
+    if val < 0.0 { code | 0x80 } else { code }
+}
+
+/// As `lora_bake.cu::encode_e2m1_stochastic`.
+fn encode_e2m1_stochastic(val: f32, draw: f32, preserve_neg_zero: bool) -> u8 {
+    if val.is_nan() {
+        return 0;
+    }
+    let mag = val.abs().min(6.0);
+    let step = if mag < 2.0 { 0.5 } else if mag < 4.0 { 1.0 } else { 2.0 };
+    let low = ((mag / step).floor() * step).min(6.0);
+    let at = if low < 2.0 { low * 2.0 } else if low < 4.0 { low + 2.0 } else if low < 6.0 { 6.0 } else { 7.0 };
+    let code = (at as u8 + u8::from(draw < (mag - low) / step)).min(7);
+    let neg = if code == 0 && val.abs() <= 1e-5 { preserve_neg_zero } else { val.is_sign_negative() };
+    code | if neg { 8 } else { 0 }
 }
 
 pub(crate) fn reject_refit_dora(deltas: &[LoraDelta<'_>], context: &str) -> Result<(), ExecError> {
@@ -1353,6 +1448,7 @@ pub(crate) fn bake_quantized_stack(
     deltas: &[LoraDelta<'_>],
     module_key: &str,
     base: &[u8],
+    rounding: MergeRounding,
 ) -> Result<Vec<u8>, ExecError> {
     let Some(first) = deltas.first() else {
         return Ok(base.to_vec());
@@ -1373,6 +1469,7 @@ pub(crate) fn bake_quantized_stack(
         base,
         first.out_features,
         first.in_features,
+        rounding,
     )
 }
 
@@ -1382,6 +1479,7 @@ fn bake_fp8_rowwise_cpu(
     base_packed_bytes: &[u8],
     out_features: usize,
     in_features: usize,
+    rounding: MergeRounding,
 ) -> Result<Vec<u8>, ExecError> {
     let ctx_name = format!("fp8_rowwise_lora_bake({module_key})");
     if out_features == 0 || in_features == 0 {
@@ -1459,15 +1557,9 @@ fn bake_fp8_rowwise_cpu(
         let new_scale = (row_amax / FP8_E4M3_MAX).max(FP8_ROW_SCALE_FLOOR);
         out[scale_off + r * 4..scale_off + (r + 1) * 4].copy_from_slice(&new_scale.to_le_bytes());
         let dst_row = &mut out[r * in_features..(r + 1) * in_features];
-        for run_start in (0..in_features).step_by(INT8_CONVROT_FEEDBACK_RUN) {
-            let run_end = (run_start + INT8_CONVROT_FEEDBACK_RUN).min(in_features);
-            let mut carry = 0.0_f32;
-            for col in run_start..run_end {
-                let want = (merged[col] / new_scale) + carry;
-                let code = encode_e4m3_nearest(want);
-                dst_row[col] = code;
-                carry = want - decode_e4m3_f32(code);
-            }
+        for (col, dst) in dst_row.iter_mut().enumerate() {
+            let bits = rounding.bits(WeightEncoding::Fp8, (out_features, in_features), r, col);
+            *dst = encode_e4m3_stochastic(merged[col] / new_scale, bits);
         }
     }
     Ok(out)
@@ -1487,6 +1579,7 @@ pub fn bake_fp8_rowwise_weight_bytes(
         base_packed_bytes,
         out_features,
         in_features,
+        MergeRounding::new(module_key, 0, 0),
     )
 }
 
@@ -1496,6 +1589,7 @@ fn bake_nvfp4_cpu(
     base_packed_bytes: &[u8],
     out_features: usize,
     in_features: usize,
+    rounding: MergeRounding,
 ) -> Result<Vec<u8>, ExecError> {
     let ctx_name = format!("nvfp4_lora_bake({module_key})");
     if out_features == 0 || in_features == 0 || !in_features.is_multiple_of(NVFP4_BLOCK) {
@@ -1564,49 +1658,29 @@ fn bake_nvfp4_cpu(
         }
     }
 
-    let global_amax = merged.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
-    let new_scale_2 = if global_amax > 0.0 {
-        global_amax / NVFP4_LEVELS
-    } else {
-        1.0
-    };
+    // The scales stay, so what the LoRAs don't change stays as it is. Only a block that outgrows its scale gets another, up to the weight's
+    // largest value.
+    let scale_2 = f32::from_le_bytes(base_packed_bytes[s2_off..s2_off + 4].try_into().expect("four bytes"));
     let num_blocks = in_features / NVFP4_BLOCK;
     let row_bytes = in_features / 2;
-    let mut out = vec![0u8; packed_bytes];
-    out[s2_off..s2_off + 4].copy_from_slice(&new_scale_2.to_le_bytes());
+    let mut out = base_packed_bytes.to_vec();
     for r in 0..out_features {
         let row = &merged[r * in_features..(r + 1) * in_features];
         for blk in 0..num_blocks {
             let block = &row[blk * NVFP4_BLOCK..(blk + 1) * NVFP4_BLOCK];
             let block_amax = block.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
-            let need = if new_scale_2 > 0.0 {
-                block_amax / (6.0 * new_scale_2)
-            } else {
-                0.0
-            };
-            let sc_code = e4m3_at_least(need);
+            let need = if scale_2 > 0.0 { block_amax / (6.0 * scale_2) } else { 0.0 };
+            let old_code = base_packed_bytes[s_off + r * num_blocks + blk] & 0x7F;
+            let sc_code = if need * 6.0 > decode_e4m3_f32(old_code) * 7.0 { e4m3_at_least(need) } else { old_code };
             out[s_off + r * num_blocks + blk] = sc_code;
-            let unit = decode_e4m3_f32(sc_code) * new_scale_2;
-            let mut carry = 0.0_f32;
+            let step = decode_e4m3_f32(sc_code) * scale_2;
+            let code = |at: usize, was_neg: bool| {
+                let draw = unit(rounding.bits(WeightEncoding::NvFp4, (out_features, in_features), r, blk * NVFP4_BLOCK + at));
+                encode_e2m1_stochastic(if step > 0.0 { block[at] / step } else { 0.0 }, draw, was_neg)
+            };
             for i in 0..8 {
                 let orig = base_packed_bytes[r * row_bytes + blk * 8 + i];
-                let old_neg0 = (orig & 0x0F) >= 8;
-                let old_neg1 = (orig >> 4) >= 8;
-                let p0 = if unit > 0.0 { block[2 * i] / unit } else { 0.0 };
-                let w0 = p0 + carry;
-                let c0 = encode_e2m1_nearest(w0, old_neg0);
-                carry = w0 - decode_e2m1_f32(c0);
-
-                let p1 = if unit > 0.0 {
-                    block[2 * i + 1] / unit
-                } else {
-                    0.0
-                };
-                let w1 = p1 + carry;
-                let c1 = encode_e2m1_nearest(w1, old_neg1);
-                carry = w1 - decode_e2m1_f32(c1);
-
-                out[r * row_bytes + blk * 8 + i] = (c0 & 0x0F) | ((c1 & 0x0F) << 4);
+                out[r * row_bytes + blk * 8 + i] = code(2 * i, orig & 0x0F >= 8) | (code(2 * i + 1, orig >> 4 >= 8) << 4);
             }
         }
     }
@@ -1627,6 +1701,7 @@ pub fn bake_nvfp4_weight_bytes(
         base_packed_bytes,
         out_features,
         in_features,
+        MergeRounding::new(module_key, 0, 0),
     )
 }
 
@@ -1881,6 +1956,82 @@ mod tests {
         let q_spec = DenseWeightSpec::new(WeightEncoding::Int8, 2, 2);
         let q_err = bake_dense_weight_bytes(&loras, "blk.0.proj", &[0u8; 4], q_spec);
         assert!(matches!(q_err, Err(ExecError::Unsupported { .. })));
+    }
+
+    /// A LoRA's change is often a hundredth of a quantized weight's step. Rounded to the nearest step it would be gone.
+    #[test]
+    fn a_change_of_a_hundredth_of_a_step_arrives_and_a_strong_one_adds_no_more_than_a_rounding() {
+        let (rows, cols) = (256usize, 4096usize);
+        // Sums of uniform numbers, so that most weights are small beside their row's largest, as in a model.
+        let mut state = 7u64;
+        let mut some = || {
+            (0..6).map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+            }).sum::<f32>()
+        };
+        let plain: Vec<f32> = (0..rows * cols).map(|_| some()).collect();
+        let (up, down): (Vec<f32>, Vec<f32>) = ((0..rows).map(|_| some()).collect(), (0..cols).map(|_| some()).collect());
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>();
+        let minus = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a - b).collect::<Vec<f32>>();
+        type Encode = fn(&[f32], usize, usize) -> Result<Vec<u8>, ExecError>;
+        type Decode = fn(&[u8], usize, usize) -> Result<Vec<f32>, ExecError>;
+        // NVFP4's largest value of a block can't grow by less than a sixth, so a little is lost there.
+        for (encoding, encode, decode, arrives) in [
+            (WeightEncoding::Int8, encode_int8_convrot_packed as Encode, decode_int8_convrot_packed as Decode, 0.95),
+            (WeightEncoding::Fp8, encode_fp8_rowwise_packed, decode_fp8_rowwise_packed, 0.95),
+            (WeightEncoding::NvFp4, encode_nvfp4_packed, decode_nvfp4_packed, 0.9),
+        ] {
+            let packed = encode(&plain, rows, cols).unwrap();
+            let base = decode(&packed, rows, cols).unwrap();
+            let one_rounding = minus(&base, &plain);
+            let error = dot(&one_rounding, &one_rounding);
+            // A step is about 12^0.5 roundings.
+            let step = (error / (rows * cols) as f64).sqrt() * 12f64.sqrt();
+            let merged = |strength: f32| {
+                let layer = LoraLayerDelta::new("proj", cols, rows, 1, 1.0, down.clone(), up.clone(), None, LoraFormat::StandardLora).unwrap();
+                let set = LoraSet::empty().with_adapter(LoraAdapter::from_layers("lora", LoraFormat::StandardLora, strength, vec![layer]));
+                let bytes = bake_weight_bytes(&set, "proj", &packed, DenseWeightSpec::new(encoding, rows, cols)).unwrap();
+                let change: Vec<f32> = up.iter().flat_map(|u| down.iter().map(move |d| u * d * strength)).collect();
+                (bytes, change)
+            };
+            let added = |bytes: &[u8], change: &[f32]| {
+                let off = minus(&minus(&decode(bytes, rows, cols).unwrap(), &base), change);
+                (dot(&off, &off) / error).sqrt()
+            };
+            let size = (dot(&up, &up) * dot(&down, &down) / (rows * cols) as f64).sqrt();
+            let weak = (0.01 * step / size) as f32;
+            let (bytes, change) = merged(weak);
+            assert_eq!(bytes, merged(weak).0, "{encoding}: the same LoRA gives the same weight");
+            // A little more of the LoRA changes little: the numbers don't depend on it.
+            let (stronger, _) = merged(weak * 1.05);
+            let moved = minus(&decode(&stronger, rows, cols).unwrap(), &decode(&bytes, rows, cols).unwrap());
+            let off = minus(&decode(&bytes, rows, cols).unwrap(), &base);
+            assert!(dot(&moved, &moved) < 0.2 * dot(&off, &off), "{encoding}: 5 % more of the LoRA draws other numbers");
+            let arrived = dot(&minus(&decode(&bytes, rows, cols).unwrap(), &base), &change) / dot(&change, &change);
+            assert!((arrives..1.05).contains(&arrived), "{encoding}: {arrived:.3} of the LoRA arrives");
+            // NVFP4 with scales fitted anew would round the whole weight once more.
+            let more = added(&bytes, &change);
+            assert!(more < 0.4, "{encoding}: a weak LoRA adds {more:.2} of the error of one rounding");
+
+            let (bytes, change) = merged(0.3);
+            let more = added(&bytes, &change);
+            assert!(more < 1.6, "{encoding}: a strong LoRA adds {more:.2} of the error of one rounding");
+        }
+    }
+
+    #[test]
+    fn the_numbers_are_those_the_kernel_draws() {
+        // The published test vector of Philox-4x32-10.
+        assert_eq!(philox([0; 4], [0; 2]), 0x6627_e8d5);
+        // A launch counts from its own first row, and no two launches of a weight draw the same.
+        let shape = (2048, 4096);
+        let rounding = MergeRounding::new("proj", 0, 0);
+        assert_ne!(MergeRounding::new("proj", 1, 0).seed(0), MergeRounding::new("proj", 0, 1).seed(0));
+        let at = |row, col| rounding.bits(WeightEncoding::Int8, shape, row, col);
+        assert_eq!(MergeRounding::rows_at_once(WeightEncoding::Int8, shape.0, shape.1), 512);
+        assert_eq!(at(512, 3), philox([3, 0, 0, 0], [rounding.seed(512), rounding.seed(512) ^ 0x9E37_79B9]));
+        assert_ne!(at(512, 3), at(0, 3));
     }
 
     #[test]

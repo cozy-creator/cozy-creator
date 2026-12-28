@@ -143,6 +143,8 @@ function classify(body: ErrorBody | undefined, rawMessage: string, mode: "render
   const haystack = meta.detail ? `${rawMessage}\n${meta.detail}` : rawMessage
   const isUserValidation = body?.kind === "validation" || body?.kind === "usage"
 
+  // A function's own no, written for the person: whatever words are in it, they stay.
+  if (codes.has("request_refused")) return "human"
   if (codes.has("machine_lost")) return "machine_lost"
   if (hasAny(codes, MISSING_WEIGHTS_CODES) || MISSING_WEIGHTS_RE.test(haystack)) return "missing_weights"
   if (codes.has("gpu_handover_failed")) return "execution_failed"

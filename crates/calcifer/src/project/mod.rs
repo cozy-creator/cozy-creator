@@ -3237,6 +3237,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                     main: main_file(folder, lock, version),
                     character_look: character_look_of(asset, version),
                     face: character_face(folder, lock, asset, version),
+                    said: version.warnings.iter().map(|line| line.strip_prefix(&format!("{}: ", asset.name)).unwrap_or(line).to_owned()).collect(),
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
                     from: cut_from(lock, version),
                     without: version.without.iter().map(folder::Without::said).collect(),
@@ -7964,6 +7965,7 @@ impl Walk {
                 let expected = bound.payload.get("plate").and_then(Value::as_str)
                     .ok_or_else(|| cannot(&name, "Missing source plate.".into()))?;
                 let access = vault::admit_work(&self.project).await?;
+                let _row = self.films(&name, "cutting the part that's rendered anew");
                 let plate = tokio::task::block_in_place(|| {
                     let _read = access.here();
                     video_timeline::clip(self.folder(), timeline, span, expected)
@@ -8871,7 +8873,9 @@ impl Walk {
             let video = run.output.iter().find(|file| file.name == "video" && file.index <= 1).and_then(|file| file.path.as_ref());
             let video = video.map(|path| vault::resolve_path(path)).transpose()?.filter(|file| file.is_file())
                 .ok_or_else(|| Error::new(Kind::Unavailable, "video_span", "The generated interval was not delivered locally."))?;
+            let row = self.films(&name, "putting the new part into the film");
             let digest = video_timeline::finish(folder, draft, span, video)?;
+            drop(row);
             (version.seams, version.shot) = (None, None);
             saved.insert("video".to_owned(), digest);
         }
@@ -9177,13 +9181,19 @@ impl Walk {
         let access = vault::admit_work(&self.project).await?;
         rendering.lock().expect("rendering lock").insert(rendered.clone(), 0.0);
         crate::events::project_settled(&folder.dir);
+        let row = self.films(&asset.name, "");
         // Gone with this walk, and the cut with it: the one that takes its place cuts the same film.
         let walk = Arc::new(());
         let walking = Arc::downgrade(&walk);
         let cutting_result = tokio::task::spawn_blocking(move || {
             // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
             let _access = access.here();
-            let _held = cutting.lock().expect("cutting lock");
+            // `ok` first: a poisoned lock's error holds the lock itself.
+            let _held = cutting.try_lock().ok().unwrap_or_else(|| {
+                row.stage("waiting for another video");
+                cutting.lock().expect("cutting lock")
+            });
+            row.begins();
             let dir = project.folder.dir.clone();
             // Each twentieth, so a page shows it moving and reads the project a few times, however long the film.
             let told = move |done: f64| -> bool {
@@ -9191,6 +9201,7 @@ impl Walk {
                 if now.get(&rendered).is_none_or(|was| done - was >= 0.05) {
                     now.insert(rendered.clone(), done.min(1.0));
                     drop(now);
+                    row.share(done);
                     crate::events::project_settled(&dir);
                 }
                 walking.strong_count() > 0
@@ -9246,6 +9257,13 @@ impl Walk {
             self.say(Told::Warning { message: format!("{name} was cut without {piece}: {}. {}", inner(&answer), render_first(&piece, on)), name: None });
             without.push(folder::Without { piece, why, absent: false });
         }
+    }
+
+    /// Box `name`'s film is worked on by this computer's own ffmpeg, a row in its queue until what this returns is dropped (cl-1761).
+    fn films(&self, name: &str, stage: &str) -> crate::doing::Listed<Arc<crate::Calcifer>> {
+        let row = crate::doing::Listed::of(self.host.api().calcifer.clone(), "local", Some(&self.project.located()), api::calcifer::OperationKind::Edit, name, 0);
+        row.stage(stage);
+        row
     }
 
     /// Said once of a film at the root that couldn't be replaced: its version stands, and `film_follows` puts it there the next time it can.
@@ -9320,7 +9338,7 @@ impl Walk {
             self.say(Told::Said { message: format!("{}: downloading {}, which {which}.", asset.name, piece.asset), name: Some(asset.name.clone()) });
             let brought = match file.stays() && self.host.fetchable(&file.sha256, &file.machine).await {
                 true => self.host.fetch(&file.sha256, &file.machine).await,
-                false => self.host.pull_one(&self.project, &target.hub, file.clone()).await,
+                false => self.host.pull_one(&self.project, &target.hub, file.clone(), &piece.asset).await,
             };
             let Err(reason) = brought else { continue };
             let answer = changed.then(|| tools::unread(ffprobe, &piece.path)).flatten().map_or(String::new(), |answer| format!(" ({answer})"));
@@ -9488,11 +9506,12 @@ fn new_seed() -> u64 {
     u64::from(u32::from_le_bytes(seed) >> 1)
 }
 
-/// What a run's function said of its result (its `warnings`), and its machine's.
+/// What a run's function said of its result (its `warnings`, and what it warned of on the way), and its machine's.
 fn said_by(run: &Run) -> Vec<String> {
+    let warned = run.adjustments.iter().filter(|said| said.kind == "warn" && said.source == "handler").map(|said| said.reason.clone());
     let result = run.result.as_ref().and_then(|result| result["warnings"].as_array()).into_iter().flatten();
     let result = result.filter_map(|said| said.as_str().map(str::to_owned));
-    run.warnings.iter().map(|warning| warning.message.clone()).chain(result).collect()
+    run.warnings.iter().map(|warning| warning.message.clone()).chain(result).chain(warned).collect()
 }
 
 fn find(doc: &Doc, name: &str) -> Result<usize, Error> {

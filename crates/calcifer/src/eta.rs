@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use api::{
     calcifer::{EtaBasis, Progress},
-    machine::{Basis, InputFile, JobSize, RunSpec, TimedRun},
+    machine::{Basis, InputFile, JobSize, Outcome, RunSpec, TimedRun},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -79,17 +79,9 @@ struct Measured {
     #[serde(default)]
     attribution: Attribution,
     #[serde(default)]
-    execution: Execution,
-    #[serde(default)]
     size: JobSize,
     #[serde(default)]
     memory_limit_bytes: u64,
-}
-
-#[derive(Deserialize, Default)]
-struct Execution {
-    #[serde(default)]
-    degree: u32,
 }
 
 #[derive(Deserialize, Default)]
@@ -120,14 +112,13 @@ struct Track {
 }
 
 impl Took {
-    /// A completed run's phases from its executor's `measurements` (JSON), its machine's start (ms) and its execution's time; none
-    /// without them.
-    pub(crate) fn of(machine: &str, gpu: &str, started_at_ms: i64, execution_ms: u64, measurements: &str, megapixels: Option<f64>) -> Option<Self> {
-        if started_at_ms <= 0 || execution_ms == 0 {
+    /// A completed run's phases, by its machine's start (ms) and how it ended there; none without its executor's `measurements`.
+    pub(crate) fn of(machine: &str, started_at_ms: i64, outcome: &Outcome, megapixels: Option<f64>) -> Option<Self> {
+        if started_at_ms <= 0 || outcome.execution_ms == 0 {
             return None;
         }
-        let measured: Measured = serde_json::from_str(measurements).ok()?;
-        let (started, end) = (started_at_ms as f64, started_at_ms as f64 + execution_ms as f64);
+        let measured: Measured = serde_json::from_str(outcome.measurements.as_ref()?.get()).ok()?;
+        let (started, end) = (started_at_ms as f64, started_at_ms as f64 + outcome.execution_ms as f64);
         let attribution = measured.attribution;
         let mut spans: Vec<(&String, &Span)> = attribution.stages.iter().filter(|(name, _)| !name.starts_with("host · ")).collect();
         spans.sort_by(|a, b| a.1.started_unix_ms.total_cmp(&b.1.started_unix_ms));
@@ -141,9 +132,9 @@ impl Took {
         };
         Some(Took {
             machine: machine.into(),
-            gpu: gpu.into(),
+            gpu: outcome.gpu.clone(),
             megapixels,
-            width: measured.execution.degree.max(1),
+            width: crate::store::outcome_gpu_width(outcome).unwrap_or(1),
             lead_ms,
             stages,
             tail_ms,
@@ -771,6 +762,24 @@ fn left_of(expected: f64, ran: f64) -> (f64, f64) {
 mod tests {
     use super::*;
 
+    /// A run on `gpus` GPUs as its machine said it ended, after `execution_ms`.
+    fn ended(gpus: u32, execution_ms: u64, measured: &Value) -> Outcome {
+        let measurements = api::machine::Json::parse(&measured.to_string()).ok();
+        Outcome { status: "succeeded".into(), gpu: "RTX 4090".into(), gpu_width: Some(gpus), execution_ms, measurements, ..Default::default() }
+    }
+
+    /// SeedVR2 on one photo three times, as an RTX 4090 reported it. The kernels of a warm run have nothing new to say, so its `execution`
+    /// is null: it counts all the same, and with as many GPUs as it had (cl-1828).
+    #[test]
+    fn a_warm_run_times_the_next() {
+        let first = serde_json::json!({ "execution": { "degree": 1, "gpus": [{ "gpu": 0 }] } });
+        let warm = serde_json::json!({ "execution": null });
+        let took = |gpus, ms, measured: &Value| Took::of("here", 1_000, &ended(gpus, ms, measured), None).unwrap();
+        let ran = [took(1, 7_082, &warm), took(4, 2_100, &warm), took(1, 7_114, &warm), took(1, 9_734, &first)];
+        let (runs, own) = like(&ran, "here", "RTX 4090").unwrap();
+        assert_eq!((runs.iter().map(|run| run.ms).collect::<Vec<_>>(), own), (vec![7_082.0, 7_114.0, 9_734.0], 3));
+    }
+
     /// Ideogram's first run on a machine, as an RTX 4090 reported it: "sampling" begins with its first step done (cl-1823).
     #[test]
     fn a_first_step_done_as_its_stage_begins_says_no_time_left() {
@@ -869,7 +878,7 @@ mod tests {
                 "denoising": { "count": 20, "first_ms": 1_000.0, "total_ms": 20_000.0 }
             }
         } });
-        let took = Took::of("here", "", 1_000, 32_000, &measured.to_string(), None).unwrap();
+        let took = Took::of("here", 1_000, &ended(1, 32_000, &measured), None).unwrap();
         let of = |steps| Prior::of(&[took.clone()], "here", "", None).unwrap().with_steps(steps).total_ms();
         assert_eq!((of(None), of(Some(40))), (32_000.0, 52_000.0));
     }
@@ -886,7 +895,7 @@ mod tests {
             },
             "steps": { "sampling": { "count": 12, "first_ms": 0.03, "total_ms": 30_550.0 } }
         } });
-        let took = Took::of("here", "", 1_000, 35_634, &measured.to_string(), Some(4.2)).unwrap().by_work().unwrap();
+        let took = Took::of("here", 1_000, &ended(1, 35_634, &measured), Some(4.2)).unwrap().by_work().unwrap();
         let photo = Prior::of(&[took], "here", "", Some(259.5)).unwrap().total_ms();
         assert!((photo / 237_500.0 - 1.0).abs() < 0.1, "{photo}");
         assert!(Took::default().by_work().is_none());
@@ -906,8 +915,7 @@ mod tests {
                     "denoising": { "count": 40, "first_ms": 400.0, "total_ms": 8000.0, "series": [[1.0, 400.0], [2.0, 200.0], [3.0, 200.0]] }
                 }
             }
-        })
-        .to_string();
+        });
         let capped_json = serde_json::json!({
             "memory_limit_bytes": CAP_6G,
             "execution": { "degree": 1 },
@@ -920,10 +928,9 @@ mod tests {
                     "denoising": { "count": 40, "first_ms": 5000.0, "total_ms": 180000.0, "series": [[1.0, 5000.0], [2.0, 4500.0], [3.0, 4500.0]] }
                 }
             }
-        })
-        .to_string();
+        });
 
-        let uncapped = Took::of("pod-1", "RTX 4090", 1000, 11_000, &uncapped_json, Some(1.0)).unwrap();
+        let uncapped = Took::of("pod-1", 1_000, &ended(1, 11_000, &uncapped_json), Some(1.0)).unwrap();
         assert_eq!(uncapped.memory_limit_bytes, 0);
 
         // Before any 6 GiB run completes, filtering history for 6 GiB yields no prior -> Clock uses live steps (`EtaBasis::Steps`).
@@ -953,7 +960,7 @@ mod tests {
         assert_eq!(clock.estimate(196_000.0).unwrap().left_ms, 0.0);
 
         // After the 6 GiB run completes, warm 6 GiB runs get the 6 GiB Machine prior while uncapped remains isolated.
-        let capped = Took::of("pod-1", "RTX 4090", 1_000, 204_000, &capped_json, Some(1.0)).unwrap();
+        let capped = Took::of("pod-1", 1_000, &ended(1, 204_000, &capped_json), Some(1.0)).unwrap();
         assert_eq!(capped.memory_limit_bytes, CAP_6G);
         let history_after = vec![capped, uncapped];
         let warm_6g: Vec<Took> = history_after.iter().filter(|t| t.memory_limit_bytes == CAP_6G).cloned().collect();

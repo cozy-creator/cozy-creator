@@ -109,6 +109,7 @@ dependencies = [
  "cozy-model-catalog",
  "cozy-plugin-spec",
  "executor-api",
+ "futures-util",
  "hex",
  "idna_adapter",
  "jiff",
