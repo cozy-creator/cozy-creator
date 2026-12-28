@@ -697,8 +697,9 @@ fn a_trunk_with_adaln_weights_and_tables_computes_turbos_modulation_from_the_wei
 /// Through a run's own request: Turbo never reads the model's output layers, so a run says what it left out of a LoRA.
 #[test]
 fn a_loras_output_layers_are_left_out_under_turbo_and_the_run_says_so() {
+    use strassen::SmArch;
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
-    use strassen::engine::{Engine, SmArch};
+    use strassen::engine::Engine;
 
     let store = Arc::new(CheckpointWeightStore::new());
     for module in ["proj_in", "proj_out", "audio_proj_out"] {
