@@ -106,6 +106,11 @@ pub(crate) enum Error {
     Refused(::api::error::Error),
 }
 
+#[cfg(test)]
+type Unnoted = tokio::sync::Mutex<()>;
+#[cfg(not(test))]
+type Unnoted = ();
+
 pub(crate) struct Calcifer {
     store: Store,
     /// Active owner routing only. Never serialized or used for public numeric lookup. `live` is never taken with it held.
@@ -117,6 +122,9 @@ pub(crate) struct Calcifer {
     /// The runs whose asker waits for their answer here, as a prompt's rewrite, each with the machine it was placed on last (empty: none yet).
     /// One that no machine can run any more is refused, for its asker to go on, and doesn't wait where nobody sees it (cl-1799).
     pub(crate) awaited: Mutex<HashMap<RunId, String>>,
+    /// While a test holds it, a run is recorded and whoever asked for it hasn't noted that yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) unnoted: Unnoted,
     inputs: PathBuf,
     events: broadcast::Sender<(RunId, Event)>,
     live: Mutex<HashMap<RunId, Live>>,
@@ -659,6 +667,7 @@ impl Calcifer {
             project_owners: Mutex::default(),
             ended_by_lock: Mutex::default(),
             awaited: Mutex::default(),
+            unnoted: Default::default(),
             inputs,
             events: broadcast::channel(4096).0,
             live: Mutex::default(),
@@ -1289,10 +1298,11 @@ impl Calcifer {
         self.machine_now(name).ok().flatten().map_or_else(|| name.to_owned(), |row| row.name)
     }
 
-    /// Each machine's function runs (accepted, waiting) across Calcifer's journal and every open project's: counts only.
-    pub(crate) fn machine_load(&self) -> store::Result<HashMap<String, (u32, u32)>> {
+    /// Each machine's function runs (accepted, waiting) across Calcifer's journal and every open project's: counts only. `stays`: without
+    /// those that are just being stopped.
+    pub(crate) fn machine_load(&self, stays: bool) -> store::Result<HashMap<String, (u32, u32)>> {
         let mut load = HashMap::new();
-        for journal in self.each_store(|store| store.machine_load())? {
+        for journal in self.each_store(|store| store.machine_load(stays))? {
             for (machine, (running, queued)) in journal {
                 let sum: &mut (u32, u32) = load.entry(self.machine_name_now(&machine)).or_default();
                 *sum = (sum.0 + running, sum.1 + queued);
@@ -2338,11 +2348,24 @@ impl Calcifer {
         }
     }
 
+    /// Whoever asked for a run has noted that it's theirs. One whose machine ended before that was left to wait in the queue, as nobody's
+    /// (`project::taken_back`), so the queue is looked at again (cl-1799).
+    pub(crate) fn noted(&self) {
+        if let Some(machines) = self.machines() { machines.placing.notify_one(); }
+    }
+
     /// Places an unplaced run on `machine`.
     pub(crate) fn place(&self, id: &RunId, machine: &str) -> Result<bool, Error> {
         // Noted first: once it's there, the machine's end can take it back before this goes on (cl-1799).
-        if let Some(last) = lock(&self.awaited).get_mut(id) { *last = machine.to_owned(); }
-        let placed = self.with_run_store(id.as_str(), |store| store.place(id.as_str(), machine))?;
+        let before = lock(&self.awaited).get_mut(id).map(|last| std::mem::replace(last, machine.to_owned()));
+        let placed = self.with_run_store(id.as_str(), |store| store.place(id.as_str(), machine));
+        if !matches!(placed, Ok(true))
+            && let Some(before) = before
+            && let Some(last) = lock(&self.awaited).get_mut(id).filter(|last| last.as_str() == machine)
+        {
+            *last = before;
+        }
+        let placed = placed?;
         self.wake(id);
         Ok(placed)
     }

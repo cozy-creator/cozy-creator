@@ -218,7 +218,12 @@ pub(crate) struct Place {
     pub cancel: Option<watch::Receiver<bool>>,
     /// Dropped once a run for it is in line, this one's or an earlier one's, or can't be yet as its machine is made ready: who waits for that hears it.
     pub in_line: Option<oneshot::Sender<()>>,
+    /// Its box's turn to have a rewrite made ahead (cl-1766), kept until its run has ended or is being stopped: whoever asks may go while
+    /// that is still being recorded.
+    pub turn: Option<Turn>,
 }
+
+pub(crate) type Turn = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
 #[derive(Default)]
 struct CacheState {

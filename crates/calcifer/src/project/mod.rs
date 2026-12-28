@@ -7377,9 +7377,11 @@ impl Walk {
         }
         let code = error.cause.as_deref().unwrap_or(&error.code);
         let why = error.message.strip_prefix(name).unwrap_or(&error.message);
+        // Why a prompt couldn't be rewritten stands under its headline (cl-1799): two reasons aren't the same failure.
+        let under = error.remedy.as_deref().filter(|_| error.code == UNSENT).map(|under| format!("{why} {under}"));
         for on in &target.on {
             if let On::Machine(machine) = on {
-                self.fault(machine, code, why)?;
+                self.fault(machine, code, under.as_deref().unwrap_or(why))?;
             }
         }
         Ok(())
@@ -8457,6 +8459,12 @@ impl Walk {
             }
         };
         crate::private_io::diagnose(&self.folder().dir, || format!("{key} ({name}) sent to {}: run {}", run.machine.as_deref().unwrap_or("-"), run.number));
+        #[cfg(test)]
+        drop(self.host.api().calcifer.unnoted.lock().await);
+        // Kept before it's noted: from then on it can come back, and its box says what became of its machine (`Machines::never_came`).
+        if let Some(offer) = &offer {
+            self.host.placed(&self.project.id, &run.id, &offer.placed());
+        }
         // Lost with this computer's power, it is noted again at the next start (`owe_unsent`).
         self.folder().note_walk(|walk| match walk.pending.contains_key(key) {
             true => walk.sent_as(key, run.number),
@@ -8468,10 +8476,10 @@ impl Walk {
             return Ok(());
         }
         if let Some(offer) = offer {
-            self.host.placed(&self.project.id, &run.id, &offer.placed());
             self.host.quoted(&run.id, offer.quoted());
             self.project.walker.lock().expect("walker lock").sent.insert(job, offer);
         }
+        self.host.api().calcifer.noted();
         self.sync();
         crate::events::project_settled(&self.folder().dir);
         Ok(())
@@ -9537,9 +9545,11 @@ pub(crate) fn taken_back(api: &Api, row: &crate::store::RunRow) -> bool {
     if row.started_at_ms.is_some() || made() {
         return false;
     }
+    // Let go before the project's own locks are taken.
+    let awaited = crate::machines::lock(&api.calcifer.awaited).contains_key(&row.id);
     let project = || api.projects.now_open().into_iter().find(|project| project.id == row.owner).filter(|project| *project.walking.lock().expect("walking lock"));
     let sent = |walk: folder::WalkFile| walk.pending.values().any(|pending| pending.run == row.number && !pending.stopped);
-    crate::machines::lock(&api.calcifer.awaited).contains_key(&row.id) || project().is_some_and(|project| project.folder.walk_now().is_ok_and(sent))
+    awaited || project().is_some_and(|project| project.folder.walk_now().is_ok_and(sent))
 }
 
 /// Why a run ends that goes back to whoever asked for it (`taken_back`).
