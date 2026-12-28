@@ -992,6 +992,7 @@ impl Doc {
                 "character" if asset.character().is_some() => mentions_in(&value["raws"]),
                 _ => mentions_in(value),
             })
+            .chain(asset.tool.iter().flat_map(|_| asset.video_timeline.iter().flat_map(super::video_timeline::mentions)))
             .collect()
     }
 

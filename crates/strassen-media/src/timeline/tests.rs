@@ -63,7 +63,7 @@ fn v1_to_v2_upgrade_covers_source_multi_span_segments_and_long_splits() {
     assert_eq!(v2.version, TIMELINE_V2);
     assert_eq!(v2.edit_sources.len(), 1);
     assert_eq!(v2.shots.len(), 3);
-    assert_eq!(v2.shots[0].edit_mode, Some(ShotEditMode::VfxEdit));
+    assert_eq!(v2.shots[0].edit_mode, None, "the kind of an old edit is its box's");
     assert_eq!(v2.shots[1].continue_from, None);
     assert_eq!(
         v2.shots[2].continue_from,
@@ -75,7 +75,7 @@ fn v1_to_v2_upgrade_covers_source_multi_span_segments_and_long_splits() {
     );
     v2.validate().expect("upgraded v2 is valid");
 
-    // Legacy >362-frame undivided v1 span splits cleanly along H3 cadence.
+    // Legacy >362-frame undivided v1 span stays one shot until somebody divides it.
     let v1_long = json!({
         "version": 1,
         "fps": { "num": 24, "den": 1 },
@@ -85,16 +85,9 @@ fn v1_to_v2_upgrade_covers_source_multi_span_segments_and_long_splits() {
         ]
     });
     let v2_long = Timeline::from_value(&v1_long).expect("long v1 upgrades");
-    assert_eq!(v2_long.shots.len(), 5);
-    assert!(v2_long.shots.iter().all(|s| s.frames <= MAX_SHOT_FRAMES_H3));
-    assert_eq!(v2_long.shots[0].continue_from, None);
-    for i in 1..5 {
-        assert_eq!(
-            v2_long.shots[i].continue_from.as_ref().map(|c| c.shot_id.as_str()),
-            Some(v2_long.shots[i - 1].id.as_str())
-        );
-    }
-    v2_long.validate().expect("split long v1 validates as v2");
+    assert_eq!(v2_long.one_long_shot().map(|shot| (shot.frames, shot.prompt.as_str())), Some((1440, "A minute walk")));
+    v2_long.validate().expect("one long shot validates as v2");
+    assert!(v2_long.compile_assembly(&H3_DEFAULT_GOES).is_err(), "it isn't made shot by shot");
 
     // Legacy >362-frame v1 span over `source` chunks into <=362-frame edit shots cleanly.
     let v1_long_edit = json!({
@@ -112,7 +105,18 @@ fn v1_to_v2_upgrade_covers_source_multi_span_segments_and_long_splits() {
         v2_long_edit.shots.iter().map(|s| s.frames).collect::<Vec<_>>(),
         vec![362, 358]
     );
-    assert!(v2_long_edit.shots.iter().all(|s| s.edit_mode == Some(ShotEditMode::VfxEdit)));
+    assert!(v2_long_edit.shots.iter().all(|s| s.edit_mode.is_none()));
+    assert_eq!(v2_long_edit.shots.iter().map(|s| s.prompt.as_str()).collect::<Vec<_>>(), ["Replace outfit", ""], "the story stands once");
+
+    // An old draft whose shot runs over its source's end can be saved: it's cut there.
+    let over_the_edge = json!({
+        "version": 1, "fps": { "num": 24, "den": 1 }, "frames": 300,
+        "source": { "at": 0, "in": 0, "out": 200, "sha256": sha('b') },
+        "generate": [{ "id": "edge", "start": 100, "end": 300, "cut": true, "prompt": "The rain begins" }]
+    });
+    let cut = Timeline::from_value(&over_the_edge).expect("upgrades");
+    cut.validate().expect("and can be saved");
+    assert_eq!(cut.shots.iter().map(|s| (s.frames, s.prompt.as_str())).collect::<Vec<_>>(), [(100, "The rain begins"), (100, "")]);
     assert!(v2_long_edit.shots.iter().all(|s| s.continue_from.is_none()));
     v2_long_edit.validate().expect("chunked long edit v1 validates as v2");
 

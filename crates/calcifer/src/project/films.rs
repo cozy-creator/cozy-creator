@@ -41,7 +41,7 @@ pub(super) async fn choose(State(api): State<Arc<Api>>, Path((id, name, film)): 
         return Err(Refusal(Error::new(Kind::Conflict, "film_too_short", "That film is shorter than its shot is now.").remedy("Shorten the shot, or render it again.")));
     }
     let order = plan.schedule().map_err(|_| Refusal(Error::new(Kind::Conflict, "timeline_dependency_cycle", "Some shots wait for each other. Undo that first.")))?.order;
-    let says = video_timeline::shots_now(plan, &order, &doc, &lock, &doc.stand(&lock), i, &BTreeSet::new()).says.remove(&shot.id).unwrap_or_default();
+    let says = video_timeline::shots_now(plan, &order, &doc, &lock, &doc.stand(&lock), i, &BTreeSet::new(), None).says.remove(&shot.id).unwrap_or_default();
     folder.update_lock(|lock| {
         let on_its_way = lock.pending.values().filter_map(|sent| sent.version.of_shot.as_ref()).map(|of| of.seq).max().unwrap_or(0);
         let held = lock.asset_mut(&name, "");
