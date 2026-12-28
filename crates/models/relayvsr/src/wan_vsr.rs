@@ -11,14 +11,11 @@
 use std::collections::HashMap;
 
 use strassen::author::rope::{NdRope, NdRopeTables, RopeAxisSpec, RopeLayout};
+use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_f32};
 use strassen::prelude::*;
+use strassen::toolkit::{VMM_PAGE_GRANULARITY_BYTES, round_up_vmm_page};
 
 use crate::config::{WAN_COMPONENT_NAME, WAN_LQ_UNSHUFFLE_FACTOR, WanVsrConfig};
-
-/// CUDA VMM physical allocation granularity (`2 MiB`) used when estimating persistent ring KV cost.
-const WAN_VMM_PAGE_BYTES: u64 = 2 * 1024 * 1024;
-/// Threshold above which the persistent GPU memory pool allocates dedicated 2 MiB-aligned VMM ranges.
-const WAN_VMM_LARGE_ALLOC_THRESHOLD: u64 = 1024 * 1024;
 
 /// Storage residency mode for [`WanKvRing`]'s `context`-slot unrotated KV ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,10 +30,8 @@ pub enum WanKvRingStorageMode {
 
 #[inline]
 fn align_wan_persistent_tensor_bytes(logical_bytes: u64) -> u64 {
-    if logical_bytes > WAN_VMM_LARGE_ALLOC_THRESHOLD {
-        logical_bytes
-            .div_ceil(WAN_VMM_PAGE_BYTES)
-            .saturating_mul(WAN_VMM_PAGE_BYTES)
+    if logical_bytes > VMM_PAGE_GRANULARITY_BYTES / 2 {
+        round_up_vmm_page(logical_bytes)
     } else {
         logical_bytes
     }
@@ -106,22 +101,9 @@ pub fn build_wan_rope(
     width: usize,
     frames: &[usize],
 ) -> AuthorResult<NdRopeTables> {
-    let axes = [
-        RopeAxisSpec::new(rope_spans[0], 10_000.0),
-        RopeAxisSpec::new(rope_spans[1], 10_000.0),
-        RopeAxisSpec::new(rope_spans[2], 10_000.0),
-    ];
-    let mut coords = Vec::with_capacity(frames.len() * height * width);
-    for &t in frames {
-        let tf = t as f32;
-        for y in 0..height {
-            let yf = y as f32;
-            for x in 0..width {
-                coords.push([tf, yf, x as f32]);
-            }
-        }
-    }
-    NdRope::tables(&axes, &coords, RopeLayout::Interleaved)
+    let axes = rope_spans.map(|dim| RopeAxisSpec::new(dim, 10_000.0));
+    let frame_coords: Vec<f32> = frames.iter().map(|&t| t as f32).collect();
+    NdRope::tables_3d_frames(&frame_coords, height, width, axes, RopeLayout::Interleaved)
 }
 
 /// Precomputed static prompt cross-attention `(K, V)` and AdaLN modulation vectors for all
@@ -336,16 +318,12 @@ pub async fn wan_precompute_static_prompt<'r>(
     dtype: DType,
 ) -> AuthorResult<WanStaticPromptState<'r>> {
     cfg.validate().map_err(AuthorError::Strassen)?;
-    let half = cfg.freq_dim / 2;
-    let ln_10000 = 10_000.0_f64.ln();
-    let mut steps_f32 = vec![0.0f32; cfg.freq_dim];
-    for i in 0..half {
-        let exp_val = (-ln_10000 * (i as f64) / (half as f64)).exp();
-        let angle = cfg.fixed_timestep * exp_val;
-        // `flip_sin_to_cos`: cosine half first, sine half second.
-        steps_f32[i] = angle.cos() as f32;
-        steps_f32[half + i] = angle.sin() as f32;
-    }
+    let steps_f32 = sinusoidal_timestep_embedding_f32(
+        &[cfg.fixed_timestep],
+        cfg.freq_dim,
+        SinusoidalTimestepConfig::unscaled_f64(),
+    )
+    .map_err(AuthorError::Strassen)?;
     let steps_t = req
         .import(HostTensor::from_f32(&steps_f32, [1, 1, cfg.freq_dim])?)
         .await?;

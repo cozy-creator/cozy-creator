@@ -19,7 +19,7 @@ use super::adapters::{H3RequestAdapterBundle, H3VideoSessionMeta};
 use super::audio::encode_audio_condition_on_request;
 use super::av_context::read_media_raw_bytes;
 use super::{
-    H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3_VIDEO_META_RESOURCE_KEY, LATENT_UPSCALER_SLOT,
+    H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3_LATENT_UPSCALER_RESOURCE_KEY, H3_VIDEO_META_RESOURCE_KEY, LATENT_UPSCALER_SLOT,
     MinimaxH3ExecOutput, decode_h3_video_tiled_to_mp4, encode_h3_qwen3vl_on_request,
     encode_visual_condition_on_request, invalid_op, log_step_tokens, resolve_adaln_source_on_request,
 };
@@ -320,7 +320,8 @@ async fn prepare_h3_upscale_on_request<'r>(
         }));
     }
 
-    if meta.latent_resizer.is_none() && up_req.resolution != UpscaleResolution::R768p {
+    let latent_resizer = req.host_resource::<(LatentResizer3DConfig, DType)>(H3_LATENT_UPSCALER_RESOURCE_KEY);
+    if latent_resizer.is_none() && up_req.resolution != UpscaleResolution::R768p {
         return Err(AuthorError::MissingWeight { slot: LATENT_UPSCALER_SLOT.into(), key: "upscaler".into() });
     }
 
@@ -362,11 +363,11 @@ async fn prepare_h3_upscale_on_request<'r>(
     }
     for (pass_idx, &(dst_h_lat, dst_w_lat)) in plan.upscale_passes_latent_hw.iter().enumerate() {
         req.check_cancelled()?;
-        let Some((ref rcfg, rdt)) = meta.latent_resizer else {
+        let Some((rcfg, rdt)) = latent_resizer.as_deref() else {
             return Err(AuthorError::MissingWeight { slot: LATENT_UPSCALER_SLOT.into(), key: "LatentResizer3D".into() });
         };
         (lat_shape, lat_vals) =
-            run_latent_resizer_pass_on_request(req, rcfg, rdt, &lat_vals, lat_shape, dst_h_lat, dst_w_lat).await?;
+            run_latent_resizer_pass_on_request(req, rcfg, *rdt, &lat_vals, lat_shape, dst_h_lat, dst_w_lat).await?;
         req.progress(pass_idx + 1, total_upscale_passes, "upscaling_latents");
     }
 

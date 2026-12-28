@@ -54,6 +54,7 @@ mod reclaim;
 mod registry;
 mod run_table;
 mod runs;
+pub use runs::request_refused;
 pub mod serve;
 pub use strassen_media;
 pub mod scheduler;

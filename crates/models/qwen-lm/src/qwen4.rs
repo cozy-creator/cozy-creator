@@ -35,12 +35,13 @@ use strassen::llm::prelude::*;
 use strassen::prelude::*;
 
 use crate::common::{
-    default_conv_kernel, default_eps, default_full_attention_interval, default_mrope_11_11_10,
-    default_rope_theta_10m, default_true, embed_3d, hf_text_obj, opt_bool, opt_f32, opt_u32,
-    opt_u64_vec, opt_usize, opt_usize_vec, parse_hf_json_root, parse_max_position_embeddings,
-    parse_mrope_sections, parse_mtp_draft_flag, parse_partial_rotary_dim, parse_rope_theta,
-    parse_tie_word_embeddings, post_attn_norm_key, req_usize, resolve_lm_head_key, rms_norm_qwen,
-    rope_is_interleaved, says_gguf_values, swiglu_named,
+    JsonObj, default_conv_kernel, default_eps, default_full_attention_interval,
+    default_mrope_11_11_10, default_rope_theta_10m, default_true, embed_3d, hf_text_obj, opt_bool,
+    opt_f32, opt_u32, opt_u64_vec, opt_usize, opt_usize_vec, parse_hf_json_root,
+    parse_max_position_embeddings, parse_mrope_sections, parse_mtp_draft_flag,
+    parse_partial_rotary_dim, parse_rope_theta, parse_tie_word_embeddings, post_attn_norm_key,
+    req_usize, resolve_lm_head_key, rms_norm_qwen, rope_is_interleaved, says_gguf_values,
+    swiglu_named,
 };
 use crate::qwen3_5::{Qwen35Config, gdn_body_with_gate, gated_full_attn_with_select};
 
@@ -294,128 +295,31 @@ impl Qwen4Config {
             .or_else(|| opt_usize(text_obj, "intermediate_size"))
             .unwrap_or(512);
         let has_non_null = |key: &str| text_obj.get(key).is_some_and(|v| !v.is_null());
-        let opt_u32_or_first = |obj: &serde_json::Map<String, serde_json::Value>, key: &str| {
-            opt_u32(obj, key).or_else(|| {
-                obj.get(key)
-                    .and_then(serde_json::Value::as_array)
-                    .and_then(|arr| arr.iter().find_map(serde_json::Value::as_u64))
-                    .map(|v| v as u32)
-            })
-        };
-
-        // Parse optional PLE config (nested `"ple"` object or flat `ple_*` HF fields).
         let ple = if let Some(ple_obj) = text_obj
             .get("ple")
             .or_else(|| root_obj.get("ple"))
             .and_then(serde_json::Value::as_object)
         {
-            let layer_multipliers = opt_u64_vec(ple_obj, "layer_multipliers");
-            let head_offsets = opt_u64_vec(ple_obj, "head_offsets");
-            (!layer_multipliers.is_empty() && !head_offsets.is_empty()).then(|| Qwen4PleConfig {
-                layers: if ple_obj
-                    .get("layers")
-                    .and_then(serde_json::Value::as_array)
-                    .is_none()
-                {
-                    default_ple_layers()
-                } else {
-                    opt_usize_vec(ple_obj, "layers")
-                },
-                ngram_size: opt_usize(ple_obj, "ngram_size").unwrap_or(default_ple_ngram_size()),
-                heads_per_ngram: opt_usize(ple_obj, "heads_per_ngram")
-                    .unwrap_or(default_ple_heads_per_ngram()),
-                embd_dim: opt_usize(ple_obj, "embd_dim").unwrap_or(default_ple_embd_dim()),
-                conv_kernel: opt_usize(ple_obj, "conv_kernel").unwrap_or(default_ple_conv_kernel()),
-                dilation: opt_usize(ple_obj, "dilation"),
-                eos_token_id: opt_u32_or_first(ple_obj, "eos_token_id")
-                    .or_else(|| opt_u32_or_first(text_obj, "eos_token_id"))
-                    .or_else(|| opt_u32_or_first(root_obj, "eos_token_id"))
-                    .unwrap_or(default_qwen4_eos_id()),
-                layer_multipliers,
-                head_offsets,
-                head_vocab_sizes: opt_u64_vec(ple_obj, "head_vocab_sizes"),
-            })
-        } else if has_non_null("ple_layer_ids")
-            || has_non_null("ple_ngram_size")
-            || has_non_null("ple_layer_multipliers")
+            parse_ple_config(ple_obj, text_obj, root_obj, true)
+        } else if ["ple_layer_ids", "ple_ngram_size", "ple_layer_multipliers"]
+            .iter()
+            .any(|k| has_non_null(k))
         {
-            let layer_multipliers = opt_u64_vec(text_obj, "ple_layer_multipliers");
-            let head_offsets = opt_u64_vec(text_obj, "ple_head_offsets");
-            (!layer_multipliers.is_empty() && !head_offsets.is_empty()).then(|| Qwen4PleConfig {
-                layers: if text_obj
-                    .get("ple_layer_ids")
-                    .and_then(serde_json::Value::as_array)
-                    .is_none()
-                {
-                    default_ple_layers()
-                } else {
-                    opt_usize_vec(text_obj, "ple_layer_ids")
-                },
-                ngram_size: opt_usize(text_obj, "ple_ngram_size").unwrap_or(default_ple_ngram_size()),
-                heads_per_ngram: opt_usize(text_obj, "ple_heads_per_ngram")
-                    .unwrap_or(default_ple_heads_per_ngram()),
-                embd_dim: opt_usize(text_obj, "ple_embd_dim").unwrap_or(default_ple_embd_dim()),
-                conv_kernel: opt_usize(text_obj, "ple_conv_kernel")
-                    .unwrap_or(default_ple_conv_kernel()),
-                dilation: opt_usize(text_obj, "ple_dilation"),
-                eos_token_id: opt_u32_or_first(text_obj, "ple_eos_token_id")
-                    .or_else(|| opt_u32_or_first(text_obj, "eos_token_id"))
-                    .or_else(|| opt_u32_or_first(root_obj, "eos_token_id"))
-                    .unwrap_or(default_qwen4_eos_id()),
-                layer_multipliers,
-                head_offsets,
-                head_vocab_sizes: opt_u64_vec(text_obj, "ple_head_vocab_sizes"),
-            })
+            parse_ple_config(text_obj, text_obj, root_obj, false)
         } else {
             None
         };
 
-        // Parse optional QSA sparse indexer config.
         let qsa = if let Some(qsa_obj) = text_obj
             .get("qsa")
             .or_else(|| root_obj.get("qsa"))
             .and_then(serde_json::Value::as_object)
         {
-            Some(Qwen4QsaConfig {
-                indexer_heads: opt_usize(qsa_obj, "indexer_heads").unwrap_or(default_qsa_heads()),
-                indexer_dim: opt_usize(qsa_obj, "indexer_dim").unwrap_or(default_qsa_dim()),
-                kpool: opt_usize(qsa_obj, "kpool")
-                    .or(compress_kpool)
-                    .unwrap_or(default_qsa_kpool()),
-                top_k_tokens: opt_usize(qsa_obj, "top_k_tokens")
-                    .unwrap_or(default_qsa_top_k_tokens()),
-                rotary_dim: opt_usize(qsa_obj, "rotary_dim").unwrap_or(default_qsa_rotary_dim()),
-            })
+            Some(parse_qsa_config(qsa_obj, compress_kpool, true))
         } else if compress_kpool.is_some()
-            || has_non_null("qsa_kpool")
-            || has_non_null("indexer_pool_size")
-            || has_non_null("indexer_head_dim")
-            || has_non_null("qsa_indexer_dim")
-            || has_non_null("indexer_num_heads")
-            || has_non_null("qsa_indexer_heads")
-            || has_non_null("sparse_attention_top_k")
-            || has_non_null("qsa_top_k_tokens")
-            || has_non_null("indexer_rotary_dim")
-            || has_non_null("qsa_rotary_dim")
+            || FLAT_QSA_KEYS.iter().any(|k| has_non_null(k))
         {
-            Some(Qwen4QsaConfig {
-                indexer_heads: opt_usize(text_obj, "indexer_num_heads")
-                    .or_else(|| opt_usize(text_obj, "qsa_indexer_heads"))
-                    .unwrap_or(default_qsa_heads()),
-                indexer_dim: opt_usize(text_obj, "indexer_head_dim")
-                    .or_else(|| opt_usize(text_obj, "qsa_indexer_dim"))
-                    .unwrap_or(default_qsa_dim()),
-                kpool: opt_usize(text_obj, "qsa_kpool")
-                    .or_else(|| opt_usize(text_obj, "indexer_pool_size"))
-                    .or(compress_kpool)
-                    .unwrap_or(default_qsa_kpool()),
-                top_k_tokens: opt_usize(text_obj, "sparse_attention_top_k")
-                    .or_else(|| opt_usize(text_obj, "qsa_top_k_tokens"))
-                    .unwrap_or(default_qsa_top_k_tokens()),
-                rotary_dim: opt_usize(text_obj, "indexer_rotary_dim")
-                    .or_else(|| opt_usize(text_obj, "qsa_rotary_dim"))
-                    .unwrap_or(default_qsa_rotary_dim()),
-            })
+            Some(parse_qsa_config(text_obj, compress_kpool, false))
         } else {
             None
         };
@@ -544,6 +448,164 @@ impl Qwen4Config {
             .is_some_and(|p| p.layers.contains(&layer))
     }
 
+    fn validate_ple_table(&self, has_table: bool, op: &str) -> AuthorResult<()> {
+        let err = |detail: String| AuthorError::InvalidOp { op: op.into(), detail };
+        if has_table {
+            let Some(ref ple) = self.ple else {
+                return Err(err("weights contain per-layer embedding table (per_layer_token_embd.*), but config does not declare `ple`".into()));
+            };
+            if ple.layers.is_empty() {
+                return Err(err("weights contain per-layer embedding table (per_layer_token_embd.*), but config `ple.layers` has empty layers".into()));
+            }
+        }
+        if !self.has_hc() && (has_table || self.ple.as_ref().is_some_and(|p| !p.layers.is_empty()))
+        {
+            return Err(err(format!(
+                "per-layer embeddings (ple) require hc_count > 1 (got hc_count={})",
+                self.hc_count
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_ple_block(
+        &self,
+        layer: usize,
+        has_ple: bool,
+        has_ple_key: Option<bool>,
+        op: &str,
+    ) -> AuthorResult<bool> {
+        let err = |detail: String| AuthorError::InvalidOp { op: op.into(), detail };
+        if !self.has_hc() && (has_ple || self.has_ple_at(layer)) {
+            return Err(err(format!(
+                "blk.{layer} uses per-layer embeddings (ple), which requires hc_count > 1 (got hc_count={})",
+                self.hc_count
+            )));
+        }
+        if !has_ple {
+            return Ok(false);
+        }
+        if !self.has_ple_at(layer) {
+            return Err(err(match self.ple {
+                Some(ref ple) => format!(
+                    "blk.{layer} has per-layer embedding weights (ple_*), but config `ple.layers` ({:?}) does not declare layer {layer}",
+                    ple.layers
+                ),
+                None => format!(
+                    "blk.{layer} has per-layer embedding weights (ple_*), but config does not declare `ple`"
+                ),
+            }));
+        }
+        if has_ple_key == Some(false) {
+            return Err(err(format!(
+                "blk.{layer} has partial per-layer embedding weights (missing ple_key.weight)"
+            )));
+        }
+        Ok(true)
+    }
+
+    fn validate_indexer_block(
+        &self,
+        layer: usize,
+        check_recurrent: bool,
+        has_indexer: bool,
+        has_q_k: Option<(bool, bool)>,
+        op: &str,
+    ) -> AuthorResult<bool> {
+        let err = |detail: String| AuthorError::InvalidOp { op: op.into(), detail };
+        if !has_indexer {
+            return Ok(false);
+        }
+        if self.qsa.is_none() {
+            return Err(err(format!(
+                "blk.{layer} has QSA sparse-attention indexer weights (indexer.*), but config does not declare `qsa`"
+            )));
+        }
+        if check_recurrent && self.is_recurrent(layer) {
+            return Err(err(format!(
+                "blk.{layer} has QSA indexer weights (indexer.*), but config marks layer {layer} as recurrent"
+            )));
+        }
+        if let Some((has_q, has_k)) = has_q_k
+            && (!has_q || !has_k)
+        {
+            return Err(err(format!(
+                "blk.{layer} has partial QSA indexer weights (q_proj={has_q}, k_proj={has_k}); both indexer.q_proj.weight and indexer.k_proj.weight are required"
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Refuse a Qwen4 checkpoint whose weights carry a per-layer embedding table/block or a QSA
+    /// sparse-attention indexer that `self` does not declare (`tfs-328`).
+    pub(crate) fn validate_ple_and_qsa_keys<'a>(
+        &self,
+        retained: usize,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> AuthorResult<()> {
+        const OP: &str = "qwen4::validate_ple_and_qsa_keys";
+        let (mut has_ple_table, mut ple_layers, mut extra_ple, mut indexer_layers, mut extra_indexer) = (
+            false,
+            std::collections::BTreeSet::new(),
+            Vec::new(),
+            std::collections::BTreeSet::new(),
+            Vec::new(),
+        );
+        for key in keys {
+            if ["per_layer_token_embd", "embed_tokens_per_layer", "engram_embd", "ple_embed"]
+                .iter()
+                .any(|p| key.strip_prefix(*p).is_some_and(|r| r.is_empty() || r.starts_with('.')))
+                || key.contains(".embed_tokens_per_layer.")
+                || key.ends_with(".embed_tokens_per_layer")
+            {
+                has_ple_table = true;
+            } else if let Some(rest) = key.strip_prefix("blk.")
+                && let Some((idx_s, sub)) = rest.split_once('.')
+                && let Ok(idx) = idx_s.parse::<usize>()
+            {
+                if ["ple_key.", "ple_value.", "ple_norm_", "ple_conv1d."]
+                    .iter()
+                    .any(|p| sub.starts_with(p))
+                {
+                    ple_layers.insert(idx);
+                }
+                if sub.starts_with("indexer.") {
+                    indexer_layers.insert(idx);
+                }
+            } else if [".ple_key.", ".ple_value.", ".ple_norm_", ".ple_conv1d.", ".ple."]
+                .iter()
+                .any(|p| key.contains(p))
+            {
+                extra_ple.push(key);
+            } else if [".indexer.", ".indexer_q_proj", ".indexer_k_proj", ".indexer_q_norm", ".indexer_k_norm"]
+                .iter()
+                .any(|p| key.contains(p))
+            {
+                extra_indexer.push(key);
+            }
+        }
+        self.validate_ple_table(has_ple_table, OP)?;
+        if !extra_ple.is_empty() && self.ple.is_none() {
+            return Err(AuthorError::InvalidOp {
+                op: OP.into(),
+                detail: format!("Qwen4 checkpoint has per-layer embedding weights (extra={extra_ple:?}), but config does not declare `ple`"),
+            });
+        }
+        for i in ple_layers {
+            self.validate_ple_block(i, true, None, OP)?;
+        }
+        if !extra_indexer.is_empty() && self.qsa.is_none() {
+            return Err(AuthorError::InvalidOp {
+                op: OP.into(),
+                detail: format!("Qwen4 checkpoint has QSA sparse-attention indexer weights (extra={extra_indexer:?}), but config does not declare `qsa`"),
+            });
+        }
+        for i in indexer_layers {
+            self.validate_indexer_block(i, i < retained, true, None, OP)?;
+        }
+        Ok(())
+    }
+
     fn as_qwen35_attn_cfg(&self) -> Qwen35Config {
         Qwen35Config {
             vocab_size: self.vocab_size,
@@ -571,6 +633,94 @@ impl Qwen4Config {
             max_position_embeddings: self.max_position_embeddings,
             vision: None,
         }
+    }
+}
+
+const FLAT_QSA_KEYS: &[&str] = &[
+    "qsa_kpool",
+    "indexer_pool_size",
+    "indexer_head_dim",
+    "qsa_indexer_dim",
+    "indexer_num_heads",
+    "qsa_indexer_heads",
+    "sparse_attention_top_k",
+    "qsa_top_k_tokens",
+    "indexer_rotary_dim",
+    "qsa_rotary_dim",
+];
+
+fn opt_u32_or_first(obj: &JsonObj, key: &str) -> Option<u32> {
+    opt_u32(obj, key).or_else(|| {
+        obj.get(key)
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.iter().find_map(serde_json::Value::as_u64))
+            .map(|v| v as u32)
+    })
+}
+
+fn parse_ple_config(
+    obj: &JsonObj,
+    text_obj: &JsonObj,
+    root_obj: &JsonObj,
+    nested: bool,
+) -> Option<Qwen4PleConfig> {
+    let key = |nested_k: &'static str, flat_k: &'static str| if nested { nested_k } else { flat_k };
+    let layer_multipliers = opt_u64_vec(obj, key("layer_multipliers", "ple_layer_multipliers"));
+    let head_offsets = opt_u64_vec(obj, key("head_offsets", "ple_head_offsets"));
+    if layer_multipliers.is_empty() || head_offsets.is_empty() {
+        return None;
+    }
+    let layers_key = key("layers", "ple_layer_ids");
+    let layers = if obj
+        .get(layers_key)
+        .and_then(serde_json::Value::as_array)
+        .is_none()
+    {
+        default_ple_layers()
+    } else {
+        opt_usize_vec(obj, layers_key)
+    };
+    Some(Qwen4PleConfig {
+        layers,
+        ngram_size: opt_usize(obj, key("ngram_size", "ple_ngram_size"))
+            .unwrap_or(default_ple_ngram_size()),
+        heads_per_ngram: opt_usize(obj, key("heads_per_ngram", "ple_heads_per_ngram"))
+            .unwrap_or(default_ple_heads_per_ngram()),
+        embd_dim: opt_usize(obj, key("embd_dim", "ple_embd_dim"))
+            .unwrap_or(default_ple_embd_dim()),
+        conv_kernel: opt_usize(obj, key("conv_kernel", "ple_conv_kernel"))
+            .unwrap_or(default_ple_conv_kernel()),
+        dilation: opt_usize(obj, key("dilation", "ple_dilation")),
+        eos_token_id: opt_u32_or_first(obj, key("eos_token_id", "ple_eos_token_id"))
+            .or_else(|| opt_u32_or_first(text_obj, "eos_token_id"))
+            .or_else(|| opt_u32_or_first(root_obj, "eos_token_id"))
+            .unwrap_or(default_qwen4_eos_id()),
+        layer_multipliers,
+        head_offsets,
+        head_vocab_sizes: opt_u64_vec(obj, key("head_vocab_sizes", "ple_head_vocab_sizes")),
+    })
+}
+
+fn parse_qsa_config(obj: &JsonObj, compress_kpool: Option<usize>, nested: bool) -> Qwen4QsaConfig {
+    let pick = |nested_k: &str, flat_ks: &[&str]| {
+        if nested {
+            opt_usize(obj, nested_k)
+        } else {
+            flat_ks.iter().find_map(|k| opt_usize(obj, k))
+        }
+    };
+    Qwen4QsaConfig {
+        indexer_heads: pick("indexer_heads", &["indexer_num_heads", "qsa_indexer_heads"])
+            .unwrap_or(default_qsa_heads()),
+        indexer_dim: pick("indexer_dim", &["indexer_head_dim", "qsa_indexer_dim"])
+            .unwrap_or(default_qsa_dim()),
+        kpool: pick("kpool", &["qsa_kpool", "indexer_pool_size"])
+            .or(compress_kpool)
+            .unwrap_or(default_qsa_kpool()),
+        top_k_tokens: pick("top_k_tokens", &["sparse_attention_top_k", "qsa_top_k_tokens"])
+            .unwrap_or(default_qsa_top_k_tokens()),
+        rotary_dim: pick("rotary_dim", &["indexer_rotary_dim", "qsa_rotary_dim"])
+            .unwrap_or(default_qsa_rotary_dim()),
     }
 }
 
@@ -992,33 +1142,19 @@ fn qsa_attn<'g>(
     c: &Qwen4Config,
     attn_cfg: &Qwen35Config,
 ) -> AuthorResult<Value<'g>> {
-    let has_indexer = has_block_indexer_weights(b);
-    let Some(ref qsa) = c.qsa else {
-        if has_indexer {
-            return Err(AuthorError::InvalidOp {
-                op: "qwen4::qsa_attn".into(),
-                detail: format!(
-                    "layer {kv_layer} has QSA indexer weights (indexer.*), \
-                     but Qwen4Config.qsa is not declared"
-                ),
-            });
-        }
+    let run_qsa = c.validate_indexer_block(
+        kv_layer,
+        false,
+        has_block_indexer_weights(b),
+        Some((
+            b.has_weight("indexer.q_proj.weight"),
+            b.has_weight("indexer.k_proj.weight"),
+        )),
+        "qwen4::qsa_attn",
+    )?;
+    let Some(ref qsa) = c.qsa.as_ref().filter(|_| run_qsa) else {
         return gated_full_attn_with_select(b, kv_layer, n, p, kv, attn_cfg, None, 0, 0);
     };
-    if !has_indexer {
-        return gated_full_attn_with_select(b, kv_layer, n, p, kv, attn_cfg, None, 0, 0);
-    }
-    if !b.has_weight("indexer.q_proj.weight") || !b.has_weight("indexer.k_proj.weight") {
-        return Err(AuthorError::InvalidOp {
-            op: "qwen4::qsa_attn".into(),
-            detail: format!(
-                "layer {kv_layer} has partial QSA indexer weights (q_proj={}, k_proj={}); \
-                 both indexer.q_proj.weight and indexer.k_proj.weight are required",
-                b.has_weight("indexer.q_proj.weight"),
-                b.has_weight("indexer.k_proj.weight"),
-            ),
-        });
-    }
 
     let n_shape = b.shape(n)?;
     let seq_len = if n_shape.len() == 3 {
@@ -1193,17 +1329,9 @@ pub fn forward<'g>(
 ) -> AuthorResult<LmOut<'g>> {
     let c = o.config::<Qwen4Config>()?;
     c.validate()?;
-    if c.ple.as_ref().is_none_or(|p| p.layers.is_empty())
-        && (o.has_weight("per_layer_token_embd.weight")
-            || o.has_weight("per_layer_token_embd.scale"))
-    {
-        return Err(AuthorError::InvalidOp {
-            op: "qwen4::forward".into(),
-            detail: "weights contain per-layer embedding table (per_layer_token_embd.*), \
-                     but Qwen4Config.ple is missing or declares empty layers"
-                .into(),
-        });
-    }
+    let has_ple_table = o.has_weight("per_layer_token_embd.weight")
+        || o.has_weight("per_layer_token_embd.scale");
+    c.validate_ple_table(has_ple_table, "qwen4::forward")?;
     let attn_cfg = c.as_qwen35_attn_cfg();
 
     let (_, seq_len, x0) =
@@ -1219,37 +1347,22 @@ pub fn forward<'g>(
         for i in 0..c.trunk_layers {
             res_hc = o.block(i, "blk", |b| {
                 let mut cur = res_hc;
-                let has_ple = has_block_ple_weights(b);
-                if has_ple && !c.has_ple_at(i) {
-                    return Err(AuthorError::InvalidOp {
-                        op: "qwen4::forward".into(),
-                        detail: format!(
-                            "blk.{i} has per-layer embedding weights (ple_*), \
-                             but Qwen4Config.ple does not declare layer {i}"
-                        ),
-                    });
+                let run_ple = c.validate_ple_block(
+                    i,
+                    has_block_ple_weights(b),
+                    Some(b.has_weight("ple_key.weight")),
+                    "qwen4::forward",
+                )?;
+                if c.is_recurrent(i) {
+                    c.validate_indexer_block(
+                        i,
+                        true,
+                        has_block_indexer_weights(b),
+                        None,
+                        "qwen4::forward",
+                    )?;
                 }
-                if has_block_indexer_weights(b) && c.is_recurrent(i) {
-                    return Err(AuthorError::InvalidOp {
-                        op: "qwen4::forward".into(),
-                        detail: format!(
-                            "blk.{i} has QSA indexer weights (indexer.*), \
-                             but Qwen4Config marks layer {i} as recurrent"
-                        ),
-                    });
-                }
-                if let Some(ref ple) = ple_arc
-                    && c.has_ple_at(i)
-                    && has_ple
-                {
-                    if !b.has_weight("ple_key.weight") {
-                        return Err(AuthorError::InvalidOp {
-                            op: "qwen4::forward".into(),
-                            detail: format!(
-                                "blk.{i} has partial per-layer embedding weights (missing ple_key.weight)"
-                            ),
-                        });
-                    }
+                if run_ple && let Some(ref ple) = ple_arc {
                     cur = ple_block(b, t, kv, i, cur, seq_len, &c, ple)?;
                 }
                 let (attn_in, attn_inj) = hc_mix(b, "hc_attn", cur, seq_len, hc, &c)?;
@@ -1282,38 +1395,18 @@ pub fn forward<'g>(
         project_qwen4_out(o, p, h_head, mtp_carry, &c)
     } else {
         // Standard single-stream residual fallback (`hc_count <= 1`).
-        if c.ple.as_ref().is_some_and(|p| !p.layers.is_empty())
-            || o.has_weight("per_layer_token_embd.weight")
-            || o.has_weight("per_layer_token_embd.scale")
-        {
-            return Err(AuthorError::InvalidOp {
-                op: "qwen4::forward".into(),
-                detail: format!(
-                    "per-layer embeddings (ple) require hc_count > 1 (got hc_count={})",
-                    c.hc_count
-                ),
-            });
-        }
         let mut x = x0;
         for i in 0..c.trunk_layers {
             x = o.block(i, "blk", |b| {
-                if has_block_ple_weights(b) || c.has_ple_at(i) {
-                    return Err(AuthorError::InvalidOp {
-                        op: "qwen4::forward".into(),
-                        detail: format!(
-                            "blk.{i} uses per-layer embeddings (ple), which requires hc_count > 1 (got hc_count={})",
-                            c.hc_count
-                        ),
-                    });
-                }
-                if has_block_indexer_weights(b) && c.is_recurrent(i) {
-                    return Err(AuthorError::InvalidOp {
-                        op: "qwen4::forward".into(),
-                        detail: format!(
-                            "blk.{i} has QSA indexer weights (indexer.*), \
-                             but Qwen4Config marks layer {i} as recurrent"
-                        ),
-                    });
+                c.validate_ple_block(i, has_block_ple_weights(b), None, "qwen4::forward")?;
+                if c.is_recurrent(i) {
+                    c.validate_indexer_block(
+                        i,
+                        true,
+                        has_block_indexer_weights(b),
+                        None,
+                        "qwen4::forward",
+                    )?;
                 }
                 let n = rms_norm_qwen(b, "attn_norm", x, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
                 let a = if c.is_recurrent(i) {

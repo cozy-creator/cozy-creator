@@ -10,6 +10,7 @@ use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_media::aspect::{ResolutionTier, fit_video_canvas};
 use strassen_media::image::RgbImage;
+use strassen_model::media_err;
 
 use crate::config::{FRAME_STRIDE, RelayVsrConfig, WAN_LQ_UNSHUFFLE_FACTOR};
 use crate::flash_vsr::{
@@ -215,8 +216,7 @@ where
         .for_each(|(y, dst_row)| {
             fill_row(y, &mut dst_row[left * 3..(left + fit_w) * 3]);
         });
-    RgbImage::new(canvas.0, canvas.1, rgb)
-        .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))
+    RgbImage::new(canvas.0, canvas.1, rgb).map_err(media_err)
 }
 
 /// Edge-replicate pad an [`RgbImage`] to multiples of [`FRAME_STRIDE`] (`8`) and normalize into a
@@ -342,7 +342,7 @@ pub async fn finish_frame_to_rgb8<'r>(
             let fitted_f32 = strassen_media::resize::resize_area_chw_f32(
                 &crop_f32, 3, crop_h, crop_w, fit_h, fit_w,
             )
-            .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))?;
+            .map_err(media_err)?;
 
             let plane = fit_h * fit_w;
             let r_plane = &fitted_f32[0..plane];
@@ -566,7 +566,7 @@ where
         options.resolution,
         options.aspect_ratio,
     )
-    .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))?;
+    .map_err(media_err)?;
     if fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted {
         while let Some(frame) = source.frames.pop() {
             req.check_cancelled()?;

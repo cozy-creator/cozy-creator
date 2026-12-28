@@ -889,6 +889,12 @@ export type DevBuild = { sha256: Digest, name: string, version?: string | null, 
 export type Digest = string;
 
 /**
+ * This computer's disk with too little room for its machine to start: what a person reads, and the models they can remove
+ * (`POST /v1/machines/local/models/remove`), least recently used first. None on another disk is listed.
+ */
+export type DiskFull = { line: string, models: Array<Removable>, };
+
+/**
  * What a take of a box would be made of. The `active` one is what the box itself says now: its own `fields` are from when it was last left.
  * Also what `PUT /v1/projects/{id}/assets/{name}/drafts/{draft}` takes, where the address has its `id`.
  */
@@ -1719,6 +1725,10 @@ held?: string | null,
  * hold is what was asked, this what it runs (cl-1196).
  */
 unheld?: string | null,
+/**
+ * On `local`, while its machine doesn't run: its disk is full (cl-1857).
+ */
+disk_full?: DiskFull | null,
 /**
  * What Calcifer itself does with it (cl-1761), beside what the machine does (`status.activity`): said without a status too.
  */

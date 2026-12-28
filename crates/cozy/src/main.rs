@@ -38,6 +38,8 @@ fn main() -> std::process::ExitCode {
     // Built-in manifests and typed `Request::spawn` child calls share the one verified
     // `OperationDescriptor::schema_hash` the runtime's own registry generates.
     api::builtins::schema_hashes_from(cozy_runtime::builtin_schema_hashes);
+    // A request that its package refuses ends before anything is downloaded for it (cr-760).
+    api::builtins::asked_through(cozy_runtime::refuses);
     let args: Vec<std::ffi::OsString> = peek_args.collect();
     let words: Vec<&std::ffi::OsString> = args.iter().filter(|arg| *arg != "--json").collect();
     match words.as_slice() {
