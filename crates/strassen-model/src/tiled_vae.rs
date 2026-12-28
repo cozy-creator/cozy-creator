@@ -275,7 +275,7 @@ fn halo_crop_bounds(idx: usize, count: usize, len: usize, overlaps: &[usize]) ->
 /// has and by how many tiles are decoded at once, not by the length of the video. No less than was counted, up to half as much again.
 fn ram_of(plan: &TiledVaePlan, temporal: &CausalTemporalDecodePlan) -> u64 {
     let (adds, blended, _) = window_frame_geometry(temporal);
-    let frames = temporal.windows.first().map_or(0, |window| window.latent_len()) * temporal.temporal_ratio;
+    let frames = temporal.frames_of(temporal.windows.first().map_or(0, |window| window.latent_len()));
     let tile = plan.tile_size_px.unwrap_or(usize::MAX);
     let (tile_height, tile_width) = (tile.min(plan.pix_h), tile.min(plan.pix_w));
     let grid = plan.spatial_grid().ok().flatten();
@@ -493,16 +493,17 @@ struct SliceFrameLayout {
     tail_f32_bytes: usize,
 }
 
+/// How many frames each window adds, how many it leaves to blend into the next, and whether it does.
 #[inline]
 fn window_frame_geometry(plan: &CausalTemporalDecodePlan) -> (usize, usize, bool) {
-    let clip_t = plan.windows.first().map_or(0, |w| w.latent_len()).saturating_mul(plan.temporal_ratio);
-    let t0 = plan.chunk_num_frames.min(clip_t).saturating_sub(plan.frame_pre_padding);
-    let t1 = if plan.token_drop > 0 {
-        plan.chunk_num_frames.saturating_mul(2).min(clip_t).saturating_sub(plan.chunk_num_frames).saturating_sub(plan.frame_pre_padding)
+    let made = plan.frames_of(plan.windows.first().map_or(0, |w| w.latent_len()));
+    let t0 = plan.chunk_num_frames.min(made).saturating_sub(plan.frame_pre_padding);
+    let t1 = if plan.frame_overlap > 0 {
+        plan.chunk_num_frames.saturating_mul(2).min(made).saturating_sub(plan.chunk_num_frames).saturating_sub(plan.frame_pre_padding)
     } else {
         0
     };
-    (t0, t1, plan.token_drop > 0 && t1 > 0)
+    (t0, t1, t1 > 0)
 }
 
 impl SliceFrameLayout {
@@ -2176,6 +2177,40 @@ mod tests {
                 assert!(reliefs.iter().all(|c| c.load(Ordering::SeqCst) == 1));
                 assert_eq!((batches0.first().copied(), batches0.last().copied()), (Some(3), Some(1)));
             }
+        }
+    }
+
+    /// A decoder like LTX's: latent frame 0 is frame 0 of the video, and each later one ends eight frames further. Every frame of
+    /// a window tells where it lies, so a frame at the wrong place, or blended with another one, shows.
+    #[test]
+    fn windows_of_a_decoder_with_a_lone_first_frame_give_each_frame_once() {
+        for (latents, ranks) in [(1, 1), (6, 1), (11, 1), (12, 1), (12, 2), (18, 1), (31, 1), (31, 2), (61, 4)] {
+            let temporal = CausalTemporalDecodePlan::first_frame_alone(latents, 7, 3, 8).unwrap();
+            let frames = 8 * (latents - 1) + 1;
+            assert_eq!(temporal.output_frames, frames);
+            let plan = TiledVaePlan {
+                pix_h: 4, pix_w: 4, out_channels: 3, spatial_ratio: 2, tile_size_px: None, min_overlap_px: 0,
+                blend_mode: SpatialBlendMode::EndpointRamp, tile_batch_size: 1, temporal: Some(temporal),
+                pixel_mean: [0.0; 3], pixel_std: [1.0 / 255.0; 3],
+            };
+            let shape = [1usize, 1, latents, 2, 2];
+            let z: Vec<f32> = (0..latents).flat_map(|t| [t as f32; 4]).collect();
+            let (made, ..) = run_gang(ranks, |rank, req| {
+                let mut shown = Vec::new();
+                block_on(decode_tiled_distributed(
+                    req, (rank == 0).then(|| plan.clone()), (rank == 0).then(TiledVaeOomPolicy::default), true, DType::F32,
+                    (rank == 0).then_some((&z, shape)), &mut shown, |_| Ok(()), |shown, some| { shown.extend_from_slice(&some.data); Ok(()) },
+                    async |_, _, z, shape| {
+                        let made = 8 * (shape[2] - 1) + 1;
+                        let of_frame = |frame: usize| (8.0 * z[0] + frame as f32) % 251.0;
+                        let numbers: Vec<f32> = (0..3).flat_map(|_| (0..made).flat_map(|frame| [of_frame(frame); 16])).collect();
+                        HostTensor::from_f32(&numbers, [1, 3, made, 4, 4])
+                    },
+                ))
+                .map(|_| shown)
+            });
+            let wanted: Vec<u8> = (0..frames).flat_map(|frame| [(frame % 251) as u8; 48]).collect();
+            assert!(made[0].as_ref().unwrap() == &wanted, "{latents} latent frames on {ranks} cards");
         }
     }
 

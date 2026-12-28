@@ -225,6 +225,9 @@ pub struct Queued {
     /// It waits for rewrites: its own prompt's, or those of others it goes with.
     #[serde(default)]
     pub rewriting: bool,
+    /// What it downloads before it begins, and from where: `Source from desk`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetching: Option<String>,
 }
 
 /// A render waiting for a machine that can run it: its machines have no GPU, and nothing measured says its function runs without one
@@ -1015,6 +1018,9 @@ pub struct VersionPrefix {
     /// A Character's: the face sheet for this version (including when inherited from an earlier Look/version).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face: Option<MainFile>,
+    /// What its run said of it, a line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<String>,
     /// The shape its render asked for, `16:9`, whatever size its model made: what its box says of it. None: Auto, or no render's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,

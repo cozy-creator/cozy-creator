@@ -16,15 +16,17 @@ use strassen::adapter::ModelWorkload;
 use strassen::prelude::*;
 use strassen_media::aspect::{ResolutionTier, fit_video_canvas, parse_reduced_aspect_ratio};
 use strassen_media::async_mux::ThreadedMp4Muxer;
-use strassen_media::mux::Mp4Reader;
+use strassen_media::image::RgbImage;
+use strassen_media::mux::{Mp4FrameStreamReader, Mp4Reader};
 use strassen_media::resize::{PadMode, pad_rgb8};
+use strassen_media::select_aac_sample_rate;
 use strassen_model::entrypoint_pkg::{
     EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount, SlotMountKind,
     TypedEntrypointPackage, slot_config_extractor,
 };
 use strassen_model::{
     BoundaryWirePolicy, ModelError, Result as ModelResult, TypedPrepareCtx, WeightSlots,
-    decode_staged_video_rgb8, emit_mp4_video, resolve_prepared_or, resolve_work_dir,
+    emit_mp4_video, resolve_prepared_or, resolve_work_dir,
 };
 use tensorfs::format::{COZY_ARCH_RELAYVSR_FLASH, COZY_ARCH_RELAYVSR_WAN};
 
@@ -360,17 +362,38 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
     }
 
     req.stage("decoding");
-    let decoded = decode_staged_video_rgb8(&plan.video, None)?;
-    if decoded.frames.is_empty() {
+    let path = plan.video.resolved().and_then(|r| r.path()).ok_or_else(|| AuthorError::InvalidOp {
+        op: "relayvsr::upscale".into(),
+        detail: format!("staged video `{}` has no resolved file path", plan.video.id()),
+    })?;
+    let unreadable = |e: strassen_media::MediaError| media_author_err(format!("failed to decode staged video {}: {e}", path.display()));
+    // Read as the windows get to it: a minute at 1080p is 9 GB of frames.
+    let mut reader = Mp4FrameStreamReader::open(path, None, None, None).map_err(unreadable)?;
+    let mut next_frame = || -> AuthorResult<Option<RgbImage>> {
+        let mut rgb = Vec::new();
+        if !reader.read_next_frame_into(&mut rgb).map_err(unreadable)? {
+            return Ok(None);
+        }
+        RgbImage::new(reader.width() as usize, reader.height() as usize, rgb).map(Some).map_err(unreadable)
+    };
+    let Some(first) = next_frame()? else {
         return Err(AuthorError::InvalidOp {
             op: "relayvsr::upscale".into(),
             detail: "input video contains zero decodable frames".into(),
         });
-    }
+    };
+    let (src_w, src_h) = (first.width, first.height);
+    let (probe, times) = Mp4Reader::probe_frame_times(path).map_err(unreadable)?;
+    let audio = if probe.has_audio {
+        let rate = select_aac_sample_rate(probe.audio_sample_rate);
+        Some(Mp4Reader::read_audio_stereo_f32(path, rate, None, None).map_err(unreadable)?).filter(|a| !a.left.is_empty())
+    } else {
+        None
+    };
+    let fps = if probe.fps().is_finite() && probe.fps() > 0.0 { probe.fps() } else { 24.0 };
+    let fps_rational = (probe.fps_num > 0 && probe.fps_den > 0).then_some((probe.fps_num, probe.fps_den));
     req.check_cancelled()?;
 
-    let src_w = decoded.frames[0].width;
-    let src_h = decoded.frames[0].height;
     let (fitted, canvas) = fit_video_canvas(
         src_w,
         src_h,
@@ -389,19 +412,20 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
 
     let work_dir = resolve_work_dir(req)?;
     let mp4_path = work_dir.join("relayvsr_out.mp4");
-    let n_frames = decoded.frames.len();
     let taps_enabled = req.tap_enabled();
     let mut first_frame_tap: Option<(usize, usize, Vec<u8>)> = None;
     let mut last_frame_tap: Option<(usize, usize, Vec<u8>)> = None;
+    let mut first = Some(first);
 
     let mut muxer = ThreadedMp4Muxer::start(
         &mp4_path,
         out_w,
         out_h,
-        decoded.fps,
-        decoded.fps_rational,
-        n_frames,
-        decoded.audio.as_ref(),
+        fps,
+        fps_rational,
+        // The sound isn't cut where nobody knows how long the picture is.
+        if times.is_empty() { usize::MAX } else { times.len() },
+        audio.as_ref(),
         4,
     )
     .map_err(media_author_err)?;
@@ -413,7 +437,8 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
     let (keyframes_generated, warnings) = upscale_rgb_frames_streaming(
         req,
         &cfg,
-        &decoded.frames,
+        || first.take().map_or_else(&mut next_frame, |first| Ok(Some(first))),
+        times.len(),
         &options,
         DType::Bf16,
         |frame| {
@@ -423,9 +448,7 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
                 if frame_idx == 0 {
                     first_frame_tap = Some((out_w as usize, out_h as usize, packed.clone()));
                 }
-                if frame_idx + 1 == n_frames {
-                    last_frame_tap = Some((out_w as usize, out_h as usize, packed.clone()));
-                }
+                last_frame_tap = Some((out_w as usize, out_h as usize, packed.clone()));
             }
             muxer.push_rgb8_frame(packed).map_err(media_author_err)?;
             frame_idx += 1;
@@ -448,7 +471,7 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
             let f32_vals: Vec<f32> = rgb.iter().map(|&b| f32::from(b) / 255.0).collect();
             req.tap_host_f32(
                 "video.frame_last",
-                Some(n_frames.saturating_sub(1)),
+                Some(frame_idx.saturating_sub(1)),
                 vec![lh, lw, 3],
                 &f32_vals,
             );
@@ -460,9 +483,9 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
         mp4_bytes,
         out_w,
         out_h,
-        n_frames as u32,
+        frame_idx as u32,
         exact_fps,
-        decoded.fps_rational,
+        fps_rational,
         has_audio,
         plan.seed,
         BTreeMap::from([

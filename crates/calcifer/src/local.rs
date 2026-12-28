@@ -71,7 +71,7 @@ pub(crate) struct Local {
     /// in-flight boot as an external `cozy machine serve`.
     booting: AtomicBool,
     /// What it downloads for its graphics card and how far that is, while it does (`InProcessHost::boot_local_telling`).
-    pub(crate) downloads: tokio::sync::watch::Sender<Option<String>>,
+    pub(crate) downloads: tokio::sync::watch::Sender<Option<engine::ForTheCard>>,
     /// Live or shutting-down in-process Engine host. Remains populated until `host.shutdown()`
     /// finishes releasing `agent.lock`, so `external_running()` never misclassifies our own
     /// shutting-down host as an external `cozy machine serve`.
@@ -341,7 +341,7 @@ impl Local {
         &self,
         key: PathBuf,
         make_hooks: impl FnOnce(u64) -> (Arc<dyn Fn(i32) + Send + Sync>, Arc<dyn Fn() + Send + Sync>),
-        downloads: Arc<dyn Fn(Option<String>) + Send + Sync>,
+        downloads: Arc<dyn Fn(Option<engine::ForTheCard>) + Send + Sync>,
     ) -> Result<StartedLocal, Error> {
         // Finish tearing down any previously idle-stopped host first so its `agent.lock` is
         // cleanly released before checking `external_running()` or booting a new host.
@@ -613,13 +613,23 @@ mod tests {
         let calcifer = Calcifer::open(&home.calcifer()).unwrap();
         let machines = Machines::start(calcifer.clone(), home.clone(), dir.path(), &cfg);
 
-        // Before it ever ran, its row says what it downloads for its graphics card, as long as it does.
-        let words = "downloading NVIDIA's libraries, 312 of 858 MB, because libcudnn_engines_tensor_ir.so.9 is missing here";
-        machines.local.downloads.send_replace(Some(words.into()));
+        // Before it ever ran, it says what it downloads for its graphics card, as long as it does, and the queue has a row of it.
+        let told = machines.for_the_card();
+        let libraries = |done| engine::ForTheCard { part: engine::CardPart::Libraries { why: "they aren't here yet" }, done, total: 858_000_000 };
+        told(Some(libraries(0)));
+        told(Some(libraries(312_000_000)));
         let starting = machines.show("local").await.unwrap();
-        assert_eq!((starting.state, starting.boot.as_deref()), (api::calcifer::MachineState::Booting, Some(words)));
-        machines.local.downloads.send_replace(None);
-        assert_eq!(machines.show("local").await.unwrap().boot, None);
+        assert_eq!((starting.state, starting.boot.as_deref()), (api::calcifer::MachineState::Booting, Some("downloading NVIDIA's libraries, 312 of 858 MB, because they aren't here yet")));
+        let [row] = starting.operations.as_slice() else { panic!("{:?}", starting.operations) };
+        assert_eq!((row.kind, row.display_label.as_str(), row.bytes_done, row.bytes_total), (api::calcifer::OperationKind::Download, "NVIDIA's libraries", 312_000_000, 858_000_000));
+        assert_eq!(row.stage, "needed once so that this computer's graphics card can be used");
+        // The next part is a row of its own.
+        told(Some(engine::ForTheCard { part: engine::CardPart::Kernels, done: 0, total: 9 }));
+        let next = machines.show("local").await.unwrap().operations;
+        assert_eq!(next.iter().map(|row| row.display_label.as_str()).collect::<Vec<_>>(), ["Cozy's code for this graphics card"]);
+        told(None);
+        let over = machines.show("local").await.unwrap();
+        assert_eq!((over.boot, over.operations.len()), (None, 0));
 
         // Boot `local` directly inside Calcifer with zero child process and zero loopback HTTP.
         machines.local_up().await.unwrap();

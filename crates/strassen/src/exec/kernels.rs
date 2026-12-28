@@ -666,7 +666,7 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_elementwise", OpTag::Elementwise, EXACT),
     cpu("cpu_ref_cast", OpTag::Cast, EXACT),
     cpu("cpu_ref_reshape", OpTag::Reshape, EXACT),
-    cpu("cpu_ref_slice", OpTag::Slice, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_slice", OpTag::Slice, EXACT) },
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_slice_at", OpTag::SliceAt, EXACT) },
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_write_slice", OpTag::WriteSlice, EXACT) },
     cpu("cpu_ref_concat", OpTag::Concat, EXACT),

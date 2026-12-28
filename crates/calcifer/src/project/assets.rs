@@ -963,7 +963,7 @@ pub(super) async fn join(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
         let i = find(&doc, &name).map_err(Refusal)?;
         let asset = &doc.assets[i];
         let name = asset.name.clone();
-        let kept = keep_file(folder, &asked.source).await?;
+        let kept = super::keep_for(&api, &project, &asked.source).await?;
         // Its answer is kept with it, in its transaction (cl-885), as `moving` says it.
         let (number, already) = folder.act(|| {
             let (number, already) = joined(folder, &doc, i, &kept)?;

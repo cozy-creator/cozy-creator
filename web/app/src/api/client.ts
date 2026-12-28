@@ -961,6 +961,11 @@ export class Client {
     return this.write("POST", `${run(address)}/cancel`, {}, undefined, { once })
   }
 
+  /** Stops what Calcifer itself does, an operation that `stops`. */
+  stopOperation(id: string): Promise<null> {
+    return this.json(`/v1/operations/${encodeURIComponent(id)}`, { method: "DELETE" })
+  }
+
   /** Cancels a Calcifer maintenance job (or named run) by its run id or name (`POST /v1/runs/{id}/cancel`). */
   cancelJob(id: string, once?: AbortSignal): Promise<Run> {
     return this.write("POST", `${namedRun(id)}/cancel`, {}, undefined, { once })

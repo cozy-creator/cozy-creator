@@ -762,7 +762,7 @@ impl StrassenNativeTeService {
                     },
                 );
                 // Without an owner: it shares the engine of the model that it encodes for, and leaves for its steps.
-                mgr.register_hook(Arc::new(hook.with_reclaimable(move || {
+                mgr.register_hook(Arc::new(hook.that_runs_with(engine.varena_owner_id()).with_reclaimable(move || {
                     idle_sess.upgrade().map_or(0, |sess| sess.try_lock().map_or(0, |sess| held(&sess)))
                 })))
             })
@@ -2740,6 +2740,7 @@ mod tests {
             "qwen3_vl" => tensorfs::format::COZY_ARCH_QWEN3_VL_LM,
             "qwen3_5" => tensorfs::format::COZY_ARCH_QWEN3_5_LM,
             "qwen4" | "qwen4exp" => tensorfs::format::COZY_ARCH_QWEN4_LM,
+            "gemma4" => tensorfs::format::COZY_ARCH_GEMMA4_LM,
             _ => "cozy.other_lm/1",
         };
         let comp = Component {
@@ -3028,12 +3029,10 @@ mod tests {
             Some(R::MissingCheckpointSource)
         );
 
-        // 3. Unregistered (`Gemma4`, `Mistral3`, `gemma3`) and non-TE registered (`qwen4`)
+        assert_eq!(reason(evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&gemma4_src))), None);
+
+        // 3. Unregistered (`Mistral3`, `gemma3`) and non-TE registered (`qwen4`)
         //    architectures stay refused honestly with UnsupportedArchitecture / LlmUnavailable!
-        assert_eq!(
-            reason(evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&gemma4_src))),
-            Some(R::UnsupportedArchitecture)
-        );
         assert_eq!(
             reason(evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&mistral3_src))),
             Some(R::UnsupportedArchitecture)
@@ -3047,12 +3046,12 @@ mod tests {
             Some(R::UnsupportedArchitecture)
         );
 
-        // 4. LlmArchRegistry capability flag (`supports_native_text_encoder`) enables qwen3/qwen3_vl/qwen3_5 only.
+        // 4. LlmArchRegistry capability flag (`supports_native_text_encoder`) enables qwen3/qwen3_vl/qwen3_5/gemma4 only.
         assert!(is_native_te_arch_eligible("qwen3"));
         assert!(is_native_te_arch_eligible("qwen3_vl"));
         assert!(is_native_te_arch_eligible("qwen3_5"));
         assert!(!is_native_te_arch_eligible("qwen4"));
-        assert!(!is_native_te_arch_eligible("gemma4"));
+        assert!(is_native_te_arch_eligible("gemma4"));
         assert!(!is_native_te_arch_eligible("mistral3"));
         assert!(!is_native_te_arch_eligible("qwen25vl"));
         assert!(!is_native_te_arch_eligible("qwen3_5_moe"));

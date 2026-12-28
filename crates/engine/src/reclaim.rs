@@ -133,6 +133,10 @@ impl Swept {
         self.kinds.is_empty()
     }
 
+    pub(crate) fn bytes(&self) -> u64 {
+        self.kinds.values().map(|(_, bytes)| bytes).sum()
+    }
+
     pub(crate) fn add(&mut self, kind: Kind, count: usize, bytes: u64) {
         if count > 0 {
             let entry = self.kinds.entry(kind).or_default();

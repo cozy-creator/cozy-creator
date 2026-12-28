@@ -522,12 +522,14 @@ pub fn resolve_canvas_size(aspect_width: f64, aspect_height: f64) -> Result<Canv
     Ok(CanvasSize { width, height })
 }
 
-/// Keyframe anchor end for FL2VA conditioning (`"first"` or `"last"`).
+/// The frame of a video that a picture is pinned to. H3 takes it as the picture of that moment and moves towards and away from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyframeAnchor {
     First,
     Last,
+    /// Any frame, counted from 0. H3 was trained with pictures at the ends only; it holds to one between them too, on its Ref2VA trunk (cr-757).
+    At(u32),
 }
 
 /// Complete packed sequence layout geometry:
@@ -749,6 +751,7 @@ pub fn build_h3_position_ids(geom: &H3SequenceGeometry) -> Vec<[f64; 3]> {
     for (anchor_idx, anchor) in geom.keyframe_anchors.iter().enumerate() {
         let anchor_time = match anchor {
             KeyframeAnchor::First => media_origin,
+            KeyframeAnchor::At(frame) => media_origin + H3_ROPE_FRAME_RESCALE * f64::from(*frame),
             KeyframeAnchor::Last => {
                 let mut total_span = 0.0_f64;
                 for i in 0..(geom.num_latent_frames as usize) {
@@ -1489,6 +1492,23 @@ mod tests {
         });
         eprintln!("15 s: {calculated:?} MiB whole and in 2, 4 and 8 groups, on a card {on_a_card:?}");
         assert!(calculated.iter().flatten().zip(on_a_card.iter().flatten()).all(|(calculated, card): (&u64, &u64)| calculated.abs_diff(*card) <= 4));
+    }
+
+    /// On a card that has 160 MiB less than it says, where the count leaves the step nothing to spare (cr-741): whole, in 2 or in
+    /// 4 groups of heads. It gets through in finer ones, with Sol and without.
+    #[test]
+    fn a_step_gets_through_on_a_card_with_less_than_it_says() {
+        use strassen::exec::finer::gets_through;
+        for (frames, clip) in [(124, 0), (362, 0), (124, 124)] {
+            for (step, _, kernel) in steps(frames, clip, 8) {
+                for said in [least(&step, kernel, false, 60 << 30), least_in_groups(&step, kernel, 2), least_in_groups(&step, kernel, 4)] {
+                    let there = said - (160 << 20);
+                    let needs = gets_through(&step, said, there, false, room_of_its_own);
+                    eprintln!("{frames} frames by {clip}, {kernel}: {} MiB said, 160 less there: {:?}", said >> 20, needs.map(|needs| needs >> 20));
+                    assert!(needs.is_some_and(|needs| needs <= there));
+                }
+            }
+        }
     }
 
     /// A clip's rows are used up before the blocks. On the card for the whole step they'd be missing there: at 10 GiB it has 912

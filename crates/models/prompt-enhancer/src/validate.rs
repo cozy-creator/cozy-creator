@@ -132,7 +132,7 @@ const COT_SUBSTRINGS: &[&str] = &[
 
 /// Strip closed `<think>...</think>` reasoning blocks, reject unclosed reasoning blocks, empty
 /// output, leaked chain-of-thought scratchpads, and chatbot refusal/chatter, unwrap a benign
-/// leading markdown heading/bold title line, deduplicate exact repeated paragraphs, and verify
+/// leading markdown heading/bold title line, leave out a closing negative prompt, deduplicate exact repeated paragraphs, and verify
 /// every referenced media label from `canonical` survived cleanly.
 pub fn validate_enhanced_output(
     canonical: &CanonicalPrompt,
@@ -143,7 +143,7 @@ pub fn validate_enhanced_output(
     }
     let stripped = strip_think_blocks(raw);
     let unwrapped = unwrap_single_fence(stripped.trim()).trim();
-    let untitled = strip_leading_markdown_title(unwrapped).trim();
+    let untitled = before_negative_prompt(strip_leading_markdown_title(unwrapped).trim());
     if untitled.is_empty() {
         return Err(ValidationError::Empty);
     }
@@ -199,6 +199,27 @@ pub fn validate_enhanced_output(
     }
 
     Ok(cleaned.to_owned())
+}
+
+/// The prompt before a closing "Negative prompt" section, which no guide asks for (cl-1836). That is the label and one line, beside or
+/// below it. If more follows, all of `text`: the prompt before it may have been a draft.
+fn before_negative_prompt(text: &str) -> &str {
+    const LABEL: &str = "negative prompt";
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let before = &text[..at];
+        at += line.len();
+        let words = line.trim_start_matches(|c: char| c.is_whitespace() || "#*_".contains(c));
+        let Some((label, after)) = words.split_at_checked(LABEL.len()) else { continue };
+        let after = after.trim_matches(|c: char| c.is_whitespace() || "*_".contains(c));
+        let is_label = label.eq_ignore_ascii_case(LABEL) && (after.is_empty() || after.starts_with([':', '：']));
+        let beside = !after.trim_start_matches([':', '：', '*', '_']).trim().is_empty();
+        let below = text[at..].lines().filter(|line| !line.trim().is_empty()).count();
+        if is_label && !before.trim().is_empty() && usize::from(beside) + below <= 1 {
+            return before.trim_end();
+        }
+    }
+    text
 }
 
 /// Whether `text` is Qwen4's notes on the way to a prompt: a line begins with a bold label or title (`1. **Analyze the Request:**`,
@@ -471,6 +492,29 @@ mod tests {
         }
         for prompt in ["summary:\n[video editing] A **bold** red coat: wool.\n- Guide plate: partially_preserved", "A sign reads **OPEN**. Rain.", "**A cat** naps."] {
             assert!(!holds_notes(prompt), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn a_closing_negative_prompt_is_left_out_and_nothing_else() {
+        let canonical = CanonicalPrompt { media: Vec::new(), prompt: "a cook lights a paper lantern in a narrow kitchen".into(), ..sample_edit_prompt() };
+        let read = |raw: &str| validate_enhanced_output(&canonical, raw).unwrap();
+        // The RC's answer of 2026-12-28, cut short.
+        let prompt = "A cook leans forward in a cramped, narrow kitchen. Shot from a slight low angle.";
+        assert_eq!(read(&format!("**FLUX.3 Klein Prompt**\n\n{prompt}\n\n**Negative prompt:** text, watermark, logo, cartoon style")), prompt);
+        for closing in ["**Negative Prompt**\n\ntext, logo", "Negative prompt: text, logo", "### Negative prompt\ntext, logo", "**Negative prompt**: text, logo\n"] {
+            assert_eq!(read(&format!("{prompt}\n\n{closing}")), prompt, "{closing}");
+        }
+        // Something follows it, so that one may have been a draft; or it's part of the scene.
+        for whole in [
+            "A cook.\n\n**Negative prompt:** blurry\n\n**Final prompt:** A cook in a narrow kitchen.",
+            "A cook.\n\n**Negative prompt**\n\nblurry\n\nA cook in a narrow kitchen.",
+            "A cook.\n\n**Negative prompt:** blurry\n**Final prompt:** A cook in a narrow kitchen.",
+            "A cook.\n\nNegative prompt: blurry\nFinal prompt: A cook in a narrow kitchen.",
+            "Negative prompt: blurry",
+            "A cook reads a poster.\nNegative prompts are written on it.",
+        ] {
+            assert_eq!(read(whole), whole);
         }
     }
 

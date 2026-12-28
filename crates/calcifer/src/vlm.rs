@@ -28,15 +28,6 @@ use crate::{api::Api, store::RunJournal};
 /// Cozy's own VLM callable: chat, captions, routing and the Qwen-4 prompt enhancer.
 pub(crate) const QWEN4_ASK: &str = "qwen4/ask";
 
-/// How many pictures one ask of `target` (`qwen4/ask`, `qwen3.5/ask`) takes, as its built-in card declares (`images.max_length`).
-pub(crate) fn picture_limit(target: &str) -> Option<usize> {
-    let (package, function) = target.split_once('/')?;
-    let card = ::api::builtins::find(package)?.interface();
-    let ask = card.callables.into_iter().find(|callable| callable.name == function)?;
-    let images = ask.request.fields.into_iter().find(|field| field.name == "images")?;
-    images.constraints.max_length.and_then(|max| usize::try_from(max).ok())
-}
-
 /// Default TensorHub checkpoint used when routing through a ready GPU machine's `qwen4/ask` tool,
 /// derived from the built-in `qwen4` package manifest's `ask` model slot default.
 pub(crate) fn default_qwen4_checkpoint() -> &'static str {
@@ -205,35 +196,6 @@ impl VlmBackend {
             loras: Vec::new(),
         })
     }
-
-    /// Overrides the target callable, model checkpoint, and optional LoRA terms for a native
-    /// rewriter run while preserving unified Calcifer placement and vault isolation.
-    pub(crate) fn with_override(
-        self,
-        target: impl Into<String>,
-        checkpoint: impl Into<String>,
-        loras: Vec<String>,
-    ) -> Self {
-        match self {
-            Self::CalciferRun {
-                api,
-                project_id,
-                on,
-                hub,
-                agreed,
-                ..
-            } => Self::CalciferRun {
-                api,
-                project_id,
-                on,
-                hub,
-                agreed,
-                target: target.into(),
-                checkpoint: checkpoint.into(),
-                loras,
-            },
-        }
-    }
 }
 
 pub(crate) use ::api::think::strip_think_blocks;
@@ -251,15 +213,6 @@ pub(crate) struct ChatCompletion {
 /// Asks the VLM and returns its whole answer, its thinking stripped.
 pub(crate) async fn complete_chat(backend: &VlmBackend, req: ChatRequest) -> Result<String, Error> {
     ask(backend, req).await?.answer().await
-}
-
-/// Asks the VLM and returns both raw text and `finish_reason` so callers can reject truncated
-/// (`finish_reason == "length"`) or unclosed-`<think>` completions cleanly.
-pub(crate) async fn complete_chat_detailed(
-    backend: &VlmBackend,
-    req: ChatRequest,
-) -> Result<ChatCompletion, Error> {
-    ask(backend, req).await?.complete().await
 }
 
 async fn ask(backend: &VlmBackend, req: ChatRequest) -> Result<Asked, Error> {
@@ -378,8 +331,8 @@ struct Asked {
 }
 
 impl Asked {
-    /// Awaits terminal completion and returns the settled run's JSON result document.
-    async fn result_value(mut self) -> Result<Value, Error> {
+    /// Awaits its run's end; an error if it failed.
+    async fn ended(mut self) -> Result<Run, Error> {
         let project = self.run.project_id.clone();
         while !is_terminal_status(self.run.status) {
             let received = tokio::select! {
@@ -420,14 +373,14 @@ impl Asked {
                 said.unwrap_or_else(|| "VLM run failed on machine.".to_owned()),
             ));
         }
-        Ok(self.run.result.unwrap_or(Value::Null))
+        Ok(self.run)
     }
 
     /// Completed raw response text + `finish_reason` from the settled run result.
     async fn complete(self) -> Result<ChatCompletion, Error> {
-        let result = self.result_value().await?;
-        let raw_text = extract_qwen_result_text(Some(&result)).unwrap_or_default();
-        let finish_reason = extract_qwen_finish_reason(Some(&result));
+        let result = self.ended().await?.result;
+        let raw_text = extract_qwen_result_text(result.as_ref()).unwrap_or_default();
+        let finish_reason = extract_qwen_finish_reason(result.as_ref());
         Ok(ChatCompletion {
             raw_text,
             finish_reason,
@@ -709,6 +662,16 @@ pub(crate) async fn run_json_call(
     target: &str,
     input: Map<String, Value>,
 ) -> Result<Value, Error> {
+    Ok(run_call(api, place, target, input).await?.result.unwrap_or(Value::Null))
+}
+
+/// `run_json_call`, answered by its run, which has files too.
+pub(crate) async fn run_call(
+    api: &Arc<Api>,
+    place: crate::enhance::Place,
+    target: &str,
+    input: Map<String, Value>,
+) -> Result<Run, Error> {
     let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line, turn } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
@@ -736,7 +699,7 @@ pub(crate) async fn run_json_call(
             turn,
         )
         .await?;
-        asked.result_value().await
+        asked.ended().await
     }
     .await;
     // A stop cancels it too (`vlm_routes::project_cancel_signal`), whichever is heard first.
@@ -802,6 +765,9 @@ async fn ask_calcifer_run(
     )
     .await
 }
+
+/// What the key of each run begins with that Calcifer asks for by itself.
+pub(crate) const OWN_KEY: &str = "vlm-";
 
 #[allow(clippy::too_many_arguments)]
 async fn submit_internal_run(
@@ -885,7 +851,7 @@ async fn submit_internal_run(
         let mut tail = api.calcifer.subscribe();
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("OS provides randomness");
-        let key = format!("vlm-{}", hex::encode(nonce));
+        let key = format!("{OWN_KEY}{}", hex::encode(nonce));
         // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
         let (owner, ask, turn) = (api.clone(), ask.clone(), turn.clone());
         let submitting = async move {

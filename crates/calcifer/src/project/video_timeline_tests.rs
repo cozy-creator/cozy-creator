@@ -8,7 +8,7 @@ use super::{Landed, apply, assets, divide, files_room_tests::stage, folder::Vers
 use crate::store::{MachineRow, RunFilter, RunJournal as _};
 
 /// A clip of `seconds` that shows `pattern`.
-fn filmed(at: &std::path::Path, pattern: &str, seconds: u32) {
+pub(super) fn filmed(at: &std::path::Path, pattern: &str, seconds: u32) {
     let source = format!("{pattern}s=128x72:r=24:d={seconds}");
     let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", &source, "-pix_fmt", "yuv420p", "-c:v", "libx264", "-threads", "1"]).arg(at).output().unwrap();
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
@@ -127,7 +127,7 @@ fn a_long_shot_is_divided_where_its_model_ends_a_go() {
         let store = api.projects.store(&api, &project.id).await.unwrap();
         let run = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.remove(0);
         let same = json!({"look": "Photorealistic film.", "people": ["<Performer>"], "place": "A quay.", "light": "", "camera": "", "sound": "", "music": ""});
-        let segments: Vec<Value> = (1..=5).map(|n| json!({"happens": format!("Part {n}."), "ends": format!("End {n}.")})).collect();
+        let segments: Vec<Value> = (1..=5).map(|n| json!({"happens": format!("Part {n}."), "ends": format!("End {n}."), "in_picture": ["Performer"], "place_in_picture": n < 3})).collect();
         let result = json!({"status": "succeeded", "result": {"same": same, "segments": segments, "warnings": ["A line is lost."]}});
         store.mark_sent(run.id.as_str(), "rental").unwrap();
         store.accept(run.id.as_str(), "rental", &serde_json::from_value(json!({"id": run.id, "number": 1, "state": "running"})).unwrap()).unwrap();
@@ -138,7 +138,8 @@ fn a_long_shot_is_divided_where_its_model_ends_a_go() {
         assert_eq!((&said["same"], &said["warnings"]), (&same, &json!(["A line is lost."])));
         let parts: Vec<_> = said["segments"].as_array().unwrap().iter().map(|part| (part["start"].as_u64().unwrap(), part["end"].as_u64().unwrap())).collect();
         assert_eq!(parts, [(120, 414), (414, 703), (703, 992), (992, 1281), (1281, 1560)]);
-        assert_eq!((&said["segments"][4]["prompt"], &said["segments"][4]["ends"]), (&json!("Part 5."), &json!("End 5.")));
+        let last = json!({"start": 1281, "end": 1560, "prompt": "Part 5.", "ends": "End 5.", "in_picture": ["Performer"], "place_in_picture": false});
+        assert_eq!(said["segments"][4], last);
 
         for key in ["same", "segments"] {
             shots[1][key] = said[key].clone();

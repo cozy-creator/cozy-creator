@@ -169,7 +169,7 @@ function Doing({ machine, now }: { machine: Machine; now: number }) {
   const total = machine.running + machine.queued
   const own = total - others.length
   const running = (runs ? Math.min(own, runs.filter((held) => held.state === "running" && (!held.run || held.run.kind === "call")).length) : machine.running - theirs) + theirs
-  const jobs = total ? `${running} running, ${total - running} queued` : "Nothing running"
+  const jobs = total ? `${running} running, ${total - running} queued` : "No jobs running"
   const ends = [endsWords(machine, now), ...holdWords(machine, now)].filter(Boolean).join(" · ")
   const spent = spentWords(machine)
   return (

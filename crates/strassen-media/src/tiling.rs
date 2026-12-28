@@ -461,6 +461,8 @@ impl CausalTemporalWindow {
 pub struct CausalTemporalDecodePlan {
     pub clip_length: usize,
     pub temporal_ratio: usize,
+    /// Frames that a window's first latent frame decodes to. Each later one makes `temporal_ratio`.
+    pub frames_of_first: usize,
     pub token_drop: usize,
     pub tokens_chunk_size: usize,
     pub token_overlap: usize,
@@ -543,6 +545,7 @@ impl CausalTemporalDecodePlan {
         Ok(Self {
             clip_length,
             temporal_ratio,
+            frames_of_first: temporal_ratio,
             token_drop,
             tokens_chunk_size,
             token_overlap,
@@ -557,14 +560,43 @@ impl CausalTemporalDecodePlan {
         })
     }
 
-    /// Number of pixel frames produced by each latent slot `latent_index`.
-    pub fn latent_frame_span(&self, latent_index: usize) -> usize {
-        let intra_tail = self.clip_length % self.temporal_ratio;
-        if intra_tail != 0 && latent_index.is_multiple_of(self.tokens_chunk_size) {
-            intra_tail
-        } else {
-            self.temporal_ratio
+    /// For a decoder whose first latent frame is one frame of the video, as LTX's: each window adds `step` latent frames and
+    /// blends over `overlap` more into the next, which begins with the last frame the window adds. The last window ends with
+    /// the latents.
+    pub fn first_frame_alone(num_latents: usize, step: usize, overlap: usize, temporal_ratio: usize) -> Result<Self> {
+        if num_latents == 0 || step == 0 || temporal_ratio == 0 || overlap >= step {
+            return Err(MediaError::Geometry(format!(
+                "{num_latents} latent frames of {temporal_ratio} frames can't be decoded {step} at a time with {overlap} shared"
+            )));
         }
+        let window = step + overlap + 1;
+        let count = num_latents.saturating_sub(window).div_ceil(step) + 1;
+        let windows = (0..count).map(|i| CausalTemporalWindow {
+            chunk_index: i,
+            latent_start: i * step,
+            latent_end: (i * step + window).min(num_latents),
+        });
+        Ok(Self {
+            clip_length: step * temporal_ratio,
+            temporal_ratio,
+            frames_of_first: 1,
+            token_drop: 0,
+            tokens_chunk_size: step,
+            token_overlap: overlap + 1,
+            frame_pre_padding: 0,
+            frame_overlap: overlap * temporal_ratio + 1,
+            chunk_num_frames: step * temporal_ratio,
+            input_latents: num_latents,
+            pad_tokens: 0,
+            pad_frames: 0,
+            windows: windows.collect(),
+            output_frames: (num_latents - 1) * temporal_ratio + 1,
+        })
+    }
+
+    /// How many frames the decoder makes of a window of `latents`.
+    pub fn frames_of(&self, latents: usize) -> usize {
+        latents.checked_sub(1).map_or(0, |later| self.frames_of_first + later * self.temporal_ratio)
     }
 }
 
@@ -1428,6 +1460,19 @@ pub fn denormalize_ncthw_to_rgb8_frames(
     pixel_mean: [f32; 3],
     pixel_std: [f32; 3],
 ) -> Result<Vec<u8>> {
+    denormalize_ncthw_to_rgb8_frames_by(ncthw, frames, height, width, pixel_mean, pixel_std, f32::round)
+}
+
+/// [`denormalize_ncthw_to_rgb8_frames`] for a model that brings its pixels to whole numbers in a way of its own, such as `f32::trunc`.
+pub fn denormalize_ncthw_to_rgb8_frames_by(
+    ncthw: &[f32],
+    frames: usize,
+    height: usize,
+    width: usize,
+    pixel_mean: [f32; 3],
+    pixel_std: [f32; 3],
+    whole: impl Fn(f32) -> f32 + Sync,
+) -> Result<Vec<u8>> {
     validate_pixel_stats("denormalize_ncthw_to_rgb8_frames", pixel_mean, pixel_std)?;
     let thw = frames
         .checked_mul(height)
@@ -1460,9 +1505,9 @@ pub fn denormalize_ncthw_to_rgb8_frames(
             let r = (r_p[idx] * pixel_std[0] + pixel_mean[0]).clamp(0.0, 1.0);
             let g = (g_p[idx] * pixel_std[1] + pixel_mean[1]).clamp(0.0, 1.0);
             let b = (b_p[idx] * pixel_std[2] + pixel_mean[2]).clamp(0.0, 1.0);
-            frame_out[dst] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
-            frame_out[dst + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
-            frame_out[dst + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+            frame_out[dst] = whole(r * 255.0).clamp(0.0, 255.0) as u8;
+            frame_out[dst + 1] = whole(g * 255.0).clamp(0.0, 255.0) as u8;
+            frame_out[dst + 2] = whole(b * 255.0).clamp(0.0, 255.0) as u8;
         }
     });
     Ok(out)

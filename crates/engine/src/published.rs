@@ -1561,6 +1561,7 @@ impl Publisher {
             sent.take((MAX_WASM_BYTES as u64) + 1).read_to_end(&mut buf).map_err(io_failure)?;
             buf
         } else if !wasm.url.trim().is_empty() {
+            fits_this_cozy(&request.package, release, &card.interface)?;
             let url = wasm.url.clone();
             let download = self.machine.block(job.ends(&self.machine), async move {
                 let mut buf = Vec::new();
@@ -1697,6 +1698,7 @@ impl Publisher {
                 return Ok(held);
             }
         }
+        if !builtin { fits_this_cozy(&request.package, release, &card.interface)?; }
         let normalized_interface = execution_interface(&request.package, &card.interface, Some(&native))?;
         let mut id_doc = json!({
             "native": native.kind_str(),
@@ -3930,6 +3932,15 @@ fn installation_supports_multi_gpu_group(
     }
 }
 
+/// Whether this machine's cozy is one that `package`'s `release` says it needs: asked as it's installed here from the Hub, never of what's here
+/// already or what its controller sends, which installed it.
+fn fits_this_cozy(package: &str, release: &str, interface: &Value) -> Result<(), Failure> {
+    match api::interface::lacked_cozy(interface) {
+        None => Ok(()),
+        Some(cozy) => Err(("cozy_version_incompatible", format!("{}. Update Cozy, then install it again.", api::interface::uninstallable(package, release, &cozy)))),
+    }
+}
+
 /// Installation alias for a native Rust executor (`cozy-runtime`) at `(origin, package, release)`.
 /// Versioned as `native-v1:` so stale cached native installations are invalidated for both pinned
 /// and unpinned requests.
@@ -4470,6 +4481,17 @@ mod tests {
         assert!(!h3_pickup_comps.contains(&"transformer".to_string()), "pickup ref2va must not pull fl2va transformer: {h3_pickup_comps:?}");
         assert_eq!(te_pickup_comps, vec!["text_encoder".to_string()]);
         assert_eq!(turbo_pickup_comps, vec!["ref2va_turbo".to_string()]);
+
+        // 4. Pictures at moments of their own are Ref2VA's as well, also with no reference, and one that stands at the start.
+        for at_s in [0.0, 2.5] {
+            let request = json!({"prompt": {"text": "a walk", "references": []}, "duration_s": 5.0, "keyframes": [{"image": "sha256:aa", "at_s": at_s}]});
+            let answers = needs::answers(generate, &request);
+            assert!(answers.unanswered.is_empty(), "unanswered: {:?}", answers.unanswered);
+            let needed = plan.needs(&needs::wants(&promoted, &[], "generate", &answers)).needed;
+            let h3 = comps_for(&needed, &h3_sha);
+            assert!(h3.contains(&"transformer_ref".to_string()) && !h3.contains(&"transformer".to_string()), "{at_s}: {h3:?}");
+            assert_eq!(comps_for(&needed, &turbo_sha), ["ref2va_turbo"]);
+        }
     }
 
     #[test]

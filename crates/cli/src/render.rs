@@ -93,6 +93,8 @@ pub(crate) struct Args {
     #[arg(long = "rewriter", value_name = "ENHANCER")]
     rewriter: Option<String>,
     /// Skip automatic prompt enhancement for this render and send Original verbatim.
+    ///
+    /// MiniMax-H3-Image and P-H3-Image want a full description that also names what is to stay. Without one, a person can vanish from an edit.
     #[arg(long = "no-enhance", visible_alias = "raw")]
     no_enhance: bool,
 }
@@ -289,9 +291,7 @@ async fn landed(
             _ = tokio::time::sleep_until(check), if !follow.missing.is_empty() => continue,
         };
         match change {
-            Some(StreamEvent::BoardUpdated { project: of, board }) if of == project.id => follow.board(*board),
-            Some(StreamEvent::JobUpdated { project: of, job, seq }) if of == project.id => follow.job(*job, seq),
-            Some(_) => {}
+            Some(event) => follow.heard(&project.id, event)?,
             // Behind or closed, Calcifer restarting too: a new stream first, then the board as it stands, so nothing falls between.
             None => {
                 let (reconnected, board) = reconnect(project, deadline)
@@ -572,6 +572,19 @@ impl<'a> Follow<'a> {
         }
         output::nothing(self.ctx, &line);
         ExitCode::SUCCESS
+    }
+
+    /// What `project`'s stream says. Err: it's being locked. That cancels its renders, and nothing more is heard of them.
+    fn heard(&mut self, project: &str, event: StreamEvent) -> Result<(), Error> {
+        match event {
+            StreamEvent::BoardUpdated { project: of, board } if of == project => self.board(*board),
+            StreamEvent::JobUpdated { project: of, job, seq } if of == project => self.job(*job, seq),
+            StreamEvent::ProjectVault { id, state } if id == project && matches!(state.as_str(), "locking" | "locked") => {
+                return Err(Error::new(Kind::Conflict, "project_locked", "the project was locked, so its render was canceled").next("cozy vault unlock"));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Every adopted job needs a terminal observation, including joins and jobs from an earlier walk.
@@ -989,6 +1002,21 @@ mod tests {
         let mut follow = Follow::new(&ctx, &["shot".into()], &Board { jobs: vec![jobs[0].clone()], ..Board::default() });
         follow.asked(&asked(&["mine"], Board { seq: 1, jobs, ..Board::default() }));
         assert_eq!(follow.mine, ["mine", "plate-1"]);
+    }
+
+    /// A lock of its project ends it, with the reason. Another project's lock, or an unlock, doesn't.
+    #[test]
+    fn a_lock_of_the_project_ends_its_render() {
+        let ctx = context();
+        let mut follow = Follow::new(&ctx, &["film".into()], &Board::default());
+        let vault = |id: &str, state: &str| StreamEvent::ProjectVault { id: id.into(), state: state.into() };
+        for (id, state) in [("another", "locking"), ("mine", "unlocked")] {
+            follow.heard("mine", vault(id, state)).unwrap();
+        }
+        for state in ["locking", "locked"] {
+            let error = follow.heard("mine", vault("mine", state)).unwrap_err();
+            assert_eq!((error.code.as_str(), error.message.as_str()), ("project_locked", "the project was locked, so its render was canceled"));
+        }
     }
 
     #[test]

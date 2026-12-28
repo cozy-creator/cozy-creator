@@ -147,13 +147,26 @@ pub(crate) async fn get(
     range: Option<(u64, Option<u64>)>,
     sink: &mut Sink<'_>,
 ) -> Result<Result<HeaderMap, u16>, GetError> {
+    get_sized(client, url, headers, provider, range, sink, &mut |_| Ok(())).await
+}
+
+/// `get`, telling how long the whole is once an answer says it, before its bytes: who's told may refuse it.
+pub(crate) async fn get_sized(
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    provider: Option<&dyn TokenProvider>,
+    range: Option<(u64, Option<u64>)>,
+    sink: &mut Sink<'_>,
+    sized: &mut (dyn FnMut(u64) -> Result<(), Refusal> + Send + '_),
+) -> Result<Result<HeaderMap, u16>, GetError> {
     let (mut at, through) = range.unwrap_or((0, None));
     let mut backoff = Backoff::transfer();
     let mut attempts_made: u32 = 0;
     loop {
         attempts_made += 1;
         let from = at;
-        let Weather { status, why, wait } = match attempt(client, url, headers, provider, &mut at, through, sink, attempts_made >= 2).await {
+        let Weather { status, why, wait } = match attempt(client, url, headers, provider, &mut at, through, sink, sized, attempts_made >= 2).await {
             Ok(Ok(done)) => return Ok(done),
             Ok(Err(weather)) => weather,
             Err(GetError::Exchange(refusal)) if transient(&refusal) => refusal.into(),
@@ -196,6 +209,7 @@ async fn attempt(
     at: &mut u64,
     through: Option<u64>,
     sink: &mut Sink<'_>,
+    sized: &mut (dyn FnMut(u64) -> Result<(), Refusal> + Send + '_),
     fresh: bool,
 ) -> Result<Tried, GetError> {
     let mut headers = headers.to_vec();
@@ -216,6 +230,13 @@ async fn attempt(
         200 if through.is_none() => *at = 0,
         206 if answer.content_range().is_some_and(|(first, _)| first == *at) => {}
         _ => return Ok(Ok(Err(status))),
+    }
+    let whole = match status {
+        200 => answer.header("content-length").and_then(|length| length.parse().ok()),
+        _ => answer.content_range().and_then(|(_, whole)| whole),
+    };
+    if let Some(whole) = whole {
+        sized(whole).map_err(GetError::Caller)?;
     }
     loop {
         match answer.frame().await {

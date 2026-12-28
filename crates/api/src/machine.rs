@@ -1340,6 +1340,10 @@ pub struct Outcome {
     pub measurements: Option<Json>,
     /// Its own time running its callable, every attempt summed; 0: unknown.
     pub execution_ms: u64,
+    /// Of that, the time in which it only waited for its calls: for a GPU, their weights or their executors, while none of them
+    /// computed. The next run needn't wait so (cl-1822).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub waited_ms: u64,
     /// A memoizable callable's computation (`sha256:<hex>`), whether it ran or was answered.
     pub computation_digest: String,
     /// Answered from a result this machine held: nothing ran.
@@ -2226,7 +2230,8 @@ pub struct GpuHeat {
 pub struct Operation {
     /// The same for as long as it lasts: its kind and subject.
     pub id: String,
-    /// `download` or `install`; of what's over (`StatusFrame::finished`), `remove`, whose `bytes_done` were freed.
+    /// `download` or `install`; of what's over (`StatusFrame::finished`), `remove` (a model) or `clear` (caches and old results), whose
+    /// `bytes_done` were freed.
     pub kind: String,
     /// The model's repository (or provider source), or the package.
     pub subject: String,

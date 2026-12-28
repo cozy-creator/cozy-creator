@@ -15,6 +15,8 @@ pub struct TargetSpec {
 pub const ALL_TARGETS: &[&str] = &[
     "birefnet/remove_background",
     "character/crop",
+    "character/find_in_video",
+    "character/frames",
     "character/look",
     "character/prepare",
     "flux.3-klein/generate",
@@ -25,6 +27,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "ideogram-4-6/generate",
     "ideogram-4-6/image",
     "ideogram-4-6/quantize",
+    "ltx-2.5/generate",
     "minimax-h3-image/generate",
     "minimax-h3-image/quantize",
     "minimax-h3/edit",
@@ -78,6 +81,18 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         package: "character",
         function: "crop",
         internal: true,
+    },
+    TargetSpec {
+        target: "character/find_in_video",
+        package: "character",
+        function: "find_in_video",
+        internal: false,
+    },
+    TargetSpec {
+        target: "character/frames",
+        package: "character",
+        function: "frames",
+        internal: false,
     },
     TargetSpec {
         target: "character/look",
@@ -137,6 +152,12 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         target: "ideogram-4-6/quantize",
         package: "ideogram-4-6",
         function: "quantize",
+        internal: false,
+    },
+    TargetSpec {
+        target: "ltx-2.5/generate",
+        package: "ltx-2.5",
+        function: "generate",
         internal: false,
     },
     TargetSpec {
@@ -392,6 +413,8 @@ pub mod birefnet {
 pub mod character {
     pub const PACKAGE: &str = "character";
     pub const CROP: &str = "character/crop";
+    pub const FIND_IN_VIDEO: &str = "character/find_in_video";
+    pub const FRAMES: &str = "character/frames";
     pub const LOOK: &str = "character/look";
     pub const PREPARE: &str = "character/prepare";
 }
@@ -412,6 +435,12 @@ pub mod ideogram_4_6 {
     pub const GENERATE: &str = "ideogram-4-6/generate";
     pub const IMAGE: &str = "ideogram-4-6/image";
     pub const QUANTIZE: &str = "ideogram-4-6/quantize";
+}
+
+/// Canonical endpoint targets for `_/ltx-2.5`.
+pub mod ltx_2_5 {
+    pub const PACKAGE: &str = "ltx-2.5";
+    pub const GENERATE: &str = "ltx-2.5/generate";
 }
 
 /// Canonical endpoint targets for `_/minimax-h3`.

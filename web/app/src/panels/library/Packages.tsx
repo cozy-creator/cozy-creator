@@ -159,11 +159,9 @@ function BrowseInstallTab() {
 
   const installHub = (pkg: BrowsedPackage) =>
     void ask.run(async () => {
-      await client.installPackage({
-        package: pkg.package,
-        ...(pkg.release ? { version: pkg.release } : {}),
-      })
-      say(`Installed ${shown(pkg.package)}.`)
+      // The newest that this Cozy meets, which may not be the newest there is.
+      const installed = await client.installPackage({ package: pkg.package })
+      say(`Installed ${shown(pkg.package)}${installed.note ? ` ${installed.version}: ${installed.note}` : ""}.`)
       refresh()
     })
 

@@ -89,8 +89,8 @@ pub struct LoraBakeDeltaArgs {
     pub dense_delta_is_bf16: bool,
     pub dense_scale: f32,
     pub row_gain: Option<CuDevicePtr>,
-    pub rounding: crate::adapter::QuantBakeRounding,
     pub grid: crate::adapter::QuantBakeGrid,
+    /// What the rounding draws from (`MergeRounding`).
     pub seed: u32,
 }
 
@@ -113,7 +113,6 @@ impl Default for LoraBakeDeltaArgs {
             dense_delta_is_bf16: false,
             dense_scale: 1.0,
             row_gain: None,
-            rounding: crate::adapter::QuantBakeRounding::Feedback,
             grid: crate::adapter::QuantBakeGrid::Refit,
             seed: 0,
         }
@@ -143,7 +142,7 @@ impl LoraBakeDeltaArgs {
             dense_delta_is_bf16: i32::from(self.dense_delta_is_bf16),
             dense_scale: self.dense_scale,
             row_gain: self.row_gain.map_or(std::ptr::null(), |p| p as *const f32),
-            rounding_mode: self.rounding.to_abi(),
+            rounding_mode: StrassenLoraBakeDelta::ROUND_STOCHASTIC,
             grid_mode: self.grid.to_abi(),
             seed: self.seed,
         }
@@ -7925,7 +7924,6 @@ impl StrassenKernelOps {
         dst_weight: CuDevicePtr,
         dst_scale: CuDevicePtr,
         dst_scale_2: CuDevicePtr,
-        global_amax_scratch: Option<CuDevicePtr>,
         rows: i32,
         cols: i32,
         delta: &LoraBakeDeltaArgs,
@@ -7943,7 +7941,6 @@ impl StrassenKernelOps {
             )
         })?;
         let c_delta = delta.to_abi();
-        let amax_ptr = global_amax_scratch.map_or(std::ptr::null_mut(), |p| p as *mut f32);
         // SAFETY: Caller supplies valid NVFP4 device pointers matching `[rows, cols/2]`, `[rows, cols/16]`, `[1]`.
         check_cu("lora_bake_nvfp4", unsafe {
             func(
@@ -7953,7 +7950,7 @@ impl StrassenKernelOps {
                 dst_weight as *mut u8,
                 dst_scale as *mut u8,
                 dst_scale_2 as *mut f32,
-                amax_ptr,
+                std::ptr::null_mut(),
                 rows,
                 cols,
                 &c_delta,

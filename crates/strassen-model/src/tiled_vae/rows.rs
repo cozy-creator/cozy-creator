@@ -268,7 +268,7 @@ impl FramesOfBands {
                 }
             }
         }
-        if self.plan.token_drop > 0 && made.min(2 * chunk) > chunk + padding {
+        if self.plan.frame_overlap > 0 && made.min(2 * chunk) > chunk + padding {
             self.after.push_back(band.frames(chunk + padding, made.min(2 * chunk) - chunk - padding)?);
         }
         if !last {

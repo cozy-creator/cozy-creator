@@ -5,21 +5,21 @@
 
 #![forbid(unsafe_code)]
 
-pub mod pcrg;
+mod reference_tokens;
 mod schedules;
 mod solvers;
 pub mod spatial_prune;
+mod thin_clip;
+mod white_margins;
 
-pub use pcrg::{
-    PcrgPruneConfig, PcrgPruneResult, PcrgRgbVideoGuide, prune_static_video_tokens,
-    prune_static_video_tokens_2d, prune_static_video_tokens_2d_with_rgb_guide,
-};
+pub use reference_tokens::KeptTokens;
 pub use spatial_prune::{
     CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
-    SpatialRgbGuide, WhiteMarginPruneConfig, WhiteMarginPruneResult, compress_spatial_ref_tokens,
-    compress_spatial_ref_tokens_with_rgb_guide, prune_white_margin_tokens_guide,
-    prune_white_margin_tokens_rgb, validate_compressed_ref_coords,
+    SpatialRgbGuide, compress_spatial_ref_tokens, compress_spatial_ref_tokens_with_rgb_guide,
+    validate_compressed_ref_coords,
 };
+pub use thin_clip::{ClipGrid, thin_clip, thin_clip_range};
+pub use white_margins::cut_white_margins;
 pub use schedules::{
     DiscreteSchedule, LogitNormalSchedule, SchedulerSpec, SdxlSigmaSpacing, SdxlTimestepSpacing,
     SigmaScheduleSpec, alphas_cumprod_to_sigmas, beta_ppf_f64, build_sdxl_discrete_schedule,
@@ -35,6 +35,8 @@ pub use solvers::{
 use serde::{Deserialize, Serialize};
 
 pub use crate::adapter::{f16_bits_to_f32, f32_to_f16_bits};
+use crate::exec::WeightEncoding;
+use crate::prelude::{AuthorError, AuthorResult, Request};
 use crate::{Error, Result};
 
 /// Exact IEEE-754 round-to-nearest-even `f32 -> bf16` bit representation.
@@ -119,6 +121,41 @@ pub fn convert_bytes_to_bf16(dtype_name: &str, raw: &[u8]) -> Result<Vec<u8>> {
         other => Err(Error::Config(format!(
             "unsupported tensor dtype {other:?} for BF16 conversion"
         ))),
+    }
+}
+
+/// The slot that holds an FP16 VAE's weights in BF16, for [`in_fp16_or_bf16`].
+#[inline]
+pub fn vae_bf16_fallback_slot(slot: &str) -> String {
+    format!("{slot}_bf16")
+}
+
+/// What `run` makes on `slot`, a VAE. An FP16 one whose values outgrow the type, or that has a convolution cuDNN doesn't take in it,
+/// runs again on its BF16 slot. `run` says beside its result whether it's finite.
+pub async fn in_fp16_or_bf16<'r, T>(
+    req: &mut Request<'r>,
+    slot: &str,
+    probe_key: &str,
+    what: &str,
+    run: impl AsyncFn(&mut Request<'r>, &str) -> AuthorResult<(T, bool)>,
+) -> AuthorResult<T> {
+    let not_finite = |types: &str| AuthorError::InvalidOp { op: what.to_owned(), detail: format!("it produced values that aren't finite{types}") };
+    let failed = match run(req, slot).await {
+        Ok((made, true)) => return Ok(made),
+        Ok((_, false)) => not_finite(""),
+        Err(err) if err.is_declined() => err,
+        Err(err) => return Err(err),
+    };
+    let fallback = vae_bf16_fallback_slot(slot);
+    if req.weight_encoding(Some(slot), probe_key) != Some(WeightEncoding::F16)
+        || req.weight_encoding(Some(&fallback), probe_key) != Some(WeightEncoding::Bf16)
+    {
+        return Err(failed);
+    }
+    tracing::warn!(slot, fallback = %fallback, "{what} in FP16: {failed}; it runs again in BF16");
+    match run(req, &fallback).await? {
+        (made, true) => Ok(made),
+        (_, false) => Err(not_finite(", in FP16 and again in BF16")),
     }
 }
 

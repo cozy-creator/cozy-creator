@@ -412,6 +412,40 @@ impl InputFieldSchema for H3SegmentClipRef {
     }
 }
 
+/// A picture the video shows at a moment of its own (`minimax-h3/generate`'s `keyframes`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct H3KeyframeInput {
+    pub image: StagedMedia,
+    pub at_s: f64,
+}
+
+impl InputFieldSchema for H3KeyframeInput {
+    fn field_type_json() -> Value {
+        json!("json")
+    }
+
+    fn parse_wire_field(field: &str, value: Value) -> Result<Self, SchemaError> {
+        let wrong = |field: String, message: &str| SchemaError::InvalidType { field, message: message.into() };
+        let Value::Object(mut obj) = value else { return Err(wrong(field.to_owned(), "expected object `{ image, at_s }`")) };
+        let image = obj.remove("image").filter(|v| !v.is_null()).ok_or_else(|| wrong(format!("{field}.image"), "missing required `image`"))?;
+        let image = StagedMedia::from_wire_value(&format!("{field}.image"), image)?;
+        let at_s = obj.remove("at_s").as_ref().and_then(Value::as_f64).filter(|at| at.is_finite() && *at >= 0.0)
+            .ok_or_else(|| wrong(format!("{field}.at_s"), "expected the seconds from the video's start, 0 or more"))?;
+        if let Some((unknown, _)) = obj.into_iter().next() {
+            return Err(wrong(field.to_owned(), &format!("unexpected key `{unknown}` in keyframe object")));
+        }
+        Ok(Self { image, at_s })
+    }
+
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        self.image.validate_ref(&format!("{field}.image"))
+    }
+
+    fn resolve_staged_field(&mut self, field: &str, _allowed_kinds: &[MediaKind], staged: &StagedInputs) -> Result<(), SchemaError> {
+        self.image.resolve(&format!("{field}.image"), MediaKind::Image, staged)
+    }
+}
+
 /// Typed reference asset item on `minimax-h3/ref2va_segment` (`assets`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct H3SegmentAssetInput {
@@ -639,7 +673,7 @@ pub struct Fl2vaSegmentInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
     entrypoint = "generate",
-    summary = "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
+    summary = "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
     retired(
         "instructions" => "The `instructions` field is retired; use `prompt` instead.",
         "summary" => "The `summary` field is retired; use `prompt` instead.",
@@ -659,6 +693,8 @@ pub struct GenerateInput {
     pub first_frame: Option<StagedMedia>,
     #[cozy(staged_media(image))]
     pub last_frame: Option<StagedMedia>,
+    #[cozy(default, hidden, max_length = 16, type_json = "{\"list\":{\"fields\":[{\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"constraints\":{\"ge\":0},\"name\":\"at_s\",\"type\":\"float\"}]}}", extra_json = "{\"label\":\"Keyframes\",\"description\":\"Pictures the video shows at moments of their own, each with its seconds from the start, in a pickup from the start of the new part: it moves towards each one and on from it. The first and last frame are such pictures too, with a field each. For one shot of up to 15 seconds.\"}")]
+    pub keyframes: Vec<H3KeyframeInput>,
     #[cozy(default = true)]
     pub turbo: bool,
     #[cozy(default = false, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed a reference video's audio track or attached <Audio 1> into the model for lip-sync and beat alignment, and pass it through verbatim onto the output when Generate audio is off\"}")]
@@ -948,8 +984,8 @@ const EDIT_CALLS: &[CallSpec] = &[
 ];
 
 const GENERATE_CALLS: &[CallSpec] = &[
-    h3_call("fl2va_segment", Some("size(request.prompt.references) == 0 && request.pickup == null"), FL2VA_SEGMENT_SLOTS),
-    h3_call("ref2va_segment", Some("size(request.prompt.references) > 0 || request.pickup != null"), REF2VA_SEGMENT_SLOTS),
+    h3_call("fl2va_segment", Some("size(request.prompt.references) == 0 && request.pickup == null && size(request.keyframes) == 0"), FL2VA_SEGMENT_SLOTS),
+    h3_call("ref2va_segment", Some("size(request.prompt.references) > 0 || request.pickup != null || size(request.keyframes) > 0"), REF2VA_SEGMENT_SLOTS),
 ];
 
 const RETAKE_CALLS: &[CallSpec] = &[
@@ -1008,14 +1044,15 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_step_yieldable(true)
         .with_tool_reserved("Shot", "shot", H3_RESERVED_TAGS)
         .with_goes_on(GoesOnSpec {
-            length: "duration_s", pickup: "pickup", fps: 24, every: 17, offset: 5, least: 124, most: 362, carries: 22,
+            length: "duration_s", pickup: "pickup", alone: &["keyframes"], fps: 24, every: 17, offset: 5, least: 124, most: 362, carries: 22,
             words: "integrated_multimodal_description: [Shot 1] {on}{look}{camera}{people}{light}{place}{happens}{ends}\n\
                     overall_soundscape: {sound}\nnon_diegetic_music: {music}",
         })
         .with_router_priority(100)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(GENERATE_CALLS)
-        .with_estimate(EstimateSpec { size: &[("seconds", "double(request.duration_s) + (request.pickup != null ? double(request.carried_frames) / 24.0 : 0.0)"), ("steps", "request.turbo ? 8.0 : (request.steps != null ? double(request.steps) : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
+        // Each picture it's pinned to is one latent frame more in a step, of which 17 frames have five.
+        .with_estimate(EstimateSpec { size: &[("seconds", "min(double(request.duration_s) + (request.pickup != null ? double(request.carried_frames) / 24.0 : 0.0), 15.0) + double(size(request.keyframes) + (request.first_frame != null ? 1 : 0) + (request.last_frame != null ? 1 : 0)) * 17.0 / 5.0 / 24.0"), ("steps", "request.turbo ? 8.0 : (request.steps != null ? double(request.steps) : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(size.seconds / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<Ref2vaSegmentInput>(OutputKind::Video)
         .with_slots(REF2VA_SEGMENT_SLOTS)

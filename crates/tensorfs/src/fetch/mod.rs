@@ -145,10 +145,11 @@ pub async fn get_pinned_into(url: &str, part: &Path, moved: &mut (dyn FnMut(u64)
 }
 
 /// GET a link a person wrote into `sink`, for a caller that judges what it gets itself: http or https, a public
-/// address (or a declared local origin) at every hop, 5 redirects at most, asked as [`get_pinned`] asks.
-pub async fn get_link(url: &str, sink: &mut (dyn FnMut(u64, &[u8]) -> Result<()> + Send + '_)) -> Result<()> {
+/// address (or a declared local origin) at every hop, 5 redirects at most, asked as [`get_pinned`] asks. `sized` is told how long it is,
+/// if its answer says that, and may refuse it: no request of its own asks, as a link may be good for one.
+pub async fn get_link(url: &str, sized: &mut (dyn FnMut(u64) -> Result<()> + Send + '_), sink: &mut (dyn FnMut(u64, &[u8]) -> Result<()> + Send + '_)) -> Result<()> {
     let policy = SourcePolicy { any_host: true, plaintext: true, max_redirects: 5, ..Default::default() };
-    get_body(policy, url, &[], 0, sink).await
+    answered(url, ask::get_sized(&Client::new(policy), url, &[], None, None, sink, sized).await, 0)
 }
 
 /// [`get_pinned`] from byte 0, also trusting the CA certificates in `roots` (PEM): a Hub's own files under its private CA.
@@ -167,7 +168,10 @@ async fn get_body(policy: SourcePolicy, url: &str, headers: &[(String, String)],
 
 async fn get_with(client: &Client, url: &str, headers: &[(String, String)], from: u64, sink: &mut (dyn FnMut(u64, &[u8]) -> Result<()> + Send + '_)) -> Result<()> {
     let range = (from > 0).then_some((from, None));
-    let got = ask::get(client, url, headers, None, range, sink).await;
+    answered(url, ask::get(client, url, headers, None, range, sink).await, from)
+}
+
+fn answered(url: &str, got: std::result::Result<std::result::Result<HeaderMap, u16>, GetError>, from: u64) -> Result<()> {
     match got.map_err(GetError::refusal)? {
         Ok(_) => Ok(()),
         Err(416) if from > 0 => Ok(()),

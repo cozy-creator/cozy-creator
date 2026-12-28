@@ -159,6 +159,7 @@ pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
             ModelError::Strassen(strassen::Error::Kernel(format!("{context}: {detail}")))
         }
         err @ AuthorError::ContextLengthExceeded { .. } => ModelError::InvalidInput(err.to_string()),
+        AuthorError::Refused(words) => ModelError::InvalidInput(format!("{}: {words}", AuthorError::REFUSED)),
         AuthorError::Unsupported { op, detail } => {
             ModelError::Strassen(strassen::Error::Unsupported(format!("{op}: {detail}")))
         }
@@ -849,6 +850,11 @@ impl ExecHostCore {
         let dropped = sess.forget_llm_prefix_scope(project);
         self.residency.sync_from_session(&sess);
         dropped
+    }
+
+    /// See [`AuthorSession::copy_chats_ahead`].
+    pub fn copy_chats_ahead(&mut self) -> bool {
+        self.session.lock().unwrap_or_else(|e| e.into_inner()).copy_chats_ahead()
     }
 
     /// Release ephemeral GPU scratch buffers while preserving warm pinned weights.

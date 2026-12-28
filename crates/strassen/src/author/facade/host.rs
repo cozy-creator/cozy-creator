@@ -1,7 +1,6 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::author::child::{CancelToken, ChildDispatcher, ChildWaitPermit};
@@ -17,7 +16,7 @@ use crate::author::ops::DenseAttention;
 use crate::author::session::ReusableResultKey;
 use crate::author::text::{EncodedHostOutput, TextEncode};
 use crate::exec::GraphFingerprint;
-use crate::exec::expert_slots::{ExpertFitted, SlotLayers};
+use crate::exec::expert_slots::{ExpertFitted, Reads, SlotLayers};
 use crate::exec::graph::{OpGraph, TensorDesc};
 use crate::exec::kv_cache::{KvCacheConfig, KvCacheStats, KvLayerInfo, KvTier};
 use crate::exec::tensor_store::SliceUndoRegion;
@@ -182,6 +181,8 @@ pub(crate) trait RequestHost {
     fn default_weight_slot(&self) -> &str;
     fn ulysses_rank(&self) -> UlyssesRankConfig;
     fn weight_resolver(&self) -> &dyn WeightResolver;
+    /// What the card has beside the tensors there are and a run of `graph` with all it needs, if everything else leaves.
+    fn most_beside(&self, graph: &OpGraph) -> AuthorResult<u64>;
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,
@@ -258,8 +259,8 @@ pub(crate) trait RequestHost {
     fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64);
     /// Which mixtures of the language model in `slot` keep only some experts on the card, and how many; `None` for all.
     fn expert_slots(&self, slot: &str) -> Option<SlotLayers>;
-    /// What the expert slots were chosen for.
-    fn expert_fit(&self, step: GraphFingerprint) -> ExpertFitted;
+    /// What the expert slots were chosen for, asked before each step with what it `reads`.
+    fn expert_fit(&mut self, step: GraphFingerprint, reads: Reads) -> ExpertFitted;
     /// Chooses the expert slots anew if `steps`, each with whether it is the draft head's, and `more` bytes of state don't
     /// fit beside them. True if they changed.
     fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], more: u64) -> AuthorResult<bool>;
@@ -461,7 +462,6 @@ pub(crate) trait RequestHost {
         query: AttentionPolicyRequest,
     ) -> AuthorResult<crate::adapter::AttentionPolicy>;
     fn memory_phase(&mut self, phase: MemoryPhase) -> MemorySnapshot;
-    fn work_dir(&self) -> Option<PathBuf>;
     fn host_resource_any(&self, key: &str) -> Option<Arc<dyn Any + Send + Sync>>;
     fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>>;
     fn ulysses_gather_bytes_ragged(

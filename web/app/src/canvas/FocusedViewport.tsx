@@ -9,6 +9,7 @@ import { ACCORDION_TRANSITION } from "../ui/motion"
 import { LET_GO, type LetGo } from "./carry"
 import type { CarriedFile } from "./CanvasStore"
 import { downloadable } from "./Media"
+import { lookupTool } from "./autoRoute"
 import { isRenderAsked } from "./state"
 import { caretToEnd } from "./MentionText"
 import { NameField } from "./NameField"
@@ -28,9 +29,10 @@ type Dropping = Pick<HTMLAttributes<HTMLElement>, "onDragEnter" | "onDragOver" |
 
 /** A workspace for one item. The Wander camera stays behind it, unchanged. Files dropped on it are for the item (`dropping`; `veil`, while they're held over it). */
 export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }: { name: string; dropping: Dropping; veil: boolean; onClose(): void; onCopyVersion(file: CarriedFile, x: number, y: number): void }) {
-  const { client } = useConnection()
+  const { client, status } = useConnection()
   const store = useCanvasStore()
   const view = useElement(name)
+  const tools = useSignal(store.tools)
   const element = useRef<HTMLElement>(null)
   const nameButton = useRef<HTMLButtonElement>(null)
   const [actionsSlot, setActionsSlot] = useState<HTMLDivElement | null>(null)
@@ -121,7 +123,10 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   // A render on its way says how between its name and its picture, large, and covers none of it (Paul, 11-12).
   const onItsWay = view.asset?.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)
   // What its runs said (a slow run, a hot GPU: cl-913), as an open box's head says it: a compact warning pill that shows the lines.
-  const warnings = view.ui.warnings ?? []
+  // What the run of the take in view said is a line of its own under it, but not in a chat, whose answers have a place of their own.
+  const said = writing || failedTake || store.chatOf(name) ? [] : view.asset?.prefixes?.find((held) => held.number === version)?.said ?? []
+  const lacks = lookupTool(tools, view.asset?.tool, view.asset?.kind)?.lacks_cozy
+  const warnings = (view.ui.warnings ?? []).filter((warning) => !said.some((line) => warning.endsWith(line)))
   const missingCount = view.asset?.missing?.length ?? 0
   const warningLabel = missingCount > 0 && warnings.length <= missingCount
     ? `${missingCount} missing ${missingCount === 1 ? "ref" : "refs"}`
@@ -237,6 +242,8 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
         )}
       </AnimatePresence>
       <div className="focus-body"><FocusedCard name={name} actionsSlot={actionsSlot} /></div>
+      {said.map((line) => <p key={line} className="muted focus-said">{noHash(line)}</p>)}
+      {lacks && <p className="muted focus-said focus-lacks">Its tool says it needs {lacks}; you have {status.version.split("+")[0]}.</p>}
       {veil && <div className="dropveil" />}
     </section>
   )

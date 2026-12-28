@@ -2,15 +2,18 @@ import { useQuery } from "@tanstack/react-query"
 import { useEffect, useRef } from "react"
 import { Link, useLocation } from "react-router-dom"
 import type { ClientRun, LiveRun, Machine, MachineStatus, Operation, Run } from "../../api/calcifer"
+import { moving } from "../../api/moving"
 import { projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useProjectReadable, useTo } from "../../app/project"
 import { Icon } from "../../ui/Icon"
+import { useSignal } from "../../ui/signal"
 import { Bar, Section, useNow } from "../common"
 import { ago, diskBytes, ordinal, shown } from "../format"
 import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
-import { activeActivity, anchorOf, clientFraction, clientFrom, clientFunction, clientWords, fetchesWords, fractionOf, gpuLabel, KINDS, namedOf, onlyBrings, operationName, operationWords, resolvedRunGpus, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeWords, waitersWords, waitingWords, waitsOnOf } from "./activity"
-import { fetchAgain, stillGone } from "./removals"
+import { activeActivity, anchorOf, clientFraction, clientFrom, clientFunction, clientWords, fetchesWords, fractionOf, gpuLabel, KINDS, namedOf, onlyBrings, operationName, operationWords, resolvedRunGpus, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeWords, waitersWords, waitingWords, waitsOnOf, withFiles } from "./activity"
+import { cleared, fetchAgain, stillGone } from "./removals"
+import { Stop } from "./Stop"
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
@@ -59,11 +62,18 @@ function OperationRow({ operation, boxes }: { operation: Operation; boxes: Map<n
   }, [hash, anchor, operation.id])
   return (
     <li className="qrow" data-queue={operation.kind} data-operation={operation.id} id={anchor} ref={row}>
-      <span className={`mark ${mark}`}>
-        <Icon name={mark === "install" ? "package" : mark} />
-      </span>
+      {mark === "work" ? (
+        <span className="dot work" />
+      ) : (
+        <span className={`mark ${mark}`}>
+          <Icon name={mark === "install" ? "package" : mark} />
+        </span>
+      )}
       <b title={fetchesWords(operation)}>{operationName(operation, boxes)}</b>
-      <span className="kind">{word}</span>
+      <span className="row-end">
+        <span className="kind">{word}</span>
+        <Stop operation={operation} />
+      </span>
       {fraction !== undefined && <Bar fraction={fraction} />}
       {said && <span className="said">{said}</span>}
     </li>
@@ -167,29 +177,34 @@ function SpeculativeQueueRow({ item }: { item: SpeculativePreload }) {
   )
 }
 
-/** A model Cozy removed to make room for another (cl-1762): over before anybody could see it going. */
+/** A model Cozy removed to make room for another (cl-1762), or the caches it cleared (cl-1761): over before anybody could see it going. */
 function RemovedRow({ machine, operation }: { machine: string; operation: Operation }) {
   const { client } = useConnection()
+  const model = operation.kind === "remove"
   return (
     <li className="qrow" data-queue={operation.kind} data-operation={operation.id}>
       <span className="mark">
         <Icon name="trash" />
       </span>
       <b title={shown(operation.subject)}>{operationName(operation)}</b>
-      <span className="kind">{KINDS.remove.word}</span>
+      <span className="kind">{KINDS[operation.kind].word}</span>
       <span className="said">
-        {diskBytes(operation.bytes_done)} freed {ago(Date.now() - (operation.ended_at_ms ?? operation.started_at_ms))} · for {waitersWords(operation)}
+        {diskBytes(operation.bytes_done)} freed {ago(Date.now() - (operation.ended_at_ms ?? operation.started_at_ms))}
+        {model && ` · for ${waitersWords(operation)}`}
       </span>
-      <button type="button" className="tb" onClick={() => void fetchAgain(client, machine, operation)}>
-        Download again
-      </button>
+      {model && (
+        <button type="button" className="tb" onClick={() => void fetchAgain(client, machine, operation)}>
+          Download again
+        </button>
+      )}
     </li>
   )
 }
 
 /** What it's doing and what waits (Paul 11-16, "it's run queue, list of jobs / operations queued up / in progress"): segmented by GPU
  *  (per-GPU, combined when a multi-GPU job spans them, plus general queue for non-GPU-specific jobs; Owner decision 2026-12-23). */
-export function Queue({ machine, status }: { machine: Machine; status?: MachineStatus }) {
+export function Queue({ machine: listed, status }: { machine: Machine; status?: MachineStatus }) {
+  const machine = withFiles(listed, useSignal(moving))
   const { client, stream } = useConnection()
   const to = useTo()
   const project = useProjectId()
@@ -199,7 +214,7 @@ export function Queue({ machine, status }: { machine: Machine; status?: MachineS
   const activeProject = readable ? project : null
   const boxes = new Map((open?.assets ?? []).flatMap((asset) => (asset.making ?? []).map((number) => [number, asset.name] as const)))
   const activity = activeActivity(machine, activeProject)
-  const gone = stillGone(status)
+  const gone = [...stillGone(status), ...cleared(status)]
   const operations = [...activity].sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
   const runs = (status?.runs ?? []).filter(({ run }) => !run || !onlyBrings(run, waitsOnOf(activity, run))).sort(order)
   const others = [...(status?.others ?? [])].sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running)))

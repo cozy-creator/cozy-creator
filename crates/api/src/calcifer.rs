@@ -1593,7 +1593,7 @@ pub struct Machine {
     pub unreachable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreachable_since_ms: Option<i64>,
-    /// A booting rental's phase, as its Hub says it; what `local` downloads for its graphics card, while it does.
+    /// How far a booting rental is, for people; what `local` downloads for its graphics card, while it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<String>,
     /// A booting rental's acquisition attempt, as its Hub says it.
@@ -1688,6 +1688,9 @@ pub fn clock(ms: i64) -> String {
 pub struct Attempt {
     pub number: u32,
     pub state: String,
+    /// The phase of its boot and what it's at, in the Hub's words: `runtime: machine: rc-autoupdate`. `Machine::boot` says it for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1896,6 +1899,8 @@ pub enum OperationKind {
     Install,
     /// A model went by itself to make room for another: over at once, so it's in `MachineStatus::finished`, and its `bytes_done` were freed.
     Remove,
+    /// A machine cleared old results and caches by itself: over at once, as `Remove`, and only the last one is said.
+    Clear,
     /// A run's result comes here from its machine, once the run has ended.
     Result,
     /// Files go to a machine ahead of the run that will read them.
@@ -1908,6 +1913,14 @@ pub enum OperationKind {
     Publish,
     /// This computer's Cozy.
     Update,
+    /// A file comes into a project, from a link or the Hub.
+    Import,
+    /// An Edit's film is put together on this computer.
+    Edit,
+    /// A dataset comes to this computer's store from the Hub.
+    DatasetPull,
+    /// A dataset's files go to the Hub.
+    DatasetPush,
     /// What a newer machine or Cozy does and this one has no word for.
     #[default]
     #[serde(other)]
@@ -1921,6 +1934,7 @@ impl OperationKind {
             "download" => Self::Download,
             "install" => Self::Install,
             "remove" => Self::Remove,
+            "clear" => Self::Clear,
             _ => Self::Other,
         }
     }
@@ -1932,6 +1946,7 @@ impl std::fmt::Display for OperationKind {
             Self::Download => "download",
             Self::Install => "install",
             Self::Remove => "removal",
+            Self::Clear => "clearing",
             Self::Result => "result",
             Self::Send => "upload",
             Self::Encrypt => "encryption",
@@ -1939,6 +1954,10 @@ impl std::fmt::Display for OperationKind {
             Self::Sync => "sync",
             Self::Publish => "publication",
             Self::Update => "update",
+            Self::Import => "import",
+            Self::Edit => "edit",
+            Self::DatasetPull => "dataset_pull",
+            Self::DatasetPush => "dataset_push",
             Self::Other => "operation",
         })
     }
@@ -1979,6 +1998,9 @@ pub struct Operation {
     /// The seconds its bytes still take at that rate, as its machine says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_s: Option<i64>,
+    /// How much of it is done, 0 to 1, where that's not said in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<f64>,
     pub started_at_ms: i64,
     /// When it was over (`MachineStatus::finished`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1986,6 +2008,9 @@ pub struct Operation {
     /// When a run last read the model that was removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_ms: Option<i64>,
+    /// It can be stopped (`DELETE /v1/operations/{id}`). One that runs wait on ends with them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stops: bool,
     /// The runs waiting on it, by number: this computer's own runs, or those of `project`.
     #[serde(default)]
     pub runs: Vec<u64>,

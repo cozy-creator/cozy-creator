@@ -26,8 +26,8 @@ pub enum WanKvRingStorageMode {
     /// Retain all `context` ring slots as device [`Tensor<'r>`]s and execute all `num_layers`
     /// blocks in one fused graph (`req.compute_many`).
     GpuResident,
-    /// Store prior ring KV slots in host RAM ([`HostTensor`]) and execute `WanVSR` block-by-block,
-    /// importing only one block's prior `(K, V)` slots at a time (`0 B` persistent GPU ring KV).
+    /// Execute `WanVSR` block by block and keep the earlier keyframes in a [`KvCache`], in RAM as far as it has room. Kept are
+    /// the rows before each block, half as much as its `(K, V)`, which it makes anew.
     HostStreamed,
 }
 
@@ -148,29 +148,61 @@ pub struct WanKvRing<'r> {
     storage_mode: WanKvRingStorageMode,
     /// `gpu_slots[slot][block_idx] = (k, v)` when `storage_mode == GpuResident`.
     gpu_slots: Vec<Vec<(Tensor<'r>, Tensor<'r>)>>,
-    /// `host_slots[slot][block_idx] = (k, v)` when `storage_mode == HostStreamed`, `None` once no block reads it any more.
-    host_slots: Vec<Vec<Option<(HostTensor, HostTensor)>>>,
+    /// The keyframes before the current one when `storage_mode == HostStreamed`, see [`Self::layer`].
+    pub(crate) in_ram: Option<KvCache<'r>>,
+    /// Those of its layers that RAM has no room for.
+    pub(crate) on_card: HashMap<usize, (Tensor<'r>, Tensor<'r>)>,
     /// Cached device RoPE `(cos, sin)` keyed by `(ph, pw, frames)`.
     rope_cache: HashMap<(usize, usize, Vec<usize>), (Tensor<'r>, Tensor<'r>)>,
 }
 
 impl<'r> WanKvRing<'r> {
     /// Create a fresh ring retaining at most `context` keyframes (current included).
-    pub fn new(context: usize, storage_mode: WanKvRingStorageMode) -> AuthorResult<Self> {
+    pub fn new(req: &mut Request<'r>, cfg: &WanVsrConfig, storage_mode: WanKvRingStorageMode) -> AuthorResult<Self> {
+        let context = cfg.ring_keyframes;
         if context == 0 {
             return Err(AuthorError::InvalidOp {
                 op: "WanKvRing::new".into(),
                 detail: "context must be >= 1".into(),
             });
         }
+        let streamed = context > 1 && storage_mode == WanKvRingStorageMode::HostStreamed;
         Ok(Self {
             context,
             count: 0,
             storage_mode,
             gpu_slots: Vec::with_capacity(context),
-            host_slots: Vec::with_capacity(context),
+            in_ram: streamed.then(|| req.create_kv_cache(Self::places(cfg))).transpose()?,
+            on_card: HashMap::new(),
             rope_cache: HashMap::new(),
         })
+    }
+
+    pub(crate) fn places(cfg: &WanVsrConfig) -> KvCacheConfig {
+        KvCacheConfig::new((cfg.ring_keyframes - 1) * cfg.num_layers).with_policy(KvResidencyPolicy::ForceHost)
+    }
+
+    /// Every layer has to be kept, as none can be made anew: what has no room in RAM stays on the card.
+    fn keep(&mut self, layer: usize, first: Tensor<'r>, second: Tensor<'r>) -> AuthorResult<()> {
+        let Some(in_ram) = &mut self.in_ram else { return Ok(()) };
+        match in_ram.write_layer(layer, &first, &second) {
+            Ok(_) => {
+                self.on_card.remove(&layer);
+            }
+            Err(err) if err.is_oom() => {
+                in_ram.clear_layer(layer)?;
+                self.on_card.insert(layer, (first, second));
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+
+    fn kept(&mut self, layer: usize) -> AuthorResult<(Tensor<'r>, Tensor<'r>)> {
+        match self.on_card.get(&layer) {
+            Some(halves) => Ok(halves.clone()),
+            None => self.in_ram.as_mut().expect("earlier keyframes").read_layer(layer),
+        }
     }
 
     #[inline]
@@ -196,6 +228,12 @@ impl<'r> WanKvRing<'r> {
         (0..len)
             .map(|slot| f - ((f - slot) % self.context))
             .collect()
+    }
+
+    /// The place of block `block` of `keyframe`. A block reads its `context - 1` earlier keyframes, then the current
+    /// one takes the place of the oldest, which none reads again.
+    fn layer(&self, keyframe: usize, block: usize, blocks: usize) -> usize {
+        keyframe % (self.context - 1) * blocks + block
     }
 
     async fn get_or_import_rope(
@@ -413,6 +451,21 @@ pub(crate) fn wan_input_embed_ops<'g>(
     wan.add(patched_tokens, lq_tokens)
 }
 
+/// What a block reads of an earlier keyframe.
+#[derive(Clone, Copy)]
+pub(crate) enum Earlier<'g> {
+    /// Its unrotated keys and values.
+    KeysValues(Value<'g>, Value<'g>),
+    /// The rows before the block, in two halves, as a [`KvCache`] keeps pairs.
+    Rows([Value<'g>; 2]),
+}
+
+/// The rows `x` before a block as [`Earlier::Rows`].
+fn wan_halves_ops<'g>(ops: &Ops<'g>, x: Value<'g>, cfg: &WanVsrConfig, batch: usize, seq: usize) -> AuthorResult<[Value<'g>; 2]> {
+    let x = ops.reshape(x, [batch, 2, seq * cfg.dim / 2])?;
+    Ok([ops.slice(x, 1, 0, 1)?, ops.slice(x, 1, 1, 1)?])
+}
+
 /// One `WanVSR` transformer block (`blocks.{block_idx}`), shared identically by both
 /// `GpuResident` (all-blocks graph) and `HostStreamed` (per-block graph) execution modes.
 ///
@@ -425,7 +478,7 @@ pub(crate) fn wan_block_ops<'g>(
     mod6: Value<'g>,
     cross_k: Value<'g>,
     cross_v: Value<'g>,
-    prior_slots: &[(usize, Value<'g>, Value<'g>)],
+    prior_slots: &[(usize, Earlier<'g>)],
     num_slots: usize,
     write_slot: usize,
     q_cos: Value<'g>,
@@ -462,29 +515,31 @@ pub(crate) fn wan_block_ops<'g>(
         let c_gate = mod_vec(5)?;
 
         // 1. Self-attention with AdaLN LayerNorm + QK-RMSNorm + unrotated ring KV + 3D RoPE + NA3D window attn.
-        let h1 = b.modulate(
-            x,
-            &Mod {
-                shift: Some(shift),
-                scale,
-                rows: Rows::PerBatch,
-            },
-            Norm::LAYER,
-            eps,
-        )?;
+        let modulated = |x| {
+            b.modulate(
+                x,
+                &Mod {
+                    shift: Some(shift),
+                    scale,
+                    rows: Rows::PerBatch,
+                },
+                Norm::LAYER,
+                eps,
+            )
+        };
+        let h1 = modulated(x)?;
         let a1 = b.sub("attn1");
+        let keys_values = |h1| -> AuthorResult<(Value<'g>, Value<'g>)> {
+            let k = a1.rms_norm_weighted("norm_k", a1.linear_bias("to_k", h1, dim)?, eps)?;
+            let v = a1.linear_bias("to_v", h1, dim)?;
+            let shape = [batch, seq, heads, head_dim];
+            Ok((a1.reshape(k, shape)?, a1.reshape(v, shape)?))
+        };
         let q = a1.reshape(
             a1.rms_norm_weighted("norm_q", a1.linear_bias("to_q", h1, dim)?, eps)?,
             [batch, seq, heads, head_dim],
         )?;
-        let k_cur = a1.reshape(
-            a1.rms_norm_weighted("norm_k", a1.linear_bias("to_k", h1, dim)?, eps)?,
-            [batch, seq, heads, head_dim],
-        )?;
-        let v_cur = a1.reshape(
-            a1.linear_bias("to_v", h1, dim)?,
-            [batch, seq, heads, head_dim],
-        )?;
+        let (k_cur, v_cur) = keys_values(h1)?;
 
         let (k_all, v_all) = if num_slots == 1 {
             (k_cur, v_cur)
@@ -496,14 +551,20 @@ pub(crate) fn wan_block_ops<'g>(
                     k_parts.push(k_cur);
                     v_parts.push(v_cur);
                 } else {
-                    let (_, rk, rv) = prior_slots
+                    let (_, earlier) = prior_slots
                         .iter()
-                        .find(|&&(s, _, _)| s == slot_idx)
+                        .find(|&&(s, _)| s == slot_idx)
                         .copied()
                         .ok_or_else(|| AuthorError::InvalidOp {
                             op: "wan_block_ops".into(),
                             detail: format!("missing prior ring slot {slot_idx} for block {block_idx}"),
                         })?;
+                    let (rk, rv) = match earlier {
+                        Earlier::KeysValues(k, v) => (k, v),
+                        Earlier::Rows(halves) => {
+                            keys_values(modulated(b.reshape(b.concat(&halves, 1)?, [batch, seq, dim])?)?)?
+                        }
+                    };
                     k_parts.push(rk);
                     v_parts.push(rv);
                 }
@@ -777,7 +838,7 @@ pub async fn wan_keyframe_forward<'r>(
                         slot_buf.clear();
                         let base = i * n_prior * 2;
                         for (j, &s_idx) in prior_indices_c.iter().enumerate() {
-                            slot_buf.push((s_idx, prior_vs[base + j * 2], prior_vs[base + j * 2 + 1]));
+                            slot_buf.push((s_idx, Earlier::KeysValues(prior_vs[base + j * 2], prior_vs[base + j * 2 + 1])));
                         }
                         let (x_next, k_cur, v_cur) = wan_block_ops(
                             &wan,
@@ -837,26 +898,14 @@ pub async fn wan_keyframe_forward<'r>(
                 })
                 .await?;
 
-            // 2. Block-by-block streaming: import ONLY block `i`'s prior KV slots from host RAM,
-            //    run block `i`, readback new unrotated `(k_cur, v_cur)` to host RAM, and drop GPU KV.
-            //    The slot that the next keyframe takes is read for the last time and leaves RAM block by block.
-            let last_read = (f + 1 >= ring.context()).then_some((f + 1) % ring.context());
-            if ring.context() > 1 {
-                if ring.host_slots.len() <= write_slot {
-                    ring.host_slots.resize_with(write_slot + 1, Vec::new);
-                }
-                ring.host_slots[write_slot].resize_with(num_layers, || None);
-            }
-
+            // 2. Block by block: read what is kept of block `i`'s earlier keyframes, run it, and keep the rows before it.
             for i in 0..num_layers {
                 req.check_cancelled()?;
                 let mut prior_dev = Vec::with_capacity(prior_slot_indices.len() * 2);
                 for &s_idx in &prior_slot_indices {
-                    let kept = &mut ring.host_slots[s_idx][i];
-                    let pair = if last_read == Some(s_idx) { kept.take() } else { kept.clone() };
-                    let (hk, hv) = pair.expect("an earlier keyframe");
-                    prior_dev.push(req.import(hk).await?);
-                    prior_dev.push(req.import(hv).await?);
+                    let layer = ring.layer(slots[s_idx], i, num_layers);
+                    let (first, second) = ring.kept(layer)?;
+                    prior_dev.extend([first, second]);
                 }
                 let cfg_b = cfg.clone();
                 let prior_indices_b = prior_slot_indices.clone();
@@ -872,12 +921,13 @@ pub async fn wan_keyframe_forward<'r>(
                     .compute_many(&blk_in, move |ops, vals| {
                         let (xv, mod6_v, (ck, cv), (qc, qs), (kc, ks), p_vs) = vals;
                         let wan = ops.slot(WAN_COMPONENT_NAME)?;
-                        let slot_buf: Vec<(usize, Value<'_>, Value<'_>)> = prior_indices_b
+                        let slot_buf: Vec<(usize, Earlier<'_>)> = prior_indices_b
                             .iter()
                             .enumerate()
-                            .map(|(j, &s_idx)| (s_idx, p_vs[j * 2], p_vs[j * 2 + 1]))
+                            .map(|(j, &s_idx)| (s_idx, Earlier::Rows([p_vs[j * 2], p_vs[j * 2 + 1]])))
                             .collect();
-                        let (x_next, k_cur, v_cur) = wan_block_ops(
+                        let [first, second] = wan_halves_ops(&wan, xv, &cfg_b, batch, ph * pw)?;
+                        let (x_next, _, _) = wan_block_ops(
                             &wan,
                             i,
                             xv,
@@ -896,19 +946,16 @@ pub async fn wan_keyframe_forward<'r>(
                             ph,
                             pw,
                         )?;
-                        Ok(vec![x_next, k_cur, v_cur])
+                        Ok(vec![x_next, first, second])
                     })
                     .await?;
-                let v_cur = blk_outs.pop().expect("v_cur");
-                let k_cur = blk_outs.pop().expect("k_cur");
+                let second = blk_outs.pop().expect("rows");
+                let first = blk_outs.pop().expect("rows");
                 x = blk_outs.pop().expect("x_next");
                 if ring.context() > 1 {
-                    let hk = req.readback(&k_cur).await?;
-                    let hv = req.readback(&v_cur).await?;
-                    ring.host_slots[write_slot][i] = Some((hk, hv));
+                    let layer = ring.layer(f, i, num_layers);
+                    ring.keep(layer, first, second)?;
                 }
-                drop(k_cur);
-                drop(v_cur);
             }
 
             // 3. Final output head (`norm_out` + `proj_out` + unpatchify + `noise - velocity`).

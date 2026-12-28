@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use cozy_model_catalog::models::{
-    character::{CropInput, LookInput, PrepareInput, SPEC},
+    character::{CropInput, FindInVideoInput, FramesInput, LookInput, PrepareInput, SPEC},
     qwen_image_2::ImageInput,
     qwen4::AskInput,
 };
@@ -17,6 +17,7 @@ use strassen_media::{RoundingMode, resize_lanczos_rgba8_premultiplied};
 use strassen_model::{EntrypointPrepareHints, TypedEntrypointPackage, TypedPrepareCtx};
 
 mod expressions;
+mod find;
 mod photos;
 
 #[derive(Debug, Clone, Serialize, Deserialize, WireSchema)]
@@ -319,6 +320,11 @@ fn invalid(reason: impl ToString) -> AuthorError {
     }
 }
 
+/// A no that the person is told in these words alone.
+fn refused(reason: &str) -> AuthorError {
+    AuthorError::Refused(reason.to_owned())
+}
+
 fn split_side_by_side_bounds(width: u32, height: u32) -> Result<(CropRect, CropRect)> {
     if width < 2 || height == 0 {
         return Err(invalid(
@@ -369,6 +375,7 @@ fn crop_input(source: &Image, rect: CropRect) -> Result<CropInput> {
         y: rect.y,
         width: rect.width,
         height: rect.height,
+        side: None,
     })
 }
 
@@ -523,6 +530,8 @@ pub fn package() -> TypedEntrypointPackage {
         .with_entrypoint(&CROP_REGISTRATION, |input: &CropInput, ctx| {
             stage(ctx, std::slice::from_ref(&input.image), true)
         })
+        .with_entrypoint(&FIND_IN_VIDEO_REGISTRATION, |_: &FindInVideoInput, ctx| stage(ctx, &[], false))
+        .with_entrypoint(&FRAMES_REGISTRATION, |_: &FramesInput, ctx| stage(ctx, &[], false))
         .with_entrypoint(&LOOK_REGISTRATION, |input: &LookInput, ctx| {
             stage(ctx, &[input.body.clone(), input.face.clone()], true)
         })
@@ -626,9 +635,9 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     .await
     {
         Ok(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
-        Err(err) => {
+        Err(_) => {
             req.check_cancelled()?;
-            req.warn("description", format!("Both sheets were saved. Enter a description manually: {err}"));
+            req.warn("description", "Both sheets were saved, but the description couldn't be written. Enter one by hand.");
             String::new()
         }
     };
@@ -646,7 +655,7 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
 async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
     let change = input.instruction.trim();
     if change.is_empty() {
-        return Err(invalid("Describe the new Look."));
+        return Err(refused("Describe the new Look."));
     }
     let body = req.staged_image("source-0")?;
     let face = req.staged_image("source-1")?;
@@ -711,11 +720,32 @@ async fn crop(req: &mut Request<'_>, input: CropInput) -> Result<Image> {
         region,
     )
     .map_err(invalid)?;
+    let (width, height) = (input.width, input.height);
+    let longer = f64::from(width.max(height));
+    let scaled = |side: u32, wanted: u32| (f64::from(side) * f64::from(wanted) / longer).round().max(1.0) as u32;
+    let (width, height, pixels) = match input.side.map(|side| (scaled(width, side), scaled(height, side))) {
+        Some((w, h)) if (w, h) != (width, height) => {
+            let sizes = [width, height, w, h].map(|side| side as usize);
+            let scaled = resize_lanczos_rgba8_premultiplied(&pixels, sizes[0], sizes[1], sizes[2], sizes[3], RoundingMode::TiesToEven);
+            (w, h, scaled.map_err(invalid)?)
+        }
+        _ => (width, height, pixels),
+    };
     req.image_from_host(
-        HostImage::from_rgba8(input.width, input.height, pixels)?,
+        HostImage::from_rgba8(width, height, pixels)?,
         &ImageEncode::rgba_png(),
     )
     .await
+}
+
+#[entrypoint(package = "_/character")]
+async fn find_in_video(req: &mut Request<'_>, input: FindInVideoInput) -> Result<find::Found> {
+    find::find(req, input).await
+}
+
+#[entrypoint(package = "_/character")]
+async fn frames(req: &mut Request<'_>, input: FramesInput) -> Result<find::Frames> {
+    find::frames(req, input).await
 }
 
 const FRONT_VIEW: &str = "Single head-to-toe studio catalog photograph of one adult standing upright and square to the camera. Head upright and level, eyes straight at the lens, with a calm neutral resting facial expression, relaxed cheeks, and closed lips at rest even if a source photo smiles. Arms relaxed slightly clear of the sides, open hands, feet shoulder-width apart, full shoes and top of head visible with comfortable margin. Copy this person's exact facial identity, facial proportions, skin texture, hairline, coloring, and age from <image2>. Take their clothing and build from <image1>. Pose them afresh with all props and scenery removed on a plain solid pure white seamless studio background with soft even light. No extra figures, split panels, lettering, or borders.";
@@ -1065,8 +1095,9 @@ mod tests {
         assert!(low.low_res);
         assert_eq!(low.rect.width, low.rect.height);
 
-        // Sub-24 px head still fails cleanly.
-        assert!(photos::crop_spec_for_head(480, 640, [480.0, 100.0, 520.0, 130.0]).is_err());
+        // A sub-24 px head is refused.
+        let small = photos::crop_spec_for_head(480, 640, [480.0, 100.0, 520.0, 130.0]).err();
+        assert!(matches!(&small, Some(AuthorError::Refused(said)) if said == "No usable face crop. Add a closer portrait."), "{small:?}");
     }
 
     fn run_ready_future<F: std::future::Future>(fut: F) -> F::Output {
@@ -1198,10 +1229,8 @@ mod tests {
             locate_calls: Vec::new(),
             warnings: Vec::new(),
         };
-        assert!(
-            run_ready_future(photos::select_with(&mut group_body, 2)).is_err(),
-            "group shot in chosen.body must fail validation"
-        );
+        let group = run_ready_future(photos::select_with(&mut group_body, 2)).err();
+        assert!(matches!(&group, Some(AuthorError::Refused(said)) if said.starts_with("Use photos of the same person")), "a group in chosen.body: {group:?}");
         assert_eq!(group_body.locate_calls, vec![1, 2]);
     }
 }

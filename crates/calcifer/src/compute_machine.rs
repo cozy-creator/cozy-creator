@@ -956,6 +956,8 @@ pub(crate) mod tests {
                 gpus: vec![v1::Gpu { name: "NVIDIA H100".into(), memory_bytes: 80 << 30, ..Default::default() }],
                 serving_gpus: 1,
                 queue: Some(vec![]),
+                files_memory_bytes: Some(1 << 30),
+                swap: Some(v1::Swap::Off),
                 ..Default::default()
             }
         }
@@ -1189,6 +1191,10 @@ pub(crate) mod tests {
         }
 
         fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>, _background: bool) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
+            // One that went since is no answer, as reading it fails (`RemoteMachine`).
+            if objects.iter().any(|(.., path)| !path.exists()) {
+                return Box::pin(async { Err(LinkError::Unanswered("a file to send is gone".into())) });
+            }
             let ranges = objects.into_iter().map(|(digest, length, path)| if damaged(&digest, &path) { vec![] } else { vec![(0, length)] }).collect();
             Box::pin(async move { Ok(ranges) })
         }

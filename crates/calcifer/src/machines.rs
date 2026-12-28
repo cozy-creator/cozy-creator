@@ -1140,18 +1140,35 @@ impl Machines {
         start.await.unwrap_or_else(|_| Err(Error::new(Kind::Internal, "machine_start_stopped", "Starting this computer's machine stopped unexpectedly.")))
     }
 
+    /// Takes what this computer's machine downloads for its graphics card: a row in the queue, as any download has (cl-1761), and its words.
+    pub(crate) fn for_the_card(self: &Arc<Self>) -> Arc<dyn Fn(Option<engine::ForTheCard>) + Send + Sync> {
+        let machines = Arc::downgrade(self);
+        let row = Mutex::new(None);
+        Arc::new(move |files: Option<engine::ForTheCard>| {
+            let Some(me) = machines.upgrade() else { return };
+            let mut row = lock(&row);
+            let Some(now) = &files else {
+                *row = None;
+                me.local.downloads.send_replace(None);
+                return me.calcifer.machine_changed();
+            };
+            let (name, what_for) = now.said();
+            if row.as_ref().is_none_or(|(listed, _)| *listed != name) {
+                let listed = crate::doing::Listed::of(me.calcifer.clone(), "local", None, wire::OperationKind::Download, name, now.total);
+                listed.stage(what_for);
+                *row = Some((name, listed));
+            }
+            if let Some((_, listed)) = &*row { listed.moved(now.done); }
+            me.local.downloads.send_replace(files);
+        })
+    }
+
     async fn start_local(self: &Arc<Self>) -> Result<(), Error> {
         if self.local_runs() {
             return Ok(());
         }
         let key = self.owner_key()?;
-        let machines = Arc::downgrade(self);
-        let downloads = Arc::new(move |words| {
-            if let Some(me) = machines.upgrade() {
-                me.local.downloads.send_replace(words);
-                me.calcifer.machine_changed();
-            }
-        });
+        let downloads = self.for_the_card();
         let starts = self.local.in_process().is_none();
         let started = self
             .local
@@ -1867,7 +1884,7 @@ impl Machines {
             machine.attempt = seen.attempt;
         }
         if row.kind == MachineKind::Local {
-            let words = self.local.downloads.borrow().clone();
+            let words = self.local.downloads.borrow().as_ref().map(ToString::to_string);
             if words.is_some() || lock(&self.local.start).is_some() {
                 (machine.state, machine.boot) = (MachineState::Booting, words);
             }
@@ -2140,8 +2157,8 @@ impl Machines {
         Some(wire::Operation {
             id:operation.id.clone(),kind:wire::OperationKind::of(&operation.kind),subject:operation.subject.clone(),release:operation.release.clone(),
             components:operation.components.clone(),lane:operation.lane.clone(),stage:operation.stage.clone(),bytes_done:operation.bytes_done,bytes_total:operation.bytes_total,
-            bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,
-            started_at_ms:operation.started_at_unix_ms,ended_at_ms:Some(operation.ended_at_unix_ms).filter(|at|*at>0),used_ms:Some(operation.used_ms).filter(|at|*at>0),runs,names,unnamed,project,speculative,label,display_label,
+            bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,share:None,
+            started_at_ms:operation.started_at_unix_ms,ended_at_ms:Some(operation.ended_at_unix_ms).filter(|at|*at>0),used_ms:Some(operation.used_ms).filter(|at|*at>0),stops:false,runs,names,unnamed,project,speculative,label,display_label,
         })
     }
 

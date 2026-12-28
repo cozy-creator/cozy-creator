@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     written::Written,
-    folder::{self, Files, Folder, Lock, Version},
+    folder::{self, Files, Folder, Lock},
     graph::{self, Graph, SELF, as_name, can_take, edits, is_name, mentions, mentions_in, mentions_replaced, name_key, version_of},
 };
 
@@ -788,7 +788,8 @@ impl Doc {
             None | Some(Value::Null) => {}
             Some(value) => match file_named(&text_of(Some(value)), lock) {
                 Ok(sha256) => {
-                    if !lock.files.get(&sha256).is_some_and(|file| file.here) {
+                    // One on another machine is fetched by whatever reads it.
+                    if !lock.files.get(&sha256).is_some_and(|file| file.here || file.stays()) {
                         self.warn(name, format!("{name}'s approved file {} isn't on this computer. Open the project in the browser to download it.", folder::prefix_of(&sha256)));
                     }
                     pin = Some(sha256);
@@ -1083,7 +1084,7 @@ impl Doc {
     }
 
     /// What `mention` in asset `i`'s text names: a box, and a version of it.
-    fn mentioned(&self, i: usize, mention: &str) -> Option<(usize, Option<u32>)> {
+    pub(super) fn mentioned(&self, i: usize, mention: &str) -> Option<(usize, Option<u32>)> {
         let (_, stripped) = graph::strip_role(mention);
         if let Some(j) = self.dotted_box(stripped) {
             return Some((j, None));
@@ -2019,6 +2020,7 @@ fn is_tag(tags: &[String], name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::folder::Version;
     use super::super::written::{Boxed, Written};
 
     #[test]
@@ -2581,6 +2583,21 @@ mod tests {
             "beats-only inactive entry should drop cleanly once beats is ignored"
         );
         assert!(enhanced_map(Some(&json!({"sdxl/image": {"bogus": "x"}}))).is_err());
+    }
+
+    /// A box's approved file that no machine has is said. One that's only on another machine isn't: whatever reads it fetches it.
+    #[test]
+    fn an_approved_file_on_another_machine_is_not_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha256 = format!("sha256:{}", "a".repeat(64));
+        let fields = vec![(NODE_KIND.into(), json!("image")), ("approved".into(), json!("a".repeat(12)))];
+        let written = Written { head: vec![], boxes: vec![Boxed { id: "pic".into(), name: "Pic".into(), fields, at: None }] };
+        for (machine, said) in [("", 1), ("desk", 0)] {
+            let mut lock = Lock::default();
+            lock.away(&sha256, machine, 9, "pic.png", false);
+            let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+            assert_eq!(doc.warnings.len(), said, "{machine}: {:?}", doc.warnings.iter().map(|warning| &warning.message).collect::<Vec<_>>());
+        }
     }
 
     #[test]

@@ -1056,15 +1056,6 @@ pub(crate) trait RunJournal {
         self.journal_read(|conn| ask_in(conn, key))
     }
 
-    /// When the ask under `key` was first made.
-    fn ask_made_at(&self, key: &str) -> Result<Option<i64>> {
-        self.journal_read(|conn| {
-            Ok(conn
-                .query_row("SELECT created_at FROM asks WHERE key = ?1", [key], |r| r.get(0))
-                .optional()?)
-        })
-    }
-
     /// Replaces a pending ask's body: what it is to do, changed by its asker while it waits.
     fn rewrite_ask(&self, key: &str, body: &[u8]) -> Result<()> {
         self.journal_write(|tx| {
@@ -2777,14 +2768,6 @@ impl Store {
         })
     }
 
-    /// Whether an update of `machine` after run `number` has ended: what that run moved may be undone.
-    pub(crate) fn updated_since(&self, machine: &str, number: u64) -> Result<bool> {
-        self.read(|db| {
-            let sql = "SELECT EXISTS(SELECT 1 FROM runs WHERE machine = ?1 AND kind = 'update' AND state = 'settled' AND number > ?2)";
-            Ok(db.query_row(sql, params![machine, number as i64], |r| r.get::<_, bool>(0))?)
-        })
-    }
-
     /// `machine`'s move to the open RC (bootstrap or idle) yet to end, if one is.
     pub(crate) fn moving(&self, machine: &str) -> Result<Option<RunRow>> {
         self.read(|db| {
@@ -4175,7 +4158,8 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
     })
 }
 
-fn outcome_gpu_width(outcome: &v1::Outcome) -> Option<u32> {
+/// How many GPUs the run that ended so had; none: none, or unknown.
+pub(crate) fn outcome_gpu_width(outcome: &v1::Outcome) -> Option<u32> {
     outcome.gpu_width.filter(|&w| w > 0).or_else(|| {
         let measured: serde_json::Value =
             serde_json::from_str(outcome.measurements.as_ref()?.get()).ok()?;

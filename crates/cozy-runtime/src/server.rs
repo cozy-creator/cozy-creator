@@ -1784,7 +1784,9 @@ impl ExecutorSession {
                 Ok(None)
             }
             Command::GiveBackRam(ram) => {
-                give_back_ram(ram);
+                if give_back_ram(ram) {
+                    self.emit_residency_report(writer, true)?;
+                }
                 Ok(None)
             }
             Command::Release(release) => {
@@ -2048,7 +2050,7 @@ impl ExecutorSession {
     fn on_forget_project(&mut self, project: &str) -> Frame {
         let (stage_memo_dropped, prepared_dropped) = self.worker_state.forget_project(project);
         let mut seen_warm = BTreeSet::new();
-        let mut llm_prefix_dropped = 0usize;
+        let mut llm_prefix_dropped = strassen::author::forget_saved_chats(project);
         for loaded in self.constructions.values() {
             if seen_warm.insert(Arc::as_ptr(&loaded.warm_runner) as usize) {
                 llm_prefix_dropped =
@@ -4810,6 +4812,12 @@ impl ExecutorSession {
                 incoming_owner_ids_by_dev.push((d, oid));
             }
         }
+        for &d in devs {
+            let owners: Vec<u64> = incoming_owner_ids_by_dev.iter().filter(|&&(on, _)| on == d).map(|&(_, owner)| owner).collect();
+            if let Some(mgr) = varena::GpuMemoryManager::get(d) {
+                mgr.run_begins(&owners);
+            }
+        }
         let relieved = run_pre_invoke_vram_relief(
             live_free,
             active_required,
@@ -7330,6 +7338,10 @@ fn map_strassen_invoke_err(err: Error) -> InvokeError {
                 message: msg.clone(),
             }
         }
+        Error::Config(ref msg) if msg.starts_with(strassen::AuthorError::REFUSED) => InvokeError::Categorized {
+            code: strassen::AuthorError::REFUSED,
+            message: msg.trim_start_matches(strassen::AuthorError::REFUSED).trim_start_matches(": ").to_owned(),
+        },
         Error::Config(ref msg) if msg.starts_with(CONTEXT_LENGTH_EXCEEDED) => {
             InvokeError::Categorized {
                 code: CONTEXT_LENGTH_EXCEEDED,
@@ -7437,7 +7449,7 @@ fn invoke_error_to_frame(
                 return Ok(typed_invoke_refusal(request_id, code, message, t0));
             }
             // The request's own doing, said in its words alone.
-            if matches!(code, executor_api::INPUT_NOT_STAGED_CODE | CONTEXT_LENGTH_EXCEEDED) {
+            if matches!(code, executor_api::INPUT_NOT_STAGED_CODE | CONTEXT_LENGTH_EXCEEDED | strassen::AuthorError::REFUSED) {
                 return Ok(Frame {
                     reply: "invoke".into(),
                     ok: true,
@@ -9277,14 +9289,16 @@ fn write_plugin_spool_outputs(
             let mut doc = document.clone();
             let mut outputs = Vec::with_capacity(images.len());
             for (idx, (name, image)) in images.iter().enumerate() {
-                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid image output name"));
-                }
+                // `image`, or `frames[2]` in a list.
+                let place = format!("/{}", name.replace('[', "/").replace(']', ""));
+                let named = !name.is_empty() && place[1..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'/');
+                let place = doc.pointer_mut(&place).filter(|_| named)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid image output name"))?;
                 let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
                 let media_type = image.artifact.format.media_type();
                 let size = image.bytes.len() as u64;
                 let inline_bytes_b64 = emit_output_bytes(&invoke.spool, &format!("image-{idx}"), &image.bytes)?;
-                doc[name.as_str()] = json!({
+                *place = json!({
                     "asset_ref": asset_ref, "kind": "image", "media_type": media_type,
                     "width": image.artifact.width, "height": image.artifact.height,
                     "digest": format!("sha256:{}", hex_digest(&image.bytes)), "length": size,
@@ -10145,7 +10159,7 @@ struct Places(Arc<Mutex<BTreeMap<String, std::sync::Weak<ConstructionWarmCache>>
 
 impl Places {
     fn resident(&self, authority: &GpuMemoryAuthority, session_devs: &[i32]) -> Vec<ResidentModel> {
-        let mut entries: BTreeMap<(u32, String), (ResidencyTier, bool)> = BTreeMap::new();
+        let mut entries: BTreeMap<(u32, String), (ResidencyTier, bool, Option<u64>)> = BTreeMap::new();
 
         // 1. Authoritative node-wide per-GPU model residency from `GpuMemoryAuthority`.
         for ctx in authority.device_contexts() {
@@ -10158,7 +10172,7 @@ impl Places {
                     ModelResidencyTier::HostRam => ResidencyTier::Ram,
                     ModelResidencyTier::Cold => ResidencyTier::Cold,
                 };
-                entries.insert((gpu, rec.name), (tier, tier == ResidencyTier::Ram));
+                entries.insert((gpu, rec.name), (tier, tier == ResidencyTier::Ram, None));
             }
         }
 
@@ -10187,17 +10201,19 @@ impl Places {
                 let Ok(gpu) = u32::try_from(dev) else {
                     continue;
                 };
-                entries.insert((gpu, name.clone()), (tier, cache.holds_ram()));
+                let vram_bytes = cache.with_runner(|runner| crate::warm_cache::WarmCacheValue::weight_vram_bytes(runner, dev)).flatten();
+                entries.insert((gpu, name.clone()), (tier, cache.holds_ram(), vram_bytes));
             }
         }
 
         entries
             .into_iter()
-            .map(|((gpu, construction), (tier, holds_ram))| ResidentModel {
+            .map(|((gpu, construction), (tier, holds_ram, vram_bytes))| ResidentModel {
                 construction,
                 gpu,
                 tier,
                 holds_ram,
+                vram_bytes,
                 ..ResidentModel::default()
             })
             .collect()
@@ -10292,6 +10308,7 @@ fn build_residency_report_frame(
             resident_models,
             quiescent,
             varena_poisoned,
+            saved_chats_bytes: strassen::author::saved_chats_bytes(),
         }],
         hello: Hello { gpu_uuid: gpu.0, worker_incarnation: inc, ..Hello::default() },
         ..Frame::default()
@@ -10670,10 +10687,34 @@ fn is_nccl_cuda_error_message(msg: &str) -> bool {
         || lower.contains("ncclunhandledcudaerror")
 }
 
-/// The next step gives it back, between two steps of what runs.
-fn give_back_ram(ram: executor_api::GiveBackRam) {
+/// Saved chats go at once, and the next step gives back the rest, between two steps of what runs. Whether some went: a worker where
+/// nothing runs says so itself.
+fn give_back_ram(ram: executor_api::GiveBackRam) -> bool {
     let [bytes, needed] = [ram.bytes, ram.needed].map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
-    varena::global_pinned_host_budget().owe(bytes, needed);
+    let budget = varena::global_pinned_host_budget();
+    budget.owe(bytes, needed);
+    let freed = strassen::author::drop_saved_chats(bytes);
+    budget.gave_back(freed);
+    freed > 0
+}
+
+/// Until it drops, the Engine hears of the RAM that copies of chats take once they were made, as no call's end tells it.
+struct TellsCopies;
+
+impl TellsCopies {
+    fn through(sink: Arc<dyn FrameSink>, worker_state: Arc<WorkerState>, device: i32, places: Places) -> Self {
+        strassen::author::when_chats_are_copied(Some(Arc::new(move || {
+            let idle = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            ActiveYieldRegistry::emit_residency_to_sink(&worker_state, device, &places, &sink, idle);
+        })));
+        Self
+    }
+}
+
+impl Drop for TellsCopies {
+    fn drop(&mut self) {
+        strassen::author::when_chats_are_copied(None);
+    }
 }
 
 /// Until it drops, the calls are told once each that they go on much slower for want of RAM.
@@ -10757,8 +10798,10 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let yield_reg = session.yield_registry();
     let reader_worker_state = session.worker_state();
     let reader_demux = Arc::clone(&demux);
-    let (llm_yield_sink, state_sink) = (yield_sink.clone(), yield_sink.clone());
+    let (llm_yield_sink, state_sink, ram_sink) = (yield_sink.clone(), yield_sink.clone(), yield_sink.clone());
+    let (places, device) = (session.places.clone(), first_device_ordinal(&session.devices).unwrap_or(0));
     let _tells = yield_sink.clone().map(TellsSlower::through);
+    let _copies = yield_sink.clone().map(|sink| TellsCopies::through(sink, session.worker_state(), device, places.clone()));
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
         .spawn(move || {
@@ -10830,7 +10873,20 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                     yield_cmd.attempt_id,
                                 );
                             }
-                            Ok(Command::GiveBackRam(ram)) => give_back_ram(ram),
+                            Ok(Command::GiveBackRam(ram)) => {
+                                if give_back_ram(ram) && let Some(sink) = &ram_sink {
+                                    let idle = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                                    ActiveYieldRegistry::emit_residency_to_sink(&reader_worker_state, device, &places, sink, idle);
+                                }
+                            }
+                            Ok(Command::ForgetProject(forget)) => {
+                                // At once: the command itself waits for the call that runs. It clears what that one still has.
+                                strassen::author::forget_saved_chats(&forget.project);
+                                reader_worker_state.forget_project(&forget.project);
+                                if tx.send(ReaderMsg::Command(Command::ForgetProject(forget))).is_err() {
+                                    break;
+                                }
+                            }
                             Ok(Command::AbortNcclComm(abort)) => {
                                 if abort.worker_incarnation == 0
                                     || abort.worker_incarnation
@@ -14070,6 +14126,12 @@ mod tests {
             long.message,
             "the conversation is 50000 tokens and this model reads at most 40960 on this GPU. Start a new one."
         );
+
+        // A function's own no comes out as a refusal of the request, in the function's words alone.
+        let no = strassen_model::ModelError::InvalidInput(format!("{}: Describe the new Look.", strassen::AuthorError::REFUSED));
+        let no = map_strassen_invoke_err(crate::plugin_host::model_error_to_strassen(no));
+        let no = invoke_error_to_frame(no, "req-no".into(), "_/character", 0, 0, t0).unwrap().outcome.unwrap();
+        assert_eq!([&no.terminal, &no.origin, &no.code, &no.message], ["refused", "request", "request_refused", "Describe the new Look."]);
 
         // A plugin's typed `LlmUnavailable` is refused as `llm_unavailable`, never a generic failure.
         let llm_frame = invoke_error_to_frame(

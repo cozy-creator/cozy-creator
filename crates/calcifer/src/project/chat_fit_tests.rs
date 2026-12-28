@@ -338,18 +338,19 @@ impl Chat {
     /// As its process ends, everything of it ends: else it would send and cancel runs beside the Calcifer that starts after it.
     pub(super) async fn down(self) -> (tempfile::TempDir, Arc<Model>) {
         self.answering.abort();
-        self.api.down().await.unwrap();
-        let going = self.project.stops();
-        while !going.iter().all(tokio::task::AbortHandle::is_finished) {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        tokio::task::block_in_place(|| {
-            self.api.projects.close_all_open(std::time::Instant::now() + Duration::from_secs(10));
-            self.api.machines.close();
-            self.api.calcifer.close();
-        });
+        exits(&self.api).await;
         (self.root, self.model)
     }
+}
+
+/// Cozy stops, as `serve` has it.
+pub(super) async fn exits(api: &Arc<Api>) {
+    api.down().await.unwrap();
+    tokio::task::block_in_place(|| {
+        api.projects.close_all_open(std::time::Instant::now() + Duration::from_secs(15));
+        api.machines.close();
+        api.calcifer.close();
+    });
 }
 
 /// `said` and 580 words more.

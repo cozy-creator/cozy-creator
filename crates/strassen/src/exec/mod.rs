@@ -8,6 +8,7 @@
 
 pub mod adapter_cache;
 mod cancel;
+pub(crate) mod copies_ahead;
 pub mod check;
 pub mod cost_profile;
 pub mod cuda_backend;
@@ -22,6 +23,7 @@ pub mod ggml_types;
 mod gpu_merge;
 pub mod graph;
 pub mod graphlets;
+pub mod finer;
 pub mod heads;
 pub mod kernels;
 pub mod kv_cache;

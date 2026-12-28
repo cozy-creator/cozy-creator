@@ -727,10 +727,27 @@ impl Engine {
         R: Fn() -> usize + Send + Sync + 'static,
         F: Fn(usize) -> usize + Send + Sync + 'static,
     {
+        self.register_idle_model(name, reclaimable_fn, reclaim_fn, || false)
+    }
+
+    /// The same for a model that keeps some of itself in page-locked RAM: `ram_fn` lets go of that and says whether there was any.
+    pub fn register_idle_model<R, F, M>(
+        &self,
+        name: impl Into<String>,
+        reclaimable_fn: R,
+        reclaim_fn: F,
+        ram_fn: M,
+    ) -> WarmCacheReclaimGuard
+    where
+        R: Fn() -> usize + Send + Sync + 'static,
+        F: Fn(usize) -> usize + Send + Sync + 'static,
+        M: Fn() -> bool + Send + Sync + 'static,
+    {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(c) = &self.backend {
             let hook = varena::FnReclaimHook::new(name, varena::HookPriority::WarmCache, reclaim_fn)
                 .with_reclaimable(reclaimable_fn)
+                .with_ram(ram_fn)
                 // Pre-invoke relief protects engines belonging to the incoming
                 // construction. Its idle session is about to be used again.
                 .with_owner_id(c.varena_owner.id());
@@ -739,7 +756,7 @@ impl Engine {
                 _guard: Some(guard),
             };
         }
-        let _ = (name, reclaimable_fn, reclaim_fn);
+        let _ = (name, reclaimable_fn, reclaim_fn, ram_fn);
         WarmCacheReclaimGuard {
             #[cfg(feature = "cuda")]
             _guard: None,
@@ -781,6 +798,17 @@ impl Engine {
             return Some((pool.used_bytes() as u64, pool.budget_bytes() as u64));
         }
         None
+    }
+
+    /// The same for a choice that a run makes by what is free: what idle models of other runs hold doesn't count as used, as they give
+    /// it for whatever the run takes then (cr-745).
+    pub fn mem_info_for_run(&self) -> Option<(u64, u64)> {
+        let (used, total) = self.mem_info()?;
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend {
+            return Some((used.saturating_sub(c.varena_device.idle_bytes_beside_run() as u64), total));
+        }
+        Some((used, total))
     }
 
     /// What models and what they keep could have of this GPU at most, whatever holds it now. `None`: not a CUDA one.

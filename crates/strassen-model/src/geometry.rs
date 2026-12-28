@@ -327,6 +327,25 @@ pub struct ConditionedEditFrameRgb {
     pub edit_source: Option<SourceImage>,
 }
 
+/// An extension whose added part wasn't painted is made at most this often, each time from another seed.
+pub const EXTENSION_TRIES: u64 = 2;
+
+/// Whether an extended picture is handed over (cr-637). If a side that was added, where `mask` is 255, is still what `canvas` had there, it's
+/// made anew; the `last` try is handed over all the same, and the person is told.
+pub fn keep_extension(
+    req: &mut strassen::prelude::Request<'_>, rgb: &[u8], canvas: &SourceImage, mask: &[u8], last: bool, model_label: &str,
+) -> strassen::prelude::Result<bool> {
+    let painted = strassen_media::painted::added_part_painted(rgb, canvas, mask)
+        .map_err(|e| author_op_err(format!("{model_label}::keep_extension"), e))?;
+    if !painted {
+        tracing::info!(model = model_label, last, "the model left an added side as it was given");
+        if last {
+            req.warn("edit_frame", "An added side stayed empty or has only stripes: try another seed, or say what should be there.");
+        }
+    }
+    Ok(painted || last)
+}
+
 /// Prepared primary RGBA8 edit reference for dual VLM (`RGB8`) + VAE (`RGBA8`) conditioning.
 pub struct ConditionedEditFrameRgba {
     pub vlm_rgb: Vec<u8>,

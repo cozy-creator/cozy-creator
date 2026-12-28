@@ -39,6 +39,13 @@ pub(crate) struct Call {
     pub application: String,
 }
 
+/// One GPU run tracked in `Service::submitted_gpu_jobs`: its scheduler submission and whether its
+/// cancellation has already been forwarded to `NodeScheduler` (`cl-1599`).
+struct TrackedGpuJob {
+    sent: crate::gpu_service::Submitted,
+    cancel_forwarded: bool,
+}
+
 pub(crate) struct Service {
     pub engine: Arc<Engine>,
     pub catalog: Catalog,
@@ -59,7 +66,7 @@ pub(crate) struct Service {
     /// previous incarnation's followers.
     started_ticks: u64,
     /// GPU runs already submitted to `Engine::NodeScheduler` (keyed by scope-qualified `RunKey`).
-    submitted_gpu_jobs: Mutex<HashMap<RunKey, crate::gpu_service::Submitted>>,
+    submitted_gpu_jobs: Mutex<HashMap<RunKey, TrackedGpuJob>>,
     /// Each run left waiting by a dispatch pass: since when, and what for, as this machine's log said it (cl-1086).
     waits: Mutex<HashMap<RunKey, (std::time::Instant, String)>>,
     /// Join handle for the `machine-dispatch` thread so `force_stop` waits for it to exit before
@@ -500,7 +507,7 @@ impl Service {
     }
     #[cfg(test)]
     pub(crate) fn job(&self, run: &RunKey) -> Option<crate::scheduler::JobId> {
-        self.submitted_gpu_jobs.lock().unwrap().get(run).map(|sent| sent.job)
+        self.submitted_gpu_jobs.lock().unwrap().get(run).map(|entry| entry.sent.job)
     }
     /// Stops the dispatch loop and executor pool unconditionally (used during in-process
     /// host shutdown). Always wakes waiters and joins `machine-dispatch` even if `pool.stop()`
@@ -1014,10 +1021,12 @@ impl Service {
             }
             Ok(swept)
         };
+        let began = std::time::Instant::now();
         match sweep() {
             Ok(swept) => {
                 if !swept.is_empty() {
                     tracing::info!("reclaimed {swept}");
+                    crate::activity::cleared(swept.bytes(), began.elapsed());
                     crate::reclaim::environments_changed();
                 }
                 swept
@@ -1042,22 +1051,29 @@ impl Service {
         };
         // The first error of this pass, which goes on past it: a run that can't be written holds up no other.
         let mut failed: Option<io::Error> = None;
-        // Forward cancellations, and forget each submitted run that ended, or that left the scheduler's queue unclaimed:
+        // Forward cancellations once, and forget each submitted run that ended, or that left the scheduler's queue unclaimed:
         // its claim wasn't written, so it goes again once the journal takes writes.
         {
-            let tracked: Vec<(RunKey, crate::gpu_service::Submitted)> =
-                self.submitted_gpu_jobs.lock().unwrap().iter().map(|(key, sent)| (key.clone(), sent.clone())).collect();
+            let tracked: Vec<(RunKey, crate::gpu_service::Submitted, bool)> = self
+                .submitted_gpu_jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(key, entry)| (key.clone(), entry.sent.clone(), entry.cancel_forwarded))
+                .collect();
             let mut to_remove = Vec::new();
-            for (key, sent) in tracked {
+            let mut canceled = Vec::new();
+            for (key, sent, cancel_forwarded) in tracked {
                 // Before its record is read: a claim is written before the run leaves the queue.
                 let left = sent.left();
                 // An ended one's record may be only in its project's folder, which isn't asked here.
                 let ended = self.engine.state_in_scope(&key).is_ok_and(|state| state.terminal());
                 match if ended { Err(io::ErrorKind::NotFound.into()) } else { self.engine.get_in_scope(&key) } {
                     Ok(rec) => {
-                        // Each word to the scheduler wakes dispatch, and an end that is held leaves nothing to cancel.
-                        if rec.cancel_actor.is_some() && rec.pending_completion.is_none() {
+                        // Forward each cancel once: every word to the scheduler wakes dispatch, and an end that is held leaves nothing to cancel (cl-1599).
+                        if !cancel_forwarded && rec.cancel_actor.is_some() && rec.pending_completion.is_none() {
                             pool.scheduler().cancel_job(sent.job, "canceled");
+                            canceled.push(key.clone());
                         }
                         if rec.state.terminal() {
                             to_remove.push(key);
@@ -1069,15 +1085,22 @@ impl Service {
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        // Erased with its project: nothing is loaded for it any more.
-                        pool.scheduler().cancel_job(sent.job, "canceled");
+                        // Erased with its project, or ended (including canceled while queued): cancel once if not already forwarded.
+                        if !cancel_forwarded {
+                            pool.scheduler().cancel_job(sent.job, "canceled");
+                        }
                         to_remove.push(key);
                     }
                     Err(_) => {}
                 }
             }
-            if !to_remove.is_empty() {
+            if !canceled.is_empty() || !to_remove.is_empty() {
                 let mut map = self.submitted_gpu_jobs.lock().unwrap();
+                for key in canceled {
+                    if let Some(entry) = map.get_mut(&key) {
+                        entry.cancel_forwarded = true;
+                    }
+                }
                 for key in to_remove {
                     map.remove(&key);
                 }
@@ -1234,7 +1257,7 @@ impl Service {
                         && cpu_active()? <= self.parallelism
                     {
                         if let Some(sent) = self.submit_gpu(&pool, &record, calls.clone())? {
-                            self.submitted_gpu_jobs.lock().unwrap().insert(key.clone(), sent);
+                            self.submitted_gpu_jobs.lock().unwrap().insert(key.clone(), TrackedGpuJob { sent, cancel_forwarded: false });
                             self.went(&key, &record);
                             // Still track as waiting in case NodeScheduler queued it behind active work.
                             left_waiting.push((key.clone(), record.clone()));
@@ -1278,7 +1301,7 @@ impl Service {
                         others.extend(holders.iter().map(|(scope, holder)| (scope, holder)));
                         self.cpu_wait(&scope, &record, &others)
                     } else if invocation.degree > 0 {
-                        let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|sent| sent.job);
+                        let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|entry| entry.sent.job);
                         match sent {
                             Some(job) if self.engine.files_in_memory() && short_jobs.contains_key(&job) => WAITS_FOR_ROOM.to_owned(),
                             Some(job) if pool.scheduler().waits_for_ram(job) => "waiting for free RAM".to_owned(),

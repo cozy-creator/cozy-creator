@@ -23,7 +23,7 @@ use strassen_components::vae::autoencoder_kl_net::{
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt, is_pure_outpaint,
-    outpaint_paste_allowed, resolve_inherited_canvas_aspect, settle_pure_outpaint,
+    outpaint_paste_allowed, settle_pure_outpaint,
 };
 use strassen_media::BINARY_MEGAPIXEL;
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
@@ -232,13 +232,13 @@ fn ideogram_ref_prep_policy(
     }
 }
 
-/// The whole reference stretched to multiples of 32, as `_encode_reference_image` does (`image.resize(size, BICUBIC)`). Only
-/// what an `edit_frame` leaves of a picture can be longer than 6:1 here, and loses its ends instead.
+/// The whole reference stretched to the size it was planned at, multiples of 32, as `_encode_reference_image` does (`image.resize(size, BICUBIC)`).
+/// Only what an `edit_frame` leaves of a picture can be longer than 6:1 here, and loses its ends instead.
 fn ideogram_standard_ref_rgba(
     rgba: &[u8],
     (src_w, src_h): (u32, u32),
+    (sw, sh): (u32, u32),
 ) -> Result<(Vec<u8>, Option<Vec<u8>>, u32, u32)> {
-    let (sw, sh) = snap_reference_size(src_w, src_h);
     check_image_size("reference image", sw, sh).map_err(|e| AuthorError::InvalidOp {
         op: "ideogram_4_6::ref_size".into(),
         detail: e.to_string(),
@@ -541,7 +541,7 @@ async fn run_ideogram_entrypoint<'r>(
                 &layout.common,
                 ideogram_ref_prep_policy(vae_cfg.in_channels, interior_preserve),
                 |_, (cw, ch)| Ok(snap_reference_size(cw, ch)),
-                |rgba, dims, _| ideogram_standard_ref_rgba(rgba, dims),
+                |rgba, dims, r| ideogram_standard_ref_rgba(rgba, dims, (r.prep_width, r.prep_height)),
             )
             .await?;
 
@@ -550,6 +550,15 @@ async fn run_ideogram_entrypoint<'r>(
                 .iter()
                 .map(|&(gh, gw)| (gh as usize, gw as usize))
                 .collect();
+            // An edit whose reference isn't on the canvas's grid comes back squeezed (cr-762).
+            for (r, &(rows, cols)) in layout.common.references.iter().zip(&prep_refs.grids) {
+                if (cols * IDEOGRAM46_REF_PIXEL_STRIDE, rows * IDEOGRAM46_REF_PIXEL_STRIDE) != (r.prep_width, r.prep_height) {
+                    return Err(AuthorError::InvalidOp {
+                        op: "ideogram_4_6::reference_grid".into(),
+                        detail: format!("a reference planned at {}x{} has {cols}x{rows} tokens", r.prep_width, r.prep_height),
+                    });
+                }
+            }
             let total_ref_tokens: usize = ref_grids.iter().map(|&(gh, gw)| gh * gw).sum();
             if total_ref_tokens > IDEOGRAM46_MAX_REFERENCE_TOKENS {
                 return Err(AuthorError::InvalidOp {
@@ -728,12 +737,10 @@ async fn run_ideogram_entrypoint<'r>(
             eff_w,
             eff_h,
         );
-        paste_original_rgba8(&mut rgba_full, canvas, mask, paste).map_err(|e| {
-            AuthorError::InvalidOp {
-                op: "ideogram_4_6::paste_original".into(),
-                detail: e.to_string(),
-            }
-        })?;
+        if paste {
+            paste_original_rgba8(&mut rgba_full, canvas, mask, true)
+                .map_err(|e| AuthorError::InvalidOp { op: "ideogram_4_6::paste_original".into(), detail: e.to_string() })?;
+        }
         rgba_full
     } else if should_apply_in_place_edit_snapback(
         layout.common.has_edit_target,
@@ -791,45 +798,49 @@ fn image_request(i: &ImageInput) -> ImageDitRequestInput {
     )
 }
 
-/// The canvas of an edit and the size it's given back at. As in `pipeline_ideogram4_6.py`, the picture is made in the shape the
-/// reference is stretched to and stretched back to the source's own, so that it lies on its source: at the source's size, or
-/// at about `megapixels` if they're given.
-fn edit_sizes(source: (u32, u32), megapixels: Option<f64>) -> strassen_model::Result<((u32, u32), (u32, u32))> {
-    let reference = snap_reference_size(source.0, source.1);
-    let (canvas, output) = match megapixels {
-        None => (reference, source),
-        Some(megapixels) => {
-            let canvas = canvas_in_shape(reference, megapixels);
-            let pixels = |(w, h): (u32, u32)| f64::from(w) * f64::from(h);
-            let scale = (pixels(canvas) / pixels(source)).sqrt();
-            let side = |side: u32| (f64::from(side) * scale).round().max(1.0) as u32;
-            (canvas, (side(source.0), side(source.1)))
-        }
-    };
-    if output.0.max(output.1) > WEBP_VP8L_MAX_DIMENSION {
-        return Err(ModelError::InvalidInput(format!(
-            "the edited picture would be {}x{}, and WebP holds at most {WEBP_VP8L_MAX_DIMENSION} pixels a side; set `megapixels`",
-            output.0, output.1
-        )));
-    }
-    Ok((canvas, output))
+/// What names the size of an edit.
+#[derive(Clone, Copy)]
+struct EditSize {
+    /// The edited picture, or what a frame shows of it.
+    shown: (u32, u32),
+    framed: bool,
+    shape: Option<(u32, u32)>,
+    megapixels: Option<f64>,
+    /// Width and height themselves.
+    exact: Option<(u32, u32)>,
 }
 
-/// About `megapixels` on multiples of 16 in the shape of `like`. The long side follows from the short one as it was rounded, so
-/// the shape is kept to half a multiple of the long side.
-fn canvas_in_shape(like: (u32, u32), megapixels: f64) -> (u32, u32) {
-    let ratio = f64::from(like.0.max(like.1)) / f64::from(like.0.min(like.1));
-    let grid = f64::from(IDEOGRAM46_PIXEL_STRIDE);
-    let largest = IDEOGRAM46_MAX_IMAGE_PIXELS as f64;
-    let mut short = ((megapixels * BINARY_MEGAPIXEL).min(largest) / ratio).sqrt() / grid;
-    short = short.round().max(f64::from(IDEOGRAM46_MIN_IMAGE_SIDE) / grid);
-    while (short * ratio).round() * grid > f64::from(IDEOGRAM46_MAX_IMAGE_SIDE)
-        || short * (short * ratio).round() * grid * grid > largest
-    {
-        short -= 1.0;
+impl EditSize {
+    /// The canvas, and the size the result is given back at. None if the picture gets another shape: then there's nothing to line up.
+    ///
+    /// The model lays the picture on its reference token by token, two of the canvas on one of the reference. So both have one size, on the
+    /// reference's steps of 32, or the picture slips by a token here and there (cr-762). As in `pipeline_ideogram4_6.py` that's the source's own size,
+    /// snapped, and the result is stretched back to the source's shape. Where a size is named it's the same as if the source had been brought to it before.
+    fn canvas_and_output(self) -> Option<((u32, u32), (u32, u32))> {
+        let ratio = |(w, h): (u32, u32)| f64::from(w) / f64::from(h);
+        let shape = self.exact.or(self.shape).unwrap_or(self.shown);
+        if !self.framed && (ratio(shape) / ratio(self.shown) - 1.0).abs() > 0.01 {
+            return None;
+        }
+        // A frame brings the picture to the canvas's shape itself.
+        let picture = if self.framed { shape } else { self.shown };
+        let pixels = |(w, h): (u32, u32)| f64::from(w) * f64::from(h);
+        let at = |area: f64| {
+            let side = |side: u32| (f64::from(side) * (area / pixels(picture)).sqrt()).round().max(1.0) as u32;
+            (side(picture.0), side(picture.1))
+        };
+        if let Some(exact) = self.exact {
+            let canvas = snap_reference_size(exact.0, exact.1);
+            return Some((canvas, if self.framed { canvas } else { exact }));
+        }
+        if !self.framed && self.shape.is_none() && self.megapixels.is_none() {
+            return Some((snap_reference_size(picture.0, picture.1), picture));
+        }
+        let area = self.megapixels.unwrap_or(IDEOGRAM46_DEFAULT_MEGAPIXELS) * BINARY_MEGAPIXEL;
+        let (w, h) = at(area.min(IDEOGRAM46_MAX_IMAGE_PIXELS as f64));
+        let canvas = snap_reference_size(w, h);
+        Some((canvas, if self.framed { canvas } else { at(pixels(canvas)) }))
     }
-    let (short, long) = ((short * grid) as u32, ((short * ratio).round() * grid) as u32);
-    if like.0 >= like.1 { (long, short) } else { (short, long) }
 }
 
 fn build_ideogram_layout(
@@ -860,9 +871,6 @@ fn build_ideogram_layout(
     let (rw, rh) = aspect_pair_u32(spec.aspect_ratio.as_ref());
     let (ar_w, ar_h) =
         resolve_ideogram_4_6_size(rw, rh, target_mp).map_err(ModelError::InvalidInput)?;
-    let explicit_dimensions = dim_overrides.0.is_some()
-        || dim_overrides.1.is_some()
-        || spec.aspect_ratio.is_some();
     let ((base_w, base_h), adjustments) = resolve_image_overrides(
         dim_overrides,
         (ar_w, ar_h),
@@ -880,28 +888,47 @@ fn build_ideogram_layout(
         .filter(|r| r.src_width > 0 && r.src_height > 0)
         .map(|r| (r.src_width, r.src_height));
 
-    // Only inherit reference 0's aspect ratio when it is an explicit edit target (`<edit:name>`)
-    // or governed by `edit_frame`; plain style/subject references never warp the output aspect.
-    let inherited = resolve_inherited_canvas_aspect(
-        explicit_dimensions,
-        has_edit_target,
-        edit_frame,
-        first_media_dims,
-    );
-    let ((width, height), output) = match inherited {
-        Some(source) if edit_frame.is_none() => edit_sizes(source, spec.megapixels)?,
-        Some((fw, fh)) => {
-            let size = resolve_ideogram_4_6_size(fw, fh, target_mp).map_err(ModelError::InvalidInput)?;
-            (size, size)
-        }
-        None => ((base_w, base_h), (base_w, base_h)),
+    // Only an edit target (`<edit:name>`) or a frame gives the canvas its shape; plain style/subject references never do.
+    let frame = edit_frame.filter(|frame| !frame.is_identity());
+    let exact = (dim_overrides != (None, None)).then_some((base_w, base_h));
+    // Before the picture is there its size isn't known: then a frame has the shape that's asked for.
+    let shown = match first_media_dims {
+        Some((w, h)) => Some(frame.map_or((w, h), |frame| frame.framed_dimensions(w, h))),
+        None => edit_frame.is_some().then_some((base_w, base_h)),
     };
+    let lined_up = shown.filter(|_| has_edit_target || edit_frame.is_some()).and_then(|shown| {
+        let shape = spec.aspect_ratio.is_some().then_some((rw, rh));
+        // A frame around the whole picture still fits it into another shape.
+        let size = EditSize { shown, framed: frame.is_some(), shape, megapixels: spec.megapixels, exact };
+        size.canvas_and_output().or_else(|| EditSize { framed: edit_frame.is_some(), ..size }.canvas_and_output())
+    });
+    let ((width, height), output) = lined_up.unwrap_or(((base_w, base_h), (base_w, base_h)));
+    if output.0.max(output.1) > WEBP_VP8L_MAX_DIMENSION {
+        return Err(ModelError::InvalidInput(format!(
+            "the edited picture would be {}x{}, and WebP holds at most {WEBP_VP8L_MAX_DIMENSION} pixels a side; set `megapixels`",
+            output.0, output.1
+        )));
+    }
     check_image_size("Ideogram 4.6 output canvas", width, height)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
     // Compute exact 32 px 4x4 reference token budget & enforce `<= 20480` at prepare time.
     let mut total_ref_tokens = 0u32;
+    // Before the pictures are there their sizes aren't known, and nothing is refused for them.
+    let sizes_known = batch.resolved.iter().all(|r| r.src_width > 0 && r.src_height > 0);
+    let others: u32 = batch.resolved.iter().skip(1).map(|r| snapped_reference_tokens(r.src_width.max(1), r.src_height.max(1))).sum();
+    // Beside many others there may be no room for the edited picture at the canvas's size. Then it keeps its own.
+    let room = others.saturating_add(snapped_reference_tokens(width, height)) as usize <= IDEOGRAM46_MAX_REFERENCE_TOKENS;
     let mut references: Vec<ResolvedImageRef> = Vec::with_capacity(batch.resolved.len());
+    // An edit comes back squeezed if one token of its reference isn't two of the canvas on each side (cr-762).
+    let on_canvas = |(w, h): (u32, u32)| {
+        let tokens = |side: u32| side / IDEOGRAM46_REF_PIXEL_STRIDE * (IDEOGRAM46_REF_PIXEL_STRIDE / IDEOGRAM46_PIXEL_STRIDE);
+        if (tokens(w), tokens(h)) == (width / IDEOGRAM46_PIXEL_STRIDE, height / IDEOGRAM46_PIXEL_STRIDE) {
+            Ok((w, h))
+        } else {
+            Err(ModelError::InvalidInput(format!("the edited picture would be seen at {w}x{h} and painted at {width}x{height}")))
+        }
+    };
     for (idx, mut r) in batch.resolved.into_iter().enumerate() {
         let (src_w, src_h) = if r.src_width > 0 && r.src_height > 0 {
             (r.src_width, r.src_height)
@@ -922,7 +949,7 @@ fn build_ideogram_layout(
                     .map_err(ModelError::InvalidInput)?;
                 snap_reference_size(ov_w, ov_h)
             } else {
-                snap_reference_size(width, height)
+                on_canvas(snap_reference_size(width, height))?
             }
         } else {
             // `snap_reference_size` keeps within 6:1, which for a longer picture would squeeze it.
@@ -931,7 +958,7 @@ fn build_ideogram_layout(
                     "reference image {idx} is {src_w}x{src_h}; Ideogram 4.6 takes an aspect ratio of at most {IDEOGRAM46_MAX_ASPECT_RATIO}:1"
                 )));
             }
-            snap_reference_size(src_w, src_h)
+            if idx == 0 && lined_up.is_some() && room { on_canvas((width, height))? } else { snap_reference_size(src_w, src_h) }
         };
         check_image_size(&format!("reference image {idx}"), prep_w, prep_h)
             .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
@@ -942,7 +969,7 @@ fn build_ideogram_layout(
         total_ref_tokens = total_ref_tokens.saturating_add(snapped_reference_tokens(prep_w, prep_h));
         references.push(r);
     }
-    if (total_ref_tokens as usize) > IDEOGRAM46_MAX_REFERENCE_TOKENS {
+    if sizes_known && (total_ref_tokens as usize) > IDEOGRAM46_MAX_REFERENCE_TOKENS {
         return Err(ModelError::InvalidInput(format!(
             "{} reference image(s) need {total_ref_tokens} tokens, exceeding max_reference_tokens={IDEOGRAM46_MAX_REFERENCE_TOKENS}",
             references.len()
@@ -1329,23 +1356,61 @@ mod tests {
         };
         for (source, megapixels, painted, output) in [
             ((1920, 1080), None, (1920, 1056), (1920, 1080)),
-            ((1920, 1080), Some(4.0), (2768, 1520), (2735, 1538)),
+            ((1920, 1080), Some(4.0), (2720, 1536), (2725, 1533)),
+            ((2496, 1664), Some(4.0), (2496, 1664), (2496, 1664)),
+            ((2524, 1683), Some(4.0), (2496, 1664), (2496, 1664)),
+            ((1248, 832), Some(4.0), (2496, 1664), (2496, 1664)),
             ((1080, 1350), None, (1056, 1344), (1080, 1350)),
             ((1536, 1024), None, (1536, 1024), (1536, 1024)),
             ((200, 300), None, (256, 384), (200, 300)),
-            ((1920, 1080), Some(1000.0), (5504, 3024), (5440, 3060)),
+            ((1920, 1080), Some(1000.0), (5440, 3072), (5451, 3066)),
         ] {
             let hints = edit(source, megapixels).unwrap();
             assert_eq!((canvas(&hints), (hints.output_meta.width, hints.output_meta.height)), (painted, output), "{source:?} {megapixels:?}");
         }
-        for source in [(1920, 1080), (1080, 1350), (1000, 750), (800, 600), (4000, 3000), (1170, 2532), (3000, 520)] {
-            let seen = snap_reference_size(source.0, source.1);
-            for megapixels in [None, Some(1.0), Some(2.0), Some(4.0), Some(16.0)] {
-                let (w, h) = canvas(&edit(source, megapixels).unwrap());
-                let apart = f64::from(w * seen.1) / f64::from(h * seen.0) - 1.0;
-                assert!(apart.abs() < 0.01, "{source:?} {megapixels:?}: sees {seen:?}, paints {w}x{h}");
+        // Every size, whatever names it: what the model paints is what its reference can be, in the picture's shape.
+        for (w, h) in (300u32..4300).step_by(211).flat_map(|w| (300u32..4300).step_by(307).map(move |h| (w, h))) {
+            if f64::from(w.max(h)) > 5.5 * f64::from(w.min(h)) { continue; }
+            let plain = EditSize { shown: (w, h), framed: false, shape: None, megapixels: None, exact: None };
+            for megapixels in [None, Some(0.5), Some(1.0), Some(2.0), Some(4.0), Some(16.0)] {
+                for size in [EditSize { megapixels, ..plain }, EditSize { megapixels, shape: Some((w, h)), ..plain }, EditSize { megapixels, framed: true, ..plain }, EditSize { exact: Some((w, h)), ..plain }] {
+                    let ((cw, ch), output) = size.canvas_and_output().unwrap();
+                    // The original is pasted back from its canvas, so an extension has to come out at that size.
+                    assert!(!size.framed || output == (cw, ch), "{w}x{h} at {megapixels:?} is painted at {cw}x{ch} and comes back at {output:?}");
+                    assert_eq!(snap_reference_size(cw, ch), (cw, ch), "{w}x{h} at {megapixels:?} is painted at {cw}x{ch}, which no reference can be");
+                    let apart = f64::from(cw) * f64::from(h) / (f64::from(ch) * f64::from(w)) - 1.0;
+                    assert!(apart.abs() < 32.0 / f64::from(cw.min(ch)) + 0.01, "{w}x{h} at {megapixels:?} is painted at {cw}x{ch}");
+                }
             }
+            assert!(EditSize { shape: Some((w * 2, h)), ..plain }.canvas_and_output().is_none());
         }
+        // A shape, a frame, or other pictures beside it. `(what is asked for, canvas, the edited reference)`.
+        let asked = |(w, h): (u32, u32), more: serde_json::Value, others: usize| {
+            let (_f, mut staged) = dummy_png_staged(8, 8);
+            staged.insert(staged_item("source", _f.path().to_path_buf(), "cccccccc", w, h));
+            let mut references = vec![json!({ "key": "source", "type": "image", "file": "source", "role": "edit" })];
+            for i in 0..others {
+                let key = format!("other{i}");
+                staged.insert(staged_item(&key, _f.path().to_path_buf(), "dddddddd", 2048, 2048));
+                references.push(json!({ "key": key, "type": "image", "file": key }));
+            }
+            let mut request = json!({ "prompt": { "text": "make <edit:source> brighter", "references": references } });
+            for (name, value) in more.as_object().unwrap() { request[name.as_str()] = value.clone(); }
+            let hints = package().prepare_invocation("generate", request, &PrepareMeta::default(), Some(&staged)).unwrap();
+            (canvas(&hints), hints.geometry.as_ref().unwrap().reference_tokens)
+        };
+        let of = |(w, h): (u32, u32)| w / 32 * (h / 32);
+        for (source, more, painted) in [
+            ((2496, 1664), json!({ "aspect_ratio": "3:2", "megapixels": 4.0, "edit_frame": { "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0 } }), (2496, 1664)),
+            ((3000, 1664), json!({ "aspect_ratio": "3:2", "megapixels": 4.0, "edit_frame": { "x": 0.1, "y": 0.0, "w": 0.832, "h": 1.0 } }), (2496, 1664)),
+            ((6000, 4000), json!({ "aspect_ratio": "3:2" }), (2496, 1664)),
+            ((640, 427), json!({ "aspect_ratio": "3:2" }), (2496, 1664)),
+            ((1144, 915), json!({ "aspect_ratio": "5:4", "megapixels": 1.0 }), (1120, 896)),
+        ] {
+            assert_eq!(asked(source, more.clone(), 0), (painted, of(painted)), "{source:?} {more}");
+        }
+        let ((w, h), tokens) = asked((1248, 832), json!({ "megapixels": 16.0 }), 2);
+        assert!(w * h > 15 * 1024 * 1024 && tokens == of((1248, 832)) + 2 * of((2048, 2048)), "{w}x{h}, {tokens}");
         let refused = |source| edit(source, None).unwrap_err().to_string();
         assert!(refused((18_000, 4_000)).contains("WebP"), "{}", refused((18_000, 4_000)));
         assert!(edit((18_000, 4_000), Some(4.0)).is_ok());
@@ -1357,14 +1422,14 @@ mod tests {
     fn a_stretched_picture_is_whole() {
         let (w, h) = (1080u32, 40u32);
         let ramp: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 255 / (w - 1)) as u8; 3].into_iter().chain([255])).collect();
-        let (there, _, tw, th) = ideogram_standard_ref_rgba(&ramp.repeat(8), (w, h * 8)).unwrap();
+        let (there, _, tw, th) = ideogram_standard_ref_rgba(&ramp.repeat(8), (w, h * 8), snap_reference_size(w, h * 8)).unwrap();
         assert_eq!((tw, th), (1056, 320));
         let back = stretched_rgba8(&there, (tw, th), (w, h * 8)).unwrap();
         assert!(back.iter().zip(&ramp.repeat(8)).all(|(a, b)| a.abs_diff(*b) <= 1));
 
         // What a frame leaves of a picture may be a strip. It keeps its proportions: 8:1 in, the middle 6:1 of it out.
         let strip: Vec<u8> = (0..1024 * 128u32).flat_map(|i| [(i / 512) as u8; 3].into_iter().chain([255])).collect();
-        let (cut, _, cw, ch) = ideogram_standard_ref_rgba(&strip, (128, 1024)).unwrap();
+        let (cut, _, cw, ch) = ideogram_standard_ref_rgba(&strip, (128, 1024), snap_reference_size(128, 1024)).unwrap();
         assert_eq!((cw, ch), (256, 1536));
         assert!((cut[0] as i32 - 32).abs() <= 1 && (cut[cut.len() - 4] as i32 - 223).abs() <= 1, "{} {}", cut[0], cut[cut.len() - 4]);
     }
