@@ -130,6 +130,43 @@ fn a_run_of_calls_times_the_next_without_its_waits() {
     });
 }
 
+/// While a run only waits for a download its machine says anew what that has left, and the run, which says nothing itself, shows it with
+/// its own 14 s after it (cl-1832).
+#[test]
+fn a_waiting_runs_time_left_follows_its_download() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        rental(&api, "card", 1, Some(1 << 40));
+        let says = |eta_s: Option<i64>| {
+            let mut frame = api.machines.live_frame("card").unwrap();
+            frame.activity = vec![v1::Operation { id: "download qwen4".into(), eta_s, ..Default::default() }];
+            api.machines.stream_test_frame("card", frame);
+        };
+        let calcifer = &api.calcifer;
+        let (id, now) = (crate::RunId::mint([1; 12]), crate::store::now_ms() as f64);
+        let mut clock = crate::eta::Clock::new(None);
+        clock.quoted(crate::eta::Quoted { start_at: Some(now), finish_at: Some(now + 14_000.0), basis: v1::Basis::Measured, size: Default::default() });
+        clock.started(now);
+        crate::lock(&calcifer.live).entry(id.clone()).or_default().clock = Some(clock);
+        let progress = api::calcifer::Progress { stage: "waiting for qwen4 to download".into(), waiting_on: vec!["download qwen4".into()], at_ms: now as i64, ..Default::default() };
+        let left_s = || {
+            let live = crate::lock(&calcifer.live);
+            (live[&id].clock.as_ref().unwrap().estimate(crate::store::now_ms() as f64).map(|estimate| (estimate.left_ms / 1e3).round()), live[&id].progress.as_ref().unwrap().eta_s)
+        };
+        says(None);
+        calcifer.progress_waiting(&id, progress, None);
+        assert_eq!(left_s(), (None, None));
+        for (eta_s, left) in [(180, 194.0), (175, 189.0), (240, 254.0)] {
+            says(Some(eta_s));
+            calcifer.tick(&id, "card");
+            let (own, shown) = left_s();
+            assert!(own.is_some_and(|own| (own - left).abs() <= 1.0) && shown.is_some_and(|shown| shown > 180), "{own:?}, {shown:?} at {eta_s}");
+        }
+        api.down().await.unwrap();
+    });
+}
+
 /// An official rewriter's checkpoint is sent as its machine would find it (`resolve_official_plan`, whose test names the same), and one
 /// chosen on the box by the part that's read of it, so that its quote never counts the rest.
 #[test]

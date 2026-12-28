@@ -465,6 +465,8 @@ pub(crate) struct Clock {
     /// Bytes it moves now at a known rate, its own stage's or a segment's in it (`… / loading model`), on its machine's clock: when, and
     /// what they had left then. Its time left is at least that.
     moving: Option<(f64, f64)>,
+    /// Since when it only waits for its calls' downloads (`Progress::waiting_on`), on its machine's clock: nothing of its own time passes.
+    waits_since: Option<f64>,
 }
 
 impl Clock {
@@ -494,13 +496,19 @@ impl Clock {
             .map(|rate| (at, (progress.bytes_total - progress.bytes_done) as f64 / rate * 1000.0));
     }
 
-    /// It waits on downloads with `ms` left at `at`, on its machine's clock (cl-1205): its time left is at least theirs, as bytes it
-    /// moved itself were, and before it starts that is what it waits for.
-    pub(crate) fn waits(&mut self, at: f64, ms: f64) {
-        self.moving = Some((at, ms));
+    /// It waits on downloads with `ms` left `here`, on this computer's clock (cl-1205); none: nobody knows. That comes before all it has
+    /// left itself.
+    pub(crate) fn waits(&mut self, here: f64, ms: Option<f64>) {
+        self.moving = ms.map(|ms| (here - self.ahead.unwrap_or(0.0), ms));
         if self.started.is_none() {
-            self.fetching_ms = Some(ms);
+            self.fetching_ms = ms.or(self.fetching_ms);
         }
+    }
+
+    /// It stood still for `ms`, and goes on from where it was.
+    fn stood(&mut self, ms: f64) {
+        let since = [self.started.as_mut(), self.stage.as_mut().map(|(_, _, since)| since), self.steps.as_mut().map(|steps| &mut steps.last_at), self.parts.as_mut().map(|parts| &mut parts.since)];
+        since.into_iter().flatten().for_each(|since| *since += ms);
     }
 
     /// It waits for GPUs, `timed` when its machine can say for how long (cl-1247). Nothing of it moves, so while it can't, its time
@@ -515,8 +523,13 @@ impl Clock {
     }
 
     /// Whether its time left isn't known only because it waits for GPUs its machine can't time, or is paused.
-    pub(crate) fn gpus_unknown(&self) -> bool {
+    fn gpus_unknown(&self) -> bool {
         self.gpus_untimed || self.paused
+    }
+
+    /// Whether what it waits for is all that keeps its time left from being known: that, or a download nobody has timed yet.
+    pub(crate) fn wait_unknown(&self) -> bool {
+        self.gpus_unknown() || self.waits_since.is_some() && self.prior.is_some()
     }
 
     /// Its results take `ms` to come here once it ends.
@@ -554,6 +567,14 @@ impl Clock {
             self.fetching_ms = (progress.bytes_per_s.filter(|rate| *rate >= 1.0))
                 .map(|rate| progress.bytes_total.saturating_sub(progress.bytes_done) as f64 / rate * 1000.0);
             return;
+        }
+        // While its calls' downloads come it's where it was, and goes on from there (cl-1832).
+        if !progress.waiting_on.is_empty() {
+            self.waits_since.get_or_insert(at);
+            return;
+        }
+        if let Some(since) = self.waits_since.take() {
+            self.stood((at - since).max(0.0));
         }
         if progress.stage.is_empty() {
             return;
@@ -606,11 +627,19 @@ impl Clock {
     }
 
     /// What it has left at `now` (this computer's), as best known: never less than the bytes it moves now have left at their rate,
-    /// which alone, with nothing else known, are its time left at least (`bytes`, cl-921); none with no basis.
+    /// which alone, with nothing else known, are its time left at least (`bytes`, cl-921); none with no basis. While it only waits for
+    /// downloads, theirs and then its own; none as long as nobody knows theirs.
     pub(crate) fn estimate(&self, here: f64) -> Option<Estimate> {
         let now = here - self.ahead.unwrap_or(0.0);
         // Bytes still moving have a time left, even one they've all but used up (e2e 43175004564: the last 0.1 s of a download said none).
         let floor = self.moving.map(|(at, ms)| (ms - (now - at)).max(0.0) + self.result_ms);
+        if self.waits_since.is_some() {
+            let download = floor?;
+            return match self.estimated(here) {
+                Some(own) => Some(Estimate { left_ms: own.left_ms + download - self.result_ms, ..own }),
+                None => Some(Estimate { left_ms: download, confidence: 0.2, basis: EtaBasis::Bytes }),
+            };
+        }
         match (self.estimated(here), floor) {
             (Some(estimate), Some(floor)) if estimate.left_ms < floor => Some(Estimate { left_ms: floor, ..estimate }),
             (None, Some(floor)) => Some(Estimate { left_ms: floor, confidence: 0.2, basis: EtaBasis::Bytes }),
@@ -627,7 +656,7 @@ impl Clock {
 
     /// What it has left at `now` (this computer's) by what ran before it and its own steps; none with no basis.
     fn estimated(&self, here: f64) -> Option<Estimate> {
-        let now = here - self.ahead.unwrap_or(0.0);
+        let now = self.waits_since.unwrap_or(here - self.ahead.unwrap_or(0.0));
         let prior = self.prior.as_ref();
         // In parts, once one has ended: those left each as long as those that took, what's left of this one, then its tail. The whole
         // render, never one part's.
@@ -728,7 +757,10 @@ impl Clock {
             self.shown = None;
             return None;
         }
-        let estimate = self.estimate(now)?;
+        let Some(estimate) = self.estimate(now) else {
+            self.shown = None;
+            return None;
+        };
         let next = match self.shown {
             None => estimate.left_ms,
             Some((was, at)) => {
@@ -803,6 +835,39 @@ mod tests {
         assert_eq!(left("sampling", 2, 12, 2_221.4, 8_721.0), Some(22));
         assert_eq!(left("sampling", 3, 12, 2_221.1, 10_942.0), Some(20));
         assert_eq!(left("sampling", 12, 12, 2_228.3, 30_969.0), Some(0));
+    }
+
+    /// `character/find_in_video` by its record: of 54 s it waits 38 for Qwen4's download, 2 s after its start. Meanwhile its own 14 s stand
+    /// still and the download's come before them, as its machine says them anew (cl-1832).
+    #[test]
+    fn a_run_stands_still_while_it_only_waits_for_a_download() {
+        let phase = StageTook { name: "Looking".into(), ms: 13_000.0, steps: None };
+        let (whole, phases) = (Took { machine: "here".into(), width: 1, lead_ms: 14_000.0, ..Default::default() }, Took { machine: "here".into(), width: 1, lead_ms: 1_000.0, stages: vec![phase], ..Default::default() });
+        let report = |stage: &str, on: &[&str]| Progress { stage: stage.into(), waiting_on: on.iter().map(|on| (*on).into()).collect(), ..Default::default() };
+        for ran in [whole, phases] {
+            let mut clock = Clock::new(Prior::of(&[ran], "here", "", None));
+            clock.started(0.0);
+            clock.observe(&report("Looking", &[]), 1_000.0, 1_000.0);
+            let left = |clock: &Clock, at| clock.estimate(at).map(|estimate| estimate.left_ms);
+            assert_eq!(left(&clock, 2_000.0), Some(12_000.0));
+            clock.observe(&report("waiting for qwen4 to download", &["download qwen4"]), 2_000.0, 2_000.0);
+            clock.waits(2_000.0, None);
+            assert_eq!((clock.shown(3_000.0), clock.wait_unknown()), (None, true));
+            clock.waits(5_000.0, Some(20_000.0));
+            assert_eq!(left(&clock, 6_000.0), Some(31_000.0));
+            clock.waits(25_000.0, Some(15_000.0));
+            assert_eq!(left(&clock, 25_000.0), Some(27_000.0));
+            clock.observe(&report("Looking", &[]), 40_000.0, 40_000.0);
+            clock.moving(&report("Looking", &[]), 40_000.0);
+            assert_eq!((left(&clock, 40_000.0), left(&clock, 47_000.0)), (Some(12_000.0), Some(5_000.0)));
+        }
+        // Nothing like it has run: at least the download's.
+        let mut first = Clock::new(None);
+        first.started(0.0);
+        first.observe(&report("waiting for qwen4 to download", &["download qwen4"]), 2_000.0, 2_000.0);
+        first.waits(2_000.0, Some(38_000.0));
+        let least = first.estimate(3_000.0).unwrap();
+        assert_eq!((least.left_ms, least.basis), (37_000.0, EtaBasis::Bytes));
     }
 
     #[test]
