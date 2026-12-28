@@ -797,6 +797,16 @@ export class Client {
     return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}`, {}, undefined, write)
   }
 
+  /** Plays `film` for its timeline shot from now on until the shot changes or gets a newer film (cl-1845). */
+  chooseShotFilm(id: string, name: string, film: string, write: Write = {}): Promise<void> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`, {}, undefined, write)
+  }
+
+  /** Discards one timeline shot film (undoable via project history, cl-1845). */
+  discardShotFilm(id: string, name: string, film: string, write: Write = {}): Promise<void> {
+    return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`, {}, undefined, write)
+  }
+
   /** This version was looked at: it leaves the box's `unseen` in its project-owned activity journal (cl-928). No key: saying it twice is saying it once. */
   async seen(id: string, name: string, number: number, write: Write = {}): Promise<void> {
     await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}/seen`, { method: "POST" }, { once: write.once })

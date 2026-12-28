@@ -15,14 +15,18 @@ import {
   computeTimelineDiffChips,
   createDirectorClient,
   groupDirectorMessages,
+  humanizeDirectorCall,
+  isPreAcceptanceRefusal,
+  threadAcceptedMessage,
   type DirectorSendReply,
+  type DirectorThread,
   type DirectorTurnView,
   type TimelineDiffChip,
 } from "./directorClient"
 import {
-  addShotAndClip,
   parseVideoPlan,
   rateOf,
+  readyShotCount,
   shotColorIndex,
   shotDisplayLabel,
   type VideoPlanV2,
@@ -35,7 +39,6 @@ interface DisplayDirectorTurn extends DirectorTurnView {
   readonly status: "pending" | "done" | "failed"
   readonly error?: string
   readonly diffs?: readonly TimelineDiffChip[]
-  readonly fallbackLocal?: boolean
 }
 
 interface InFlightDirectorSend {
@@ -46,8 +49,8 @@ interface InFlightDirectorSend {
   done: boolean
   stopRequested?: boolean
   reply?: DirectorSendReply | null
+  recoveredThread?: DirectorThread | null
   derivedDiffs?: readonly TimelineDiffChip[]
-  fallbackLocal?: boolean
   error?: string
 }
 
@@ -114,7 +117,6 @@ export function VideoDirectorChat({
   const flightKey = projectId ? sendKey(projectId, view.id) : null
 
   const [turns, setTurns] = useState<DisplayDirectorTurn[]>([])
-  const [backendReady, setBackendReady] = useState<boolean | null>(null)
   const [remoteRunning, setRemoteRunning] = useState(false)
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null)
   const [stopping, setStopping] = useState(false)
@@ -132,6 +134,7 @@ export function VideoDirectorChat({
   const savedTimeline = valueIn(view, FIELD)
   const parsedPlan = useMemo(() => parseVideoPlan(savedTimeline), [savedTimeline])
   const plan: VideoPlanV2 | null = parsedPlan.invalid ? null : parsedPlan.plan
+  const films = view.asset?.films ?? []
 
   const draft = view.ui.directorDraft ?? ""
   const getDraftText = () => store.getById(view.id)?.ui.directorDraft ?? ""
@@ -157,7 +160,6 @@ export function VideoDirectorChat({
       readonly active_turn_id?: string | null
       readonly timeline_etag: string
     }) => {
-      setBackendReady(true)
       setTurns(hydrateTurns(thread.turns))
       setRemoteRunning(Boolean(thread.running))
       setActiveTurnId(thread.active_turn_id ?? null)
@@ -197,15 +199,11 @@ export function VideoDirectorChat({
     director
       .readThread(projectId, store.servedName(name), abort.signal)
       .then((thread) => {
-        if (abort.signal.aborted) return
-        if (!thread) {
-          setBackendReady(false)
-          return
-        }
+        if (abort.signal.aborted || !thread) return
         applyThreadSnapshot(thread)
       })
       .catch(() => {
-        if (!abort.signal.aborted) setBackendReady(false)
+        // Ignore transient load error on mount
       })
     return () => abort.abort()
   }, [applyThreadSnapshot, director, name, projectId, store])
@@ -223,10 +221,14 @@ export function VideoDirectorChat({
       if (!active.done) return
       setTrackedFlight((cur) => (cur === active ? null : cur))
       setStopping(false)
+      if (active.recoveredThread) {
+        applyThreadSnapshot(active.recoveredThread)
+        if (active.error) setSendError(active.error)
+        return
+      }
       if (active.error) {
         setSendError(active.error)
       } else if (active.reply) {
-        setBackendReady(true)
         const added = active.reply.turns_added.length > 0 ? active.reply.turns_added : [active.reply.turn]
         const mapped = added.map((t, idx) =>
           fromWireTurn(t, idx === added.length - 1 ? active.derivedDiffs : undefined),
@@ -237,22 +239,6 @@ export function VideoDirectorChat({
         })
         setRemoteRunning(false)
         setActiveTurnId(null)
-      } else if (active.fallbackLocal) {
-        setBackendReady(false)
-        setTurns((prev) => [
-          ...prev,
-          {
-            turn_id: active.id,
-            ord: prev.length + 1,
-            at_ms: active.startedAt,
-            user_text: active.userText,
-            answer_text:
-              "Node-scoped Qwen-4 Director endpoints (`cl-1846`) are not active on this Calcifer instance yet. You can add this beat directly onto the timeline below, or refine shots on the **Video** tab.",
-            timeline_committed: false,
-            status: "done",
-            fallbackLocal: true,
-          },
-        ])
       }
     }
     if (active.done) {
@@ -263,7 +249,7 @@ export function VideoDirectorChat({
     return () => {
       active.listeners.delete(onUpdate)
     }
-  }, [trackedFlight])
+  }, [applyThreadSnapshot, trackedFlight])
 
   // Poll `GET .../director` while Calcifer reports `running === true` (survives tab switches and reloads)
   const localInFlight = trackedFlight && !trackedFlight.done ? trackedFlight : undefined
@@ -304,7 +290,7 @@ export function VideoDirectorChat({
 
   const fps = plan ? rateOf(plan) : 24
   const shotCount = plan?.shots.length ?? 0
-  const readyCount = plan?.shots.filter((s) => Boolean(s.take)).length ?? 0
+  const readyCount = readyShotCount(plan, films)
   const draftCount = Math.max(0, shotCount - readyCount)
   const totalSeconds = plan ? plan.frames / fps : 0
 
@@ -331,30 +317,17 @@ export function VideoDirectorChat({
 
     const wirePasted = counted(pastedIn(rawPasted, lead, lead + text.length), text)
     const beforePlan = plan
+    const beforeTurnIds = new Set(turns.map((t) => t.turn_id))
     const nodeId = view.id
     const currentName = store.getById(nodeId)?.localName ?? name
 
-    setSendError(null)
-    store.setDirectorDraft(currentName, "", [])
-
     if (!projectId) {
-      setBackendReady(false)
-      setTurns((prev) => [
-        ...prev,
-        {
-          turn_id: `local-${Date.now()}`,
-          ord: prev.length + 1,
-          at_ms: Date.now(),
-          user_text: text,
-          answer_text:
-            "Node-scoped Qwen-4 Director endpoints (`cl-1846`) are not active on this Calcifer instance yet. You can add this beat directly onto the timeline below, or refine shots on the **Video** tab.",
-          timeline_committed: false,
-          status: "done",
-          fallbackLocal: true,
-        },
-      ])
+      setSendError("Open a project before messaging the Director.")
       return
     }
+
+    setSendError(null)
+    store.setDirectorDraft(currentName, "", [])
 
     const key = sendKey(projectId, nodeId)
     const flight: InFlightDirectorSend = {
@@ -410,33 +383,71 @@ export function VideoDirectorChat({
           flight.reply = reply
           flight.derivedDiffs = derivedDiffs
         } else {
+          // Route unavailable — Calcifer never accepted the message, so restore composer text cleanly
           store.setTabBadge(latestName, { chat: undefined })
-          flight.fallbackLocal = true
+          if (!(latestRec?.ui.directorDraft ?? "").trim()) {
+            store.setDirectorDraft(latestName, rawDraft, rawPasted)
+          }
+          flight.error = "Couldn't reach Director right now."
         }
         flight.done = true
         if (inFlightSends.get(key) === flight) inFlightSends.delete(key)
         notify()
       })
-      .catch((error) => {
+      .catch(async (error) => {
         const latestRec = store.getById(nodeId)
         const latestName = latestRec?.localName ?? currentName
-        store.setTabBadge(latestName, { chat: undefined })
         if (flight.stopRequested) {
+          store.setTabBadge(latestName, { chat: undefined })
           flight.done = true
           if (inFlightSends.get(key) === flight) inFlightSends.delete(key)
           notify()
           return
         }
-        // Restore unsent message text & pasted ranges back into composer if user hasn't typed a new draft
-        if (!(latestRec?.ui.directorDraft ?? "").trim()) {
-          store.setDirectorDraft(latestName, rawDraft, rawPasted)
+
+        // Only restore composer text if Calcifer never accepted the request (HTTP 4xx refusal,
+        // or confirmed absent in `GET .../director`). Never restore after a mid-stream disconnect
+        // once Calcifer already persisted the turn!
+        let shouldRestore = false
+        let acceptedThread: DirectorThread | null = null
+        if (isPreAcceptanceRefusal(error)) {
+          shouldRestore = true
+        } else {
+          try {
+            const refreshed = await director.readThread(projectId, store.servedName(latestName))
+            if (!refreshed) {
+              shouldRestore = true
+            } else if (threadAcceptedMessage(refreshed, beforeTurnIds, text)) {
+              acceptedThread = refreshed
+              shouldRestore = false
+            } else {
+              shouldRestore = true
+            }
+          } catch {
+            // Cannot reach Calcifer to confirm whether the turn was stored; avoid duplicating an accepted message.
+            shouldRestore = false
+          }
         }
-        const msg = error instanceof Error ? error.message : String(error)
-        flight.error = msg
+
+        const freshRec = store.getById(nodeId)
+        const freshName = freshRec?.localName ?? latestName
+        if (acceptedThread) {
+          flight.recoveredThread = acceptedThread
+          if (!acceptedThread.running) {
+            store.setTabBadge(freshName, { chat: undefined })
+          }
+        } else {
+          store.setTabBadge(freshName, { chat: undefined })
+          if (shouldRestore && !(freshRec?.ui.directorDraft ?? "").trim()) {
+            store.setDirectorDraft(freshName, rawDraft, rawPasted)
+          }
+          flight.error = error instanceof Error ? error.message : String(error)
+        }
+
         flight.done = true
         if (inFlightSends.get(key) === flight) inFlightSends.delete(key)
         if (flight.listeners.size === 0) {
-          say("Couldn't send Director message", error)
+          if (!acceptedThread) say("Couldn't send Director message", error)
         } else {
           notify()
         }
@@ -452,7 +463,7 @@ export function VideoDirectorChat({
       const res = await director.stopRun(projectId, store.servedName(name))
       if (!res) {
         if (activeFlight) activeFlight.stopRequested = false
-        say("Director stop endpoint is not active on this Calcifer instance yet.")
+        say("Couldn't stop Director right now.")
         setStopping(false)
         return
       }
@@ -481,13 +492,6 @@ export function VideoDirectorChat({
     }
   }
 
-  const addDraftAsShotLocally = (promptText: string) => {
-    if (!plan) return
-    const result = addShotAndClip(plan, { prompt: promptText, frames: Math.round(fps * 5) })
-    void store.setField(name, FIELD, result.plan)
-    store.setFocusTab(name, "video", result.shotId)
-  }
-
   const messageGroups = useMemo(() => groupDirectorMessages(turns), [turns])
   const showPendingFlight = Boolean(
     isLocalSending && localInFlight && !turns.some((t) => t.turn_id === localInFlight.id),
@@ -504,9 +508,9 @@ export function VideoDirectorChat({
     >
       <div className="director-bar">
         <div className="director-summary-pill">
-          <strong>Qwen-4 Director</strong>
+          <strong>Director</strong>
           <span>
-            {shotCount} {shotCount === 1 ? "shot" : "shots"} · {formatDuration(totalSeconds)} · {readyCount} ready · {draftCount} draft
+            {shotCount} {shotCount === 1 ? "shot" : "shots"} · {formatDuration(totalSeconds)} · {readyCount} ready · {draftCount} unrendered
           </span>
         </div>
         <div className="director-bar-actions">
@@ -526,20 +530,12 @@ export function VideoDirectorChat({
         </div>
       </div>
 
-      {backendReady === false && turns.length === 0 && (
-        <div className="director-status-banner">
-          <span>
-            Node-scoped Director chat ready for <code>cl-1846</code> backend. Draft your brief here or create shots directly on the timeline.
-          </span>
-        </div>
-      )}
-
       <div ref={listRef} className="director-log" role="log" aria-label="Director conversation">
         {messageGroups.length === 0 && !showPendingFlight && !showRemoteRunning && (
           <div className="director-empty">
             <p>Describe your scene, beats, or edits for <strong>{view.localName}</strong>.</p>
             <p className="muted">
-              Type <code>&lt;</code> to mention characters, images, videos, audio tracks, or <code>&lt;segN:t&gt;</code> shots. Timeline edits cost $0 GPU and are 1-click undoable.
+              Type <code>&lt;</code> to mention characters, pictures, videos, audio tracks, or shots. Timeline edits are instant and undoable.
             </p>
           </div>
         )}
@@ -550,7 +546,6 @@ export function VideoDirectorChat({
           const hasFooterActions = Boolean(
             allDiffs.length > 0 || (historyEntry && group.undoKey) || group.timelineCommitted,
           )
-          const fallbackStep = group.steps.find((s) => s.fallbackLocal && s.user_text)
           const groupStatus = group.steps.some((s) => s.status === "pending")
             ? "pending"
             : group.steps[group.steps.length - 1]?.status ?? "done"
@@ -566,10 +561,13 @@ export function VideoDirectorChat({
                 {group.steps.map((step) => (
                   <div key={step.turn_id} className="director-step">
                     {step.calls && step.calls.length > 0 && (
-                      <div className="director-diffs" aria-label="Director tool calls">
+                      <div className="director-diffs" aria-label="Director actions">
                         {step.calls.map((call) => (
-                          <span key={call.id} className="director-diff-chip diff-updated">
-                            {call.name}
+                          <span
+                            key={call.id}
+                            className={`director-diff-chip ${call.failed ? "diff-removed" : "diff-updated"}`}
+                          >
+                            {humanizeDirectorCall(call)}
                           </span>
                         ))}
                       </div>
@@ -620,18 +618,6 @@ export function VideoDirectorChat({
                     )}
                   </div>
                 )}
-
-                {fallbackStep && (
-                  <div className="director-fallback-actions">
-                    <button
-                      type="button"
-                      className="tb"
-                      onClick={() => addDraftAsShotLocally(fallbackStep.user_text)}
-                    >
-                      + Add as Shot on V1
-                    </button>
-                  </div>
-                )}
               </div>
             </article>
           )
@@ -645,7 +631,7 @@ export function VideoDirectorChat({
             <div className="director-answer">
               <p className="director-note director-running-note" role="status">
                 <span className="tab-badge-dot working" aria-hidden />
-                {stopping ? "Stopping Director run…" : "Planning timeline with Qwen-4…"}
+                {stopping ? "Stopping…" : "Planning timeline…"}
               </p>
             </div>
           </article>
@@ -656,7 +642,7 @@ export function VideoDirectorChat({
             <div className="director-answer">
               <p className="director-note director-running-note" role="status">
                 <span className="tab-badge-dot working" aria-hidden />
-                {stopping ? "Stopping Director run…" : "Qwen-4 Director is working…"}
+                {stopping ? "Stopping…" : "Director is working…"}
               </p>
             </div>
           </article>

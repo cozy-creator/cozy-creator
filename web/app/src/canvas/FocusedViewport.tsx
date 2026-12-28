@@ -221,10 +221,26 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
             ) : null
           })()}
           {warnings.length > 0 && (
-            <button type="button" className="iconb warned focus-warning-pill" aria-label="Warnings" aria-expanded={Boolean(view.ui.warned)} title={noHash(warnings.join("\n"))} onClick={() => store.patchUi(name, { warned: !view.ui.warned })}>
-              <Icon name="warning" />
-              <span>{warningLabel}</span>
-            </button>
+            <span className="focus-warning-wrap">
+              <button
+                type="button"
+                className="iconb warned focus-warning-pill"
+                aria-label="Warnings"
+                aria-expanded={Boolean(view.ui.warned)}
+                title={noHash(warnings.join("\n"))}
+                onClick={() => store.patchUi(name, { warned: !view.ui.warned })}
+              >
+                <Icon name="warning" />
+                <span>{warningLabel}</span>
+              </button>
+              {!view.ui.warned && (
+                <div className="focus-warning-tooltip" role="tooltip">
+                  {warnings.map((warning) => (
+                    <p key={warning}>{noHash(warning)}</p>
+                  ))}
+                </div>
+              )}
+            </span>
           )}
         </div>
         {video && (

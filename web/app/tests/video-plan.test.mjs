@@ -51,26 +51,32 @@ const {
   addAudioTrackDrop,
   addEditSourceDrop,
   addShotAndClip,
-  allShotTakes,
+  canonicalPlanJson,
   clipsForShot,
   computeLaneLayout,
   digestOf,
+  filmsForShot,
   findFirstUncoveredGap,
   findSnapFrame,
+  formatDurationClean,
   initialPlanV2,
   isEditShot,
   makeIndependentShot,
   moveKeyframe,
+  orphanedFilms,
   parseShotFrameRef,
   parseVideoPlan,
   pinKeyframe,
+  playingFilmForShot,
   rateOf,
   razorSplitAtFrame,
   razorSplitClip,
+  readyShotCount,
   removeClip,
   removeKeyframe,
   removeShot,
-  selectShotTake,
+  shotDisplayLabel,
+  shotsNeedingRender,
   sourceFrames,
   timelineExtentFrames,
   trimClip,
@@ -82,6 +88,9 @@ const {
   directorEndpoint,
   directorStopEndpoint,
   groupDirectorMessages,
+  humanizeDirectorCall,
+  isPreAcceptanceRefusal,
+  threadAcceptedMessage,
 } = await import("../src/canvas/timeline/directorClient.ts")
 const {
   computeCausalLayout,
@@ -501,41 +510,91 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
     assert.deepEqual(findFirstUncoveredGap(gapped), [120, 180])
   })
 
-  it("lists both active take and take_history (deduplicated) and switches takes losslessly", () => {
-    const t1 = { take_id: "t1", video_sha256: `sha256:${"1".repeat(64)}`, model_frames: 122, input_digest: `sha256:${SHA1}` }
-    const t2 = { take_id: "t2", video_sha256: `sha256:${"2".repeat(64)}`, model_frames: 122, input_digest: `sha256:${SHA1}` }
-    const t3 = { take_id: "t3", video_sha256: `sha256:${"3".repeat(64)}`, model_frames: 122, input_digest: `sha256:${SHA1}` }
-
-    const { plan: base, shotId } = addShotAndClip(initialPlanV2(), { frames: 120, prompt: "Hero" })
-    const twoTakePlan = {
-      ...base,
-      shots: [{ ...base.shots[0], take: t2, take_history: [t1] }],
+  it("resolves finished shot films from asset.films (plays, suits, offset, orphans, render counts) and formats plain labels", () => {
+    const f1 = {
+      id: "film-1",
+      shot: "seg1",
+      number: 1,
+      plays: true,
+      suits: true,
+      offset: 22,
+      holds: 120,
+      frames: 120,
+      main: { output: "video", path: "/v1/files/f1.mp4", sha256: "1".repeat(64), field: "video", frames: 142, fps: 24 },
     }
-    assert.deepEqual(
-      allShotTakes(twoTakePlan.shots[0]).map((t) => t.take_id),
-      ["t2", "t1"],
-    )
+    const f2 = {
+      id: "film-2",
+      shot: "seg2",
+      number: 2,
+      plays: true,
+      suits: false,
+      offset: 0,
+      holds: 120,
+      frames: 120,
+      main: { output: "video", path: "/v1/files/f2.mp4", sha256: "2".repeat(64), field: "video", frames: 120, fps: 24 },
+    }
+    const orphan = {
+      id: "film-3",
+      shot: "removed_shot",
+      number: 3,
+      offset: 0,
+      holds: 120,
+      frames: 120,
+      main: { output: "video", path: "/v1/files/f3.mp4", sha256: "3".repeat(64), field: "video", frames: 120, fps: 24 },
+    }
 
-    // Lossless switch T2 -> T1 -> T2
-    const switchedTo1 = selectShotTake(twoTakePlan, shotId, "t1")
-    assert.equal(switchedTo1.shots[0].take?.take_id, "t1")
-    assert.deepEqual(
-      switchedTo1.shots[0].take_history?.map((t) => t.take_id),
-      ["t2"],
-    )
-    const switchedBackTo2 = selectShotTake(switchedTo1, shotId, "t2")
-    assert.equal(switchedBackTo2.shots[0].take?.take_id, "t2")
-    assert.deepEqual(
-      switchedBackTo2.shots[0].take_history?.map((t) => t.take_id),
-      ["t1"],
-    )
+    const s1 = addShotAndClip(initialPlanV2(), { frames: 120, prompt: "Shot 1" })
+    const s2 = addShotAndClip(s1.plan, { frames: 120, prompt: "Shot 2" })
+    const s3 = addShotAndClip(s2.plan, { frames: 120, prompt: "Shot 3" })
+    const allFilms = [f1, f2, orphan]
 
-    // 3-take shot deduplicates if active take was also repeated in history
-    const threeTakeShot = { ...base.shots[0], take: t3, take_history: [t1, t2, t3] }
-    assert.deepEqual(
-      allShotTakes(threeTakeShot).map((t) => t.take_id),
-      ["t3", "t2", "t1"],
+    assert.equal(playingFilmForShot(allFilms, "seg1")?.id, "film-1")
+    assert.equal(playingFilmForShot(allFilms, "seg1")?.offset, 22)
+    assert.equal(playingFilmForShot(allFilms, "seg2")?.suits, false)
+    assert.equal(playingFilmForShot(allFilms, "seg3"), undefined)
+    assert.deepEqual(filmsForShot(allFilms, "seg1").map((f) => f.id), ["film-1"])
+    assert.deepEqual(orphanedFilms(s3.plan, allFilms).map((f) => f.id), ["film-3"])
+
+    // Only seg1 has plays && suits; seg2 (stale) and seg3 (unrendered) need rendering
+    assert.equal(readyShotCount(s3.plan, allFilms), 1)
+    assert.deepEqual(shotsNeedingRender(s3.plan, allFilms).map((s) => s.id), ["seg2", "seg3"])
+
+    // Canonical plan JSON matches across key order / undefined fields to prevent phantom Undo on no-op drops
+    const copyReordered = {
+      clips: s3.plan.clips,
+      shots: s3.plan.shots.map((s) => ({ prompt: s.prompt, frames: s.frames, id: s.id, label: s.label, color: s.color, continue_from: undefined })),
+      frames: s3.plan.frames,
+      fps: { den: 1, num: 24 },
+      version: 2,
+    }
+    assert.equal(canonicalPlanJson(s3.plan), canonicalPlanJson(copyReordered))
+
+    // Plain human formatting: no ugly `long__p1` or `5.0s (120f)`
+    assert.equal(shotDisplayLabel({ id: "long__p1", frames: 120, prompt: "" }), "Shot 1")
+    assert.equal(shotDisplayLabel({ id: "seg2", frames: 120, prompt: "" }), "Shot 2")
+    assert.equal(formatDurationClean(5.0), "5 s")
+    assert.equal(formatDurationClean(7.5), "7.5 s")
+
+    // Director helpers: pre-acceptance 4xx refusal vs mid-stream persisted turn + plain call descriptions
+    assert.equal(humanizeDirectorCall({ name: "edit_video_timeline", did: "Updated Shot 2 script" }), "Updated Shot 2 script")
+    assert.equal(humanizeDirectorCall({ name: "edit_video_timeline" }), "Updated timeline")
+    assert.equal(
+      threadAcceptedMessage(
+        { running: false, turns: [{ turn_id: "t1", ord: 1, at_ms: 1, user_text: "Add rain", answer_text: "", timeline_committed: false }] },
+        new Set(),
+        "Add rain",
+      ),
+      true,
     )
+    assert.equal(
+      threadAcceptedMessage(
+        { running: false, turns: [{ turn_id: "t0", ord: 1, at_ms: 1, user_text: "Old", answer_text: "Ok", timeline_committed: false }] },
+        new Set(["t0"]),
+        "Add rain",
+      ),
+      false,
+    )
+    assert.equal(isPreAcceptanceRefusal(new Error("network drop")), false)
   })
 
   it("enforces Calcifer Timeline::validate_detailed() invariants on removeClip, makeIndependentShot, trimClip & media drops", () => {
@@ -586,8 +645,7 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
       `quantized frame must be < ${detachedShot.frames}`,
     )
 
-    // 3. trimClip shrinks keyframes, repairs downstream continue_from & cross-shot refs, and drops short takes on extend
-    const take120 = { take_id: "t120", video_sha256: `sha256:${"4".repeat(64)}`, model_frames: 120, input_digest: `sha256:${SHA1}` }
+    // 3. trimClip shrinks keyframes, repairs downstream continue_from & cross-shot refs, and never touches external films
     const baseTrim = {
       version: 2,
       fps: { num: 24, den: 1 },
@@ -601,7 +659,6 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
             { image: "<Start>", at_s: 0 },
             { image: "<Late>", at_s: 4.5 },
           ],
-          take: take120,
         },
         {
           id: "seg2",
@@ -636,7 +693,7 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
     assert.equal(tooShort.plan.shots[0].frames, 16)
     assert.equal(tooShort.plan.shots[1].continue_from, null)
 
-    // Extending seg1 beyond take.model_frames clears short take (`short_shot_take`)
+    // Extending seg1 updates frames cleanly without writing shot.take / take_history
     const standalone = {
       ...baseTrim,
       frames: 120,
@@ -645,7 +702,8 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
     }
     const extended = trimClip(standalone, "c1", "end", 24)
     assert.equal(extended.plan.shots[0].frames, 144)
-    assert.equal(extended.plan.shots[0].take, null)
+    assert.equal("take" in extended.plan.shots[0], false)
+    assert.equal("take_history" in extended.plan.shots[0], false)
     assert.equal(extended.plan.frames, 144)
 
     // 4. Edit Source 1:1 invariants: razorSplitClip + pinKeyframe blocked; 2nd video/audio drops never collide
@@ -959,7 +1017,7 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
     assert.ok(contEdge.d.startsWith("M ") && contEdge.d.includes(" C "))
     assert.ok(refEdge.x1 < refEdge.x2, "cross-wave edge flows left-to-right")
 
-    // Cycle fallback column: acyclic Wave 0 preserved, cycle shots grouped in `⚠ Cycle`, downstream shot trailing
+    // Cycle fallback column: acyclic Wave 0 preserved, Tarjan SCC loop in `Loop 1`, downstream shot in `Blocked`
     const cyclicPlan = {
       version: 2,
       fps: { num: 24, den: 1 },
@@ -995,14 +1053,19 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
     }
     const cyclicLayout = computeCausalLayout(cyclicPlan)
     assert.ok(cyclicLayout.cycle)
+    assert.equal(cyclicLayout.loops.length, 1)
     assert.equal(cyclicLayout.nodes.length, 4)
     assert.equal(cyclicLayout.columns.length, 3)
     assert.equal(cyclicLayout.columns[0].isCycle, false)
     assert.deepEqual(cyclicLayout.columns[0].shotIds, ["seg1"])
     assert.equal(cyclicLayout.columns[1].isCycle, true)
-    assert.equal(cyclicLayout.columns[1].title, "⚠ Cycle")
+    assert.equal(cyclicLayout.columns[1].title, "Loop 1")
     assert.deepEqual(cyclicLayout.columns[1].shotIds, ["seg2", "seg3"])
+    assert.equal(cyclicLayout.columns[2].title, "Blocked")
+    assert.equal(cyclicLayout.columns[2].isCycle, false)
     assert.deepEqual(cyclicLayout.columns[2].shotIds, ["seg4"])
+    assert.equal(cyclicLayout.nodeByShotId.get("seg4")?.inCycle, false)
+    assert.equal(cyclicLayout.nodeByShotId.get("seg4")?.blockedByCycle, true)
     const redEdges = cyclicLayout.edges.filter((e) => e.isCycle)
     assert.equal(redEdges.length, 2)
   })

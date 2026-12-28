@@ -1,4 +1,5 @@
-import { type CSSProperties, useId, useMemo, useState } from "react"
+import { type CSSProperties, type KeyboardEvent, useId, useMemo, useRef, useState } from "react"
+import type { ShotFilm } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { Thumb } from "../Media"
 import { computeCausalLayout, type CausalEdgeLayout } from "./causalLayout"
@@ -11,15 +12,15 @@ import {
   type DependencyGraph,
 } from "./timelineGraph"
 import {
-  digestOf,
+  formatDurationClean,
   isEditShot,
   MIN_RECOMMENDED_SHOT_FRAMES,
+  playingFilmForShot,
   rateOf,
   shotById,
   shotColorIndex,
   shotDisplayLabel,
   type ShotBuildStatus,
-  type SourceTake,
   type VideoPlanV2,
 } from "./videoPlan"
 
@@ -27,7 +28,7 @@ export interface CausalGraphViewProps {
   readonly plan: VideoPlanV2
   readonly graph: DependencyGraph
   readonly cycle: CycleDiagnostics | null
-  readonly available: readonly SourceTake[]
+  readonly films: readonly ShotFilm[]
   readonly statusByShot: ReadonlyMap<string, ShotBuildStatus>
   readonly waitingMap: ReadonlyMap<string, readonly string[]>
   readonly selectedShotId: string | null
@@ -44,7 +45,13 @@ export interface CausalGraphViewProps {
   readonly onBreakEdge: (edge: DepEdge) => void
 }
 
-function statusPillLabel(status: ShotBuildStatus, blockers: readonly string[], plan: VideoPlanV2): string {
+function statusPillLabel(
+  status: ShotBuildStatus,
+  blockers: readonly string[],
+  plan: VideoPlanV2,
+  blockedByCycle: boolean,
+): string {
+  if (blockedByCycle) return "Blocked by loop"
   if (blockers.length > 0) {
     if (blockers.length === 1) {
       const target = shotById(plan, blockers[0]!)
@@ -56,7 +63,7 @@ function statusPillLabel(status: ShotBuildStatus, blockers: readonly string[], p
     case "ready":
       return "Ready"
     case "stale":
-      return "Stale"
+      return "Made for earlier words"
     case "rendering":
       return "Rendering"
     case "queued":
@@ -72,17 +79,17 @@ function statusPillLabel(status: ShotBuildStatus, blockers: readonly string[], p
 }
 
 /**
- * Causal / Generation-Order View (`cl-1847`, Owner decision 2026-12-28):
+ * Causal / Generation-Order View (`cl-1847`):
  * - Strictly 1 card per Shot (collapsed across Razor-split slices with clickable editorial slice pills).
- * - Deterministic Wave columns left-to-right (`Wave 0`, `Wave 1`, ..., plus highlighted `⚠ Cycle` fallback).
+ * - Deterministic Wave columns left-to-right (`Wave 0`, `Wave 1`, ..., distinct Tarjan SCC `Loop 1`, `Loop 2`
+ *   groups, plus a dedicated `Blocked` column for acyclic shots waiting downstream of a loop).
  * - Directed SVG Bezier edges (solid teal `continue_from`, dashed blue/cyan frame refs & pinned keyframes,
- *   red clickable cycle edges) with upstream-chain / downstream-blast-radius hover & select highlighting.
+ *   red clickable intra-SCC loop edges) with full keyboard navigation and accessibility.
  */
 export function CausalGraphView({
   plan,
   graph,
-  cycle,
-  available,
+  films,
   statusByShot,
   waitingMap,
   selectedShotId,
@@ -100,6 +107,7 @@ export function CausalGraphView({
 }: CausalGraphViewProps) {
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null)
   const [cycleMenuEdge, setCycleMenuEdge] = useState<CausalEdgeLayout | null>(null)
+  const cardRefs = useRef<Map<string, HTMLElement>>(new Map())
   const markerUid = useId()
   const continueMarkerId = `${markerUid}-continue`
   const refMarkerId = `${markerUid}-ref`
@@ -110,15 +118,9 @@ export function CausalGraphView({
   const fps = rateOf(plan)
   const layout = useMemo(() => computeCausalLayout(plan, graph), [plan, graph])
 
-  const takeByDigest = useMemo(() => {
-    const map = new Map<string, SourceTake>()
-    for (const src of available) map.set(digestOf(src.file), src)
-    return map
-  }, [available])
-
   const activeShotId = hoveredShotId ?? selectedShotId
 
-  // Full upstream chain (teal) and full downstream blast radius (amber) around `activeShotId`
+  // Full upstream chain (teal) and full downstream impact (amber) around `activeShotId`
   const highlight = useMemo(() => {
     if (!activeShotId) return null
     const up = upstreamShots(graph, activeShotId)
@@ -129,6 +131,83 @@ export function CausalGraphView({
     const hasChain = upAll.size > 0 || downAll.size > 0
     return { activeShotId, upAll, downAll, related, hasChain }
   }, [activeShotId, graph])
+
+  const focusShotCard = (shotId: string) => {
+    const el = cardRefs.current.get(shotId)
+    if (el) {
+      el.focus()
+      el.scrollIntoView({ block: "nearest", inline: "nearest" })
+    }
+  }
+
+  const handleCardKeyDown = (
+    ev: KeyboardEvent<HTMLElement>,
+    shotId: string,
+    waveIndex: number,
+    rowIndex: number,
+  ) => {
+    // Only handle card-level keys when the card itself is focused (let inner buttons work normally)
+    if (ev.target !== ev.currentTarget) return
+
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault()
+      ev.stopPropagation()
+      onSelectShot(shotId)
+      return
+    }
+
+    const col = layout.columns[waveIndex]
+    if (!col) return
+
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault()
+      ev.stopPropagation()
+      const nextId = col.shotIds[Math.min(col.shotIds.length - 1, rowIndex + 1)]
+      if (nextId && nextId !== shotId) focusShotCard(nextId)
+      return
+    }
+    if (ev.key === "ArrowUp") {
+      ev.preventDefault()
+      ev.stopPropagation()
+      const prevId = col.shotIds[Math.max(0, rowIndex - 1)]
+      if (prevId && prevId !== shotId) focusShotCard(prevId)
+      return
+    }
+    if (ev.key === "ArrowRight") {
+      ev.preventDefault()
+      ev.stopPropagation()
+      const nextCol = layout.columns[waveIndex + 1]
+      if (nextCol && nextCol.shotIds.length > 0) {
+        const targetId = nextCol.shotIds[Math.min(rowIndex, nextCol.shotIds.length - 1)]
+        if (targetId) focusShotCard(targetId)
+      }
+      return
+    }
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault()
+      ev.stopPropagation()
+      const prevCol = layout.columns[waveIndex - 1]
+      if (prevCol && prevCol.shotIds.length > 0) {
+        const targetId = prevCol.shotIds[Math.min(rowIndex, prevCol.shotIds.length - 1)]
+        if (targetId) focusShotCard(targetId)
+      }
+      return
+    }
+    if (ev.key === "Home") {
+      ev.preventDefault()
+      ev.stopPropagation()
+      const firstId = layout.columns[0]?.shotIds[0]
+      if (firstId) focusShotCard(firstId)
+      return
+    }
+    if (ev.key === "End") {
+      ev.preventDefault()
+      ev.stopPropagation()
+      const lastCol = layout.columns[layout.columns.length - 1]
+      const lastId = lastCol?.shotIds[lastCol.shotIds.length - 1]
+      if (lastId) focusShotCard(lastId)
+    }
+  }
 
   if (plan.shots.length === 0) {
     return (
@@ -157,33 +236,41 @@ export function CausalGraphView({
         onSelectShot(null)
       }}
     >
-      {cycle && (
+      {layout.loops.length > 0 && (
         <div
           className="causal-cycle-banner"
           role="alert"
           onClick={(e) => e.stopPropagation()}
         >
-          <div className="causal-cycle-summary">
-            <strong>⚠ Dependency cycle:</strong>{" "}
-            <span>
-              {cycle.cycleShots
-                .map((id) => shotDisplayLabel(shotById(plan, id) ?? { id, frames: 1, prompt: "" }))
-                .join(" → ")}
-            </span>
-          </div>
-          <div className="causal-cycle-actions">
-            {cycle.participatingEdges.map((edge) => (
-              <button
-                key={edge.id}
-                type="button"
-                className="tb causal-break-btn"
-                onClick={() => {
-                  onBreakEdge(edge)
-                  setCycleMenuEdge(null)
-                }}
-              >
-                Unlink: {describeDependencyEdge(plan, edge)}
-              </button>
+          <div className="causal-cycle-loops">
+            {layout.loops.map((loop) => (
+              <div key={loop.index} className="causal-cycle-loop-row">
+                <div className="causal-cycle-summary">
+                  <strong>
+                    ⚠ Loop {loop.index}:
+                  </strong>{" "}
+                  <span>
+                    {loop.shotIds
+                      .map((id) => shotDisplayLabel(shotById(plan, id) ?? { id, frames: 1, prompt: "" }))
+                      .join(", ")}
+                  </span>
+                </div>
+                <div className="causal-cycle-actions">
+                  {loop.edges.map((edge) => (
+                    <button
+                      key={edge.id}
+                      type="button"
+                      className="tb causal-break-btn"
+                      onClick={() => {
+                        onBreakEdge(edge)
+                        setCycleMenuEdge(null)
+                      }}
+                    >
+                      Unlink: {describeDependencyEdge(plan, edge)}
+                    </button>
+                  ))}
+                </div>
+              </div>
             ))}
           </div>
         </div>
@@ -198,10 +285,11 @@ export function CausalGraphView({
           {layout.columns.map((col) => (
             <div
               key={`${col.index}:${col.title}`}
-              className={`causal-wave-col${col.isCycle ? " is-cycle" : ""}`}
+              className={`causal-wave-col${col.isCycle ? " is-cycle" : ""}${col.isBlocked ? " is-blocked" : ""}`}
               style={{ left: col.x - 10, width: col.width + 20, height: layout.height - 12 }}
               data-wave-index={col.index}
               data-cycle-col={col.isCycle || undefined}
+              data-blocked-col={col.isBlocked || undefined}
             >
               <div className="causal-wave-head">
                 <strong>{col.title}</strong>
@@ -389,7 +477,7 @@ export function CausalGraphView({
                 type="button"
                 className={`causal-edge-badge ${toneClass}${isDimmed ? " dimmed" : ""}`}
                 style={{ left: e.midX, top: e.midY }}
-                title={e.isCycle ? `Cycle edge — click to unlink` : describeDependencyEdge(plan, e.edge)}
+                title={e.isCycle ? "Loop link — click to unlink" : describeDependencyEdge(plan, e.edge)}
                 onPointerEnter={() => setHoveredEdgeId(e.id)}
                 onPointerLeave={() => setHoveredEdgeId((cur) => (cur === e.id ? null : cur))}
                 onClick={(ev) => {
@@ -406,12 +494,12 @@ export function CausalGraphView({
             )
           })}
 
-          {/* Inline Break-Cycle Popover when clicking a red cycle edge */}
+          {/* Inline Break-Loop Popover when clicking a red loop edge */}
           {cycleMenuEdge && (
             <div
               className="dep-cycle-popover causal-cycle-popover canvas-control"
               role="dialog"
-              aria-label="Break dependency cycle edge"
+              aria-label="Break dependency loop link"
               style={{
                 left: Math.max(8, Math.min(Math.max(8, layout.width - 308), cycleMenuEdge.midX - 144)),
                 top: Math.max(8, Math.min(Math.max(8, layout.height - 140), cycleMenuEdge.midY + 14)),
@@ -419,7 +507,7 @@ export function CausalGraphView({
               onClick={(ev) => ev.stopPropagation()}
             >
               <div className="dep-cycle-head">
-                <strong>Break cycle edge</strong>
+                <strong>Unlink loop</strong>
                 <button type="button" className="iconb" aria-label="Close" onClick={() => setCycleMenuEdge(null)}>
                   ×
                 </button>
@@ -437,7 +525,7 @@ export function CausalGraphView({
             </div>
           )}
 
-          {/* Compact Shot Cards (1 node per Shot across all Razor splits) */}
+          {/* Compact Shot Cards (1 keyboard-focusable node per Shot across all Razor splits) */}
           {layout.nodes.map((node) => {
             const { shot, slices } = node
             const colorIdx = shotColorIndex(plan, shot.id)
@@ -451,8 +539,8 @@ export function CausalGraphView({
               highlight?.hasChain && !node.inCycle && !highlight.related.has(shot.id),
             )
             const isShort = shot.frames < MIN_RECOMMENDED_SHOT_FRAMES
-            const durationS = (shot.frames / fps).toFixed(1)
-            const takeSrc = shot.take ? takeByDigest.get(shot.take.video_sha256) : undefined
+            const durationText = formatDurationClean(shot.frames / fps)
+            const playingFilm = playingFilmForShot(films, shot.id)
             const editLocked = isEditShot(plan, shot.id)
             const canContinue = shot.frames >= 22 && !editLocked
             const continueTitle = editLocked
@@ -460,10 +548,19 @@ export function CausalGraphView({
               : shot.frames < 22
                 ? "Shot must be at least 22 frames to continue motion"
                 : `Add a new shot continuing motion from ${shotDisplayLabel(shot)}`
+            const statusText = statusPillLabel(status, blockers, plan, node.blockedByCycle)
 
             return (
               <article
                 key={shot.id}
+                ref={(el) => {
+                  if (el) cardRefs.current.set(shot.id, el)
+                  else cardRefs.current.delete(shot.id)
+                }}
+                tabIndex={0}
+                role="button"
+                aria-pressed={isSelected}
+                aria-label={`${shotDisplayLabel(shot)}, ${durationText}, ${statusText}`}
                 className={[
                   "causal-card",
                   isSelected && "selected",
@@ -471,6 +568,7 @@ export function CausalGraphView({
                   isUpstream && "is-upstream",
                   isDownstream && (blastRadiusMode ? "is-blast" : "is-downstream"),
                   node.inCycle && "in-cycle",
+                  node.blockedByCycle && "is-blocked",
                   isDimmed && "dimmed",
                 ]
                   .filter(Boolean)
@@ -488,6 +586,7 @@ export function CausalGraphView({
                 data-wave-index={node.waveIndex}
                 onPointerEnter={() => onHoverShot(shot.id)}
                 onPointerLeave={() => onHoverShot(null)}
+                onKeyDown={(ev) => handleCardKeyDown(ev, shot.id, node.waveIndex, node.rowIndex)}
                 onClick={(ev) => {
                   ev.stopPropagation()
                   onSelectShot(shot.id)
@@ -498,24 +597,24 @@ export function CausalGraphView({
                     {shotDisplayLabel(shot)}
                   </span>
                   <span className={`causal-card-dur${isShort ? " warn" : ""}`}>
-                    {durationS}s
+                    {durationText}
                   </span>
                   <span
-                    className={`causal-status-pill status-${blockers.length > 0 ? "waiting" : status}`}
-                    title={statusPillLabel(status, blockers, plan)}
+                    className={`causal-status-pill status-${node.blockedByCycle || blockers.length > 0 ? "waiting" : status}`}
+                    title={statusText}
                   >
-                    {statusPillLabel(status, blockers, plan)}
+                    {statusText}
                   </span>
                 </div>
 
                 <div className="causal-card-body">
-                  {takeSrc && (
+                  {playingFilm && (
                     <div className="causal-card-thumb" aria-hidden>
-                      <Thumb sha256={takeSrc.file.sha256} cardWidth={112} exact />
+                      <Thumb sha256={playingFilm.main.sha256} cardWidth={112} exact />
                     </div>
                   )}
                   <p className={`causal-card-prompt${shot.prompt.trim() ? "" : " empty"}`}>
-                    {shot.prompt.trim() || "No script yet — click to write prompt…"}
+                    {shot.prompt.trim() || "No script yet — click to write…"}
                   </p>
                 </div>
 
@@ -532,6 +631,7 @@ export function CausalGraphView({
                         type="button"
                         className="causal-slice-pill"
                         title={`Switch to Timeline at ${slice.pillLabel}`}
+                        onKeyDown={(ev) => ev.stopPropagation()}
                         onClick={(ev) => {
                           ev.stopPropagation()
                           onJumpToSlice(shot.id, slice.clipId, slice.at)
@@ -549,6 +649,7 @@ export function CausalGraphView({
                     className="tb causal-action-btn"
                     disabled={!canContinue}
                     title={continueTitle}
+                    onKeyDown={(ev) => ev.stopPropagation()}
                     onClick={(ev) => {
                       ev.stopPropagation()
                       onContinueShot(shot.id)
@@ -563,8 +664,8 @@ export function CausalGraphView({
                     title={
                       !shot.prompt.trim()
                         ? "Add a script before rendering"
-                        : shot.take
-                          ? `Regenerate ${shotDisplayLabel(shot)} (highlights downstream blast radius)`
+                        : playingFilm
+                          ? `Regenerate ${shotDisplayLabel(shot)}`
                           : `Render ${shotDisplayLabel(shot)}`
                     }
                     onMouseEnter={() => {
@@ -572,12 +673,13 @@ export function CausalGraphView({
                       onHoverRender(true)
                     }}
                     onMouseLeave={() => onHoverRender(false)}
+                    onKeyDown={(ev) => ev.stopPropagation()}
                     onClick={(ev) => {
                       ev.stopPropagation()
                       onRenderShot(shot.id)
                     }}
                   >
-                    {shot.take ? "↻ Regenerate" : "▶ Render"}
+                    {playingFilm ? "↻ Regenerate" : "▶ Render"}
                   </button>
                 </div>
               </article>

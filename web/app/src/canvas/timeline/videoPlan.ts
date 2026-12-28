@@ -1,4 +1,4 @@
-import type { MainFile } from "../../api/calcifer"
+import type { MainFile, ShotFilm } from "../../api/calcifer"
 import { FPS, framePointOf, framePointToken, framesIn, rolePrefixOf, stripRolePrefix } from "../ranges"
 import { hexOf } from "../shown"
 
@@ -37,19 +37,7 @@ export interface ContinueFrom {
   out_frame?: number | null
 }
 
-export interface ShotTake {
-  take_id: string
-  run_id?: string | null
-  video_sha256: string
-  latents_sha256?: string | null
-  model_frames: number
-  content_offset_frames?: number
-  latents_carry_frames?: 0 | 22 | 39 | 56
-  input_digest: string
-  seed?: number | null
-}
-
-/** One concrete <= 15 s MiniMax-H3 invocation (`cl-1845`). */
+/** One concrete <= 15 s generative video shot (`cl-1845`). Films live on `asset.films`, never inside the plan. */
 export interface Shot {
   id: string
   label?: string | null
@@ -65,8 +53,6 @@ export interface Shot {
   seed?: number | null
   quality?: string | null
   turbo?: boolean | null
-  take?: ShotTake | null
-  take_history?: ShotTake[]
 }
 
 /** One editorial placement of a slice `[in, out)` of a `Shot` on `V1` or `V2`. */
@@ -131,7 +117,6 @@ export const MAX_DRAWN_SHOT_FRAMES = 360
 export const MIN_RECOMMENDED_SHOT_FRAMES = 120
 export const DEFAULT_SHOT_FRAMES = 120
 export const MAX_KEYFRAMES_PER_SHOT = 16
-export const MAX_TAKE_HISTORY = 16
 export const MAX_AUDIO_LANES = 4
 export const SHOT_PALETTE_SIZE = 8
 
@@ -439,11 +424,40 @@ export function shotColorIndex(plan: VideoPlanV2, shotId: string): number {
   return index % SHOT_PALETTE_SIZE
 }
 
+/** Format a duration in clean human seconds (e.g. `5 s`, `7.5 s`, never `5.0s (120f)`). */
+export function formatDurationClean(seconds: number): string {
+  const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0)
+  const rounded = Math.round(safe * 10) / 10
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} s`
+}
+
+/** Canonical key-sorted JSON serialization ignoring `undefined` properties, for exact no-op commit checks. */
+export function canonicalPlanJson(value: unknown): string {
+  const normalize = (v: unknown): unknown => {
+    if (v === null || v === undefined) return null
+    if (Array.isArray(v)) return v.map(normalize)
+    if (typeof v === "object") {
+      const out: Record<string, unknown> = {}
+      for (const key of Object.keys(v as Record<string, unknown>).sort()) {
+        const child = (v as Record<string, unknown>)[key]
+        if (child !== undefined) out[key] = normalize(child)
+      }
+      return out
+    }
+    return v
+  }
+  return JSON.stringify(normalize(value))
+}
+
 export function shotDisplayLabel(shot: Shot, index = 0): string {
   const trimmed = shot.label?.trim()
   if (trimmed) return trimmed
   const segMatch = /^seg(\d+)$/i.exec(shot.id)
   if (segMatch) return `Shot ${segMatch[1]}`
+  const partMatch = /^.+__p(\d+)$/i.exec(shot.id)
+  if (partMatch) return `Shot ${partMatch[1]}`
+  const shotMatch = /^shot[_-]?(\d+)$/i.exec(shot.id)
+  if (shotMatch) return `Shot ${shotMatch[1]}`
   return shot.id || `Shot ${index + 1}`
 }
 
@@ -513,48 +527,46 @@ export function isEditShot(plan: VideoPlanV2, shotId: string): boolean {
   )
 }
 
-/** Return active `shot.take` + prior `shot.take_history` (newest prior first), deduplicated by `take_id` / `video_sha256`. */
-export function allShotTakes(shot: Shot): ShotTake[] {
-  const out: ShotTake[] = []
-  const seenIds = new Set<string>()
-  const seenShas = new Set<string>()
-  const push = (t: ShotTake | null | undefined) => {
-    if (!t) return
-    if (seenIds.has(t.take_id) || seenShas.has(t.video_sha256)) return
-    seenIds.add(t.take_id)
-    seenShas.add(t.video_sha256)
-    out.push(t)
-  }
-  push(shot.take)
-  for (let i = (shot.take_history?.length ?? 0) - 1; i >= 0; i--) {
-    push(shot.take_history![i])
-  }
-  return out
+/** True when `film` carries a playable video file held by Calcifer. */
+export function isPlayableShotFilm(film: ShotFilm | undefined): film is ShotFilm & { readonly main: MainFile } {
+  return Boolean(film?.main && film.main.path && !film.main.absent && film.main.sha256)
 }
 
-/** Losslessly switch `shot.take` to `takeId`, moving the displaced active take into `take_history`. */
-export function selectShotTake(plan: VideoPlanV2, shotId: string, takeId: string): VideoPlanV2 {
-  const target = shotById(plan, shotId)
-  if (!target || target.take?.take_id === takeId) return plan
-  const history = target.take_history ?? []
-  const chosen = history.find((t) => t.take_id === takeId)
-  if (!chosen) return plan
-  const nextHistory = history.filter((t) => t.take_id !== chosen.take_id)
-  if (
-    target.take &&
-    !nextHistory.some((t) => t.take_id === target.take!.take_id || t.video_sha256 === target.take!.video_sha256)
-  ) {
-    nextHistory.push(target.take)
-  }
-  const capped = nextHistory.length > MAX_TAKE_HISTORY ? nextHistory.slice(nextHistory.length - MAX_TAKE_HISTORY) : nextHistory
-  return {
-    ...plan,
-    shots: plan.shots.map((s) =>
-      s.id === target.id
-        ? { ...s, take: chosen, take_history: capped.length ? capped : undefined }
-        : s,
-    ),
-  }
+/** Return all Calcifer `ShotFilm`s belonging to `shotId`, preserving server order (playing film first). */
+export function filmsForShot(films: readonly ShotFilm[] | undefined, shotId: string): ShotFilm[] {
+  if (!films?.length) return []
+  const key = shotNameKey(shotId)
+  return films.filter((film) => shotNameKey(film.shot) === key)
+}
+
+/** Return the playing `ShotFilm` for `shotId` (`plays === true` with a playable file), if any. */
+export function playingFilmForShot(
+  films: readonly ShotFilm[] | undefined,
+  shotId: string,
+): (ShotFilm & { readonly main: MainFile }) | undefined {
+  const match = filmsForShot(films, shotId).find((film) => Boolean(film.plays))
+  return isPlayableShotFilm(match) ? match : undefined
+}
+
+/** Films whose shot is no longer present in `plan.shots` (surfaced with Delete so rendered work is never hidden). */
+export function orphanedFilms(plan: VideoPlanV2, films: readonly ShotFilm[] | undefined): ShotFilm[] {
+  if (!films?.length) return []
+  const liveKeys = new Set(plan.shots.map((s) => shotNameKey(s.id)))
+  return films.filter((film) => !liveKeys.has(shotNameKey(film.shot)))
+}
+
+/** Shots that do NOT yet have a playing film matching what the shot currently says (`plays && suits`). */
+export function shotsNeedingRender(plan: VideoPlanV2, films: readonly ShotFilm[] | undefined): Shot[] {
+  return plan.shots.filter((shot) => {
+    const playing = filmsForShot(films, shot.id).find((film) => Boolean(film.plays))
+    return !(playing && playing.suits)
+  })
+}
+
+/** Count of shots in `plan` with an up-to-date playing film (`plays && suits`). */
+export function readyShotCount(plan: VideoPlanV2 | null | undefined, films: readonly ShotFilm[] | undefined): number {
+  if (!plan) return 0
+  return plan.shots.length - shotsNeedingRender(plan, films).length
 }
 
 /** Compute the strict 1:1 time-aligned multi-track lane stack (`cl-1847` §2.2). */
@@ -570,8 +582,8 @@ export function computeLaneLayout(
   const defs: Array<{ id: LaneMetrics["id"]; label: string; sublabel?: string; height: number; visible: boolean }> = [
     { id: "ruler", label: "", height: RULER_HEIGHT, visible: true },
     { id: "arcs", label: "", height: ARC_LANE_HEIGHT, visible: true },
-    { id: "V2", label: "V2", sublabel: "Cutaway", height: showV2 ? V2_LANE_HEIGHT : 0, visible: showV2 },
-    { id: "V1", label: "V1", sublabel: "Generate", height: V1_LANE_HEIGHT, visible: true },
+    { id: "V2", label: "V2", sublabel: "Overlay", height: showV2 ? V2_LANE_HEIGHT : 0, visible: showV2 },
+    { id: "V1", label: "Video", height: V1_LANE_HEIGHT, visible: true },
     {
       id: "edit_source",
       label: "Edit",
@@ -830,8 +842,6 @@ export function makeIndependentShot(
     continue_from: target.in === 0 ? parent.continue_from ?? null : null,
     refs: parent.refs ? parent.refs.map((r) => ({ ...r })) : undefined,
     keyframes: dedupedKeyframes.length ? dedupedKeyframes : undefined,
-    take: null,
-    take_history: undefined,
   }
   const newClip: TimelineClip = {
     ...target,
@@ -1074,7 +1084,7 @@ function clampMentionToShotFrames(mention: string, shotKey: string, maxFrames: n
  * - V1 Edit Shots stay strictly inside their `EditSourceClip` 1:1; Generate Shots never cross Edit Source boundaries.
  * - Shrinking `shot.frames` prunes out-of-range `keyframes`, repairs/clears downstream `continue_from`, and clamps
  *   downstream cross-shot `<segN:t>` refs across `refs`, `keyframes`, and `prompt`.
- * - Extending `shot.frames` drops any `take` / `take_history` shorter than `newLen` (`short_shot_take`).
+ * - Never discards a shot's rendered films (films are owned by Calcifer on `asset.films`).
  * - Recomputes `plan.frames` tightly to actual timeline extent.
  */
 export function trimClip(
@@ -1154,14 +1164,6 @@ export function trimClip(
     if (nextShotObj.keyframes?.length) {
       const keptKfs = nextShotObj.keyframes.filter((kf) => Math.round(kf.at_s * fps) < newFrames)
       nextShotObj = { ...nextShotObj, keyframes: keptKfs.length ? keptKfs : undefined }
-    }
-    // Drop takes shorter than extended shot frames (`short_shot_take`)
-    if (nextShotObj.take && nextShotObj.take.model_frames < newFrames) {
-      nextShotObj = { ...nextShotObj, take: null }
-    }
-    if (nextShotObj.take_history?.length) {
-      const keptHist = nextShotObj.take_history.filter((t) => t.model_frames >= newFrames)
-      nextShotObj = { ...nextShotObj, take_history: keptHist.length ? keptHist : undefined }
     }
   }
 

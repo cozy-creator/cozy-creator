@@ -154,10 +154,10 @@ export function ReferenceTray({
       onDragLeave={() => setDropActive(false)}
       onDrop={handleDrop}
     >
-      <span className="ref-tray-label">Reference Tray</span>
+      <span className="ref-tray-label">References</span>
       <div className="ref-tray-chips">
         {refs.length === 0 && (
-          <span className="ref-tray-empty">Drop &lt;Character&gt;, &lt;Image&gt;, loose &lt;Video&gt;, or scrub-pinned &lt;segN:t&gt; frame</span>
+          <span className="ref-tray-empty">Drop a character, image, video, or frame reference</span>
         )}
         {refs.map((ref, idx) => {
           const chip = resolveRefChip(plan, assetName, store, ref)
@@ -208,7 +208,7 @@ export function ReferenceTray({
             aria-expanded={pickerOpen}
             onClick={() => setPickerOpen((open) => !open)}
           >
-            + Add ref
+            + Add reference
           </button>
           {pickerOpen && (
             <div className="ref-picker-popover canvas-control" role="menu" aria-label="Add reference">

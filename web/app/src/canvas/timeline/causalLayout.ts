@@ -1,9 +1,11 @@
-// Pure deterministic Wave layout, editorial slice summaries, and SVG Bezier edge derivation
-// for the Causal / Generation-Order View (`cl-1847` Owner decision 2026-12-28).
+// Pure deterministic Wave layout, Tarjan SCC loop grouping, editorial slice summaries, and SVG
+// Bezier edge derivation for the Causal / Generation-Order View (`cl-1847`).
 import {
   buildDependencyGraph,
+  findCyclicSccs,
   topoSchedule,
   type CycleDiagnostics,
+  type CyclicScc,
   type DepEdge,
   type DepEdgeKind,
   type DependencyGraph,
@@ -41,7 +43,12 @@ export interface CausalNodeLayout {
   readonly shot: Shot
   readonly waveIndex: number
   readonly rowIndex: number
+  /** True iff this shot can reach itself (belongs to a cyclic SCC of size >= 2 or has a self-loop). */
   readonly inCycle: boolean
+  /** 1-based loop group index when `inCycle` is true, else `null`. */
+  readonly loopIndex: number | null
+  /** True iff acyclic and waiting downstream of a cyclic SCC. */
+  readonly blockedByCycle: boolean
   readonly x: number
   readonly y: number
   readonly width: number
@@ -55,6 +62,7 @@ export interface CausalWaveColumn {
   readonly title: string
   readonly subtitle: string
   readonly isCycle: boolean
+  readonly isBlocked?: boolean
   readonly x: number
   readonly width: number
   readonly shotIds: readonly string[]
@@ -66,6 +74,7 @@ export interface CausalEdgeLayout {
   readonly fromShot: string
   readonly toShot: string
   readonly kind: DepEdgeKind
+  /** True iff BOTH `fromShot` and `toShot` belong to the SAME cyclic SCC. */
   readonly isCycle: boolean
   readonly badge: string
   readonly x1: number
@@ -82,6 +91,8 @@ export interface CausalGraphLayout {
   readonly nodes: readonly CausalNodeLayout[]
   readonly nodeByShotId: ReadonlyMap<string, CausalNodeLayout>
   readonly edges: readonly CausalEdgeLayout[]
+  /** Every distinct cyclic strongly connected component (`Loop 1`, `Loop 2`, ...). */
+  readonly loops: readonly CyclicScc[]
   readonly cycle: CycleDiagnostics | null
   readonly width: number
   readonly height: number
@@ -163,11 +174,14 @@ function compareKeys(a: readonly [number, string], b: readonly [number, string])
 
 /**
  * Compute deterministic left-to-right Wave columns + Shot card coordinates + SVG Bezier edge
- * geometry for the Causal / Generation-Order View.
+ * geometry for the Causal / Generation-Order View using exact Tarjan Strongly Connected Components:
  * - Strictly 1 node per `Shot` (Razor-split clips collapse into slice pills on the Shot card).
- * - Parallelizable shots share a wave column (`Wave 0`, `Wave 1`, ...).
- * - If a cycle exists, acyclic upstream waves stay intact, cycle shots group in a highlighted
- *   `⚠ Cycle` column, and any downstream-of-cycle shots follow cleanly to the right.
+ * - Parallelizable acyclic shots share a wave column (`Wave 0`, `Wave 1`, ...).
+ * - A shot has `inCycle === true` iff it can reach itself (SCC size >= 2 or self-loop).
+ * - Each distinct cyclic SCC gets its own loop column (`Loop 1`, `Loop 2`, ...).
+ * - An edge has `isCycle === true` iff BOTH `fromShot` and `toShot` belong to the SAME cyclic SCC.
+ * - Acyclic shots that only wait downstream of a cyclic SCC are NOT `inCycle`, their incoming
+ *   edges are NOT red, and they appear to the right in a dedicated `"Blocked"` column.
  */
 export function computeCausalLayout(
   plan: VideoPlanV2,
@@ -180,6 +194,7 @@ export function computeCausalLayout(
       nodes: [],
       nodeByShotId: new Map(),
       edges: [],
+      loops: [],
       cycle: null,
       width: 0,
       height: 0,
@@ -187,16 +202,23 @@ export function computeCausalLayout(
   }
 
   const schedule = topoSchedule(plan, graph)
+  const scc = findCyclicSccs(plan, graph)
   const sortKeys = shotEditorialSortKey(plan)
   const cmp = (a: string, b: string) =>
     compareKeys(sortKeys.get(a) ?? [Number.MAX_SAFE_INTEGER, a], sortKeys.get(b) ?? [Number.MAX_SAFE_INTEGER, b])
 
-  const rawColumns: Array<{ shotIds: string[]; isCycle: boolean; title: string; subtitle: string }> = []
-  const cycleShotSet = new Set<string>()
-  const cycleEdgeIds = new Set<string>()
-  const cycle: CycleDiagnostics | null = schedule.ok ? null : schedule.cycle
+  const rawColumns: Array<{
+    shotIds: string[]
+    isCycle: boolean
+    isBlocked?: boolean
+    title: string
+    subtitle: string
+  }> = []
 
-  if (schedule.ok) {
+  const loopIndexByShot = new Map<string, number>()
+  const blockedShotSet = new Set<string>()
+
+  if (scc.cyclicSccs.length === 0 && schedule.ok) {
     schedule.waves.forEach((waveIds, idx) => {
       rawColumns.push({
         shotIds: [...waveIds],
@@ -206,105 +228,83 @@ export function computeCausalLayout(
       })
     })
   } else {
-    for (const id of schedule.cycle.cycleShots) cycleShotSet.add(id)
-    for (const edge of schedule.cycle.participatingEdges) cycleEdgeIds.add(edge.id)
+    // 1. Place all unblocked acyclic SCCs into their exact topological Wave columns (`Wave 0`, `Wave 1`, ...)
+    const waveDepthByScc = new Map<number, number>()
+    const wavesByDepth = new Map<number, string[]>()
 
-    // Peel all acyclic leading waves via Kahn's algorithm
-    const inDegree = new Map<string, number>()
-    const downstream = new Map<string, Set<string>>()
-    const uniqueArcs = new Set<string>()
-    for (const id of graph.shotIds) {
-      inDegree.set(id, 0)
-      downstream.set(id, new Set())
-    }
-    for (const edge of graph.edges) {
-      const arcKey = `${edge.fromShot}\u0000${edge.toShot}`
-      if (uniqueArcs.has(arcKey)) continue
-      uniqueArcs.add(arcKey)
-      inDegree.set(edge.toShot, (inDegree.get(edge.toShot) ?? 0) + 1)
-      downstream.get(edge.fromShot)?.add(edge.toShot)
+    for (let i = 0; i < scc.sccs.length; i++) {
+      if (scc.isCyclicScc[i] || scc.blockedByCycle[i]) continue
+      let depth = 0
+      for (const pred of scc.predecessors[i]!) {
+        const predDepth = waveDepthByScc.get(pred)
+        if (predDepth !== undefined) depth = Math.max(depth, predDepth + 1)
+      }
+      waveDepthByScc.set(i, depth)
+      const list = wavesByDepth.get(depth) ?? []
+      for (const id of scc.sccs[i]!) list.push(id)
+      wavesByDepth.set(depth, list)
     }
 
-    const placed = new Set<string>()
-    let wave = [...inDegree.entries()]
-      .filter(([, deg]) => deg === 0)
-      .map(([id]) => id)
-      .sort(cmp)
-    let waveNum = 0
-    while (wave.length > 0) {
-      const nextWave: string[] = []
-      for (const u of wave) placed.add(u)
-      for (const u of wave) {
-        for (const v of downstream.get(u) ?? []) {
-          const nextDeg = Math.max(0, (inDegree.get(v) ?? 0) - 1)
-          inDegree.set(v, nextDeg)
-          if (nextDeg === 0) nextWave.push(v)
+    const sortedDepths = [...wavesByDepth.keys()].sort((a, b) => a - b)
+    for (const depth of sortedDepths) {
+      const waveIds = wavesByDepth.get(depth)!.sort(cmp)
+      rawColumns.push({
+        shotIds: waveIds,
+        isCycle: false,
+        title: `Wave ${depth}`,
+        subtitle: waveIds.length > 1 ? `${waveIds.length} parallel` : "1 shot",
+      })
+    }
+
+    // 2. Place each distinct cyclic SCC in its own dedicated loop column (`Loop 1`, `Loop 2`, ...)
+    for (const loop of scc.cyclicSccs) {
+      for (const id of loop.shotIds) loopIndexByShot.set(id, loop.index)
+      rawColumns.push({
+        shotIds: [...loop.shotIds],
+        isCycle: true,
+        title: `Loop ${loop.index}`,
+        subtitle: `${loop.shotIds.length} ${loop.shotIds.length === 1 ? "self-loop" : "in loop"}`,
+      })
+    }
+
+    // 3. Place all acyclic shots waiting downstream of a cyclic SCC in a dedicated `"Blocked"` column
+    const blockedDepthByScc = new Map<number, number>()
+    const blockedShotPairs: Array<{ readonly id: string; readonly depth: number }> = []
+    for (let i = 0; i < scc.sccs.length; i++) {
+      if (!scc.blockedByCycle[i]) continue
+      let depth = 0
+      for (const pred of scc.predecessors[i]!) {
+        if (scc.blockedByCycle[pred]) {
+          depth = Math.max(depth, (blockedDepthByScc.get(pred) ?? 0) + 1)
         }
       }
+      blockedDepthByScc.set(i, depth)
+      for (const id of scc.sccs[i]!) {
+        blockedShotSet.add(id)
+        blockedShotPairs.push({ id, depth })
+      }
+    }
+    if (blockedShotPairs.length > 0) {
+      blockedShotPairs.sort((a, b) => a.depth - b.depth || cmp(a.id, b.id))
+      const blockedIds = blockedShotPairs.map((p) => p.id)
       rawColumns.push({
-        shotIds: wave,
+        shotIds: blockedIds,
         isCycle: false,
-        title: `Wave ${waveNum}`,
-        subtitle: wave.length > 1 ? `${wave.length} parallel` : "1 shot",
+        isBlocked: true,
+        title: "Blocked",
+        subtitle: blockedIds.length === 1 ? "Waits on loop" : `${blockedIds.length} waiting on loop`,
       })
-      waveNum += 1
-      nextWave.sort(cmp)
-      wave = nextWave
-    }
-
-    // Group participating cycle shots into the highlighted `⚠ Cycle` fallback column
-    const cycleGroup = [...cycleShotSet].filter((id) => !placed.has(id)).sort(cmp)
-    const cycleColIndex = rawColumns.length
-    rawColumns.push({
-      shotIds: cycleGroup,
-      isCycle: true,
-      title: "⚠ Cycle",
-      subtitle: `${cycleGroup.length} in cycle`,
-    })
-    for (const u of cycleGroup) {
-      placed.add(u)
-      for (const v of downstream.get(u) ?? []) {
-        inDegree.set(v, Math.max(0, (inDegree.get(v) ?? 0) - 1))
-      }
-    }
-
-    // Peel any acyclic shots strictly downstream of the cycle into trailing columns
-    let trailingWave = graph.shotIds
-      .filter((id) => !placed.has(id) && (inDegree.get(id) ?? 0) === 0)
-      .sort(cmp)
-    while (trailingWave.length > 0) {
-      const nextWave: string[] = []
-      for (const u of trailingWave) placed.add(u)
-      for (const u of trailingWave) {
-        for (const v of downstream.get(u) ?? []) {
-          const nextDeg = Math.max(0, (inDegree.get(v) ?? 0) - 1)
-          inDegree.set(v, nextDeg)
-          if (nextDeg === 0 && !placed.has(v)) nextWave.push(v)
-        }
-      }
-      rawColumns.push({
-        shotIds: trailingWave,
-        isCycle: false,
-        title: `Wave ${waveNum + 1}`,
-        subtitle: trailingWave.length > 1 ? `${trailingWave.length} blocked` : "Blocked by cycle",
-      })
-      waveNum += 1
-      nextWave.sort(cmp)
-      trailingWave = nextWave
-    }
-
-    // If a second disjoint cycle also exists, place remaining unplaced shots inside the `⚠ Cycle` column
-    const leftover = graph.shotIds.filter((id) => !placed.has(id)).sort(cmp)
-    if (leftover.length > 0) {
-      const cycleCol = rawColumns[cycleColIndex]!
-      for (const id of leftover) {
-        cycleShotSet.add(id)
-        cycleCol.shotIds.push(id)
-      }
-      cycleCol.shotIds.sort(cmp)
-      cycleCol.subtitle = `${cycleCol.shotIds.length} in cycle`
     }
   }
+
+  // Build CycleDiagnostics covering all cyclic SCCs when any loop exists
+  const cycle: CycleDiagnostics | null =
+    scc.cyclicSccs.length > 0
+      ? {
+          cycleShots: scc.cyclicSccs.flatMap((l) => l.shotIds),
+          participatingEdges: scc.cyclicSccs.flatMap((l) => l.edges),
+        }
+      : null
 
   // Assign deterministic coordinates for every column and every Shot node
   const columns: CausalWaveColumn[] = []
@@ -319,6 +319,7 @@ export function computeCausalLayout(
       title: col.title,
       subtitle: col.subtitle,
       isCycle: col.isCycle,
+      ...(col.isBlocked ? { isBlocked: true } : {}),
       x,
       width: CAUSAL_CARD_WIDTH,
       shotIds: col.shotIds,
@@ -329,12 +330,15 @@ export function computeCausalLayout(
       if (!shot) return
       const y = CAUSAL_PAD_Y + rowIndex * (CAUSAL_CARD_HEIGHT + CAUSAL_ROW_GAP)
       const { slices, headerSummary } = summarizeEditorialSlices(plan, shot.id)
+      const loopIndex = loopIndexByShot.get(shot.id) ?? null
       const node: CausalNodeLayout = {
         shotId: shot.id,
         shot,
         waveIndex: colIndex,
         rowIndex,
-        inCycle: cycleShotSet.has(shot.id),
+        inCycle: loopIndex !== null,
+        loopIndex,
+        blockedByCycle: blockedShotSet.has(shot.id),
         x,
         y,
         width: CAUSAL_CARD_WIDTH,
@@ -375,7 +379,7 @@ export function computeCausalLayout(
     columns.length * CAUSAL_CARD_WIDTH +
     Math.max(0, columns.length - 1) * CAUSAL_COL_GAP +
     CAUSAL_PAD_X
-  let sameColCounter = 0
+  const sameColCounters = new Map<number, number>()
   let backEdgeCounter = 0
 
   for (const edge of graph.edges) {
@@ -390,7 +394,10 @@ export function computeCausalLayout(
 
     const y1 = portY(fromNode, outIdx, outList.length)
     const y2 = portY(toNode, inIdx, inList.length)
-    const isCycle = cycleEdgeIds.has(edge.id) || (fromNode.inCycle && toNode.inCycle)
+    const fromScc = scc.sccOf.get(edge.fromShot)
+    const toScc = scc.sccOf.get(edge.toShot)
+    // Red iff BOTH ends belong to the SAME cyclic SCC!
+    const isCycle = fromScc !== undefined && fromScc === toScc && Boolean(scc.isCyclicScc[fromScc])
     const badge = formatCausalEdgeBadge(edge)
 
     let x1: number
@@ -427,11 +434,12 @@ export function computeCausalLayout(
         midY = (y1 + y2) / 2
       }
     } else if (fromNode.waveIndex === toNode.waveIndex) {
-      // Same-column edge (cycle members or self-loop): route cleanly along right gutter
+      // Same-column edge (cycle members, self-loop, or blocked chain inside Blocked column): route cleanly along right gutter
+      const colCounter = sameColCounters.get(fromNode.waveIndex) ?? 0
+      sameColCounters.set(fromNode.waveIndex, colCounter + 1)
       x1 = fromNode.x + fromNode.width
       x2 = toNode.x + toNode.width
-      const loopX = x1 + 48 + sameColCounter * 18
-      sameColCounter += 1
+      const loopX = x1 + 40 + colCounter * 16
       maxRight = Math.max(maxRight, loopX + 40)
       if (fromNode.shotId === toNode.shotId) {
         const topY = y1 - 24
@@ -478,6 +486,7 @@ export function computeCausalLayout(
     nodes,
     nodeByShotId,
     edges,
+    loops: scc.cyclicSccs,
     cycle,
     width: Math.max(360, Math.ceil(maxRight)),
     height: Math.max(220, Math.ceil(maxBottom + CAUSAL_PAD_X + 12)),

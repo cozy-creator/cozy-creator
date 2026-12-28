@@ -323,3 +323,45 @@ export function computeTimelineDiffChips(
 
   return chips
 }
+
+/** True when `error` is a pre-acceptance HTTP 4xx refusal before Calcifer stored the user turn. */
+export function isPreAcceptanceRefusal(error: unknown): boolean {
+  return error instanceof ApiError && error.status >= 400 && error.status < 500
+}
+
+/**
+ * True when `thread` read back from `GET .../director` shows Calcifer already accepted the sent message
+ * (either the director is currently running or a new turn matching `sentText` was persisted).
+ */
+export function threadAcceptedMessage(
+  thread: Pick<DirectorThread, "running" | "turns">,
+  beforeTurnIds: ReadonlySet<string>,
+  sentText: string,
+): boolean {
+  if (thread.running) return true
+  const trimmed = sentText.trim()
+  return thread.turns.some(
+    (t) => !beforeTurnIds.has(t.turn_id) && t.user_text.trim() === trimmed,
+  )
+}
+
+/** Plain-language label for a Director tool step (prefers Calcifer's `call.did` over raw function names). */
+export function humanizeDirectorCall(call: { readonly name: string; readonly did?: string }): string {
+  const did = call.did?.trim()
+  if (did) return did
+  switch (call.name) {
+    case "edit_video_timeline":
+      return "Updated timeline"
+    case "read_video_timeline":
+      return "Read timeline"
+    case "list_boxes":
+      return "Checked project boxes"
+    case "read_box":
+      return "Checked box details"
+    default:
+      return call.name
+        .replace(/[_-]+/g, " ")
+        .trim()
+        .replace(/^\w/, (c) => c.toUpperCase())
+  }
+}

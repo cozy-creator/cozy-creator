@@ -170,9 +170,11 @@
   display: none;
 }
 
+/* Stable top player height so selecting, dragging, dropping, or deselecting a clip causes exact 0px vertical lane shift */
 .video-workspace > .focus-viewer {
-  flex: 1 1 220px;
-  min-height: 180px;
+  flex: 0 0 clamp(210px, 34vh, 360px);
+  height: clamp(210px, 34vh, 360px);
+  min-height: 190px;
 }
 
 .tl-stage-empty {
@@ -203,9 +205,110 @@
 }
 
 .video-plan {
-  flex: 0 1 auto;
-  max-height: 58vh;
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tl-render-note {
+  flex: none;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--ood) 12%, var(--panel));
+  color: var(--ink);
+  font: 500 12.5px / 1.35 var(--sans);
+}
+
+.tl-orphan-films {
+  flex: none;
+  max-height: 160px;
   overflow-y: auto;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--well);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tl-orphan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font: 600 12.5px var(--sans);
+  color: var(--mute);
+}
+
+.tl-orphan-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tl-orphan-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: var(--card);
+}
+
+.tl-orphan-thumb {
+  width: 44px;
+  height: 26px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--stage);
+  flex: none;
+}
+
+.tl-orphan-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.tl-orphan-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 11.5px;
+  color: var(--mute);
+}
+
+.tl-orphan-meta strong {
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.tl-orphan-del {
+  min-height: 24px !important;
+  padding: 2px 8px !important;
+  font-size: 11.5px !important;
+}
+
+/* Tracks region anchored directly under .tl-bar: keeps V2 + V1 (198px) 100% visible even during drag, scrolls cleanly if Edit/Audio stack taller */
+.tl-tracks-pane {
+  flex: 0 0 auto;
+  min-height: 152px;
+  max-height: max(224px, 50%);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tl-bottom-pane {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
 }
 
 .video-plan-invalid {
@@ -260,8 +363,10 @@
 /* Synchronized multi-track grid */
 .tl-v2-scroll {
   position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-x: auto;
-  overflow-y: hidden;
+  overflow-y: auto;
   background: var(--well);
 }
 
@@ -558,7 +663,20 @@
   inset: 0;
   border-radius: 5px;
   overflow: hidden;
-  opacity: 0.42;
+  opacity: 0.82;
+  pointer-events: none;
+}
+
+.tl-v2-strip::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(8, 10, 14, 0.82) 0%,
+    rgba(8, 10, 14, 0.56) 52%,
+    rgba(8, 10, 14, 0.84) 100%
+  );
   pointer-events: none;
 }
 
@@ -573,6 +691,33 @@
   overflow: hidden;
   pointer-events: none;
 }
+
+.tl-v2-clip.has-strip .tl-v2-clip-title {
+  color: #f8fafc;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95), 0 0 6px rgba(0, 0, 0, 0.75);
+}
+
+.tl-v2-clip.has-strip .tl-v2-clip-dur {
+  color: #e2e8f0;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
+}
+
+.tl-v2-clip.has-strip .tl-v2-clip-prompt {
+  color: #f1f5f9;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95), 0 0 6px rgba(0, 0, 0, 0.72);
+}
+
+.tl-v2-stale-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ood) 24%, rgba(14, 15, 18, 0.85));
+  border: 1px solid color-mix(in srgb, var(--ood) 65%, transparent);
+  color: #fde68a;
+  font: 600 10px / 1.25 var(--sans);
+  white-space: nowrap;
+}
+
+.tl-v2-status-dot.status-stale { background: var(--ood); }
 
 .tl-v2-clip-head {
   display: flex;
@@ -1065,6 +1210,31 @@
   color: var(--state-unseen);
 }
 
+.shot-status-pill.status-stale {
+  background: color-mix(in srgb, var(--ood) 18%, var(--well));
+  color: var(--ood);
+}
+
+.shot-films-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.shot-film-num {
+  padding: 2px 7px;
+  border-radius: var(--round);
+  background: var(--well);
+  color: var(--mute);
+  font: 600 12px var(--mono);
+}
+
+.shot-film-del-btn {
+  min-height: 28px !important;
+  padding: 2px 8px !important;
+  font-size: 12px !important;
+}
+
 .shot-wait-jump {
   border: 0;
   padding: 0;
@@ -1403,19 +1573,31 @@
 }
 
 .pin-frame-popover {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  right: 0;
-  z-index: 30;
-  width: 300px;
+  position: fixed;
+  z-index: 100;
+  width: 312px;
+  overflow-y: auto;
   padding: 10px;
   border: 1px solid var(--line2);
   border-radius: var(--round2);
   background: var(--float);
-  box-shadow: 0 10px 28px var(--shadow);
+  box-shadow: 0 12px 32px var(--shadow);
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.pin-target-time {
+  margin-left: auto;
+  font: 500 11px var(--mono);
+  color: var(--mute);
+}
+
+.pin-upload-btn {
+  width: 100%;
+  justify-content: center;
+  font-size: 12px;
+  min-height: 28px;
 }
 
 .pin-frame-head {
@@ -1776,9 +1958,42 @@
 .causal-view {
   display: flex;
   flex-direction: column;
-  min-height: 220px;
+  flex: 1 1 auto;
+  min-height: 152px;
   background: var(--well);
   border-bottom: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.causal-cycle-loops {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.causal-cycle-loop-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.causal-wave-col.is-blocked {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--ood) 50%, var(--line));
+  background: color-mix(in srgb, var(--ood) 5%, var(--panel));
+}
+
+.causal-card:focus-visible {
+  outline: 2.5px solid var(--select);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--select) 28%, transparent);
+}
+
+.causal-slice-pill:focus-visible,
+.causal-edge-badge:focus-visible,
+.causal-action-btn:focus-visible {
+  outline: 2px solid var(--select);
+  outline-offset: 1px;
 }
 
 .causal-empty {

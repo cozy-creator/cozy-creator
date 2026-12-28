@@ -260,6 +260,10 @@ export function useFocusCameraController({
 
         case "set_focus_entering":
           store.focusEntering.set(cmd.entering)
+          if (!cmd.entering) {
+            const focused = store.focusedName.get()
+            if (focused) flow.fade.hide(store.idOf(focused) ?? flow.byName(focused)?.id ?? null, 0)
+          }
           return
 
         case "release_focused":

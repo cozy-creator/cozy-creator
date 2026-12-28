@@ -13,7 +13,7 @@ import {
   useState,
 } from "react"
 import { useConnection } from "../../app/Connection"
-import type { ClipNow } from "../../api/calcifer"
+import type { ClipNow, ShotFilm } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
@@ -67,6 +67,7 @@ import {
   adjoiningSeams,
   ARC_LANE_HEIGHT,
   audioSlicesUnder,
+  canonicalPlanJson,
   clipById,
   clipsForShot,
   computeLaneLayout,
@@ -74,13 +75,17 @@ import {
   digestOf,
   findFirstUncoveredGap,
   findSnapFrame,
+  formatDurationClean,
   isEditShot,
   makeIndependentShot,
   MAX_DRAWN_SHOT_FRAMES,
   MIN_RECOMMENDED_SHOT_FRAMES,
   moveKeyframe,
+  orphanedFilms,
+  parseShotFrameRef,
   parseVideoPlan,
   pinKeyframe,
+  playingFilmForShot,
   rateOf,
   razorSplitAtFrame,
   razorSplitClip,
@@ -90,11 +95,11 @@ import {
   removeShotRef,
   resolveSelectorFrame,
   RULER_HEIGHT,
-  selectShotTake,
   shotById,
   shotColorIndex,
   shotDisplayLabel,
   shotNameKey,
+  shotsNeedingRender,
   trimClip,
   type EditSourceClip,
   type FrameSelector,
@@ -146,13 +151,29 @@ export function videoView(view: NodeRecord, plays: boolean, inspectSource = fals
   const parsed = parseVideoPlan(saved, take, seconds)
   if (parsed.invalid) return { invalid: true as const }
   const plan = parsed.plan
+  const films = view.asset?.films ?? []
   const firstSrc = plan.edit_sources?.[0]
   const matchesSource = Boolean(take && firstSrc && firstSrc.sha256 === digestOf(take.file))
   const differsFromSource = Boolean(plays && take && firstSrc && !matchesSource)
-  const showingTake = Boolean(differsFromSource && !inspectSource)
-  const hasAnyContent = plan.shots.length > 0 || (plan.edit_sources?.length ?? 0) > 0
-  const direct = Boolean(take && (showingTake || !hasAnyContent))
-  return { invalid: false as const, plan, direct, take, differsFromSource, showingTake }
+  const hasPlayableFilm = plan.shots.some((s) => Boolean(playingFilmForShot(films, s.id)))
+  const hasEditSource = (plan.edit_sources?.length ?? 0) > 0
+  const hasAnyContent = plan.shots.length > 0 || hasEditSource
+  // Keep showing an existing box's finished take when drawing the first unrendered shot(s)
+  // until at least one shot has a playable film (or user explicitly switches to Timeline).
+  const defaultShowTake = Boolean(take && (!hasAnyContent || differsFromSource || (!hasPlayableFilm && !hasEditSource)))
+  const showingTake = Boolean(take && hasAnyContent && (defaultShowTake ? !inspectSource : inspectSource))
+  const direct = Boolean(take && (!hasAnyContent || showingTake))
+  const canTogglePlayer = Boolean(take && hasAnyContent)
+  return {
+    invalid: false as const,
+    plan,
+    direct,
+    take,
+    differsFromSource,
+    showingTake,
+    canTogglePlayer,
+    defaultShowTake,
+  }
 }
 
 function sources(store: CanvasStore, view: NodeRecord, shown?: SourceTake) {
@@ -169,8 +190,13 @@ function sources(store: CanvasStore, view: NodeRecord, shown?: SourceTake) {
   return all
 }
 
-/** Build a playable visual timeline layout (V2 cutaway composites over V1, falling back to Edit Source or Gap). */
-function buildPreviewLayout(plan: VideoPlanV2, available: readonly SourceTake[], fps: number): Layout {
+/** Build a playable visual timeline layout (V2 overlay composites over V1 from `asset.films`, falling back to Edit Source or Gap). */
+function buildPreviewLayout(
+  plan: VideoPlanV2,
+  available: readonly SourceTake[],
+  films: readonly ShotFilm[],
+  fps: number,
+): Layout {
   const byDigest = new Map<string, SourceTake>()
   for (const src of available) byDigest.set(digestOf(src.file), src)
 
@@ -207,31 +233,40 @@ function buildPreviewLayout(plan: VideoPlanV2, available: readonly SourceTake[],
     const v1 = plan.clips.find((c) => (c.track ?? "V1") === "V1" && c.at <= start && c.at + (c.out - c.in) >= end)
     const es = (plan.edit_sources ?? []).find((e) => e.at <= start && e.at + (e.out - e.in) >= end)
 
-    const resolveShotTake = (clip: TimelineClip | undefined): ClipNow | null => {
+    const resolveShotFilm = (clip: TimelineClip | undefined): { readonly piece: ClipNow; readonly tailGap: number } | null => {
       if (!clip) return null
       const shot = shotById(plan, clip.shot_id)
-      const takeSha = shot?.take?.video_sha256
-      if (!shot || !takeSha) return null
-      const src = byDigest.get(takeSha)
-      if (!src) return null
-      const offset = (shot.take?.content_offset_frames ?? 0) + clip.in + (start - clip.at)
+      if (!shot) return null
+      const film = playingFilmForShot(films, shot.id)
+      if (!film) return null
+      const main = film.main
+      const fileFrames = Math.max(framesIn(main, fps), film.offset + film.holds)
+      const inFrame = (film.offset ?? 0) + clip.in + (start - clip.at)
+      if (inFrame >= fileFrames) return null
+      const playableEnd = Math.min(fileFrames, inFrame + len)
+      const playedLen = playableEnd - inFrame
+      if (playedLen <= 0) return null
       return {
-        name: shotDisplayLabel(shot),
-        clip: shot.id,
-        path: src.file.path,
-        sha256: takeSha,
-        width: src.file.width,
-        height: src.file.height,
-        field: "video",
-        in: offset,
-        out: offset + len,
-        holds: framesIn(src.file, fps),
+        piece: {
+          name: shotDisplayLabel(shot),
+          clip: shot.id,
+          path: main.path,
+          sha256: main.sha256,
+          width: main.width,
+          height: main.height,
+          field: "video",
+          in: inFrame,
+          out: playableEnd,
+          holds: fileFrames,
+        },
+        tailGap: len - playedLen,
       }
     }
 
-    const piece = resolveShotTake(v2) ?? resolveShotTake(v1)
-    if (piece) {
-      pieces.push(piece)
+    const resolved = resolveShotFilm(v2) ?? resolveShotFilm(v1)
+    if (resolved) {
+      pieces.push(resolved.piece)
+      if (resolved.tailGap > 0) pushGap(resolved.tailGap)
       continue
     }
     if (es) {
@@ -242,7 +277,7 @@ function buildPreviewLayout(plan: VideoPlanV2, available: readonly SourceTake[],
           name: es.source_mention || src.name,
           clip: es.id,
           path: src.file.path,
-          sha256: es.sha256,
+          sha256: src.file.sha256,
           width: src.file.width,
           height: src.file.height,
           field: "video",
@@ -323,8 +358,9 @@ function TimelineWorkspace({
   plan,
   direct,
   take,
-  differsFromSource,
   showingTake,
+  canTogglePlayer,
+  defaultShowTake,
   onInspectSource,
   directMedia,
   frameAspect,
@@ -336,6 +372,8 @@ function TimelineWorkspace({
   readonly take?: SourceTake
   readonly differsFromSource: boolean
   readonly showingTake: boolean
+  readonly canTogglePlayer: boolean
+  readonly defaultShowTake: boolean
   readonly onInspectSource: (open: boolean) => void
   readonly directMedia?: ReactNode
   readonly frameAspect?: number
@@ -348,11 +386,13 @@ function TimelineWorkspace({
 
   const name = view.localName
   const fps = rateOf(plan)
+  const films = view.asset?.films ?? []
   const player = store.playbackOf(name, take?.file.fps ?? FPS)
   const playback: Playback = direct ? player : preview
   const currentFrame = useSignal(playback.frame)
 
   const [viewMode, setViewMode] = useState<"timeline" | "causal">("timeline")
+  const [orphansOpen, setOrphansOpen] = useState(false)
   const [selectedClipId, setSelectedClipId] = useState<string | null>(() => plan.clips[0]?.id ?? null)
   const [selectedShotId, setSelectedShotId] = useState<string | null>(
     () => plan.clips[0]?.shot_id ?? plan.shots[0]?.id ?? null,
@@ -454,7 +494,10 @@ function TimelineWorkspace({
 
   const displayPlan = trimPreview?.plan ?? plan
   const available = useMemo(() => sources(store, view, take), [store, view, take, names])
-  const previewLayout = useMemo(() => buildPreviewLayout(displayPlan, available, fps), [displayPlan, available, fps])
+  const previewLayout = useMemo(
+    () => buildPreviewLayout(displayPlan, available, films, fps),
+    [displayPlan, available, films, fps],
+  )
 
   useLayoutEffect(() => {
     if (direct) return
@@ -480,19 +523,24 @@ function TimelineWorkspace({
   const graph = useMemo(() => buildDependencyGraph(displayPlan), [displayPlan])
   const cycle = useMemo(() => findCycles(displayPlan, graph), [displayPlan, graph])
 
-  // Derive per-shot live build status & waiting-on blockers
+  // Derive per-shot live build status & waiting-on blockers from Calcifer `asset.films`
   const blockedNode = Boolean(
     view.ui.waiting || view.ui.queued || isRenderAsked(view) || view.asset?.making?.length || takingOf(view).length,
   )
   const statusByShot = useMemo(() => {
     const map = new Map<string, ShotBuildStatus>()
     for (const shot of displayPlan.shots) {
-      if (shot.take) map.set(shot.id, "ready")
+      const film = playingFilmForShot(films, shot.id)
+      if (film && film.suits) map.set(shot.id, "ready")
+      else if (film) map.set(shot.id, "stale")
       else if (blockedNode) map.set(shot.id, "queued")
       else map.set(shot.id, "draft")
     }
     return map
-  }, [displayPlan.shots, blockedNode])
+  }, [displayPlan.shots, films, blockedNode])
+
+  const orphans = useMemo(() => orphanedFilms(displayPlan, films), [displayPlan, films])
+  const toRenderCount = useMemo(() => shotsNeedingRender(displayPlan, films).length, [displayPlan, films])
 
   const waitingMap = useMemo(
     () => waitingOnShots(displayPlan, graph, statusByShot),
@@ -573,7 +621,8 @@ function TimelineWorkspace({
     (next: VideoPlanV2 | null, draft = false): boolean => {
       const current = store.getById(view.id)
       if (!current || !store.active) return false
-      if (!draft && !deepEqualDraftValue(valueIn(current, FIELD), saved)) {
+      const currentPersisted = valueIn(current, FIELD)
+      if (!draft && !deepEqualDraftValue(currentPersisted, saved)) {
         say("This timeline has changed. Review the latest version before editing.")
         return false
       }
@@ -586,6 +635,10 @@ function TimelineWorkspace({
           !(next.audio_tracks?.length),
       )
       const persisted = isEmptyPayload ? null : next
+      // Skip saving and never push a phantom client Undo step when the canonical plan is identical.
+      if (canonicalPlanJson(persisted) === canonicalPlanJson(currentPersisted ?? null)) {
+        return false
+      }
       if (draft) store.setDraft(current.localName, FIELD, persisted)
       else void store.setField(current.localName, FIELD, persisted)
       return true
@@ -651,7 +704,7 @@ function TimelineWorkspace({
           })
           if (commitPlan(added.plan)) {
             selectClipAndShot(added.clipId, added.plan)
-            say(kind === "character" ? `Created Shot 1 with <${dropped.localName}> in Reference Tray` : `Created Shot 1 with <${dropped.localName}> pinned at 0:00`)
+            say(kind === "character" ? `Created Shot 1 with <${dropped.localName}> in References` : `Created Shot 1 with <${dropped.localName}> pinned at 0:00`)
           }
         }
       }
@@ -821,20 +874,20 @@ function TimelineWorkspace({
 
   const handlePinAsRef = (targetShotId: string, frame: ActivePinFrame) => {
     if (frame.shotId && wouldCreateCycle(plan, { fromShot: frame.shotId, toShot: targetShotId })) {
-      say("Cannot pin this frame: it would create a dependency cycle.")
+      say("Cannot pin this frame: it would create a dependency loop.")
       return
     }
     const ref: ShotRef = frame.shotId
       ? { kind: "shot_frame", shot_id: frame.shotId, selector: frame.selector }
       : { kind: "mention", mention: `<${framePointToken(frame.sourceBase, frame.selector)}>` }
     if (commitPlan(addShotRef(plan, targetShotId, ref))) {
-      say(`Added <${framePointToken(frame.sourceBase, frame.selector)}> to Reference Tray`)
+      say(`Added <${framePointToken(frame.sourceBase, frame.selector)}> to References`)
     }
   }
 
   const handlePinAsKeyframe = (targetShotId: string, frame: ActivePinFrame, atS: number) => {
     if (frame.shotId && wouldCreateCycle(plan, { fromShot: frame.shotId, toShot: targetShotId })) {
-      say("Cannot pin keyframe: it would create a dependency cycle.")
+      say("Cannot pin keyframe: it would create a dependency loop.")
       return
     }
     const token = `<${framePointToken(frame.sourceBase, frame.selector)}>`
@@ -847,14 +900,30 @@ function TimelineWorkspace({
       const targetClip = clipsForShot(res.plan, targetShotId)[0]
       if (targetClip) selectClipAndShot(targetClip.id, res.plan)
       else selectShotOnly(targetShotId, res.plan)
-      say(`Pinned ${token} as keyframe at ${atS.toFixed(1)}s`)
+      say(`Pinned ${token} as keyframe at ${formatDurationClean(atS)}`)
+    }
+  }
+
+  const handlePinImageKeyframe = (targetShotId: string, imageMention: string, atS: number) => {
+    const parsed = parseShotFrameRef(plan, imageMention)
+    if (parsed && wouldCreateCycle(plan, { fromShot: parsed.shot.id, toShot: targetShotId })) {
+      say("Cannot pin keyframe: it would create a dependency loop.")
+      return
+    }
+    const res = pinKeyframe(plan, targetShotId, { image: imageMention, at_s: atS })
+    if (!res.ok) {
+      say(res.reason)
+      return
+    }
+    if (commitPlan(res.plan)) {
+      say(`Pinned ${imageMention} as keyframe at ${formatDurationClean(atS)}`)
     }
   }
 
   const handleBreakEdge = (edge: DepEdge) => {
     const next = removeDependencyEdge(plan, edge)
     if (commitPlan(next)) {
-      say("Dependency cycle unlinked (Ctrl+Z to undo)")
+      say("Loop unlinked (Ctrl+Z to undo)")
     }
   }
 
@@ -889,25 +958,36 @@ function TimelineWorkspace({
   )
   const hasTimelineContent = displayPlan.shots.length > 0 || (displayPlan.edit_sources?.length ?? 0) > 0
   const canRenderVideo = !blockedNode && !cycle && !uncoveredGap && !missingShotPrompt && hasTimelineContent
-  const renderVideoTitle = cycle
-    ? "Resolve the red dependency cycle before rendering"
+  const renderDisabledReason = cycle
+    ? "Resolve the red dependency loop before rendering the video."
     : uncoveredGap
-      ? `Fill uncovered gap (${timecode(uncoveredGap[0], fps)}–${timecode(uncoveredGap[1], fps)}) before rendering`
-      : !hasTimelineContent
-        ? "Add a shot or Edit Source to render video"
-        : missingShotPrompt
-          ? "Add a script to every shot before rendering video"
-          : blockedNode
-            ? "Render in progress"
-            : "Render all shots and assemble full video"
+      ? `Fill the empty gap (${timecode(uncoveredGap[0], fps)}–${timecode(uncoveredGap[1], fps)}) before rendering the full video.`
+      : missingShotPrompt
+        ? "Add a script to every shot before rendering the full video."
+        : null
+  const renderVideoLabel =
+    displayPlan.shots.length === 0
+      ? "Render video"
+      : toRenderCount === 0
+        ? "Assemble video"
+        : `Render video (${toRenderCount} ${toRenderCount === 1 ? "shot" : "shots"})`
+  const renderVideoTitle = renderDisabledReason
+    ? renderDisabledReason
+    : !hasTimelineContent
+      ? "Add a shot to render video"
+      : blockedNode
+        ? "Render in progress"
+        : toRenderCount === 0
+          ? "Assemble all rendered shots into the final video"
+          : `Render ${toRenderCount} ${toRenderCount === 1 ? "shot" : "shots"} and assemble the video`
 
   const handleRenderVideo = () => {
     if (cycle) {
-      say("Resolve the red dependency cycle before rendering.")
+      say("Resolve the red dependency loop before rendering.")
       return
     }
     if (uncoveredGap) {
-      say(`Fill uncovered gap (${timecode(uncoveredGap[0], fps)}–${timecode(uncoveredGap[1], fps)}) before rendering video.`)
+      say(`Fill the empty gap (${timecode(uncoveredGap[0], fps)}–${timecode(uncoveredGap[1], fps)}) before rendering video.`)
       return
     }
     if (missingShotPrompt) {
@@ -923,19 +1003,42 @@ function TimelineWorkspace({
 
   const handleRenderShot = (shotId: string) => {
     if (cycle) {
-      say("Resolve the red dependency cycle before rendering.")
+      say("Resolve the red dependency loop before rendering.")
       return
     }
-    if (uncoveredGap) {
-      say(`Fill uncovered gap (${timecode(uncoveredGap[0], fps)}–${timecode(uncoveredGap[1], fps)}) before rendering.`)
-      return
-    }
+    // Single-shot rendering is always allowed even when there is a gap elsewhere on the timeline.
     store.run(name, { videoShot: shotId })
   }
 
-  const handleSelectShotTake = (shotId: string, takeId: string) => {
-    const next = selectShotTake(plan, shotId, takeId)
-    if (next !== plan) commitPlan(next)
+  const handleChooseFilm = (filmId: string) => {
+    const projectId = store.projectId
+    if (!projectId) return
+    const served = store.servedName(name)
+    void client
+      .chooseShotFilm(projectId, served, filmId)
+      .then(() => {
+        store.ports.readAgain([served], true)
+      })
+      .catch((error) => {
+        say("Couldn't switch shot film", error)
+      })
+  }
+
+  const handleDeleteFilm = (filmId: string) => {
+    const projectId = store.projectId
+    if (!projectId) return
+    const served = store.servedName(name)
+    const edit = crypto.randomUUID()
+    void client
+      .discardShotFilm(projectId, served, filmId, { edit, action: edit })
+      .then(() => {
+        store.newStep(`Deleted shot film on ${name}`, [name], edit, store.nodeScopeFor(name), view.id, true)
+        store.ports.readAgain([served], true)
+        say("Shot film deleted (Ctrl+Z to undo)")
+      })
+      .catch((error) => {
+        say("Couldn't delete shot film", error)
+      })
   }
 
   // Coordinate helpers
@@ -1020,7 +1123,10 @@ function TimelineWorkspace({
       playback.seek(range.start)
       return
     }
-    handleAddShot("", Math.min(MAX_DRAWN_SHOT_FRAMES, len), range.start)
+    // Anchor the very first drawn shot cleanly at 0:00 so it never strands an unintended leading gap.
+    const isFirstContent = plan.shots.length === 0 && !(plan.edit_sources?.length)
+    const startAt = isFirstContent ? 0 : range.start
+    handleAddShot("", Math.min(MAX_DRAWN_SHOT_FRAMES, len), startAt)
   }
 
   // Clip drag-to-reorder & lift onto V2 Cutaway
@@ -1068,10 +1174,14 @@ function TimelineWorkspace({
     const snapped = snapEnabled && !e.altKey ? findSnapFrame(rawAt, scale, snapTargets, 8) : { frame: Math.round(rawAt), snapped: false }
     setSnapGuideFrame(snapped.snapped ? snapped.frame : null)
 
-    // Detect lifting above V1's top threshold (-18px) to auto-reveal V2 Cutaway track
+    // Detect lifting above V1's top threshold (-18px) to auto-reveal V2 Overlay track (with clean hysteresis)
     const v1Rect = v1RowEl.current?.getBoundingClientRect()
-    const liftingToV2 = v1Rect ? e.clientY < v1Rect.top - V2_LIFT_THRESHOLD_PX : dy < -V2_LIFT_THRESHOLD_PX
-    const nextTrack: VideoTrack = liftingToV2 ? "V2" : d.origTrack === "V2" && (!v1Rect || e.clientY < v1Rect.top + 8) ? "V2" : "V1"
+    const liftingToV2 = v1Rect
+      ? d.currentTrack === "V2"
+        ? e.clientY < v1Rect.top + 8
+        : e.clientY < v1Rect.top - V2_LIFT_THRESHOLD_PX
+      : dy < -V2_LIFT_THRESHOLD_PX
+    const nextTrack: VideoTrack = liftingToV2 ? "V2" : "V1"
     d.currentAt = snapped.frame
     d.currentTrack = nextTrack
     setDragClip({ clipId: d.clipId, at: snapped.frame, track: nextTrack, liftingToV2: nextTrack === "V2" })
@@ -1206,6 +1316,8 @@ function TimelineWorkspace({
       return
     }
     if (target.closest("button") || e.altKey || e.metaKey || e.ctrlKey) return
+    // Let focused Causal cards own Enter/Space/Arrow/Home/End keyboard navigation.
+    if (target.closest(".causal-card")) return
     const key = e.key.toLowerCase()
     if (e.key === " ") playback.toggle()
     else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
@@ -1265,10 +1377,14 @@ function TimelineWorkspace({
     <PinFrameMenu
       plan={displayPlan}
       activeFrame={activePinFrame}
+      selectedShotId={selectedShot?.id ?? null}
+      assetName={name}
+      store={store}
       open={pinMenuOpen}
       onToggle={setPinMenuOpen}
       onPinAsRef={handlePinAsRef}
       onPinAsKeyframe={handlePinAsKeyframe}
+      onPinImageKeyframe={handlePinImageKeyframe}
       onExportPng={exportCurrentPngToCanvas}
       canExportPng={Boolean(take || previewLayout.placed.some((p) => p.clip.path))}
     />
@@ -1293,33 +1409,39 @@ function TimelineWorkspace({
     const blockers = waitingMap.get(shot.id) ?? []
     const status = statusByShot.get(shot.id) ?? "draft"
 
-    // Resolve filmstrip if this shot has a rendered take
-    const takeSrc = shot.take ? available.find((t) => digestOf(t.file) === shot.take?.video_sha256) : undefined
+    // Resolve filmstrip from Calcifer `asset.films` (`plays`, starting at `offset`)
+    const playingFilm = playingFilmForShot(films, shot.id)
+    const filmFileFrames = playingFilm
+      ? Math.max(framesIn(playingFilm.main, fps), playingFilm.offset + playingFilm.holds)
+      : 0
+    const stripIn = playingFilm ? (playingFilm.offset ?? 0) + clip.in : 0
+    const stripOut = playingFilm ? Math.min(filmFileFrames, (playingFilm.offset ?? 0) + clip.out) : 0
     const stripPlace =
-      takeSrc && shot.take
+      playingFilm && stripOut > stripIn
         ? lay(
             [
               {
                 name: shotDisplayLabel(shot),
                 clip: shot.id,
-                path: takeSrc.file.path,
-                sha256: shot.take.video_sha256,
-                width: takeSrc.file.width,
-                height: takeSrc.file.height,
+                path: playingFilm.main.path,
+                sha256: playingFilm.main.sha256,
+                width: playingFilm.main.width,
+                height: playingFilm.main.height,
                 field: "video",
-                in: (shot.take.content_offset_frames ?? 0) + clip.in,
-                out: (shot.take.content_offset_frames ?? 0) + clip.out,
-                holds: framesIn(takeSrc.file, fps),
+                in: stripIn,
+                out: stripOut,
+                holds: filmFileFrames,
               },
             ],
             fps,
             scale,
           ).placed[0]
         : undefined
+    const isStaleFilm = Boolean(playingFilm && !playingFilm.suits)
 
     const sliceLabel =
       siblings.length > 1
-        ? `${shotDisplayLabel(shot)} · ${(clip.in / fps).toFixed(1)}–${(clip.out / fps).toFixed(1)}s`
+        ? `${shotDisplayLabel(shot)} · ${formatDurationClean(clip.in / fps)}–${formatDurationClean(clip.out / fps)}`
         : shotDisplayLabel(shot)
 
     return (
@@ -1327,6 +1449,8 @@ function TimelineWorkspace({
         key={clip.id}
         className={[
           "tl-v2-clip",
+          stripPlace && "has-strip",
+          isStaleFilm && "is-stale-film",
           isSelected && "selected",
           isShotGroupSelected && "shot-group-active",
           isShotGroupHovered && "shot-group-hover",
@@ -1364,7 +1488,7 @@ function TimelineWorkspace({
         <div className="tl-v2-clip-body">
           <div className="tl-v2-clip-head">
             <span className="tl-v2-clip-title">{sliceLabel}</span>
-            <span className={`tl-v2-clip-dur${isShort ? " warn" : ""}`}>{(clipLen / fps).toFixed(1)}s</span>
+            <span className={`tl-v2-clip-dur${isShort ? " warn" : ""}`}>{formatDurationClean(clipLen / fps)}</span>
             {siblings.length > 1 && (
               <span className="tl-v2-link-badge" title={`Linked slice (${siblings.length} places share ${shotDisplayLabel(shot)})`}>
                 {siblings.length}×
@@ -1391,6 +1515,10 @@ function TimelineWorkspace({
                   ? shotDisplayLabel(shotById(displayPlan, blockers[0]!) ?? { id: blockers[0]!, frames: 1, prompt: "" })
                   : `${blockers.length} shots`}
               </button>
+            ) : isStaleFilm ? (
+              <span className="tl-v2-stale-tag" title="Made for earlier words — still plays until rendered again">
+                Made for earlier words
+              </span>
             ) : (
               <span className={`tl-v2-status-dot status-${status}`} title={status} />
             )}
@@ -1511,7 +1639,7 @@ function TimelineWorkspace({
               <div className="tl-stage-empty">
                 <p className="tl-stage-title">Ready to direct</p>
                 <p className="tl-stage-sub">
-                  Describe a scene below, click &amp; drag on V1 to draw a shot (≤ 15 s), or plan in Chat.
+                  Describe a scene below, click &amp; drag on Video to draw a shot (≤ 15 s), or plan in Chat.
                 </p>
               </div>
             ) : (
@@ -1538,7 +1666,7 @@ function TimelineWorkspace({
             onClick={handleRenderVideo}
           >
             <Icon name="play" />
-            Render video
+            {renderVideoLabel}
           </button>
           <button type="button" className="tb" onClick={() => handleAddShot()}>
             <Icon name="plus" />
@@ -1625,13 +1753,35 @@ function TimelineWorkspace({
               </button>
             </>
           )}
-          {differsFromSource && take && (
+          {canTogglePlayer && (
+            <div className="tl-view-toggle tl-player-toggle" role="group" aria-label="Player preview source">
+              <button
+                type="button"
+                className={`tl-view-tab${showingTake ? " active" : ""}`}
+                aria-pressed={showingTake}
+                onClick={() => onInspectSource(!defaultShowTake)}
+              >
+                Finished video
+              </button>
+              <button
+                type="button"
+                className={`tl-view-tab${!showingTake ? " active" : ""}`}
+                aria-pressed={!showingTake}
+                onClick={() => onInspectSource(defaultShowTake)}
+              >
+                Timeline
+              </button>
+            </div>
+          )}
+
+          {orphans.length > 0 && (
             <button
               type="button"
-              className="tb"
-              onClick={() => onInspectSource(showingTake)}
+              className={`tb tl-orphans-toggle${orphansOpen ? " active" : ""}`}
+              aria-expanded={orphansOpen}
+              onClick={() => setOrphansOpen((open) => !open)}
             >
-              {showingTake ? "View timeline" : take.number !== undefined ? `View take v${take.number}` : "View take"}
+              Unused films ({orphans.length})
             </button>
           )}
 
@@ -1687,12 +1837,54 @@ function TimelineWorkspace({
           )}
         </div>
 
+        {hasTimelineContent && !canRenderVideo && !blockedNode && renderDisabledReason && (
+          <div className="tl-render-note" role="status">
+            <span>{renderDisabledReason}</span>
+          </div>
+        )}
+
+        {orphansOpen && orphans.length > 0 && (
+          <div className="tl-orphan-films canvas-control" role="region" aria-label="Unused shot films">
+            <div className="tl-orphan-head">
+              <strong>Films from removed shots ({orphans.length})</strong>
+              <button type="button" className="iconb" aria-label="Close unused films" onClick={() => setOrphansOpen(false)}>
+                ×
+              </button>
+            </div>
+            <div className="tl-orphan-list">
+              {orphans.map((film) => (
+                <div key={film.id} className="tl-orphan-row">
+                  {film.main?.sha256 && (
+                    <span className="tl-orphan-thumb" aria-hidden>
+                      <Thumb sha256={film.main.sha256} cardWidth={72} exact />
+                    </span>
+                  )}
+                  <span className="tl-orphan-meta">
+                    <strong>Film #{film.number}</strong>
+                    <span>
+                      {shotDisplayLabel({ id: film.shot, frames: film.frames, prompt: "" })} · {formatDurationClean(film.frames / fps)}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="tb tl-orphan-del"
+                    onClick={() => handleDeleteFilm(film.id)}
+                  >
+                    Delete
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="tl-tracks-pane">
         {viewMode === "causal" ? (
           <CausalGraphView
             plan={displayPlan}
             graph={graph}
             cycle={cycle}
-            available={available}
+            films={films}
             statusByShot={statusByShot}
             waitingMap={waitingMap}
             selectedShotId={selectedShot?.id ?? null}
@@ -1724,17 +1916,16 @@ function TimelineWorkspace({
                 <span>Time</span>
               </div>
               <div className="tl-v2-hdr tl-v2-hdr-arcs" style={{ height: ARC_LANE_HEIGHT }}>
-                <span>Deps</span>
+                <span>Links</span>
               </div>
               {laneLayout.byId.V2.visible && (
                 <div className="tl-v2-hdr tl-v2-hdr-v2" style={{ height: laneLayout.byId.V2.height }}>
                   <strong>V2</strong>
-                  <span>Cutaway</span>
+                  <span>Overlay</span>
                 </div>
               )}
               <div className="tl-v2-hdr tl-v2-hdr-v1" style={{ height: laneLayout.byId.V1.height }}>
-                <strong>V1</strong>
-                <span>Generate</span>
+                <strong>Video</strong>
               </div>
               {laneLayout.byId.edit_source.visible && (
                 <div className="tl-v2-hdr tl-v2-hdr-edit" style={{ height: laneLayout.byId.edit_source.height }}>
@@ -1794,7 +1985,7 @@ function TimelineWorkspace({
                   onPointerDown={seekAtPointer}
                 >
                   {v2Clips.length === 0 && dragClip?.liftingToV2 && (
-                    <span className="tl-v2-drop-hint">Drop on V2 Cutaway (video composites over V1)</span>
+                    <span className="tl-v2-drop-hint">Drop on V2 Overlay (plays over Video)</span>
                   )}
                   {v2Clips.map(renderClipCard)}
                 </div>
@@ -1828,13 +2019,13 @@ function TimelineWorkspace({
                   <div
                     className={`tl-draw-preview${drawRange.end - drawRange.start < MIN_RECOMMENDED_SHOT_FRAMES ? " short" : ""}`}
                     style={{
-                      left: drawRange.start * scale,
+                      left: (plan.shots.length === 0 && !(plan.edit_sources?.length) ? 0 : drawRange.start) * scale,
                       width: Math.max(8, (drawRange.end - drawRange.start) * scale),
                     }}
                   >
                     <span className="tl-draw-pill">
-                      {((drawRange.end - drawRange.start) / fps).toFixed(1)} s
-                      {drawRange.end - drawRange.start < MIN_RECOMMENDED_SHOT_FRAMES ? " (H3 prefers 5–15s)" : ""}
+                      {formatDurationClean((drawRange.end - drawRange.start) / fps)}
+                      {drawRange.end - drawRange.start < MIN_RECOMMENDED_SHOT_FRAMES ? " (5–15 s works best)" : ""}
                     </span>
                   </div>
                 )}
@@ -1979,8 +2170,10 @@ function TimelineWorkspace({
           </div>
         </div>
         )}
+        </div>
 
-        {/* Inline Quick-Prompt Bar when empty, else Per-Shot Inspector */}
+        {/* Fixed-bottom pane below tracks: selecting/deselecting NEVER moves V1/V2 vertically */}
+        <div className="tl-bottom-pane">
         {isEmptyTimeline ? (
           <div className="timeline-quick-prompt canvas-control">
             <div className="timeline-quick-input" {...quickPastedTracker.containerProps}>
@@ -2011,7 +2204,7 @@ function TimelineWorkspace({
                 className="tb"
                 onClick={() => store.setFocusTab(name, "chat")}
               >
-                Plan with Qwen-4 →
+                Plan in Chat →
               </button>
               <button
                 type="button"
@@ -2032,6 +2225,7 @@ function TimelineWorkspace({
             plan={displayPlan}
             shot={selectedShot}
             clip={selectedClip}
+            films={films}
             assetName={name}
             store={store}
             graph={graph}
@@ -2078,7 +2272,7 @@ function TimelineWorkspace({
             }}
             onAddRef={(ref) => commitPlan(addShotRef(plan, selectedShot.id, ref))}
             onRemoveRef={(idx) => commitPlan(removeShotRef(plan, selectedShot.id, idx))}
-            onPinKeyframePrompt={() => setPinMenuOpen(true)}
+            onPinKeyframeImage={(imageMention, atS) => handlePinImageKeyframe(selectedShot.id, imageMention, atS)}
             onUpdateKeyframeTime={(idx, atS) => {
               const res = moveKeyframe(plan, selectedShot.id, idx, atS)
               if (res.ok) commitPlan(res.plan)
@@ -2092,7 +2286,8 @@ function TimelineWorkspace({
             onJumpToShot={handleJumpToShot}
             onRenderShot={handleRenderShot}
             onHoverRender={setBlastRadiusMode}
-            onSelectTake={handleSelectShotTake}
+            onChooseFilm={handleChooseFilm}
+            onDeleteFilm={handleDeleteFilm}
             onDeleteClip={(clipId) => {
               if (commitPlan(removeClip(plan, clipId))) selectClipAndShot(null)
             }}
@@ -2104,10 +2299,11 @@ function TimelineWorkspace({
         ) : (
           <div className="timeline-idle-footer">
             <span>
-              {displayPlan.shots.length} {displayPlan.shots.length === 1 ? "shot" : "shots"} · Click any {viewMode === "causal" ? "shot card" : "clip"} to inspect its verbatim MiniMax-H3 script, references, and keyframes · Press <code>G</code> for {viewMode === "causal" ? "Timeline" : "Causal"} view{viewMode === "timeline" ? <> · Press <code>R</code> for Razor or <code>S</code> to split at playhead</> : null}.
+              {displayPlan.shots.length} {displayPlan.shots.length === 1 ? "shot" : "shots"} · Click any {viewMode === "causal" ? "shot card" : "clip"} to edit its script, references, and keyframes · Press <code>G</code> for {viewMode === "causal" ? "Timeline" : "Causal"} view{viewMode === "timeline" ? <> · Press <code>R</code> for Razor or <code>S</code> to split at playhead</> : null}.
             </span>
           </div>
         )}
+        </div>
       </div>
     </div>
   )

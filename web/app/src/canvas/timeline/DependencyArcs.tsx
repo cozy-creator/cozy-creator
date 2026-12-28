@@ -1,6 +1,12 @@
-import { useId, useState } from "react"
+import { useId, useMemo, useState } from "react"
 import { ARC_LANE_HEIGHT, shotById, shotDisplayLabel, type VideoPlanV2 } from "./videoPlan"
-import { describeDependencyEdge, type ArcGeometry, type CycleDiagnostics, type DepEdge } from "./timelineGraph"
+import {
+  describeDependencyEdge,
+  findCyclicSccs,
+  type ArcGeometry,
+  type CycleDiagnostics,
+  type DepEdge,
+} from "./timelineGraph"
 
 export interface DependencyArcsProps {
   readonly plan: VideoPlanV2
@@ -32,6 +38,7 @@ export function DependencyArcs({
   const cycleMarkerId = `${markerUid}-cycle`
 
   const cycleArc = arcs.find((a) => a.role === "cycle")
+  const loops = useMemo(() => (cycle ? findCyclicSccs(plan).cyclicSccs : []), [cycle, plan])
 
   return (
     <div
@@ -162,7 +169,7 @@ export function DependencyArcs({
               else if (arc.role === "downstream" || arc.role === "downstream_transitive") onSelectShot?.(arc.toShot)
             }}
           >
-            {arc.role === "cycle" ? "⚠ Cycle — Unlink" : arc.label}
+            {arc.role === "cycle" ? "⚠ Loop — Unlink" : arc.label}
           </button>
         )
       })}
@@ -171,37 +178,42 @@ export function DependencyArcs({
         <div
           className="dep-cycle-popover canvas-control"
           role="dialog"
-          aria-label="Break dependency cycle"
+          aria-label="Break dependency loop"
           style={{ left: Math.max(8, Math.min(Math.max(8, width - 300), (cycleArc?.midX ?? 120) - 140)) }}
           onPointerDown={(e) => e.stopPropagation()}
         >
           <div className="dep-cycle-head">
-            <strong>Dependency cycle detected</strong>
+            <strong>{loops.length > 1 ? `${loops.length} dependency loops` : "Dependency loop"}</strong>
             <button type="button" className="iconb" aria-label="Close" onClick={() => setCycleMenuOpen(false)}>
               ×
             </button>
           </div>
-          <p className="dep-cycle-chain">
-            {cycle.cycleShots
-              .map((id) => shotDisplayLabel(shotById(plan, id) ?? { id, frames: 1, prompt: "" }))
-              .join(" → ")}
-          </p>
-          <ul className="dep-cycle-edges">
-            {cycle.participatingEdges.map((edge) => (
-              <li key={edge.id}>
-                <button
-                  type="button"
-                  className="tb"
-                  onClick={() => {
-                    onBreakEdge(edge)
-                    setCycleMenuOpen(false)
-                  }}
-                >
-                  {describeDependencyEdge(plan, edge)}
-                </button>
-              </li>
-            ))}
-          </ul>
+          {loops.map((loop) => (
+            <div key={loop.index} className="dep-cycle-group">
+              <p className="dep-cycle-chain">
+                Loop {loop.index}:{" "}
+                {loop.shotIds
+                  .map((id) => shotDisplayLabel(shotById(plan, id) ?? { id, frames: 1, prompt: "" }))
+                  .join(", ")}
+              </p>
+              <ul className="dep-cycle-edges">
+                {loop.edges.map((edge) => (
+                  <li key={edge.id}>
+                    <button
+                      type="button"
+                      className="tb"
+                      onClick={() => {
+                        onBreakEdge(edge)
+                        setCycleMenuOpen(false)
+                      }}
+                    >
+                      {describeDependencyEdge(plan, edge)}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
         </div>
       )}
     </div>

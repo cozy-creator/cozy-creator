@@ -60,6 +60,32 @@ export interface CycleDiagnostics {
   readonly participatingEdges: readonly DepEdge[]
 }
 
+export interface CyclicScc {
+  /** 1-based loop group number (`1`, `2`, ...). */
+  readonly index: number
+  /** Deterministic sorted shot IDs belonging to this strongly connected loop. */
+  readonly shotIds: readonly string[]
+  /** Every dependency edge whose `fromShot` AND `toShot` both belong to this cyclic SCC. */
+  readonly edges: readonly DepEdge[]
+}
+
+export interface TarjanSccAnalysis {
+  /** All SCCs in topological condensation order (each component's members sorted deterministically). */
+  readonly sccs: readonly (readonly string[])[]
+  /** Map from `shotId` -> SCC index into `sccs`. */
+  readonly sccOf: ReadonlyMap<string, number>
+  /** Whether `sccs[i]` is cyclic (size >= 2 or has a self-loop `u -> u`). */
+  readonly isCyclicScc: readonly boolean[]
+  /** Distinct cyclic SCCs ordered deterministically (`Loop 1`, `Loop 2`, ...). */
+  readonly cyclicSccs: readonly CyclicScc[]
+  /** Acyclic SCCs strictly downstream of at least one cyclic SCC (blocked waiting on a loop). */
+  readonly blockedByCycle: readonly boolean[]
+  /** Condensed DAG predecessor SCC indices for each SCC `i`. */
+  readonly predecessors: readonly (readonly number[])[]
+  /** Condensed DAG successor SCC indices for each SCC `i`. */
+  readonly successors: readonly (readonly number[])[]
+}
+
 export type ScheduleResult =
   | {
       readonly ok: true
@@ -336,6 +362,142 @@ export function topoSchedule(plan: VideoPlanV2, prebuilt?: DependencyGraph): Sch
     ok: false,
     cycle: { cycleShots, participatingEdges },
     edges: graph.edges,
+  }
+}
+
+/**
+ * Exact Tarjan's Strongly Connected Components analysis over `graph`.
+ * - A shot is in a loop iff its SCC has size >= 2 OR has a self-loop edge `u -> u`.
+ * - An edge is a loop edge iff BOTH `fromShot` and `toShot` belong to the SAME cyclic SCC.
+ * - Acyclic shots reachable downstream of any cyclic SCC are flagged `blockedByCycle` (NOT `inCycle`).
+ */
+export function findCyclicSccs(plan: VideoPlanV2, prebuilt?: DependencyGraph): TarjanSccAnalysis {
+  const graph = prebuilt ?? buildDependencyGraph(plan)
+  const sortKeys = shotSortKeys(plan)
+  const cmp = (a: string, b: string) =>
+    compareSortKeys(sortKeys.get(a) ?? [Number.MAX_SAFE_INTEGER, a], sortKeys.get(b) ?? [Number.MAX_SAFE_INTEGER, b])
+
+  const orderedIds = [...graph.shotIds].sort(cmp)
+  const adj = new Map<string, string[]>()
+  const selfLoops = new Set<string>()
+  for (const id of orderedIds) adj.set(id, [])
+
+  const uniqueArcs = new Set<string>()
+  for (const edge of graph.edges) {
+    if (edge.fromShot === edge.toShot) {
+      selfLoops.add(edge.fromShot)
+      continue
+    }
+    const arcKey = `${edge.fromShot}\u0000${edge.toShot}`
+    if (uniqueArcs.has(arcKey)) continue
+    uniqueArcs.add(arcKey)
+    adj.get(edge.fromShot)?.push(edge.toShot)
+  }
+  for (const list of adj.values()) list.sort(cmp)
+
+  // Tarjan's algorithm (produces SCCs in reverse topological order)
+  let nextIndex = 0
+  const indexOf = new Map<string, number>()
+  const lowlink = new Map<string, number>()
+  const onStack = new Set<string>()
+  const stack: string[] = []
+  const rawSccs: string[][] = []
+
+  const strongConnect = (v: string) => {
+    indexOf.set(v, nextIndex)
+    lowlink.set(v, nextIndex)
+    nextIndex += 1
+    stack.push(v)
+    onStack.add(v)
+
+    for (const w of adj.get(v) ?? []) {
+      if (!indexOf.has(w)) {
+        strongConnect(w)
+        lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!))
+      } else if (onStack.has(w)) {
+        lowlink.set(v, Math.min(lowlink.get(v)!, indexOf.get(w)!))
+      }
+    }
+
+    if (lowlink.get(v) === indexOf.get(v)) {
+      const comp: string[] = []
+      while (true) {
+        const w = stack.pop()!
+        onStack.delete(w)
+        comp.push(w)
+        if (w === v) break
+      }
+      comp.sort(cmp)
+      rawSccs.push(comp)
+    }
+  }
+
+  for (const id of orderedIds) {
+    if (!indexOf.has(id)) strongConnect(id)
+  }
+
+  // Reverse so SCCs are in forward topological condensation order (sources before sinks)
+  rawSccs.reverse()
+  const sccOf = new Map<string, number>()
+  rawSccs.forEach((comp, idx) => {
+    for (const id of comp) sccOf.set(id, idx)
+  })
+
+  const predSets: Set<number>[] = rawSccs.map(() => new Set())
+  const succSets: Set<number>[] = rawSccs.map(() => new Set())
+  for (const edge of graph.edges) {
+    const u = sccOf.get(edge.fromShot)
+    const v = sccOf.get(edge.toShot)
+    if (u === undefined || v === undefined || u === v) continue
+    succSets[u]!.add(v)
+    predSets[v]!.add(u)
+  }
+
+  const isCyclicScc = rawSccs.map((comp) => comp.length >= 2 || (comp.length === 1 && selfLoops.has(comp[0]!)))
+
+  // Propagate blocked-by-cycle status strictly downstream along the acyclic condensation DAG
+  const reachesCycleFromUpstream = new Array<boolean>(rawSccs.length).fill(false)
+  const blockedByCycle = new Array<boolean>(rawSccs.length).fill(false)
+  for (let i = 0; i < rawSccs.length; i++) {
+    let hasCyclicAncestor = false
+    for (const p of predSets[i]!) {
+      if (isCyclicScc[p] || reachesCycleFromUpstream[p]) {
+        hasCyclicAncestor = true
+        break
+      }
+    }
+    if (hasCyclicAncestor) {
+      reachesCycleFromUpstream[i] = true
+      if (!isCyclicScc[i]) blockedByCycle[i] = true
+    }
+  }
+
+  // Group cyclic SCCs deterministically by earliest shot key
+  const cyclicIndices = rawSccs
+    .map((_, idx) => idx)
+    .filter((idx) => isCyclicScc[idx])
+    .sort((a, b) => cmp(rawSccs[a]![0]!, rawSccs[b]![0]!))
+
+  const cyclicSccs: CyclicScc[] = cyclicIndices.map((sccIdx, pos) => {
+    const shotIds = rawSccs[sccIdx]!
+    const edges = graph.edges.filter(
+      (e) => sccOf.get(e.fromShot) === sccIdx && sccOf.get(e.toShot) === sccIdx,
+    )
+    return {
+      index: pos + 1,
+      shotIds,
+      edges,
+    }
+  })
+
+  return {
+    sccs: rawSccs,
+    sccOf,
+    isCyclicScc,
+    cyclicSccs,
+    blockedByCycle,
+    predecessors: predSets.map((s) => [...s]),
+    successors: succSets.map((s) => [...s]),
   }
 }
 
@@ -774,7 +936,7 @@ export function describeDependencyEdge(plan: VideoPlanV2, edge: DepEdge): string
   if (edge.sourceKind === "prompt") {
     return `Remove <${edge.fromShot}:${sel}> mention from ${toLabel} script`
   }
-  return `Remove <${edge.fromShot}:${sel}> from ${toLabel} Reference Tray`
+  return `Remove <${edge.fromShot}:${sel}> from ${toLabel} References`
 }
 
 /** Remove one concrete dependency edge (`continue_from`, `refs[i]`, `keyframes[i]`, or `<shot:t>` / `<role:shot:t>` prompt mention). */
@@ -881,7 +1043,9 @@ export function deriveArcGeometries(
   if (!(scale > 0)) return []
 
   const fps = rateOf(plan)
-  const cycle = findCycles(plan, graph)
+  const scc = findCyclicSccs(plan, graph)
+  const cycleEdges = scc.cyclicSccs.flatMap((c) => c.edges)
+  const cycleEdgeIds = new Set(cycleEdges.map((e) => e.id))
   const arcs: ArcGeometry[] = []
   const seenKeys = new Set<string>()
   let staggerCounter = 0
@@ -914,13 +1078,13 @@ export function deriveArcGeometries(
     const toLabel = shotDisplayLabel(toShot)
     const label =
       role === "cycle"
-        ? "⚠ Cycle"
+        ? "⚠ Loop"
         : edge.kind === "continue_from"
           ? role === "downstream" || role === "downstream_transitive"
-            ? `Blast: ${toLabel}`
+            ? `${toLabel} starts from this shot`
             : "Continue"
           : role === "downstream" || role === "downstream_transitive"
-            ? `Blast: ${toLabel}`
+            ? `${toLabel} uses this shot`
             : `${fromLabel} @ ${edge.selector ? formatFramePoint(edge.selector) : "frame"}`
 
     arcs.push({
@@ -940,25 +1104,23 @@ export function deriveArcGeometries(
     })
   }
 
-  // Always show cycle errors even when idle
-  if (cycle) {
-    for (const edge of cycle.participatingEdges) {
-      addDepArc(edge, "cycle")
-    }
+  // Always show all cyclic SCC edges even when idle
+  for (const edge of cycleEdges) {
+    addDepArc(edge, "cycle")
   }
 
   if (!activeShotId) return arcs
 
   // Incoming upstream edges targeting `activeShotId`
   for (const edge of graph.upstreamByShot.get(activeShotId) ?? []) {
-    if (cycle?.participatingEdges.some((ce) => ce.id === edge.id)) continue
+    if (cycleEdgeIds.has(edge.id)) continue
     addDepArc(edge, "upstream")
   }
 
   // Outgoing downstream edges from `activeShotId`
   const directDown = graph.downstreamByShot.get(activeShotId) ?? []
   for (const edge of directDown) {
-    if (cycle?.participatingEdges.some((ce) => ce.id === edge.id)) continue
+    if (cycleEdgeIds.has(edge.id)) continue
     addDepArc(edge, "downstream")
   }
 
@@ -968,7 +1130,7 @@ export function deriveArcGeometries(
     const frontier = [...blast.direct, ...blast.transitive]
     for (const srcId of frontier) {
       for (const edge of graph.downstreamByShot.get(srcId) ?? []) {
-        if (cycle?.participatingEdges.some((ce) => ce.id === edge.id)) continue
+        if (cycleEdgeIds.has(edge.id)) continue
         addDepArc(edge, "downstream_transitive")
       }
     }
