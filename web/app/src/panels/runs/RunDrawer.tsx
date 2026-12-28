@@ -75,6 +75,7 @@ function NumberedRun() {
               type="button"
               className="tb danger"
               disabled={canceling}
+              title="Unfinished work is lost. The machine keeps running."
               onClick={() =>
                 void cancel.run(async () => {
                   if (!project) return

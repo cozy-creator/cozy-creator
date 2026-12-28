@@ -354,7 +354,7 @@ export function Packages() {
   )
 }
 
-function Remove({ name }: { name: string }) {
+function Remove({ name, onHub }: { name: string; onHub: boolean }) {
   const { client } = useConnection()
   const navigate = useNavigate()
   const to = useTo()
@@ -365,6 +365,15 @@ function Remove({ name }: { name: string }) {
   const on = chosen || machines[0]?.name || ""
   const asked = useRef<{ on: string; key: string } | null>(null)
   if (!machines.length) return null
+  const remove = () => {
+    if (asked.current?.on !== on) asked.current = { on, key: `remove-${crypto.randomUUID()}` }
+    const { key } = asked.current
+    void ask.run(async () => {
+      const { run } = await client.job("cozy/package_remove", { packages: [name], on: [on] }, key)
+      asked.current = null
+      navigate(to(`machines/${run.machine ?? on}`))
+    })
+  }
   return (
     <div className="row center">
       <label className="check">
@@ -377,23 +386,25 @@ function Remove({ name }: { name: string }) {
           ))}
         </select>
       </label>
-      <button
-        type="button"
-        className="tb danger"
-        disabled={ask.busy || !on}
-        title={`Removes every release of ${shown(name)} from ${on}, with its environment. The Hub and other machines keep it, and using it on ${on} installs it again.`}
-        onClick={() => {
-          if (asked.current?.on !== on) asked.current = { on, key: `remove-${crypto.randomUUID()}` }
-          const { key } = asked.current
-          void ask.run(async () => {
-            const { run } = await client.job("cozy/package_remove", { packages: [name], on: [on] }, key)
-            asked.current = null
-            navigate(to(`machines/${run.machine ?? on}`))
-          })
-        }}
-      >
-        Remove
-      </button>
+      {onHub ? (
+        <button
+          type="button"
+          className="tb danger"
+          disabled={ask.busy || !on}
+          title={`Removes every release of ${shown(name)} from ${on}, with its environment. The Hub and other machines keep it, and using it on ${on} installs it again.`}
+          onClick={remove}
+        >
+          Remove
+        </button>
+      ) : (
+        <Confirm
+          label="Remove"
+          disabled={ask.busy || !on}
+          says={`Remove every release of ${shown(name)} from ${on}, with its environment? The Hub hasn't shown it, so this may be the last copy.`}
+          yes="Remove"
+          onYes={remove}
+        />
+      )}
       <Failure error={ask.error} lead="Couldn't remove the package" />
     </div>
   )
@@ -463,7 +474,7 @@ export function PackageDrawer() {
               ))}
           </select>
         </OnMachine>
-        <Remove name={name} />
+        <Remove name={name} onHub={Boolean(data)} />
       </Section>
       <Section title="Releases">
         <table className="grid">
