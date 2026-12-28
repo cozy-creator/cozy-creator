@@ -254,7 +254,7 @@ test("H3 has only Quality and Turbo to set, and what the rewriter chose is read"
     await expect(words).toHaveText(/^Rewrite \d+\./)
     const chips = drawer.locator("[data-inferred-param]")
     await expect(chips).toHaveText(["12 s", "Audio off"])
-    expect(saved(scratch)).not.toMatch(/^ {4}(duration_s|generate_audio):/m)
+    expect(saved(scratch)).toMatch(/^ {4}duration_s: null\n[^]*^ {4}generate_audio: null$/m)
     await expect(focus.locator("[data-manual-overrides]")).toHaveCount(0)
     await shots.snap(page, "chosen")
 

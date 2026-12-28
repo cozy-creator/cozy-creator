@@ -198,8 +198,12 @@ pub fn model_slots(tool: &Tool) -> Vec<(String, Option<String>)> {
     slots
 }
 
-/// A field's value when nothing sets it: its default, `[]` for a list, else null.
+/// A field's value when nothing sets it: its default, `[]` for a list, else null. Null too where the prompt's rewriter chooses then: its
+/// default isn't what is made, and the same value written on purpose has to be told from it (cl-1844).
 pub fn unset(field: &ToolField) -> Value {
+    if field.inferable {
+        return Value::Null;
+    }
     match (&field.default, field.ty) {
         (Some(value), _) => value.clone(),
         (None, FieldType::Group) if field.list => json!([]),
@@ -396,7 +400,7 @@ pub fn field_schema(field: &ToolField) -> Value {
         }
         FieldType::Choice => {
             let mut options = field.options.clone().unwrap_or_default();
-            if field.auto { options.push(Value::Null); }
+            if field.auto || field.inferable { options.push(Value::Null); }
             json!({"enum": options})
         }
         FieldType::Shape => match &field.ratios {
@@ -664,7 +668,11 @@ fn row(name: &str, said: &str) -> String {
 
 /// A field's type in words, its range, choices and default.
 pub fn words(field: &ToolField) -> String {
-    let default = |shown: &str| if field.default.is_some() { format!(", default {shown}") } else { String::new() };
+    let default = |shown: &str| match (field.default.is_some(), field.inferable) {
+        (true, true) => format!(", chosen from the prompt if unset ({shown} if that's sent as written)"),
+        (true, false) => format!(", default {shown}"),
+        (false, _) => String::new(),
+    };
     let value = |value: &Value| value.as_str().map_or_else(|| value.to_string(), str::to_owned);
     let default_value = field.default.as_ref().map(value).unwrap_or_default();
     let said = match field.ty {
