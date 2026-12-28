@@ -646,7 +646,6 @@ impl TimelineIssue {
 /// Private v1 read-upgrade struct for legacy `Span.same` (retired from write schema in `cl-1846`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-#[allow(dead_code)]
 struct SameV1 {
     look: String,
     people: Vec<String>,
@@ -660,7 +659,6 @@ struct SameV1 {
 /// Private v1 read-upgrade struct for legacy `Span.segments` (retired from write schema in `cl-1846`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
 struct SegmentV1 {
     start: u32,
     end: u32,
@@ -759,7 +757,7 @@ fn v1_speaks_of(texts: &[&str], entry: &str) -> bool {
     telling.is_empty() || texts.iter().any(|text| has(&text.to_lowercase()))
 }
 
-fn v1_segment_texts(seg: &Segment) -> Vec<&str> {
+fn v1_segment_texts(seg: &SegmentV1) -> Vec<&str> {
     let mut out = vec![seg.prompt.as_str(), seg.ends.as_str()];
     if let Some(in_pic) = &seg.in_picture {
         out.extend(in_pic.iter().map(String::as_str));
@@ -772,8 +770,8 @@ fn v1_segment_texts(seg: &Segment) -> Vec<&str> {
 /// per-segment fields (`prompt`, `ends`, `in_picture`, `place_in_picture`), matching the ordering
 /// and audio section labels used by `api::calcifer::goes` and MiniMax-H3 (`cl-1845`).
 fn format_v1_prompt(
-    same: Option<&Same>,
-    all_parts: &[Segment],
+    same: Option<&SameV1>,
+    all_parts: &[SegmentV1],
     part_idx: Option<usize>,
     raw_prompt: &str,
 ) -> String {
