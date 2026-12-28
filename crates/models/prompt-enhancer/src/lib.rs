@@ -246,6 +246,11 @@ fn parse_inferable_params(raw: &[Value]) -> Vec<InferableParamSpec> {
         .collect()
 }
 
+/// Whether `text` holds an object of a prompt and settings or a part of it, however it's quoted.
+fn holds_envelope(text: &str) -> bool {
+    official::holds_json_envelope(text, &["prompt", "params"])
+}
+
 /// The question for the settings alone, asked before the prompt. In one JSON object with the prompt, Qwen4 wrote them into its text and left
 /// out the parts after them in half of the edits (cl-1844).
 fn ask_for_settings(guide: &str, specs: &[InferableParamSpec]) -> String {
@@ -341,11 +346,24 @@ fn whole(answer: &ChildCallResponse) -> std::result::Result<&str, Unused> {
     Ok(raw)
 }
 
-/// Qwen4's `answer` to `canonical`.
-fn read_qwen4(canonical: &CanonicalPrompt, form: PromptForm, answer: &ChildCallResponse) -> std::result::Result<String, Unused> {
+/// Qwen4's `answer` to `canonical`, for a request whose `settings` are chosen: they're no words for the video model.
+fn read_qwen4(canonical: &CanonicalPrompt, form: PromptForm, answer: &ChildCallResponse, settings: &[InferableParamSpec]) -> std::result::Result<String, Unused> {
     let prompt = read_rewrite(canonical, form, whole(answer)?)?;
     if holds_notes(&prompt) {
         return Err(ValidationError::Notes.into());
+    }
+    if !settings.is_empty() {
+        if !matches!(form, PromptForm::Json { .. }) && holds_envelope(&prompt) {
+            return Err("it's an object, where only the prompt's own text was asked for".into());
+        }
+        let named = |line: &str| {
+            let (name, _) = line.split_once([':', '='])?;
+            let name = name.trim_matches(|c: char| c.is_whitespace() || "`*\"'-".contains(c));
+            settings.iter().find(|spec| spec.name == name || (spec.name == "edit" && name == "edit_mode"))
+        };
+        if let Some(spec) = prompt.lines().find_map(named) {
+            return Err(format!("it has a line with the setting {}, which isn't part of the prompt", spec.name).as_str().into());
+        }
     }
     Ok(prompt)
 }
@@ -679,7 +697,7 @@ pub mod ops {
                     payload.insert("system".into(), Value::String(format!("{system}\n\n{ONCE_MORE_PLAIN} Reason: {}.", unused.why)));
                 }
                 payload.insert("seed".into(), json!(base_seed.wrapping_add(attempt)));
-                match read_qwen4(&canonical, form, &req.spawn(QWEN4_ASK_OP, ask(&payload)).await?) {
+                match read_qwen4(&canonical, form, &req.spawn(QWEN4_ASK_OP, ask(&payload)).await?, &inferable_specs) {
                     Ok(prompt) => {
                         return Ok(EnhanceOutput {
                             prompt,
@@ -1116,6 +1134,31 @@ mod tests {
             assert_eq!(calls[1..].iter().filter(|call| call.payload["payload"]["system"].as_str().unwrap().contains("the settings alone")).count(), asked - 2, "{settings}");
             assert!(made.map_or(true, |made| made.params.is_empty()), "{settings}");
         }
+    }
+
+    /// H3 reads what it's sent as words, LTX any text: a prompt with the settings in it is asked for again, and then not sent (cl-1844).
+    #[test]
+    fn a_prompt_with_the_settings_in_it_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ask = |target: &str, prompt: &str| {
+            let request = json!({"prompt": "Waves roll onto a beach.", "target_model": target, "inferable_params": [{"name": "duration_s", "type": "float", "min": 1.0, "max": 20.0, "default": 5.0}, {"name": "generate_audio", "type": "bool", "default": true}]});
+            let said = |text: &str| json!({"texts": [text], "finish_reason": "stop"});
+            let mut answers = said("{}");
+            answers["again"] = said(prompt);
+            let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), answers);
+            (made.map(|made| made["prompt"].as_str().unwrap().to_owned()).map_err(|error| error.to_string()), calls.len())
+        };
+        let shot = "integrated_multimodal_description: [Shot 1] Long waves roll onto a wide beach at dusk.\noverall_soundscape: Surf.\nnon_diegetic_music: N/A";
+        let words = "Long waves roll onto a wide beach at dusk, foam hissing over the sand.";
+        for (target, prompt) in [("minimax-h3/generate", shot), ("ltx-2.5/generate", words)] {
+            assert_eq!(ask(target, prompt), (Ok(prompt.to_owned()), 2), "{target}");
+            for line in ["generate_audio: false", "**`duration_s`:** half a minute, so 15", "duration_s = 8"] {
+                let (made, calls) = ask(target, &format!("{prompt}\n\n{line}"));
+                assert!(calls == 3 && made.as_ref().is_err_and(|why| why.contains("a line with the setting")), "{target} {line}: {made:?}");
+            }
+        }
+        let (made, calls) = ask("ltx-2.5/generate", &json!({"prompt": words, "params": {"duration_s": 8}}).to_string());
+        assert!(calls == 3 && made.as_ref().is_err_and(|why| why.contains("it's an object")), "{made:?}");
     }
 
     #[test]
