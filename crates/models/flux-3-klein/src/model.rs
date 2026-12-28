@@ -347,13 +347,28 @@ fn run_joint_blocks_and_head<'g, const N: usize>(
             Ok(())
         })?;
     }
-    let final_mod = Mod { scale: ops.slice(mod_final, 1, 0, d)?, shift: Some(ops.slice(mod_final, 1, d, d)?), rows: Rows::PerBatch };
-    let mut out = [img_h; N];
-    for (at, out) in out.iter_mut().enumerate() {
+    // Passes with equally long texts share the last product, together or not: a matrix product rounds by how many rows it has, and
+    // this one's rounding is what a picture differs by (cr-733).
+    let alike = passes.iter().all(|pass| ops.shape(pass.txt_h).ok() == ops.shape(passes[0].txt_h).ok());
+    let mut targets = Vec::with_capacity(N);
+    for at in 0..N {
         let h = joints[at / batch].0;
-        let begin = ops.shape(h)?[0] / batch * (at % batch);
-        let target_img = ops.reshape(ops.slice(h, 0, begin, img_tokens)?, [1, img_tokens, d])?;
-        *out = ops.linear("proj_out", ops.reshape(ops.modulate(target_img, &final_mod, Norm::LAYER, cfg.eps)?, [img_tokens, d])?, cfg.out_channels)?;
+        targets.push(ops.slice(h, 0, ops.shape(h)?[0] / batch * (at % batch), img_tokens)?);
+    }
+    let [scale, shift] = [ops.slice(mod_final, 1, 0, d)?, ops.slice(mod_final, 1, d, d)?];
+    let mut out = [img_h; N];
+    for (out, targets) in out.chunks_mut(if alike { N } else { 1 }).zip(targets.chunks(if alike { N } else { 1 })) {
+        let n = targets.len();
+        let (rows, scale, shift) = match targets {
+            &[one] => (one, scale, shift),
+            _ => (ops.concat(targets, 0)?, ops.expand(scale, &[n, d])?, ops.expand(shift, &[n, d])?),
+        };
+        let mods = Mod { scale, shift: Some(shift), rows: Rows::PerBatch };
+        let rows = ops.reshape(ops.modulate(ops.reshape(rows, [n, img_tokens, d])?, &mods, Norm::LAYER, cfg.eps)?, [n * img_tokens, d])?;
+        let made = ops.linear("proj_out", rows, cfg.out_channels)?;
+        for (at, out) in out.iter_mut().enumerate() {
+            *out = if n == 1 { made } else { ops.slice(made, 0, at * img_tokens, img_tokens)? };
+        }
     }
     Ok(out)
 }
