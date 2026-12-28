@@ -561,57 +561,38 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
             "cached master & broll_rain must NOT re-run on isolated cu_open regen"
         );
 
-        // Now regenerate upstream `master` via `video_shot: "master"`:
-        // Wave 0 re-renders `master` (#5), clears `master` from `forced`, and Wave 1 re-renders
-        // `cu_open` & `broll_rain` (#6, #7) hashing `master`'s real new video_sha256 (NOT "pending:...").
+        // Now `master` alone: the two that show it keep their films until the video is rendered again, and it isn't put together of old and new.
         let regen_master = json!({"names": ["Movie"], "video_shot": "master", "on": ["rental"]});
         super::render(&api, &project.id, serde_json::from_value(regen_master).unwrap())
             .await
             .unwrap_or_else(|refused| panic!("{:?}", refused.0));
         wait_for_runs(5).await;
         complete_run(5, &master_mp4).await;
+        let is_over = async || {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !project.folder.walk_now().unwrap().walk.asks.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await; }
+            }).await.expect("the render is over");
+        };
+        is_over().await;
+        let made = || (store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len(), project.folder.lock().unwrap().asset("Movie").unwrap().versions.len());
+        assert_eq!(made(), (5, 2));
+
+        // The whole video: Wave 1 makes `cu_open` & `broll_rain` (#6, #7) from `master`'s new film.
+        let whole = || super::render(&api, &project.id, serde_json::from_value(json!({"names": ["Movie"], "on": ["rental"]})).unwrap());
+        whole().await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
         wait_for_runs(7).await;
         for num in [6u64, 7u64] {
             let r = store.run_by_number(num).unwrap().unwrap();
             let p: Value = serde_json::from_str(r.spec.payload.as_ref().unwrap().get()).unwrap();
-            if p["prompt"].to_string().contains("Close-up") {
-                complete_run(num, &cu_mp4).await;
-            } else {
-                complete_run(num, &broll_mp4).await;
-            }
+            complete_run(num, if p["prompt"].to_string().contains("Close-up") { &cu_mp4 } else { &broll_mp4 }).await;
         }
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while project.folder.lock().unwrap().asset("Movie").map_or(0, |a| a.versions.len()) < 3 {
-                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
-                    panic!("master regen failed: {}", error.message);
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        is_over().await;
+        assert_eq!(made(), (7, 3));
 
-        // A follow-up full render MUST execute 0 GPU runs (all 3 shots fresh — proving `forced` was
-        // cleared between waves so downstream takes did not persist `"pending:..."` digests!).
-        let followup = json!({"names": ["Movie"], "on": ["rental"]});
-        super::render(&api, &project.id, serde_json::from_value(followup).unwrap())
-            .await
-            .unwrap_or_else(|refused| panic!("{:?}", refused.0));
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while project.folder.lock().unwrap().asset("Movie").map_or(0, |a| a.versions.len()) < 4 {
-                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
-                    panic!("followup render failed: {}", error.message);
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len(),
-            7,
-            "follow-up full render after upstream `--video-shot master` must hit 100% cache (0 GPU runs)"
-        );
+        // Rendered once more, nothing is made, and the same video is no new take.
+        whole().await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        is_over().await;
+        assert_eq!(made(), (7, 3));
         api.down().await.unwrap();
     });
 }
@@ -847,15 +828,8 @@ fn remote_stays_latents_register_in_lock_and_enable_wave1_latent_pickup() {
             .await
             .unwrap_or_else(|refused| panic!("{:?}", refused.0));
         tokio::time::timeout(Duration::from_secs(60), async {
-            while project.folder.lock().unwrap().asset("Film").map_or(0, |a| a.versions.len()) < 2 {
-                if let Some(error) = project.jobs.board().ended.and_then(|e| e.error) {
-                    panic!("followup render failed: {}", error.message);
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+            while !project.folder.walk_now().unwrap().walk.asks.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await.expect("the render is over");
         assert_eq!(
             store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len(),
             2,

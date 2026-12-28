@@ -227,6 +227,10 @@ prefixes?: Array<VersionPrefix>,
  */
 films?: Array<ShotFilm>,
 /**
+ * What a render of it makes. Only of a video whose timeline is made shot by shot.
+ */
+will_make?: WillMake | null,
+/**
  * The version that is its state.
  */
 version?: number | null,
@@ -3813,9 +3817,14 @@ pasted?: Array<[number, number]>,
  */
 character_look?: string | null,
 /**
- * Render/regenerate one shot in a v2 `video_timeline` (plus its transitive dependents and composite assembly).
+ * One shot of the box's timeline alone, and before it only those whose picture it needs and that have no film. The video is put together again
+ * if nothing of it is missing.
  */
 video_shot?: string | null,
+/**
+ * The shots its asker was told it makes (`WillMake`). If it would make another one, it's refused and nothing is sent.
+ */
+video_makes?: Array<string> | null,
 /**
  * Legacy v1 alias for `video_shot`: render one saved span by stable ID.
  */
@@ -4184,6 +4193,16 @@ export type TargetFunction = { function: string, description?: string, };
  * An Edit's clips as they read now, or as they read when a version of it was rendered.
  */
 export type TimelineNow = { fps: number, tracks: Array<TrackNow>, };
+
+export type ToMake = {
+/**
+ * The shots it makes, by id, in the order they're made. None: the films are there.
+ */
+shots: Array<string>,
+/**
+ * Why it can't be asked now.
+ */
+refused?: string | null, };
 
 /**
  * One tool, as `GET /v1/tools` lists it: what it makes and what its box asks for.
@@ -4889,6 +4908,19 @@ export type Warning = { code: string, message: string, };
  * `When(field, *values)`: a field that applies only while its sibling `field` is truthy, or is one of `values`.
  */
 export type When = { field: string, values?: Array<JsonValue>, };
+
+/**
+ * What a render of a video's timeline makes, and pays for.
+ */
+export type WillMake = {
+/**
+ * Of the whole video.
+ */
+video: ToMake,
+/**
+ * Of one shot alone, by its id.
+ */
+shots: { [key in string]: ToMake }, };
 
 /**
  * What a call of a chat's would do once its person agrees (`Function::asks`).

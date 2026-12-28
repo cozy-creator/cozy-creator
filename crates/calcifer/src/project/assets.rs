@@ -716,6 +716,11 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             let document = folder.document()?.ok_or_else(|| Error::new(Kind::Validation, "project_crdt", "This project's document is missing."))?;
             let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
             for (path, splices) in &typed.fields {
+                // An old plan is typed on as it's shown, and saved as that.
+                if let Some(plan) = super::video_timeline::typed_on_old(fields.get(format::VIDEO_TIMELINE).or_else(|| held.get(format::VIDEO_TIMELINE)), path, splices, typed.to.get(path).map(String::as_str)) {
+                    fields.insert(format::VIDEO_TIMELINE.to_owned(), plan);
+                    continue;
+                }
                 let Some(super::crdt::Typed { place, words, lost, .. }) = document.typed(&held.id, path, &typed.heads, splices, typed.to.get(path).map(String::as_str))? else { continue };
                 lost.into_iter().try_for_each(|lost| folder.keep_beside(lost))?;
                 let (field, rest) = place.split_first().expect("a field");

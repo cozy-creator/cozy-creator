@@ -2016,7 +2016,7 @@ fn step(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value, 
 }
 
 /// What `splices` make of `text`.
-fn spliced(text: &str, splices: &[Splice]) -> String {
+pub(super) fn spliced(text: &str, splices: &[Splice]) -> String {
     let mut words: Vec<char> = text.chars().collect();
     for splice in splices {
         let at = (splice.at as usize).min(words.len());

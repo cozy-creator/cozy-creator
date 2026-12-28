@@ -240,7 +240,7 @@ pub struct ShotTake {
 }
 
 /// One concrete `<= 15 s` MiniMax-H3 invocation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shot {
     /// Unique identifier matching `[A-Za-z0-9_-]+`, case-insensitively unique, not `"self"`,
@@ -761,8 +761,56 @@ impl TimelineV1 {
         Ok(spans)
     }
 
-    fn into_v2(self) -> Result<Timeline> {
+    /// Its spans cut where the source begins and ends, as a shot either edits it or doesn't. What's said stays with the first piece.
+    fn cut_at_source(&mut self) {
+        let Some((from, to)) = self.source.as_ref().map(|src| (src.at, src.at + (src.end - src.start))) else { return };
+        let pieces = |start: u32, end: u32| {
+            let mut at: Vec<u32> = [start, from, to, end].into_iter().filter(|at| (start..=end).contains(at)).collect();
+            at.sort_unstable();
+            at.dedup();
+            at.windows(2).map(|two| (two[0], two[1])).collect::<Vec<_>>()
+        };
+        self.generate = std::mem::take(&mut self.generate).into_iter().flat_map(|span| {
+            let segments: Option<Vec<Segment>> = span.segments.as_ref().map(|parts| parts.iter().flat_map(|part| {
+                pieces(part.start, part.end).into_iter().enumerate().map(|(n, (start, end))| match n {
+                    0 => Segment { start, end, ..part.clone() },
+                    _ => Segment { start, end, prompt: String::new(), ends: String::new(), in_picture: None, place_in_picture: None },
+                }).collect::<Vec<_>>()
+            }).collect());
+            pieces(span.start, span.end).into_iter().enumerate().map(|(n, (start, end))| SpanV1 {
+                id: if n == 0 { span.id.clone() } else { format!("{}__{}", span.id, n + 1) },
+                start,
+                end,
+                prompt: if n == 0 { span.prompt.clone() } else { String::new() },
+                cut: n > 0 || span.cut,
+                same: span.same.clone().filter(|_| n == 0 || segments.is_some()),
+                segments: segments.as_ref().map(|parts| parts.iter().filter(|part| part.start >= start && part.end <= end).cloned().collect()),
+            }).collect::<Vec<_>>()
+        }).collect();
+    }
+
+    fn into_v2(mut self) -> Result<Timeline> {
+        self.validate()?;
+        self.cut_at_source();
         let sorted = self.validate()?;
+        // A shot longer than one go that nobody has divided stays one: it's made as it always was (`Timeline::one_long_shot`).
+        if let [span] = sorted.as_slice()
+            && self.source.is_none()
+            && span.segments.as_ref().is_none_or(Vec::is_empty)
+            && span.end - span.start > MAX_SHOT_FRAMES_H3
+        {
+            let id = if is_valid_shot_id(&span.id) { span.id.clone() } else { "shot".to_owned() };
+            let frames = span.end - span.start;
+            return Ok(Timeline {
+                version: TIMELINE_V2,
+                fps: self.fps,
+                frames: self.frames,
+                clips: vec![Clip { id: format!("clip-{id}"), shot_id: id.clone(), track: VideoTrack::V1, at: span.start, start: 0, end: frames, audio_mode: None, audio_gain_db: None }],
+                shots: vec![Shot { id, frames, prompt: format_v1_prompt(span.same.as_ref(), &[], None, &span.prompt), ..Shot::default() }],
+                edit_sources: Vec::new(),
+                audio_tracks: Vec::new(),
+            });
+        }
         let mut edit_sources = Vec::new();
         let source_bounds = if let Some(src) = &self.source {
             let stop = src.at + (src.end - src.start);
@@ -846,7 +894,7 @@ impl TimelineV1 {
                         continue_from,
                         refs: Vec::new(),
                         keyframes: Vec::new(),
-                        edit_mode: inside_source.then_some(ShotEditMode::VfxEdit),
+                        edit_mode: None,
                         hear_source_audio: None,
                         generate_audio: None,
                         seed: None,
@@ -898,7 +946,7 @@ impl TimelineV1 {
                     continue_from,
                     refs: Vec::new(),
                     keyframes: Vec::new(),
-                    edit_mode: inside_source.then_some(ShotEditMode::VfxEdit),
+                    edit_mode: None,
                     hear_source_audio: None,
                     generate_audio: None,
                     seed: None,
@@ -934,11 +982,11 @@ impl TimelineV1 {
                         label: None,
                         color: None,
                         frames: len,
-                        prompt: format_v1_prompt(span.same.as_ref(), &[], None, &span.prompt),
+                        prompt: if part == 1 { format_v1_prompt(span.same.as_ref(), &[], None, &span.prompt) } else { String::new() },
                         continue_from: None,
                         refs: Vec::new(),
                         keyframes: Vec::new(),
-                        edit_mode: chunk_inside.then_some(ShotEditMode::VfxEdit),
+                        edit_mode: None,
                         hear_source_audio: None,
                         generate_audio: None,
                         seed: None,
@@ -982,7 +1030,8 @@ impl TimelineV1 {
                         label: None,
                         color: None,
                         frames: len,
-                        prompt: format_v1_prompt(span.same.as_ref(), &[], None, &span.prompt),
+                        // The whole story stands once: the parts after the first wait for words of their own.
+                        prompt: if idx == 0 { format_v1_prompt(span.same.as_ref(), &[], None, &span.prompt) } else { String::new() },
                         continue_from,
                         refs: Vec::new(),
                         keyframes: Vec::new(),
@@ -1239,6 +1288,14 @@ impl Timeline {
         }
     }
 
+    /// Its one shot, if that's longer than one go: made in several, which Qwen4 divides as it's rendered.
+    pub fn one_long_shot(&self) -> Option<&Shot> {
+        match self.shots.as_slice() {
+            [shot] if shot.frames > MAX_SHOT_FRAMES_H3 && self.edit_sources.is_empty() && self.audio_tracks.is_empty() && self.clips.len() == 1 && shot.continue_from.is_none() && shot.keyframes.is_empty() => Some(shot),
+            _ => None,
+        }
+    }
+
     /// Look up a shot by ID (case- and separator-insensitive via `name_key`).
     pub fn shot(&self, id: &str) -> Option<&Shot> {
         let key = name_key(id);
@@ -1310,7 +1367,7 @@ impl Timeline {
                     ));
                 }
             }
-            if shot.frames == 0 || shot.frames > MAX_SHOT_FRAMES_H3 {
+            if shot.frames == 0 || shot.frames > MAX_SHOT_FRAMES_H3 && self.one_long_shot().is_none() {
                 issues.push(TimelineIssue::new(
                     format!("shots[{si}].frames"),
                     "shot_frames_out_of_range",

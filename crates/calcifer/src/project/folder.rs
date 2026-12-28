@@ -1179,7 +1179,7 @@ pub(crate) struct Take {
     /// The destination of a generated Character take, independent of later edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
-    /// Render/regenerate one shot in a v2 `video_timeline` (plus transitive dependents).
+    /// One shot of its box's timeline alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_shot: Option<String>,
     /// Legacy v1 alias for `video_shot`.
