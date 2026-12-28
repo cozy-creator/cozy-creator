@@ -20,8 +20,9 @@ use std::convert::Infallible;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use strassen::prelude::{
-    AuthorError, AuthorResult, CompressedRefCoords, DType, HostTensor, Layout, Request, Tensor,
-    TensorDesc, validate_compressed_ref_coords,
+    AuthorError, AuthorResult, CompressedRefCoords, DType, HostTensor, Layout,
+    RegioneBypassReason, RegionePartition, RegioneSelectionStats, Request, Tensor, TensorDesc,
+    validate_compressed_ref_coords,
 };
 use strassen_media::edit_preserve::SourceImage;
 
@@ -41,6 +42,59 @@ const FLOW_OUTPAINT_EPS0: &str = "__flow_outpaint_eps0";
 const FLOW_OUTPAINT_KEEP: &str = "__flow_outpaint_keep";
 const OUTPAINT_MASK_BLOB: &str = "__outpaint_mask";
 const EDIT_SOURCE_BLOB: &str = "__edit_source";
+const REGIONE_ACTIVE_MASK_BLOB: &str = "__regione_active_mask";
+const REGIONE_BG_ANCHOR_TENSOR: &str = "__regione_x_bg_anchor";
+const REGIONE_KV_CAPTURE_TENSOR: &str = "__regione_x_kv_capture";
+
+/// Serializable RegionE phase metadata persisted inside a `cr-497` step-boundary checkpoint
+/// (`cr-744`) so runs paused at or after the probe step resume with the exact same active
+/// partition, frozen background anchor, and reconstructed `bg_kv` (bit-exact with an unpaused run).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum RegionePauseMeta {
+    /// Probe already bypassed (or mid-schedule refresh unfroze) back to full canvas.
+    Bypassed {
+        reason: RegioneBypassReason,
+        stats: RegioneSelectionStats,
+        #[serde(default)]
+        unfrozen_at_refresh: bool,
+    },
+    /// Probe decided to prune right at `next_step == transition_step`; checkpoint also carries
+    /// `__regione_active_mask` (`1 B/token`).
+    BeforeTransition {
+        stats: RegioneSelectionStats,
+    },
+    /// Pruning is active (`next_step > transition_step`); checkpoint also carries
+    /// `__regione_active_mask` (`1 B/token`), `__regione_x_bg_anchor` (`F32`), and
+    /// `__regione_x_kv_capture` (`BF16`) — a few MiB at 4 MP.
+    Active {
+        kv_capture_step: usize,
+        sigma_anchor: f64,
+        refresh_performed: bool,
+        /// Whether frozen `bg_kv` was stored in FP8 `KvCache` (`true`) vs BF16 tensors (`false`),
+        /// preserved across pause/resume for bit-exact determinism.
+        #[serde(default)]
+        bg_kv_fp8: bool,
+        stats: RegioneSelectionStats,
+    },
+}
+
+/// Device-side RegionE pause payload carried out of a paused denoising loop for checkpoint writing.
+pub struct RegionePauseDevice<'r> {
+    pub meta: RegionePauseMeta,
+    pub active_mask: Option<Vec<bool>>,
+    pub x_bg_anchor: Option<Tensor<'r>>,
+    pub x_kv_capture: Option<Tensor<'r>>,
+}
+
+/// Decoded host-side RegionE pause payload returned by [`StepCheckpointReader::take_regione_pause_state`].
+#[derive(Clone, Debug)]
+pub struct RegionePauseHost {
+    pub meta: RegionePauseMeta,
+    pub partition: Option<RegionePartition>,
+    pub x_bg_anchor: Option<HostTensor>,
+    pub x_kv_capture: Option<HostTensor>,
+}
 
 #[inline]
 fn invalid_op(op: &str, detail: impl ToString) -> AuthorError {
@@ -371,6 +425,34 @@ impl<M: Serialize> StepCheckpointWriter<M> {
         Ok(self)
     }
 
+    /// Pack optional device-side [`RegionePauseDevice`] payloads (`__regione_active_mask`,
+    /// `__regione_x_bg_anchor`, `__regione_x_kv_capture`) for bit-exact RegionE resume (`cr-744`).
+    pub async fn push_regione_pause_state<'r>(
+        &mut self,
+        req: &mut Request<'r>,
+        state: Option<&RegionePauseDevice<'r>>,
+    ) -> AuthorResult<&mut Self> {
+        if let Some(s) = state {
+            self.push_opt_bool_mask(REGIONE_ACTIVE_MASK_BLOB, s.active_mask.as_deref())?;
+            self.push_opt_tensor(req, REGIONE_BG_ANCHOR_TENSOR, s.x_bg_anchor.as_ref()).await?;
+            self.push_opt_tensor(req, REGIONE_KV_CAPTURE_TENSOR, s.x_kv_capture.as_ref()).await?;
+        }
+        Ok(self)
+    }
+
+    /// Host-side companion to [`Self::push_regione_pause_state`] for unit tests and host callers.
+    pub fn push_regione_pause_state_host(
+        &mut self,
+        active_mask: Option<&[bool]>,
+        x_bg_anchor: Option<HostTensor>,
+        x_kv_capture: Option<HostTensor>,
+    ) -> AuthorResult<&mut Self> {
+        self.push_opt_bool_mask(REGIONE_ACTIVE_MASK_BLOB, active_mask)?;
+        self.push_opt_host_tensor(REGIONE_BG_ANCHOR_TENSOR, x_bg_anchor)?;
+        self.push_opt_host_tensor(REGIONE_KV_CAPTURE_TENSOR, x_kv_capture)?;
+        Ok(self)
+    }
+
     pub fn finish(self) -> AuthorResult<Vec<u8>> {
         let op = format!("{}::pack_step_checkpoint", self.kind);
         if self.next_step == 0 || self.next_step >= self.total_steps {
@@ -643,6 +725,126 @@ impl<M> StepCheckpointReader<M> {
             return Err(invalid_shape(&op, format!("checkpoint edit_source {}x{} != canvas {canvas_w}x{canvas_h}", s.width, s.height)));
         }
         Ok((mask, src))
+    }
+
+    /// Fail-closed unpack of optional RegionE pause payloads corresponding to `meta` (`cr-744`).
+    ///
+    /// Set `batched = true` for 3D `[1, N, C]` models (e.g. `qwen-image-2`) or `false` for 2D
+    /// `[N, C]` models (e.g. `flux-3-klein`).
+    pub fn take_regione_pause_state(
+        &mut self,
+        meta: Option<RegionePauseMeta>,
+        total_tokens: usize,
+        channels: usize,
+        batched: bool,
+    ) -> AuthorResult<Option<RegionePauseHost>> {
+        let op = self.op_name();
+        let ensure_absent = |reader: &Self, context: &str| -> AuthorResult<()> {
+            if reader.blobs.contains_key(REGIONE_ACTIVE_MASK_BLOB)
+                || reader.tensors.contains_key(REGIONE_BG_ANCHOR_TENSOR)
+                || reader.tensors.contains_key(REGIONE_KV_CAPTURE_TENSOR)
+            {
+                return Err(invalid_op(
+                    &op,
+                    format!("unexpected RegionE checkpoint payload for {context}"),
+                ));
+            }
+            Ok(())
+        };
+        let Some(meta) = meta else {
+            ensure_absent(self, "non-RegionE checkpoint")?;
+            return Ok(None);
+        };
+        match meta {
+            RegionePauseMeta::Bypassed { .. } => {
+                ensure_absent(self, "bypassed RegionE checkpoint")?;
+                Ok(Some(RegionePauseHost {
+                    meta,
+                    partition: None,
+                    x_bg_anchor: None,
+                    x_kv_capture: None,
+                }))
+            }
+            RegionePauseMeta::BeforeTransition { stats } => {
+                if self.tensors.contains_key(REGIONE_BG_ANCHOR_TENSOR)
+                    || self.tensors.contains_key(REGIONE_KV_CAPTURE_TENSOR)
+                {
+                    return Err(invalid_op(
+                        &op,
+                        "unexpected RegionE anchor/capture tensor before transition step",
+                    ));
+                }
+                let mask = self
+                    .take_bool_mask(REGIONE_ACTIVE_MASK_BLOB, total_tokens)?
+                    .ok_or_else(|| {
+                        invalid_op(&op, "missing required RegionE active mask in checkpoint")
+                    })?;
+                let partition = RegionePartition::from_active_mask(&mask, stats)
+                    .map_err(|e| invalid_shape(&op, e))?;
+                Ok(Some(RegionePauseHost {
+                    meta,
+                    partition: Some(partition),
+                    x_bg_anchor: None,
+                    x_kv_capture: None,
+                }))
+            }
+            RegionePauseMeta::Active {
+                kv_capture_step,
+                sigma_anchor,
+                stats,
+                ..
+            } => {
+                if kv_capture_step >= self.next_step {
+                    return Err(invalid_op(
+                        &op,
+                        format!(
+                            "checkpoint RegionE kv_capture_step {kv_capture_step} must be < next_step {}",
+                            self.next_step
+                        ),
+                    ));
+                }
+                if !sigma_anchor.is_finite() || sigma_anchor <= 0.0 || sigma_anchor > 1.0 {
+                    return Err(invalid_op(
+                        &op,
+                        format!("invalid checkpoint RegionE sigma_anchor {sigma_anchor}"),
+                    ));
+                }
+                let mask = self
+                    .take_bool_mask(REGIONE_ACTIVE_MASK_BLOB, total_tokens)?
+                    .ok_or_else(|| {
+                        invalid_op(&op, "missing required RegionE active mask in checkpoint")
+                    })?;
+                let partition = RegionePartition::from_active_mask(&mask, stats)
+                    .map_err(|e| invalid_shape(&op, e))?;
+                let frozen_tokens = partition.frozen_indices.len();
+                let anchor_shape: Vec<usize> = if batched {
+                    vec![1, frozen_tokens, channels]
+                } else {
+                    vec![frozen_tokens, channels]
+                };
+                let capture_shape: Vec<usize> = if batched {
+                    vec![1, total_tokens, channels]
+                } else {
+                    vec![total_tokens, channels]
+                };
+                let x_bg_anchor = self.take_host_tensor(
+                    REGIONE_BG_ANCHOR_TENSOR,
+                    &anchor_shape,
+                    TensorDtypeCheck::Exact(DType::F32),
+                )?;
+                let x_kv_capture = self.take_host_tensor(
+                    REGIONE_KV_CAPTURE_TENSOR,
+                    &capture_shape,
+                    TensorDtypeCheck::Exact(DType::Bf16),
+                )?;
+                Ok(Some(RegionePauseHost {
+                    meta,
+                    partition: Some(partition),
+                    x_bg_anchor: Some(x_bg_anchor),
+                    x_kv_capture: Some(x_kv_capture),
+                }))
+            }
+        }
     }
 
     /// Fail closed if any packed tensor or blob was left unconsumed, returning `meta`.
@@ -950,5 +1152,57 @@ mod tests {
             r_dt.take_opt_host_tensor("opt_present", &[2, 2], TensorDtypeCheck::Exact(DType::Bf16), true),
             Err(AuthorError::InvalidShape { .. })
         ));
+    }
+
+    #[test]
+    fn regione_pause_state_round_trips_and_fails_closed_on_corruption() {
+        let stats = RegioneSelectionStats {
+            total_tokens: 4,
+            bucket_tokens: 2,
+            frozen_tokens: 2,
+            ..RegioneSelectionStats::default()
+        };
+        let mask = vec![true, false, true, false];
+        let anchor = HostTensor::from_f32(&[1.0_f32; 8], [1, 2, 4]).unwrap();
+        let capture = HostTensor::from_f32_as(&[0.5_f32; 16], [1, 4, 4], DType::Bf16).unwrap();
+
+        let active_meta = RegionePauseMeta::Active {
+            kv_capture_step: 2,
+            sigma_anchor: 0.75,
+            refresh_performed: false,
+            bg_kv_fp8: true,
+            stats,
+        };
+        let mut w = StepCheckpointWriter::new("reg-test", 4, 16, sample_meta());
+        w.push_regione_pause_state_host(Some(&mask), Some(anchor.clone()), Some(capture.clone()))
+            .unwrap();
+        let raw = w.finish().unwrap();
+
+        let mut r = StepCheckpointReader::<TestMeta>::open(&raw, "reg-test", 16).unwrap();
+        let host = r
+            .take_regione_pause_state(Some(active_meta.clone()), 4, 4, true)
+            .unwrap()
+            .expect("active host");
+        assert_eq!(host.meta, active_meta);
+        assert_eq!(host.partition.as_ref().unwrap().active_indices, vec![0, 2]);
+        assert_eq!(host.partition.as_ref().unwrap().frozen_indices, vec![1, 3]);
+        assert_eq!(host.x_bg_anchor.unwrap(), anchor);
+        assert_eq!(host.x_kv_capture.unwrap(), capture);
+        assert_eq!(r.finish().unwrap(), sample_meta());
+
+        // Non-RegionE reader must fail closed on dangling RegionE payloads.
+        let mut r_none = StepCheckpointReader::<TestMeta>::open(&raw, "reg-test", 16).unwrap();
+        assert!(r_none.take_regione_pause_state(None, 4, 4, true).is_err());
+
+        // `kv_capture_step >= next_step` must fail closed.
+        let bad_step_meta = RegionePauseMeta::Active {
+            kv_capture_step: 4,
+            sigma_anchor: 0.75,
+            refresh_performed: false,
+            bg_kv_fp8: false,
+            stats,
+        };
+        let mut r_bad = StepCheckpointReader::<TestMeta>::open(&raw, "reg-test", 16).unwrap();
+        assert!(r_bad.take_regione_pause_state(Some(bad_step_meta), 4, 4, true).is_err());
     }
 }

@@ -19,11 +19,11 @@ use strassen_components::vae::autoencoder_kl_net::{
     mount_autoencoder_kl_slot,
 };
 use strassen_media::edit_frame::{
-    EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt, is_pure_outpaint,
-    settle_pure_outpaint,
+    OutpaintBlendMode, OutpaintFill, aspect_ratio_mismatches, is_blank_edit_prompt,
+    is_pure_outpaint, settle_pure_outpaint,
 };
 use strassen_media::BINARY_MEGAPIXEL;
-use strassen_media::edit_preserve::SourceImage;
+use strassen_media::edit_preserve::{KEEP_MAX_UPSCALE, SourceImage};
 use strassen_media::fit::SizeRule;
 use strassen_media::image::{WEBP_VP8L_MAX_DIMENSION, composite_rgba8_over_white, rgb8_to_rgba8};
 use strassen_media::resize::{RoundingMode, resize_bicubic_rgb8, resize_cover_crop_rgba8};
@@ -43,10 +43,13 @@ use strassen_model::prepare::{
 use strassen_model::staged_media::order_edit_reference;
 use strassen_model::{
     BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints, ImageDitPrepareSummary,
-    ModelError, OUTLIER_QK_LAYERS_RESOURCE_KEY, PrepareMeta, StepCheckpointReader,
+    ModelError, OUTLIER_QK_LAYERS_RESOURCE_KEY, PrepareMeta, RegioneCaptureOutcome,
+    RegioneHeadroom, RegioneOutcome, RegionePauseDevice, RegionePauseHost, RegionePauseMeta,
+    RegionePrunedOutcome, RegioneStepper, RegioneTarget, StepCheckpointReader,
     StepCheckpointWriter, TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage,
-    TypedPrepareCtx, active_primary_edit_frame, catalog_edit_frame, detect_outlier_qk_norm_layers,
-    image_dit_package, resolve_prepared_or, vae_slot_mount,
+    TypedPrepareCtx, active_primary_edit_frame, catalog_edit_frame, check_regione_vram_headroom,
+    detect_outlier_qk_norm_layers, image_dit_package, record_regione_telemetry,
+    resolve_prepared_or, run_regione_denoise, should_apply_in_place_edit_snapback, vae_slot_mount,
 };
 
 use crate::config::{
@@ -55,14 +58,16 @@ use crate::config::{
     IDEOGRAM46_MAX_IMAGE_PIXELS, IDEOGRAM46_MAX_IMAGE_SIDE,
     IDEOGRAM46_MAX_REFERENCE_TOKENS, IDEOGRAM46_MAX_STEPS, IDEOGRAM46_MAX_TEXT_TOKENS,
     IDEOGRAM46_MIN_IMAGE_SIDE, IDEOGRAM46_PIXEL_STRIDE, IDEOGRAM46_QWEN3_VL_ACTIVATION_LAYERS,
-    IDEOGRAM46_QWEN3_VL_MAX_LAYER, IDEOGRAM46_REF_PIXEL_STRIDE, Ideogram46Config,
-    check_image_size, ideogram46_format_prompt, resolve_ideogram_4_6_size, snap_reference_size,
-    snapped_reference_tokens, v4_6_turbo_12_timesteps,
+    IDEOGRAM46_QWEN3_VL_MAX_LAYER, IDEOGRAM46_REF_PIXEL_STRIDE, IDEOGRAM46_VAE_CHANNELS,
+    Ideogram46Config, check_image_size, ideogram46_format_prompt, resolve_ideogram_4_6_size,
+    snap_reference_size, snapped_reference_tokens, v4_6_turbo_12_timesteps,
 };
 use crate::model::{
-    ideogram46_conditioning_forward, ideogram46_latent_nchw_to_ref_tokens_ops,
-    ideogram46_latent_norm_host_tensors, ideogram46_rope_host_tensors,
-    ideogram46_sequence_position_ids, ideogram46_sinusoidal_host_tensor, ideogram46_step_forward,
+    ideogram46_conditioning_forward, ideogram46_latent_nchw_to_output_tokens_ops,
+    ideogram46_latent_nchw_to_ref_tokens_ops, ideogram46_latent_norm_host_tensors,
+    ideogram46_rope_host_tensors, ideogram46_sequence_position_ids,
+    ideogram46_sinusoidal_host_tensor, ideogram46_step_block_capture_bg_kv, ideogram46_step_embed,
+    ideogram46_step_forward, ideogram46_step_forward_with_bg_kv, ideogram46_step_out_and_euler,
     ideogram46_tokens_to_latent_nchw_ops,
 };
 
@@ -266,7 +271,7 @@ fn stretched_rgba8(rgba: &[u8], from: (u32, u32), to: (u32, u32)) -> Result<Vec<
 }
 
 // ============================================================================
-// Step-Boundary Pause / Resume State (`cr-497`)
+// Step-Boundary Pause / Resume State (`cr-497`) + RegionE Determinism (`cr-767`)
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -276,6 +281,10 @@ struct IdeogramResumeMeta {
     grid_w: usize,
     num_text: usize,
     ref_grids: Vec<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    regione: Option<RegionePauseMeta>,
+    #[serde(default)]
+    has_regione_z_src: bool,
 }
 
 struct IdeogramResumeState {
@@ -283,6 +292,8 @@ struct IdeogramResumeState {
     meta: IdeogramResumeMeta,
     latent: HostTensor,
     cond_tokens: HostTensor,
+    regione_z_src: Option<HostTensor>,
+    regione: Option<RegionePauseHost>,
     outpaint_mask: Option<Vec<u8>>,
     edit_source: Option<SourceImage>,
 }
@@ -375,6 +386,34 @@ fn decode_ideogram_resume_checkpoint(
         &[1, cond_len, cfg.emb_dim],
         TensorDtypeCheck::AnyFloat,
     )?;
+    let regione_meta = ckpt.meta.regione.clone();
+    let has_regione_z_src = ckpt.meta.has_regione_z_src;
+    if matches!(
+        regione_meta,
+        Some(RegionePauseMeta::BeforeTransition { .. } | RegionePauseMeta::Active { .. })
+    ) && !has_regione_z_src
+    {
+        return Err(AuthorError::InvalidOp {
+            op: op.into(),
+            detail: "active RegionE checkpoint missing required regione_z_src".into(),
+        });
+    }
+    if matches!(regione_meta, Some(RegionePauseMeta::Bypassed { .. })) && has_regione_z_src {
+        return Err(AuthorError::InvalidOp {
+            op: op.into(),
+            detail: "unexpected regione_z_src in bypassed RegionE checkpoint".into(),
+        });
+    }
+    let regione_z_src = if has_regione_z_src {
+        Some(ckpt.take_host_tensor(
+            "regione_z_src",
+            &[1, num_img, cfg.in_channels],
+            TensorDtypeCheck::Exact(DType::F32),
+        )?)
+    } else {
+        None
+    };
+    let regione = ckpt.take_regione_pause_state(regione_meta, num_img, cfg.in_channels, true)?;
     let allow_outpaint =
         !layout.common.references.is_empty() && layout.common.edit_frame.is_some();
     let (outpaint_mask, edit_source) =
@@ -386,9 +425,450 @@ fn decode_ideogram_resume_checkpoint(
         meta,
         latent,
         cond_tokens,
+        regione_z_src,
+        regione,
         outpaint_mask,
         edit_source,
     })
+}
+
+// ============================================================================
+// RegionE Early-Step Asymmetric Q-Pruning + Frozen Background KV (`cr-767`)
+// ============================================================================
+
+/// Conservative free-VRAM headroom required before capturing Ideogram 4.6's frozen background KV
+/// so RegionE NEVER evicts resident pinned weights or OOMs on 32 GB, 24 GB, or 6 GiB cards.
+fn ideogram_regione_required_vram_bytes(
+    cfg: &Ideogram46Config,
+    bucket_tokens: usize,
+    frozen_tokens: usize,
+    cond_len: usize,
+) -> u64 {
+    // 34 layers * 2 (K, V) * frozen_tokens * emb_dim * 2 B (BF16).
+    let bg_kv_bytes = (cfg.num_layers as u64)
+        .saturating_mul(2)
+        .saturating_mul(frozen_tokens as u64)
+        .saturating_mul(cfg.emb_dim as u64)
+        .saturating_mul(2);
+    // Conservative pruned-graph activation arena + CUDA graph mempool + 2 GiB safety reserve.
+    let pruned_seq = (bucket_tokens + cond_len) as u64;
+    let est_pruned_arena = pruned_seq
+        .saturating_mul(cfg.emb_dim as u64)
+        .saturating_mul(52);
+    bg_kv_bytes
+        .saturating_add(est_pruned_arena)
+        .saturating_add(2 << 30)
+}
+
+fn build_ideogram_sub_sampler(
+    timesteps: &[f32],
+    lo: usize,
+    hi: usize,
+    total_steps: usize,
+    emb_dim: usize,
+    progress_stage: Option<&'static str>,
+) -> Result<Sampler> {
+    let sub_t = timesteps[lo..=hi].to_vec();
+    let sub = Sampler::new(
+        SamplerKind::Euler,
+        Grid::Times {
+            t: sub_t,
+            increasing: true,
+        },
+        PredictionKind::Velocity,
+    )?
+    .with_step_window(lo, total_steps)?
+    .with_progress_stage(progress_stage);
+    let t_sins: Vec<HostTensor> = sub
+        .steps()
+        .map(|st| ideogram46_sinusoidal_host_tensor(st.sigma(), emb_dim, DType::Bf16))
+        .collect::<Result<_>>()?;
+    sub.with_tensor_table("t_sin", t_sins)
+}
+
+/// Run ONE full-canvas Ideogram 4.6 step layer-by-layer while capturing post-RoPE frozen
+/// background `(k_bg, v_bg)` at `frozen_idx` (and skipping `final_layer` + Euler when
+/// `compute_euler_next == false` during `cr-497` resume KV reconstruction).
+#[allow(clippy::too_many_arguments)]
+async fn run_ideogram_capture_bg_kv_step<'r>(
+    req: &mut Request<'r>,
+    cfg: &Ideogram46Config,
+    attention: &DenseAttention,
+    cur_latent: &Tensor<'r>,
+    cond_tokens: &Tensor<'r>,
+    cond_len: usize,
+    step_idx: usize,
+    timesteps: &[f32],
+    cos_dev: &Tensor<'r>,
+    sin_dev: &Tensor<'r>,
+    frozen_idx: &Tensor<'r>,
+    compute_euler_next: bool,
+) -> Result<(Option<Tensor<'r>>, Vec<(Tensor<'r>, Tensor<'r>)>)> {
+    req.check_cancelled()?;
+    let t_sin_dev = req
+        .import(ideogram46_sinusoidal_host_tensor(
+            timesteps[step_idx],
+            cfg.emb_dim,
+            DType::Bf16,
+        )?)
+        .await?;
+
+    let mut emb_outs = req
+        .compute_many(&(cur_latent, cond_tokens, &t_sin_dev), |ops, (x, ct, ts)| {
+            ideogram46_step_embed(ops, cfg, x, ct, ts)
+        })
+        .await?;
+    let adaln_input = emb_outs.pop().expect("adaln_input");
+    let mut h = emb_outs.pop().expect("x0");
+    drop(t_sin_dev);
+
+    let mut bg_kv = Vec::with_capacity(cfg.num_layers);
+    for idx in 0..cfg.num_layers {
+        req.check_cancelled()?;
+        let mut outs = req
+            .compute_many(
+                &((&h, &adaln_input), (cos_dev, sin_dev), frozen_idx),
+                |ops, ((x, adaln), (cos, sin), fi)| {
+                    ideogram46_step_block_capture_bg_kv(
+                        ops, idx, x, adaln, cos, sin, cond_len, fi, attention, cfg,
+                    )
+                },
+            )
+            .await?;
+        let v_bg = outs.pop().expect("v_bg");
+        let k_bg = outs.pop().expect("k_bg");
+        h = outs.pop().expect("x_next");
+        bg_kv.push((k_bg, v_bg));
+    }
+
+    let next_latent = if compute_euler_next {
+        let dt = timesteps[step_idx + 1] - timesteps[step_idx];
+        let dt_dev = req.import(HostTensor::from_f32(&[dt], [1])?).await?;
+        let out = req
+            .compute(
+                &((cur_latent, &h), (&adaln_input, &dt_dev)),
+                |ops, ((x_prev, h_seq), (adaln, dt_v))| {
+                    ideogram46_step_out_and_euler(ops, cfg, x_prev, h_seq, cond_len, adaln, dt_v)
+                },
+            )
+            .await?;
+        drop(dt_dev);
+        Some(out)
+    } else {
+        None
+    };
+    drop((h, adaln_input));
+    req.sync_compute()?;
+    Ok((next_latent, bg_kv))
+}
+
+struct IdeogramRegioneAux<'r> {
+    cos_active_seq: Tensor<'r>,
+    sin_active_seq: Tensor<'r>,
+}
+
+struct IdeogramRegioneStepper<'a, 'r> {
+    cfg: &'a Ideogram46Config,
+    attention: &'a DenseAttention,
+    timesteps: &'a [f32],
+    sigmas_f64: Vec<f64>,
+    sampler: &'a Sampler,
+    cond_tokens: &'a Tensor<'r>,
+    cond_len: usize,
+    num_img: usize,
+    cos_dev: &'a Tensor<'r>,
+    sin_dev: &'a Tensor<'r>,
+    z_src_tokens: Option<&'a Tensor<'r>>,
+}
+
+impl<'a, 'r> RegioneStepper<'r> for IdeogramRegioneStepper<'a, 'r> {
+    type ActiveAux = IdeogramRegioneAux<'r>;
+    type BgKv = Vec<(Tensor<'r>, Tensor<'r>)>;
+
+    fn model_label(&self) -> &'static str {
+        "ideogram-4-6"
+    }
+
+    fn progress_stage(&self) -> Option<&'static str> {
+        self.sampler.progress_stage()
+    }
+
+    fn sigmas(&self) -> &[f64] {
+        &self.sigmas_f64
+    }
+
+    async fn slice_z_src(&mut self, _req: &mut Request<'r>) -> Result<Tensor<'r>> {
+        self.z_src_tokens.cloned().ok_or_else(|| AuthorError::InvalidOp {
+            op: "ideogram_4_6::regione_z_src".into(),
+            detail: "missing z_src_tokens for RegionE denoising".into(),
+        })
+    }
+
+    async fn prepare_active_aux(
+        &mut self,
+        req: &mut Request<'r>,
+        active_idx: &Tensor<'r>,
+    ) -> Result<Self::ActiveAux> {
+        let (cond_len, num_img) = (self.cond_len, self.num_img);
+        let mut outs = req
+            .compute_many(&(self.cos_dev, self.sin_dev, active_idx), |ops, (cos, sin, ai)| {
+                let cos_cond = ops.slice(cos, 0, 0, cond_len)?;
+                let cos_img = ops.slice(cos, 0, cond_len, num_img)?;
+                let cos_act = ops.gather_rows(cos_img, ai, 0)?;
+                let cos_active_seq = ops.concat(&[cos_cond, cos_act], 0)?;
+                let sin_cond = ops.slice(sin, 0, 0, cond_len)?;
+                let sin_img = ops.slice(sin, 0, cond_len, num_img)?;
+                let sin_act = ops.gather_rows(sin_img, ai, 0)?;
+                let sin_active_seq = ops.concat(&[sin_cond, sin_act], 0)?;
+                Ok(vec![cos_active_seq, sin_active_seq])
+            })
+            .await?;
+        let sin_active_seq = outs.pop().expect("sin_active_seq");
+        let cos_active_seq = outs.pop().expect("cos_active_seq");
+        Ok(IdeogramRegioneAux {
+            cos_active_seq,
+            sin_active_seq,
+        })
+    }
+
+    async fn run_full_range(
+        &mut self,
+        req: &mut Request<'r>,
+        latent: Tensor<'r>,
+        lo: usize,
+        hi: usize,
+    ) -> Result<SampleOutcome<'r, Tensor<'r>>> {
+        let total_steps = self.sampler.num_steps();
+        let cond = (self.cond_tokens, self.cos_dev, self.sin_dev);
+        if hi == total_steps {
+            req.sample_resumable(
+                latent,
+                lo,
+                self.sampler,
+                &cond,
+                |ops, x_f32, st, (ct, cos, sin)| {
+                    ideogram46_step_forward(
+                        ops,
+                        self.cfg,
+                        ops.cast(x_f32, DType::Bf16)?,
+                        ct,
+                        st.tensor("t_sin")?,
+                        cos,
+                        sin,
+                        self.attention,
+                    )
+                },
+            )
+            .await
+        } else {
+            let sub = build_ideogram_sub_sampler(
+                self.timesteps,
+                lo,
+                hi,
+                total_steps,
+                self.cfg.emb_dim,
+                self.sampler.progress_stage(),
+            )?;
+            req.sample_resumable(
+                latent,
+                0,
+                &sub,
+                &cond,
+                |ops, x_f32, st, (ct, cos, sin)| {
+                    ideogram46_step_forward(
+                        ops,
+                        self.cfg,
+                        ops.cast(x_f32, DType::Bf16)?,
+                        ct,
+                        st.tensor("t_sin")?,
+                        cos,
+                        sin,
+                        self.attention,
+                    )
+                },
+            )
+            .await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_capture_step(
+        &mut self,
+        req: &mut Request<'r>,
+        latent: &Tensor<'r>,
+        step_idx: usize,
+        frozen_idx: &Tensor<'r>,
+        bucket_tokens: usize,
+        frozen_tokens: usize,
+        compute_euler_next: bool,
+        _force_fp8: Option<bool>,
+    ) -> Result<RegioneCaptureOutcome<'r, Self::BgKv>> {
+        let required_vram = ideogram_regione_required_vram_bytes(
+            self.cfg,
+            bucket_tokens,
+            frozen_tokens,
+            self.cond_len,
+        );
+        if let RegioneHeadroom::Insufficient {
+            free_vram_bytes,
+            required_bytes,
+            vram_budget_bytes,
+        } = check_regione_vram_headroom(req, required_vram)
+        {
+            tracing::info!(
+                step_idx,
+                free_mib = free_vram_bytes >> 20,
+                required_mib = required_bytes >> 20,
+                budget_mib = vram_budget_bytes >> 20,
+                "Ideogram 4.6 RegionE proactively bypassed before capture due to free VRAM headroom"
+            );
+            return Ok(RegioneCaptureOutcome::BypassVram);
+        }
+        match run_ideogram_capture_bg_kv_step(
+            req,
+            self.cfg,
+            self.attention,
+            latent,
+            self.cond_tokens,
+            self.cond_len,
+            step_idx,
+            self.timesteps,
+            self.cos_dev,
+            self.sin_dev,
+            frozen_idx,
+            compute_euler_next,
+        )
+        .await
+        {
+            Ok((next_latent, bg_kv)) => Ok(RegioneCaptureOutcome::Captured {
+                next_latent,
+                bg_kv,
+                bg_kv_fp8: false,
+            }),
+            Err(err) if err.lacks_room_on_card() || err.is_oom() => {
+                tracing::info!(
+                    step_idx,
+                    "Ideogram 4.6 RegionE capture bypassed due to VRAM room: {err}"
+                );
+                Ok(RegioneCaptureOutcome::BypassVram)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn run_pruned_range(
+        &mut self,
+        req: &mut Request<'r>,
+        x_active: Tensor<'r>,
+        lo: usize,
+        hi: usize,
+        active_aux: &Self::ActiveAux,
+        bg_kv: &mut Self::BgKv,
+    ) -> Result<RegionePrunedOutcome<'r>> {
+        let x_active_backup = x_active.clone();
+        let sub = build_ideogram_sub_sampler(
+            self.timesteps,
+            lo,
+            hi,
+            self.sampler.num_steps(),
+            self.cfg.emb_dim,
+            self.sampler.progress_stage(),
+        )?;
+        let cond_pruned = (
+            self.cond_tokens,
+            &active_aux.cos_active_seq,
+            &active_aux.sin_active_seq,
+            &*bg_kv,
+        );
+        match req
+            .sample_resumable(
+                x_active,
+                0,
+                &sub,
+                &cond_pruned,
+                |ops, x_f32, st, (ct, ca, sa, bkv)| {
+                    ideogram46_step_forward_with_bg_kv(
+                        ops,
+                        self.cfg,
+                        ops.cast(x_f32, DType::Bf16)?,
+                        ct,
+                        st.tensor("t_sin")?,
+                        ca,
+                        sa,
+                        &bkv,
+                        self.attention,
+                    )
+                },
+            )
+            .await
+        {
+            Ok(SampleOutcome::Completed(lat)) => Ok(RegionePrunedOutcome::Completed(lat)),
+            Ok(SampleOutcome::Paused {
+                state_tensors,
+                next_step,
+                total_steps,
+            }) => {
+                let x_act = state_tensors.into_iter().next().ok_or_else(|| AuthorError::InvalidOp {
+                    op: "ideogram_4_6::pause".into(),
+                    detail: "paused sampler returned empty state_tensors".into(),
+                })?;
+                Ok(RegionePrunedOutcome::Paused {
+                    x_active: x_act,
+                    next_step,
+                    total_steps,
+                })
+            }
+            Err(err) if err.lacks_room_on_card() || err.is_oom() => {
+                tracing::info!(
+                    lo,
+                    hi,
+                    "Ideogram 4.6 RegionE pruned graph bypassed due to VRAM room: {err}"
+                );
+                Ok(RegionePrunedOutcome::FallbackVram {
+                    x_active: x_active_backup,
+                    at_step: lo,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn denoise_ideogram_regione<'r>(
+    req: &mut Request<'r>,
+    cfg: &Ideogram46Config,
+    attention: &DenseAttention,
+    timesteps: &[f32],
+    sampler: &Sampler,
+    start_step: usize,
+    init_f32: Tensor<'r>,
+    cond_tokens: &Tensor<'r>,
+    cond_len: usize,
+    cos_dev: &Tensor<'r>,
+    sin_dev: &Tensor<'r>,
+    z_src_tokens: Option<&Tensor<'r>>,
+    reg_target: RegioneTarget,
+    resume_regione: Option<&RegionePauseHost>,
+) -> Result<RegioneOutcome<'r>> {
+    let sigmas_f64: Vec<f64> = timesteps
+        .iter()
+        .map(|&t| (1.0 - f64::from(t)).clamp(0.0, 1.0))
+        .collect();
+    let mut stepper = IdeogramRegioneStepper {
+        cfg,
+        attention,
+        timesteps,
+        sigmas_f64,
+        sampler,
+        cond_tokens,
+        cond_len,
+        num_img: reg_target.total_tokens(),
+        cos_dev,
+        sin_dev,
+        z_src_tokens,
+    };
+    run_regione_denoise(req, &mut stepper, reg_target, start_step, init_f32, resume_regione).await
 }
 
 // ============================================================================
@@ -435,7 +915,7 @@ async fn run_ideogram_entrypoint<'r>(
     let mut sampler = Sampler::new(
         SamplerKind::Euler,
         Grid::Times {
-            t: timesteps,
+            t: timesteps.clone(),
             increasing: true,
         },
         PredictionKind::Velocity,
@@ -446,143 +926,229 @@ async fn run_ideogram_entrypoint<'r>(
         .collect::<Result<_>>()?;
     sampler = sampler.with_tensor_table("t_sin", t_sins)?;
 
+    // Determine Level 2 RegionE eligibility (disabled only on `InferenceProfile::Exact`,
+    // restricted to single-reference full-frame in-place `<edit:name>` edits).
+    let sigmas_f64: Vec<f64> = timesteps
+        .iter()
+        .map(|&t| (1.0 - f64::from(t)).clamp(0.0, 1.0))
+        .collect();
+    let interior_preserve_init = has_references
+        && is_pure_outpaint(
+            layout.common.edit_frame,
+            &layout.common.effective_prompt,
+            layout.common.references.len(),
+        );
+    let primary_ref_eligible = layout.common.references.len() == 1
+        && layout.common.references.first().is_some_and(|r0| {
+            if r0.src_width == 0 || r0.src_height == 0 {
+                return false;
+            }
+            let area_scale = ((f64::from(eff_w) * f64::from(eff_h))
+                / (f64::from(r0.src_width) * f64::from(r0.src_height)))
+            .sqrt();
+            r0.prep_width == eff_w
+                && r0.prep_height == eff_h
+                && area_scale <= KEEP_MAX_UPSCALE
+                && !aspect_ratio_mismatches(r0.src_width, r0.src_height, eff_w, eff_h)
+        });
+    let regione_target = RegionePruneConfig::for_profile(req.inference_profile())
+        .filter(|_| {
+            primary_ref_eligible
+                && should_apply_in_place_edit_snapback(
+                    layout.common.has_edit_target,
+                    false,
+                    interior_preserve_init,
+                    layout.common.edit_frame,
+                    has_references,
+                )
+                && !layout
+                    .common
+                    .edit_frame
+                    .is_some_and(|ef| ef.is_pure_crop() || ef.has_outpaint())
+        })
+        .and_then(|config| {
+            RegioneSchedule::plan(&sigmas_f64, &config).map(|schedule| RegioneTarget {
+                rows: grid_h,
+                cols: grid_w,
+                channels: cfg.in_channels,
+                token_axis: 1,
+                schedule,
+                config,
+            })
+        });
+
     // Upload tiny [1, 128] FP32 shift/scale/inv_scale constants once (512 B each).
     let (shift_ht, scale_ht, inv_scale_ht) = ideogram46_latent_norm_host_tensors()?;
     let shift_dev = req.import(shift_ht).await?;
     let scale_dev = req.import(scale_ht).await?;
 
     // Fresh vs `cr-497` resume fast path: on resume, skip TE, reference VAE, and `llm_cond_proj`.
-    let (start_step, init_f32, cond_tokens, num_text, ref_grids, outpaint_mask, raw_edit_source) =
-        if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
-            let ckpt = decode_ideogram_resume_checkpoint(
-                &resume_bytes,
-                layout,
-                &cfg,
-                grid_h,
-                grid_w,
-                sampler.num_steps(),
-            )?;
-            let init_f32 = req.import(ckpt.latent).await?;
-            let cond_raw = req.import(ckpt.cond_tokens).await?;
-            let cond_tokens = if cond_raw.dtype() == DType::Bf16 {
-                cond_raw
-            } else {
-                req.compute(&cond_raw, |ops, c| ops.cast(c, DType::Bf16))
-                    .await?
-            };
-            (
-                ckpt.next_step,
-                init_f32,
-                cond_tokens,
-                ckpt.meta.num_text,
-                ckpt.meta.ref_grids,
-                ckpt.outpaint_mask,
-                ckpt.edit_source,
-            )
+    let (
+        start_step,
+        init_f32,
+        cond_tokens,
+        num_text,
+        ref_grids,
+        outpaint_mask,
+        raw_edit_source,
+        z_src_tokens,
+        resume_regione,
+    ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
+        let ckpt = decode_ideogram_resume_checkpoint(
+            &resume_bytes,
+            layout,
+            &cfg,
+            grid_h,
+            grid_w,
+            sampler.num_steps(),
+        )?;
+        let init_f32 = req.import(ckpt.latent).await?;
+        let cond_raw = req.import(ckpt.cond_tokens).await?;
+        let cond_tokens = if cond_raw.dtype() == DType::Bf16 {
+            cond_raw
         } else {
-            // 1. Prompt encoding via native Qwen3-VL-8B-Instruct 13-layer `LayerPack::Interleaved`.
-            let (llm_bf16, num_text) = encode_ideogram_prompt(
-                req,
-                &layout.common.effective_prompt,
-                has_references,
-                cfg.llm_features_dim,
-            )
-            .await?;
-            req.tap("text.hidden", &llm_bf16)?;
+            req.compute(&cond_raw, |ops, c| ops.cast(c, DType::Bf16))
+                .await?
+        };
+        let z_src_dev = match ckpt.regione_z_src {
+            Some(ht) => Some(req.import(ht).await?),
+            None => None,
+        };
+        (
+            ckpt.next_step,
+            init_f32,
+            cond_tokens,
+            ckpt.meta.num_text,
+            ckpt.meta.ref_grids,
+            ckpt.outpaint_mask,
+            ckpt.edit_source,
+            z_src_dev,
+            ckpt.regione,
+        )
+    } else {
+        // 1. Prompt encoding via native Qwen3-VL-8B-Instruct 13-layer `LayerPack::Interleaved`.
+        let (llm_bf16, num_text) = encode_ideogram_prompt(
+            req,
+            &layout.common.effective_prompt,
+            has_references,
+            cfg.llm_features_dim,
+        )
+        .await?;
+        req.tap("text.hidden", &llm_bf16)?;
 
-            // 2. Reference image preparation + raw NCHW Flux2 KL VAE encode + on-device 4x4 patchify.
-            let interior_preserve = is_pure_outpaint(
-                layout.common.edit_frame,
-                &layout.common.effective_prompt,
-                layout.common.references.len(),
-            );
-            let prep_refs = prepare_staged_image_references(
-                req,
-                &layout.common,
-                ideogram_ref_prep_policy(vae_cfg.in_channels, interior_preserve),
-                |_, (cw, ch)| Ok(snap_reference_size(cw, ch)),
-                |rgba, dims, r| ideogram_standard_ref_rgba(rgba, dims, (r.prep_width, r.prep_height)),
-            )
-            .await?;
+        // 2. Reference image preparation + raw NCHW Flux2 KL VAE encode + on-device 4x4 patchify.
+        let interior_preserve = interior_preserve_init;
+        let prep_refs = prepare_staged_image_references(
+            req,
+            &layout.common,
+            ideogram_ref_prep_policy(vae_cfg.in_channels, interior_preserve),
+            |_, (cw, ch)| Ok(snap_reference_size(cw, ch)),
+            |rgba, dims, r| ideogram_standard_ref_rgba(rgba, dims, (r.prep_width, r.prep_height)),
+        )
+        .await?;
 
-            let ref_grids: Vec<(usize, usize)> = prep_refs
-                .grids
-                .iter()
-                .map(|&(gh, gw)| (gh as usize, gw as usize))
-                .collect();
-            // An edit whose reference isn't on the canvas's grid comes back squeezed (cr-762).
-            for (r, &(rows, cols)) in layout.common.references.iter().zip(&prep_refs.grids) {
-                if (cols * IDEOGRAM46_REF_PIXEL_STRIDE, rows * IDEOGRAM46_REF_PIXEL_STRIDE) != (r.prep_width, r.prep_height) {
-                    return Err(AuthorError::InvalidOp {
-                        op: "ideogram_4_6::reference_grid".into(),
-                        detail: format!("a reference planned at {}x{} has {cols}x{rows} tokens", r.prep_width, r.prep_height),
-                    });
-                }
-            }
-            let total_ref_tokens: usize = ref_grids.iter().map(|&(gh, gw)| gh * gw).sum();
-            if total_ref_tokens > IDEOGRAM46_MAX_REFERENCE_TOKENS {
+        let ref_grids: Vec<(usize, usize)> = prep_refs
+            .grids
+            .iter()
+            .map(|&(gh, gw)| (gh as usize, gw as usize))
+            .collect();
+        // An edit whose reference isn't on the canvas's grid comes back squeezed (cr-762).
+        for (r, &(rows, cols)) in layout.common.references.iter().zip(&prep_refs.grids) {
+            if (cols * IDEOGRAM46_REF_PIXEL_STRIDE, rows * IDEOGRAM46_REF_PIXEL_STRIDE)
+                != (r.prep_width, r.prep_height)
+            {
                 return Err(AuthorError::InvalidOp {
-                    op: "ideogram_4_6::reference_tokens".into(),
+                    op: "ideogram_4_6::reference_grid".into(),
                     detail: format!(
-                        "{} reference image(s) need {total_ref_tokens} tokens, exceeding max_reference_tokens={IDEOGRAM46_MAX_REFERENCE_TOKENS}",
-                        ref_grids.len()
+                        "a reference planned at {}x{} has {cols}x{rows} tokens",
+                        r.prep_width, r.prep_height
                     ),
                 });
             }
+        }
+        let total_ref_tokens: usize = ref_grids.iter().map(|&(gh, gw)| gh * gw).sum();
+        if total_ref_tokens > IDEOGRAM46_MAX_REFERENCE_TOKENS {
+            return Err(AuthorError::InvalidOp {
+                op: "ideogram_4_6::reference_tokens".into(),
+                detail: format!(
+                    "{} reference image(s) need {total_ref_tokens} tokens, exceeding max_reference_tokens={IDEOGRAM46_MAX_REFERENCE_TOKENS}",
+                    ref_grids.len()
+                ),
+            });
+        }
 
-            let ref_latents = if prep_refs.vae_inputs.is_empty() {
-                None
-            } else {
-                let inv_scale_dev = req.import(inv_scale_ht).await?;
-                let mut packed_refs = Vec::with_capacity(prep_refs.vae_inputs.len());
-                for vae_ht in prep_refs.vae_inputs {
-                    let raw_nchw =
-                        encode_autoencoder_kl_nchw_adaptive(req, vae_ht, VAE_SLOT, &vae_cfg)
-                            .await?;
-                    let tokens = req
-                        .compute(
+        let mut z_src_tokens: Option<Tensor<'r>> = None;
+        let ref_latents = if prep_refs.vae_inputs.is_empty() {
+            None
+        } else {
+            let inv_scale_dev = req.import(inv_scale_ht).await?;
+            let mut packed_refs = Vec::with_capacity(prep_refs.vae_inputs.len());
+            for (idx, vae_ht) in prep_refs.vae_inputs.into_iter().enumerate() {
+                let raw_nchw =
+                    encode_autoencoder_kl_nchw_adaptive(req, vae_ht, VAE_SLOT, &vae_cfg).await?;
+                if idx == 0
+                    && regione_target.is_some()
+                    && raw_nchw.shape() == [1, IDEOGRAM46_VAE_CHANNELS, grid_h * 2, grid_w * 2]
+                {
+                    z_src_tokens = Some(
+                        req.compute(
                             &(&raw_nchw, &shift_dev, &inv_scale_dev),
                             |ops, (z, sh, isc)| {
-                                ideogram46_latent_nchw_to_ref_tokens_ops(ops, z, sh, isc)
+                                ideogram46_latent_nchw_to_output_tokens_ops(ops, z, sh, isc)
                             },
                         )
-                        .await?;
-                    drop(raw_nchw);
-                    packed_refs.push(tokens);
+                        .await?,
+                    );
                 }
-                drop(inv_scale_dev);
-                concat_optional_tensors(req, packed_refs, 1).await?
-            };
-
-            // 3. Project step-invariant conditioning (`llm_cond_proj` + `ref_latent_proj` +
-            //    modality indicators) ONCE before denoising so the 468 MiB `llm_cond_proj` weight
-            //    stays outside per-step VRAM residency, then immediately drop raw features.
-            let cond_tokens = req
-                .reusable()
-                .compute(&(&llm_bf16, &ref_latents), |ops, (llm, refs)| {
-                    ideogram46_conditioning_forward(ops, &cfg, Some(llm), refs)
-                })
-                .await?;
-            drop((llm_bf16, ref_latents));
-
-            let ref_digests = layout.common.ref_digests(false, true);
-            let init_f32 = req.noise(&ideogram46_latent_noise_spec(
-                layout.common.seed,
-                num_img,
-                cfg.in_channels,
-                &ref_digests,
-            ))?;
-
-            (
-                0usize,
-                init_f32,
-                cond_tokens,
-                num_text,
-                ref_grids,
-                prep_refs.outpaint_mask,
-                prep_refs.edit_source,
-            )
+                let tokens = req
+                    .compute(
+                        &(&raw_nchw, &shift_dev, &inv_scale_dev),
+                        |ops, (z, sh, isc)| {
+                            ideogram46_latent_nchw_to_ref_tokens_ops(ops, z, sh, isc)
+                        },
+                    )
+                    .await?;
+                drop(raw_nchw);
+                packed_refs.push(tokens);
+            }
+            drop(inv_scale_dev);
+            concat_optional_tensors(req, packed_refs, 1).await?
         };
+
+        // 3. Project step-invariant conditioning (`llm_cond_proj` + `ref_latent_proj` +
+        //    modality indicators) ONCE before denoising so the 468 MiB `llm_cond_proj` weight
+        //    stays outside per-step VRAM residency, then immediately drop raw features.
+        let cond_tokens = req
+            .reusable()
+            .compute(&(&llm_bf16, &ref_latents), |ops, (llm, refs)| {
+                ideogram46_conditioning_forward(ops, &cfg, Some(llm), refs)
+            })
+            .await?;
+        drop((llm_bf16, ref_latents));
+
+        let ref_digests = layout.common.ref_digests(false, true);
+        let init_f32 = req.noise(&ideogram46_latent_noise_spec(
+            layout.common.seed,
+            num_img,
+            cfg.in_channels,
+            &ref_digests,
+        ))?;
+
+        (
+            0usize,
+            init_f32,
+            cond_tokens,
+            num_text,
+            ref_grids,
+            prep_refs.outpaint_mask,
+            prep_refs.edit_source,
+            z_src_tokens,
+            None,
+        )
+    };
+
+    let total_ref_tokens: usize = ref_grids.iter().map(|&(gh, gw)| gh * gw).sum();
+    let cond_len = num_text + total_ref_tokens;
 
     // 4. Deterministic FP64 interleaved 3D MRoPE tables (`[text | ref_1..ref_k | img@65536]`).
     let positions = ideogram46_sequence_position_ids(num_text, &ref_grids, grid_h, grid_w);
@@ -590,11 +1156,62 @@ async fn run_ideogram_entrypoint<'r>(
     let cos_dev = req.import(cos_ht).await?;
     let sin_dev = req.import(sin_ht).await?;
 
-    // 5. CFG-free 12-step ascending FP32 Euler denoising via `req.sample_resumable`.
+    // 5. CFG-free 12-step ascending FP32 Euler denoising with shared Level 2 RegionE Q-pruning.
     req.stage(STAGE_DENOISING);
-    let cond = (&cond_tokens, &cos_dev, &sin_dev);
-    let sample_outcome = req
-        .sample_resumable(
+    let mut regione_telem: Option<RegioneTelemetry> = None;
+    let mut m_dit_active_mask: Option<Vec<bool>> = None;
+    let mut paused_regione: Option<RegionePauseDevice<'_>> = None;
+    let use_regione = regione_target.is_some()
+        && (z_src_tokens.is_some()
+            || matches!(
+                resume_regione.as_ref().map(|r| &r.meta),
+                Some(RegionePauseMeta::Bypassed { .. })
+            ));
+    let sample_outcome = if let (true, Some(reg_target)) = (use_regione, regione_target) {
+        match denoise_ideogram_regione(
+            req,
+            &cfg,
+            &attention,
+            &timesteps,
+            &sampler,
+            start_step,
+            init_f32,
+            &cond_tokens,
+            cond_len,
+            &cos_dev,
+            &sin_dev,
+            z_src_tokens.as_ref(),
+            reg_target,
+            resume_regione.as_ref(),
+        )
+        .await?
+        {
+            RegioneOutcome::Completed {
+                latent,
+                telemetry,
+                active_mask,
+            } => {
+                regione_telem = Some(telemetry);
+                m_dit_active_mask = active_mask;
+                SampleOutcome::Completed(latent)
+            }
+            RegioneOutcome::Paused {
+                latent,
+                next_step,
+                total_steps,
+                regione_pause,
+            } => {
+                paused_regione = regione_pause;
+                SampleOutcome::Paused {
+                    state_tensors: vec![latent],
+                    next_step,
+                    total_steps,
+                }
+            }
+        }
+    } else {
+        let cond = (&cond_tokens, &cos_dev, &sin_dev);
+        req.sample_resumable(
             init_f32,
             start_step,
             &sampler,
@@ -612,7 +1229,8 @@ async fn run_ideogram_entrypoint<'r>(
                 )
             },
         )
-        .await?;
+        .await?
+    };
 
     let final_latent = match sample_outcome {
         SampleOutcome::Completed(t) => t,
@@ -628,12 +1246,19 @@ async fn run_ideogram_entrypoint<'r>(
                     op: "ideogram_4_6::pause".into(),
                     detail: "paused sampler returned empty state_tensors".into(),
                 })?;
+            let save_z_src = z_src_tokens.is_some()
+                && !matches!(
+                    paused_regione.as_ref().map(|r| &r.meta),
+                    Some(RegionePauseMeta::Bypassed { .. })
+                );
             let meta = IdeogramResumeMeta {
                 seed: layout.common.seed,
                 grid_h,
                 grid_w,
                 num_text,
                 ref_grids,
+                regione: paused_regione.as_ref().map(|r| r.meta.clone()),
+                has_regione_z_src: save_z_src,
             };
             let mut w = StepCheckpointWriter::new(
                 IDEOGRAM46_CHECKPOINT_KIND,
@@ -643,13 +1268,20 @@ async fn run_ideogram_entrypoint<'r>(
             );
             w.push_tensor(req, "latent", &cur_lat_t).await?;
             w.push_tensor(req, "cond_tokens", &cond_tokens).await?;
+            w.push_opt_tensor(
+                req,
+                "regione_z_src",
+                if save_z_src { z_src_tokens.as_ref() } else { None },
+            )
+            .await?;
+            w.push_regione_pause_state(req, paused_regione.as_ref()).await?;
             w.push_outpaint_artifacts(outpaint_mask.as_deref(), raw_edit_source.as_ref())?;
             match w.finish_paused(req)? {}
         }
     };
     req.tap("latent.final", &final_latent)?;
-    // Release DiT conditioning & RoPE tensors BEFORE VAE decode for tight 6 GiB VRAM caps.
-    drop((cond_tokens, cos_dev, sin_dev));
+    // Release DiT conditioning, `z_src`, and RoPE tensors BEFORE VAE decode for tight 6 GiB VRAM caps.
+    drop((z_src_tokens, cond_tokens, cos_dev, sin_dev));
 
     // 6. On-device 2x2 FP32 denorm/unpatchify -> raw NCHW AutoencoderKLFlux2 decode (0 BN round-trip).
     req.stage(STAGE_DECODING);
@@ -676,7 +1308,10 @@ async fn run_ideogram_entrypoint<'r>(
     // 7. Post-decode edit preservation / Snapback:
     //    - Workflow (1) pure outpaint: crisp feathered `paste_original_rgba8`
     //    - In-place edit / pure crop (`<edit:name>`): `cr-667` drift-less localized edit snapback
+    //      (coarse `M_dit` active grid `(grid_h, grid_w, m_dit_active_mask)` retained here for
+    //      downstream latent-guided Pixel-Snapback handoff `cr-766`)
     //    - Workflow (2) Edit + Canvas Expansion / plain multi-ref / T2I: raw output
+    let m_dit = m_dit_active_mask.map(|active| (grid_h, grid_w, active));
     let (rgba_out, eff_w, eff_h) = finish_image_dit_edit_rgba8(
         req,
         rgba_full,
@@ -694,6 +1329,17 @@ async fn run_ideogram_entrypoint<'r>(
     )
     .await?;
 
+    if let Some(telem) = regione_telem.as_ref() {
+        record_regione_telemetry(req, "ideogram-4-6", telem);
+        if let Some((mh, mw, active)) = m_dit.as_ref() {
+            tracing::debug!(
+                m_dit_grid_h = *mh,
+                m_dit_grid_w = *mw,
+                m_dit_active_tokens = active.iter().filter(|&&b| b).count(),
+                "Ideogram 4.6 RegionE M_dit active grid handed off at post-VAE Snapback boundary"
+            );
+        }
+    }
     req.set_output_meta("steps", serde_json::json!(layout.common.steps));
     req.set_output_meta("guidance", serde_json::json!(default_guidance()));
     finish_rgba8_webp_output(req, rgba_out, eff_w, eff_h, None).await
@@ -1057,7 +1703,7 @@ mod tests {
     use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs};
     use serde_json::json;
     use strassen::author::CheckpointWeightStore;
-    use strassen_model::should_apply_in_place_edit_snapback;
+    use strassen_media::edit_frame::EditFrame;
 
     fn staged_item(id: &str, path: std::path::PathBuf, sha: &str, w: u32, h: u32) -> ResolvedStagedMedia {
         let mut item = ResolvedStagedMedia::from_path(id, MediaKind::Image, path);
@@ -1432,5 +2078,414 @@ mod tests {
             true,
         );
         assert_eq!(detected, vec![0, 2, 4]);
+    }
+
+    #[test]
+    fn ideogram46_12_step_turbo_regione_pause_resume_is_bit_exact_across_all_phases() {
+        use strassen::StepYieldGate;
+        use strassen::diffusion::{estimate_x0_from_euler_step_f32, regione_author_err};
+        use strassen_model::{
+            HostAuthorSession, InvocationEnv, InvokeMeta, LocalRunHarness, RunProgressSink,
+        };
+        use crate::config::Ideogram46Variant;
+        use crate::model::derive_manifest_from_author_forward;
+
+        struct PauseAtStepSink {
+            target_next_step: Option<usize>,
+            gate: Arc<StepYieldGate>,
+        }
+        impl RunProgressSink for PauseAtStepSink {
+            fn on_progress(&mut self, _step: usize, _total: usize, _sigma: Option<f64>) {}
+            fn on_step(&mut self, step: usize, _total: usize) {
+                if self.target_next_step == Some(step) {
+                    self.gate.request_clean_yield();
+                }
+            }
+        }
+
+        // Tiny Ideogram 4.6 single-stream DiT on an 8×8 grid (`64` output tokens, `cond_len = 6`).
+        let cfg = Ideogram46Config {
+            variant: Ideogram46Variant::Custom,
+            emb_dim: 32,
+            num_layers: 2,
+            num_heads: 2,
+            intermediate_size: 48,
+            adaln_dim: 16,
+            in_channels: 8,
+            ref_in_channels: 16,
+            llm_features_dim: 16,
+            rope_theta: 10_000.0,
+            mrope_section: [2, 3, 3],
+            norm_eps: 1e-6,
+            llm_norm_eps: 1e-6,
+            final_norm_eps: 1e-6,
+            fused_qkv: false,
+        };
+        let (grid_h, grid_w) = (8usize, 8usize);
+        let num_img = grid_h * grid_w;
+        let num_text = 2usize;
+        let ref_grids = vec![(2usize, 2usize)];
+        let cond_len = num_text + 4;
+        let total_steps = 12usize;
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        for (idx, t) in derive_manifest_from_author_forward(&cfg).unwrap().weights.iter().enumerate() {
+            let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+            let elems: usize = shape.iter().product();
+            let vals: Vec<f32> = if t.key.contains("_norm") || t.key.contains(".norm_") {
+                vec![1.0; elems]
+            } else {
+                (0..elems)
+                    .map(|k| (((k * 13 + idx * 7) % 19) as f32 - 9.0) * 0.015)
+                    .collect()
+            };
+            store.insert_bf16(DIT_SLOT, &t.key, shape, &vals).unwrap();
+        }
+
+        let timesteps = v4_6_turbo_12_timesteps(
+            1024,
+            1024,
+            total_steps,
+            IDEOGRAM46_DEFAULT_MU,
+            IDEOGRAM46_DEFAULT_STD,
+            IDEOGRAM46_DEFAULT_ALPHA,
+        );
+        let sigmas_f64: Vec<f64> = timesteps
+            .iter()
+            .map(|&t| (1.0 - f64::from(t)).clamp(0.0, 1.0))
+            .collect();
+        let reg_cfg = RegionePruneConfig {
+            min_steps: 10,
+            bucket_align: 8,
+            min_halo_tokens: 1,
+            halo_side_fraction: 0.0,
+        };
+        let schedule = RegioneSchedule::plan(&sigmas_f64, &reg_cfg).expect("12-step Turbo plan");
+        assert_eq!(
+            (schedule.probe_steps, schedule.transition_step, schedule.refresh_step),
+            (4, 4, Some(8))
+        );
+        assert_eq!(schedule.pruned_step_count(), 6);
+
+        let sampler = build_ideogram_sub_sampler(
+            &timesteps,
+            0,
+            total_steps,
+            total_steps,
+            cfg.emb_dim,
+            Some(STAGE_DENOISING),
+        )
+        .unwrap();
+
+        let positions = ideogram46_sequence_position_ids(num_text, &ref_grids, grid_h, grid_w);
+        let (cos_ht, sin_ht) = ideogram46_rope_host_tensors(&cfg, &positions).unwrap();
+        let init_vals: Vec<f32> = (0..num_img * cfg.in_channels)
+            .map(|i| (((i * 17 + 3) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let cond_vals: Vec<f32> = (0..cond_len * cfg.emb_dim)
+            .map(|i| (((i * 11 + 5) % 17) as f32 - 8.0) * 0.05)
+            .collect();
+        let init_ht = HostTensor::from_f32(&init_vals, [1, num_img, cfg.in_channels]).unwrap();
+        let cond_ht =
+            HostTensor::from_f32_as(&cond_vals, [1, cond_len, cfg.emb_dim], DType::Bf16).unwrap();
+
+        // Compute the exact probe `x0_hat` after step 3 (`probe_steps - 1`) so we can plant a
+        // crisp localized 2×2 edit in `z_src` (triggers 25% bucket = 16/64 tokens + mid-refresh).
+        let probe_x0: Vec<f32> = {
+            let mut harness = LocalRunHarness::new();
+            let mut host =
+                HostAuthorSession::open_cpu(Arc::clone(&harness.engine), Arc::clone(&store))
+                    .unwrap()
+                    .with_default_slot(DIT_SLOT);
+            let mut env = harness.env();
+            let cfg_c = cfg.clone();
+            let init_c = init_ht.clone();
+            let cond_c = cond_ht.clone();
+            let cos_c = cos_ht.clone();
+            let sin_c = sin_ht.clone();
+            let ts_c = timesteps.clone();
+            let sig_c = sigmas_f64.clone();
+            host.run_request(&mut env, 1, move |req| {
+                Box::pin(async move {
+                    let lat0 = req.import(init_c).await?;
+                    let cond = req.import(cond_c).await?;
+                    let cos = req.import(cos_c).await?;
+                    let sin = req.import(sin_c).await?;
+                    let attn = req.dense_attention();
+                    let sub_pre = build_ideogram_sub_sampler(
+                        &ts_c, 0, 3, total_steps, cfg_c.emb_dim, None,
+                    )?;
+                    let c_tup = (&cond, &cos, &sin);
+                    let SampleOutcome::Completed(x3) = req
+                        .sample_resumable(lat0, 0, &sub_pre, &c_tup, |ops, x, st, (ct, c, s)| {
+                            ideogram46_step_forward(
+                                ops, &cfg_c, ops.cast(x, DType::Bf16)?, ct, st.tensor("t_sin")?,
+                                c, s, &attn,
+                            )
+                        })
+                        .await?
+                    else {
+                        unreachable!()
+                    };
+                    let xb = req.readback(&x3).await?.to_f32()?;
+                    let sub_probe = build_ideogram_sub_sampler(
+                        &ts_c, 3, 4, total_steps, cfg_c.emb_dim, None,
+                    )?;
+                    let SampleOutcome::Completed(x4) = req
+                        .sample_resumable(x3, 0, &sub_probe, &c_tup, |ops, x, st, (ct, c, s)| {
+                            ideogram46_step_forward(
+                                ops, &cfg_c, ops.cast(x, DType::Bf16)?, ct, st.tensor("t_sin")?,
+                                c, s, &attn,
+                            )
+                        })
+                        .await?
+                    else {
+                        unreachable!()
+                    };
+                    let xa = req.readback(&x4).await?.to_f32()?;
+                    estimate_x0_from_euler_step_f32(&xb, &xa, sig_c[3], sig_c[4])
+                        .map_err(|e| regione_author_err("test", e))
+                })
+            })
+            .unwrap()
+        };
+
+        let mut z_src_vals = probe_x0.clone();
+        for y in 3..5 {
+            for x in 3..5 {
+                let off = (y * grid_w + x) * cfg.in_channels;
+                for ch in 0..cfg.in_channels {
+                    z_src_vals[off + ch] += if (y + x + ch) % 2 == 0 { 2.0 } else { -2.0 };
+                }
+            }
+        }
+        let z_src_ht = HostTensor::from_f32(&z_src_vals, [1, num_img, cfg.in_channels]).unwrap();
+
+        let test_layout = IdeogramResolvedLayout {
+            common: ImageDitResolvedLayout {
+                effective_prompt: "edit <edit:img0>".into(),
+                negative_prompt: String::new(),
+                width: (grid_w as u32) * IDEOGRAM46_PIXEL_STRIDE,
+                height: (grid_h as u32) * IDEOGRAM46_PIXEL_STRIDE,
+                rows: grid_h as u32,
+                cols: grid_w as u32,
+                steps: total_steps,
+                guidance_scale: 1.0,
+                seed: 7,
+                turbo: false,
+                upscale: false,
+                denoise: 1.0,
+                has_edit_target: true,
+                edit_frame: None,
+                references: vec![ResolvedImageRef {
+                    artifact_id: "img0".into(),
+                    digest: String::new(),
+                    is_edit: true,
+                    src_width: (grid_w as u32) * IDEOGRAM46_PIXEL_STRIDE,
+                    src_height: (grid_h as u32) * IDEOGRAM46_PIXEL_STRIDE,
+                    prep_width: (grid_w as u32) * IDEOGRAM46_PIXEL_STRIDE,
+                    prep_height: (grid_h as u32) * IDEOGRAM46_PIXEL_STRIDE,
+                }],
+                init_artifact_id: None,
+                init_digest: None,
+                single_ref_crop_box: None,
+                total_ref_tokens: 4,
+            },
+            output: (
+                (grid_w as u32) * IDEOGRAM46_PIXEL_STRIDE,
+                (grid_h as u32) * IDEOGRAM46_PIXEL_STRIDE,
+            ),
+        };
+
+        type RunOk = (Vec<f32>, RegioneTelemetry, Option<Vec<bool>>);
+        let run_once = |resume_bytes: Option<Vec<u8>>, pause_at: Option<usize>| -> std::result::Result<RunOk, (usize, Vec<u8>)> {
+            let harness = LocalRunHarness::new();
+            let gate = StepYieldGate::new_arc();
+            let mut sink = PauseAtStepSink {
+                target_next_step: pause_at,
+                gate: Arc::clone(&gate),
+            };
+            let mut host =
+                HostAuthorSession::open_cpu(Arc::clone(&harness.engine), Arc::clone(&store))
+                    .unwrap()
+                    .with_default_slot(DIT_SLOT);
+            let meta = InvokeMeta {
+                resume_checkpoint: resume_bytes.map(Arc::from),
+                ..Default::default()
+            };
+            let mut env = InvocationEnv::new(
+                Arc::clone(&harness.engine),
+                &harness.weights,
+                &*harness.text_encoder,
+                &mut sink,
+                Some(Arc::clone(&gate)),
+                Arc::clone(&harness.cancel),
+            )
+            .with_invoke_meta(meta);
+            let cfg_c = cfg.clone();
+            let layout_c = test_layout.clone();
+            let init_c = init_ht.clone();
+            let cond_c = cond_ht.clone();
+            let z_src_c = z_src_ht.clone();
+            let cos_c = cos_ht.clone();
+            let sin_c = sin_ht.clone();
+            let ts_c = timesteps.clone();
+            let sampler_c = sampler.clone();
+            let ref_grids_c = ref_grids.clone();
+            let reg_target = RegioneTarget {
+                rows: grid_h,
+                cols: grid_w,
+                channels: cfg.in_channels,
+                token_axis: 1,
+                schedule,
+                config: reg_cfg,
+            };
+            let res = host.run_request(&mut env, 1, move |req| {
+                Box::pin(async move {
+                    let (start_step, lat_dev, cond_dev, z_src_dev, resume_reg) =
+                        if let Some(raw) = req.resume_checkpoint().map(|b| b.to_vec()) {
+                            let ck = decode_ideogram_resume_checkpoint(
+                                &raw,
+                                &layout_c,
+                                &cfg_c,
+                                grid_h,
+                                grid_w,
+                                total_steps,
+                            )?;
+                            let z_dev = match ck.regione_z_src {
+                                Some(ht) => Some(req.import(ht).await?),
+                                None => None,
+                            };
+                            (
+                                ck.next_step,
+                                req.import(ck.latent).await?,
+                                req.import(ck.cond_tokens).await?,
+                                z_dev,
+                                ck.regione,
+                            )
+                        } else {
+                            (
+                                0usize,
+                                req.import(init_c).await?,
+                                req.import(cond_c).await?,
+                                Some(req.import(z_src_c).await?),
+                                None,
+                            )
+                        };
+                    let cos_dev = req.import(cos_c).await?;
+                    let sin_dev = req.import(sin_c).await?;
+                    let attn = req.dense_attention();
+                    match denoise_ideogram_regione(
+                        req,
+                        &cfg_c,
+                        &attn,
+                        &ts_c,
+                        &sampler_c,
+                        start_step,
+                        lat_dev,
+                        &cond_dev,
+                        cond_len,
+                        &cos_dev,
+                        &sin_dev,
+                        z_src_dev.as_ref(),
+                        reg_target,
+                        resume_reg.as_ref(),
+                    )
+                    .await?
+                    {
+                        RegioneOutcome::Completed {
+                            latent,
+                            telemetry,
+                            active_mask,
+                        } => Ok((req.readback(&latent).await?.to_f32()?, telemetry, active_mask)),
+                        RegioneOutcome::Paused {
+                            latent,
+                            next_step,
+                            total_steps,
+                            regione_pause,
+                        } => {
+                            let save_z_src = z_src_dev.is_some()
+                                && !matches!(
+                                    regione_pause.as_ref().map(|r| &r.meta),
+                                    Some(RegionePauseMeta::Bypassed { .. })
+                                );
+                            let meta = IdeogramResumeMeta {
+                                seed: layout_c.common.seed,
+                                grid_h,
+                                grid_w,
+                                num_text,
+                                ref_grids: ref_grids_c,
+                                regione: regione_pause.as_ref().map(|r| r.meta.clone()),
+                                has_regione_z_src: save_z_src,
+                            };
+                            let mut w = StepCheckpointWriter::new(
+                                IDEOGRAM46_CHECKPOINT_KIND,
+                                next_step,
+                                total_steps,
+                                meta,
+                            );
+                            w.push_tensor(req, "latent", &latent).await?;
+                            w.push_tensor(req, "cond_tokens", &cond_dev).await?;
+                            w.push_opt_tensor(
+                                req,
+                                "regione_z_src",
+                                if save_z_src { z_src_dev.as_ref() } else { None },
+                            )
+                            .await?;
+                            w.push_regione_pause_state(req, regione_pause.as_ref()).await?;
+                            match w.finish_paused(req)? {}
+                        }
+                    }
+                })
+            });
+            match res {
+                Ok(done) => Ok(done),
+                Err(ModelError::Paused {
+                    state: Some(state),
+                    next_step,
+                    ..
+                }) => Err((next_step, state.bytes().to_vec())),
+                Err(other) => panic!("unexpected Ideogram 4.6 RegionE error: {other:?}"),
+            }
+        };
+
+        // 1. Unpaused baseline: MUST prune cleanly into 25% bucket (`16/64`) with mid-refresh
+        //    and produce the coarse `M_dit` active grid (`16` active tokens).
+        let (baseline, base_telem, base_m_dit) =
+            run_once(None, None).expect("unpaused Ideogram 4.6 RegionE run");
+        assert!(
+            base_telem.regione_pruned,
+            "Ideogram 4.6 12-step Turbo test must activate pruning: {base_telem:?}"
+        );
+        assert_eq!(base_telem.bucket_tokens, 16);
+        assert!(base_telem.refresh_performed);
+        assert!(!base_telem.unfrozen_at_refresh);
+        let base_mask = base_m_dit.expect("pruned run must emit M_dit active mask");
+        assert_eq!(base_mask.len(), num_img);
+        assert_eq!(base_mask.iter().filter(|&&b| b).count(), 16);
+
+        // 2. Pause across EVERY phase boundary: pre-probe (`2`), right after probe (`4`), right
+        //    after transition (`5`), mid-Phase-1 pruned (`7`), right at mid-schedule refresh (`8`),
+        //    right after refresh (`9`), and mid-Phase-2 pruned (`10`, `11`).
+        //    EVERY resumed render MUST match the unpaused baseline bit-for-bit (`to_bits()`)!
+        for pause_step in [2usize, 4, 5, 7, 8, 9, 10, 11] {
+            let (paused_at, ckpt_bytes) =
+                run_once(None, Some(pause_step)).expect_err("expected pause");
+            assert_eq!(paused_at, pause_step);
+            let (resumed, res_telem, res_m_dit) =
+                run_once(Some(ckpt_bytes), None).expect("resumed Ideogram 4.6 RegionE run");
+            assert!(
+                res_telem.regione_pruned,
+                "resumed Ideogram 4.6 run at step {pause_step} must stay pruned"
+            );
+            assert_eq!(res_telem.bucket_tokens, 16);
+            assert!(res_telem.refresh_performed);
+            assert_eq!(res_m_dit.as_ref(), Some(&base_mask));
+            assert_eq!(
+                resumed.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                baseline.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Ideogram 4.6 12-step Turbo RegionE pause/resume at step {pause_step} must be bit-exact"
+            );
+        }
     }
 }
