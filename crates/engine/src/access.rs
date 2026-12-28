@@ -808,6 +808,10 @@ impl Fetch {
                 .filter(|o| !counted.contains(&o.sha256) && new.insert(o.sha256.clone()))
                 .map(|o| o.length)
                 .sum();
+            // On a person's own computer nothing downloads that may not be read (cl-1762).
+            if guessed.is_some() && absent > 0 && self.store().models_leave() > 0 {
+                continue;
+            }
             if let Some(name) = guessed.filter(|_| taken + absent > free) {
                 lined.held_back.push(format!("{name} ({}) isn't downloaded ahead of time: only {} of disk is free beside what's needed first", gib(absent), gib(free.saturating_sub(taken))));
                 continue;
