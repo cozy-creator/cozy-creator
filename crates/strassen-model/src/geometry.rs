@@ -388,7 +388,7 @@ pub(crate) async fn load_full_res_edit_snapback_source(
 /// A finished picture without any change looks like a fault (cr-771). A crop may have been all that was asked for.
 fn say_if_idle(req: &mut strassen::prelude::Request<'_>, kept: &Kept, edit_frame: Option<EditFrame>) {
     if kept.skipped.as_deref() == Some(NEXT_TO_NOTHING) && edit_frame.is_none_or(|frame| frame.is_identity()) {
-        req.warn("prompt", "The model changed next to nothing. Try other words or another seed.");
+        req.warn("prompt", "The picture looks almost the same as before. Try other words or another seed.");
     }
 }
 
@@ -622,7 +622,7 @@ mod tests {
             let out = with_request(&mut host, |req| apply_in_place_edit_snapback_rgb8(req, &source, made.clone(), w, h, frame, "test")).unwrap();
             assert_eq!(out, made);
             let warned = host.take_warnings();
-            assert_eq!(warned.iter().filter(|w| w["reason"].as_str().is_some_and(|r| r.starts_with("The model changed next to nothing."))).count(), usize::from(says), "{warned:?}");
+            assert_eq!(warned.iter().filter(|w| w["reason"].as_str().is_some_and(|r| r.starts_with("The picture looks almost the same as before."))).count(), usize::from(says), "{warned:?}");
         }
     }
 
