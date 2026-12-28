@@ -1650,16 +1650,23 @@ impl AuthorSession {
     /// that RAM has no room for is dropped, as it can be read again.
     fn leave_saved_chats(&mut self, bytes: u64) {
         self.forget_ended_messages();
-        // The ranks of a gang have to keep a chat together, or lose it together.
-        let whole = self.backend.process_group().is_none();
-        let Some(weights) = (whole && !self.llm_prefix_cache.is_empty()).then(|| self.bound_content()).flatten() else {
-            // Nobody could tell later whose they are.
+        if self.backend.process_group().is_some() {
+            // The ranks of a gang have to keep a chat together, or lose it together.
             return self.clear_llm_prefix_cache();
-        };
+        }
         let began = std::time::Instant::now();
         let earlier = self.llm_prefix_cache.only_in_earlier_points(&self.saved_later);
         let store = self.backend.tensor_store();
         let entries = self.llm_prefix_cache.take_until(bytes, |tensor| store.idle_bytes_on_device(tensor));
+        if entries.is_empty() {
+            return;
+        }
+        let Some(weights) = self.bound_content() else {
+            // Nobody could tell later whose they are.
+            let lost: Vec<_> = entries.iter().flat_map(|entry| entry.state.values()).cloned().collect();
+            self.release_saved(&lost);
+            return self.note_earlier_points();
+        };
         let copied = entries.iter().flat_map(|entry| entry.state.values()).filter(|tensor| store.has_copy(tensor));
         let copied: BTreeSet<u64> = copied.map(DeviceTensorId::id).collect();
         let mut tensors: BTreeMap<u64, InRam> = BTreeMap::new();
@@ -2269,7 +2276,7 @@ impl AuthorSession {
     fn query_free_vram_bytes(&self) -> Option<u64> {
         self.backend
             .engine()
-            .mem_info()
+            .mem_info_for_run()
             .map(|(used, total)| total.saturating_sub(used))
     }
 
@@ -2787,7 +2794,7 @@ impl AuthorSession {
     pub(crate) fn free_gpu_bytes(&self) -> Option<u64> {
         let (engine, budget) = (self.backend.engine(), &self.spec.hw_budget);
         let pinned = self.backend.resident_pinned_bytes();
-        let Some((used, total)) = engine.mem_info().filter(|_| self.target().is_cuda) else {
+        let Some((used, total)) = engine.mem_info_for_run().filter(|_| self.target().is_cuda) else {
             return Some(budget.effective_cap_bytes()).filter(|&cap| cap > 0).map(|cap| cap.saturating_sub(pinned));
         };
         let caps = [Some(engine.vram_budget_bytes()), budget.vram_cap_bytes];

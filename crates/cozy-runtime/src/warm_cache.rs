@@ -105,6 +105,11 @@ pub trait WarmCacheValue {
         false
     }
 
+    /// What its weights hold of the memory of GPU `_dev`, if that can be told.
+    fn weight_vram_bytes(&self, _dev: i32) -> Option<u64> {
+        None
+    }
+
     /// Returns `true` when this shared runner (e.g. a concurrent `WorkerLlmHost`) currently has
     /// one or more active requests in flight and therefore MUST NOT be demoted or evicted.
     fn is_busy(&self) -> bool {
@@ -1214,6 +1219,11 @@ impl WarmCacheValue for WarmRunner {
             Self::Entrypoint(_) => false,
             Self::LlmWorker(w) => w.is_busy(),
         }
+    }
+
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    fn weight_vram_bytes(&self, dev: i32) -> Option<u64> {
+        (!self.is_busy()).then(|| self.resident_weight_vram_bytes(dev))
     }
 
     fn keeps_host_ram(&self) -> bool {
