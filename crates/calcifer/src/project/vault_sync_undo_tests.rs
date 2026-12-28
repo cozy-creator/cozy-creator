@@ -277,6 +277,9 @@ async fn a_take_beside_the_emptied_row_of_its_box_is_kept() {
         let at = f.a.join(db::DB);
         let folder = folder::Folder::at(&f.a);
         let id = folder.written().unwrap().get("one").unwrap().id.clone();
+        // An edit from before keeps the row of what's over.
+        let older = db::OpRow { uid: "older".into(), id: 1, at_ms: 1, by: r#"{"via": "page"}"#.into(), words: "Moved one".into(), edits: "[]".into(), changes: "[]".into(), undone: None, scope: String::new() };
+        folder.act(|| folder.write_ops(vec![older], vec![])).unwrap();
         folder.update_lock(|lock| lock.set_aside("one", &id, None, BTreeSet::new())).unwrap();
         purge::purge(&folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
         drop(folder);
