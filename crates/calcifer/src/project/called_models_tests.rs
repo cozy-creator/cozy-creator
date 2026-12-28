@@ -329,24 +329,108 @@ fn a_walk_that_panics_ends_and_its_project_goes_on() {
         renders(&api, &project, json!({"names": ["Boat"], "on": [], "no_enhance": true})).await;
         soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
 
-        let ask = project.folder.walk_now().unwrap().walk.asks[0].id.clone();
-        {
-            let mut walker = project.walker.lock().unwrap();
-            let id = walker.graph.adopt(&ask, "of a box that isn't there", "Boat", Some(1_000), &Default::default(), false);
-            assert!(walker.graph.put_back(id));
-        }
+        breaks_its_walk(&api, &project).await;
         free(&api, 60);
-        let ended = || project.jobs.board().ended.and_then(|ended| ended.error);
-        tokio::time::timeout(Duration::from_secs(60), async { while ended().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("it goes on as if nothing were");
-        assert_eq!(ended().unwrap().code, "walk_panicked");
-        assert!(!*project.walking.lock().unwrap() && project.walker.lock().is_ok());
-
         renders(&api, &project, json!({"names": ["Buoy"], "on": [], "no_enhance": true})).await;
         let store = api.projects.store(&api, &project.id).await.unwrap();
         let sent = || store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0.len();
         tokio::time::timeout(Duration::from_secs(60), async { while sent() < 2 { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("the two aren't sent");
         api.down().await.unwrap();
     });
+}
+
+/// Boat's render waits, Ship is deleted, and Boat is called Ship (cl-1833): it's made with its own words, not the deleted box's, also if Cozy is
+/// restarted meanwhile.
+#[test]
+fn a_render_keeps_its_words_as_its_box_takes_a_deleted_ones_name() {
+    deep(async {
+        for restarted in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut api, mut project) = room_for_10(root.path()).await;
+            free(&api, 52);
+            for (name, prompt) in [("Boat", "A rowing boat on a lake."), ("Ship", "A steamer at sea.")] {
+                let made = json!({"name": name, "exact": true, "tool": "p-h3-image/generate", "fields": {"prompt": prompt}});
+                let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+            }
+            project.folder.set_machines(&["rental".into()]).unwrap();
+            renders(&api, &project, json!({"names": ["Boat"], "on": [], "no_enhance": true})).await;
+            soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+            assets::deleted(&api, &project, &project.id, "Ship").map_err(|refused| refused.0).unwrap();
+            super::rename_now(&project, &project.id, super::Rename { from: "Boat".into(), to: "Ship".into() }).map_err(|refused| refused.0).unwrap();
+            if restarted {
+                // It would be waited for: nobody answers there.
+                api.calcifer.machine_ended("rental", "its provider stopped it").unwrap();
+                let dir = project.folder.dir.clone();
+                api.down().await.unwrap();
+                drop((api, project));
+                api = build_test_api(root.path());
+                project = api.projects.open(&api, &dir).unwrap();
+                // One that Cozy didn't know as it started, or it would be asked how it is.
+                rental(&api, "roomy", 6, Some(1 << 40));
+                free_on(&api, "roomy", 60);
+                project.folder.set_machines(&["roomy".into()]).unwrap();
+                let store = super::journal::RunOwner::of(&project, &api.calcifer).store().unwrap();
+                api.calcifer.attach_project(&store).unwrap();
+                super::take_up(&api, &store).unwrap();
+            } else {
+                free(&api, 60);
+            }
+            let sent = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project)).await;
+            let (_, payload) = sent.unwrap_or_else(|_| {
+                let walk = project.folder.walk_now().unwrap();
+                panic!("it isn't made, restarted: {restarted}; {:?}; {:?}", super::queue(&project, &walk), walk.walk.asks)
+            });
+            assert!(payload.to_string().contains("rowing boat"), "restarted: {restarted}, {payload}");
+            api.down().await.unwrap();
+        }
+    });
+}
+
+/// A walk ended with an error, and a box whose render it still owed is renamed before the next Render (cl-1833): it's made all the same. One left
+/// under a name its words don't have, as Cozy did until then, says so.
+#[test]
+fn a_render_owed_while_no_walk_goes_follows_its_boxs_name() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        free(&api, 52);
+        for name in ["Boat", "Buoy"] { makes(&api, &project, name, "p-h3-image/generate").await; }
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        renders(&api, &project, json!({"names": ["Boat"], "on": [], "no_enhance": true})).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        breaks_its_walk(&api, &project).await;
+        super::rename_now(&project, &project.id, super::Rename { from: "Boat".into(), to: "Skiff".into() }).map_err(|refused| refused.0).unwrap();
+
+        makes(&api, &project, "Raft", "p-h3-image/generate").await;
+        project.folder.update_walk(|walk| {
+            let takes = &mut walk.walk.asks[0].takes;
+            takes.push(super::folder::Take { key: super::new_key(), asset: "Raft".into(), ..takes[0].clone() });
+        }).unwrap();
+
+        free(&api, 60);
+        renders(&api, &project, json!({"names": ["Buoy"], "on": [], "no_enhance": true})).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let sent = || store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0.len();
+        tokio::time::timeout(Duration::from_secs(60), async { while sent() < 2 { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("only one is made");
+        let lock = project.folder.lock().unwrap();
+        assert_eq!(lock.asset("Raft").and_then(|held| held.failed.as_ref()).map(|failed| failed.error.code.as_str()), Some("render_placeless"));
+        api.down().await.unwrap();
+    });
+}
+
+/// `project`'s walk, which owes something, ends with an error: a job whose place isn't there makes it panic (cl-1830).
+async fn breaks_its_walk(api: &Arc<Api>, project: &Project) {
+    let ask = project.folder.walk_now().unwrap().walk.asks[0].id.clone();
+    {
+        let mut walker = project.walker.lock().unwrap();
+        let id = walker.graph.adopt(&ask, "of a box that isn't there", "Boat", Some(1_000), &Default::default(), false);
+        assert!(walker.graph.put_back(id));
+    }
+    api.calcifer.machine_changed();
+    let ended = || project.jobs.board().ended.and_then(|ended| ended.error);
+    tokio::time::timeout(Duration::from_secs(60), async { while ended().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("it goes on as if nothing were");
+    assert_eq!(ended().unwrap().code, "walk_panicked");
+    assert!(!*project.walking.lock().unwrap() && project.walker.lock().is_ok());
 }
 
 /// A prompt's rewrite that is lost again and again isn't asked without end (cl-1799). Its machine stays, and only its engine starts anew each

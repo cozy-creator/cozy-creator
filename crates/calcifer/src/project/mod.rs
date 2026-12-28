@@ -1861,11 +1861,15 @@ fn walk_under(api: &Arc<Api>, project: &Arc<Project>, walking: &mut bool) {
         let following = following(&api, &walk.project, active);
         // A panic of its own ends it as an error does (cl-1830): what it still owes stays for the next walk, and the project goes on.
         let went = std::panic::AssertUnwindSafe(walk.go(&following)).catch_unwind().await.unwrap_or_else(|_| {
-            *walk.project.walker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Walker::default();
+            // Cleared while it's held: whoever comes next finds it sound.
+            let mut walker = walk.project.walker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *walker = Walker::default();
             walk.project.walker.clear_poison();
-            // Whoever waited there for the walker's, a Render or a rename, has panicked as well by now, and held this one.
-            drop(walk.project.walking.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            drop(walker);
+            // Whoever waited there for the walker's, a Render or a rename, may have panicked as well, and held this one.
+            let walking = walk.project.walking.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             walk.project.walking.clear_poison();
+            drop(walking);
             Err(Error::internal("walk_panicked", "Cozy made a mistake of its own and stopped rendering this project.").remedy("Press Render to go on."))
         });
         if let Err(error) = went {
@@ -2009,6 +2013,8 @@ struct Walker {
     greet: Vec<String>,
     /// Asks whose text doesn't read, and why.
     unread: Vec<(String, Error)>,
+    /// What a render taken in owes of a box that its words don't have: it can't be made, which is said (`no_place`).
+    placeless: Vec<String>,
     /// Jobs whose sending found out what their package makes: they have their turn again, read knowing that.
     again: HashSet<String>,
     /// Jobs behind the nearest, which the last plan didn't look at, by id: they have no turn yet, and nothing is fetched ahead for them (cl-1791).
@@ -2225,7 +2231,7 @@ impl Project {
         Ok(())
     }
 
-    /// The renders going say `to` for `from` from now on, as the lock does: their snapshots, what they plan on those, and the board. What landed under `from` stands, what lands
+    /// The renders that aren't over say `to` for `from` from now on, as the lock does: their snapshots, what they plan on those, and the board. What landed under `from` stands, what lands
     /// is `to`'s, and what reads it reads on. Each snapshot keeps its place in the walk, under its new digest. The old reading stays for this walk: a turn may be holding its digest.
     fn rename_walk(&self, from: &str, to: &str) -> Result<(), Error> {
         let mut asks = self.folder.walk_now()?.walk.asks;
@@ -2234,9 +2240,9 @@ impl Project {
             if digests.contains_key(&ask.digest) {
                 continue;
             }
-            // Asked before the project named it, or with another of the new name since gone: what it plans on goes on finding the row under its old name.
+            // Asked before the project named it: what it plans on goes on finding the row under its old name.
             let moved = self.folder.asked(ask).and_then(|mut written| {
-                written.renamed(from, to)?;
+                written.renamed_over(from, to)?;
                 let doc = Doc::asked(&self.folder, &written)?;
                 Ok((written, doc))
             });
@@ -2309,7 +2315,7 @@ impl Project {
     /// Each render `lock` holds that the graph doesn't yet: its jobs made, what it left going taken in.
     fn join(&self, lock: &Lock) {
         let mut walker = self.walker.lock().expect("walker lock");
-        let Walker { graph, readings, joined, greet, unread, .. } = &mut *walker;
+        let Walker { graph, readings, joined, greet, unread, placeless, .. } = &mut *walker;
         for ask in &lock.walk.asks {
             if !joined.insert(ask.id.clone()) {
                 continue;
@@ -2335,6 +2341,7 @@ impl Project {
                 }
             }
             graph.add(&ask.id, &mut Now { reading, lock }, &asked_of(ask));
+            placeless.extend(ask.takes.iter().filter(|take| graph.id(&take.key).is_none()).map(|take| take.asset.clone()));
         }
     }
 }
@@ -3725,7 +3732,11 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
                 let project = project.clone();
                 folder.then(move |_| project.asked.notify_one());
             }
-            false => folder.update_lock(|lock| lock.walk.renames.retain(|(was, _)| name_key(was) != name_key(&from)))?,
+            false => {
+                // What the project still owes is made once a walk goes again, by the names of then (cl-1833).
+                if !folder.walk_now()?.walk.asks.is_empty() { project.rename_walk(&from, &to)?; }
+                folder.update_lock(|lock| lock.walk.renames.retain(|(was, _)| name_key(was) != name_key(&from)))?;
+            }
         }
         if doc.tool(i) == Some(Tool::Cut) {
             let (dir, from, to) = (folder.dir.clone(), from.clone(), to.clone());
@@ -6859,9 +6870,9 @@ impl Walk {
             return Ok(());
         }
         self.project.join(&self.folder().lock()?);
-        let (greet, unread) = {
+        let (greet, unread, placeless) = {
             let mut walker = self.project.walker.lock().expect("walker lock");
-            (std::mem::take(&mut walker.greet), std::mem::take(&mut walker.unread))
+            (std::mem::take(&mut walker.greet), std::mem::take(&mut walker.unread), std::mem::take(&mut walker.placeless))
         };
         for ask in walk.walk.asks.iter().filter(|ask| greet.contains(&ask.id)) {
             self.asked_of(ask);
@@ -6873,6 +6884,7 @@ impl Walk {
                 self.say(Told::Warning { message: warning.message.clone(), name: warning.name.clone() });
             }
         }
+        placeless.iter().for_each(|name| self.no_place(name, first));
         for (ask, error) in unread {
             self.failed(error, first);
             self.finish(&ask).await?;
@@ -7350,10 +7362,14 @@ impl Walk {
                 }
                 // Owed again (`refused`): it has another turn, unless it was canceled since.
                 if self.folder().walk_now()?.walk.asks.iter().any(|ask| ask.takes.iter().any(|take| take.key == job)) {
-                    let back = {
+                    let (back, placeless) = {
                         let mut walker = self.project.walker.lock().expect("walker lock");
-                        walker.graph.id(&job).is_some_and(|id| walker.graph.put_back(id))
+                        let id = walker.graph.id(&job);
+                        (id.is_some_and(|id| walker.graph.put_back(id)), id.map(|id| &walker.graph.jobs[id]).filter(|job| job.node == usize::MAX && !job.canceled).map(|job| job.asset.clone()))
                     };
+                    if let Some(name) = placeless {
+                        self.no_place(&name, first);
+                    }
                     if !back {
                         self.folder().update_walk(|walk| walk.walk.asks.iter_mut().for_each(|mine| mine.takes.retain(|take| take.key != job)))?;
                     }
@@ -7500,6 +7516,12 @@ impl Walk {
         }
         self.say(Told::Failed { error: error.clone(), name: Some(name.to_owned()), run });
         first.get_or_insert(error);
+    }
+
+    /// A render of `name` whose words have no such box (cl-1833): it can't be made, and its box says so.
+    fn no_place(&self, name: &str, first: &mut Option<Error>) {
+        let error = Error::new(Kind::Conflict, "render_placeless", "Cozy no longer finds this box in what this render was asked with, so it wasn't made.").remedy("Press Render again.");
+        self.failed_of(name, "", None, None, error, first);
     }
 
     /// Take `key` of render `ask` ended with `error` before it had a run: a chat's is listed as a failed run's is, so its question stays
