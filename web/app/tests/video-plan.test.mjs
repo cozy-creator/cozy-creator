@@ -53,7 +53,6 @@ const {
   sourceFrames,
   spanAt,
   splitAt,
-  upgradePlan,
   validPlan,
   validPlanV1,
   validPlanV2,
@@ -135,14 +134,17 @@ describe("videoPlan: sourceFrames, initialPlan, validPlan, and splitAt", () => {
     assert.equal(spanAt(toggled.plan, 10), undefined)
   })
 
-  it("validates canonical v2 plans and upgrades v1 plans into v2 cleanly", () => {
+  it("validates canonical v2 plans, classifies saved modes, and projects v2 to v1 views cleanly", () => {
     const v1 = initialPlan(makeTake({ frames: 240 }), 10)
     const { plan: withSpan } = splitAt(v1, 120, true)
-    const v2 = upgradePlan(withSpan)
-    assert.equal(v2.version, 2)
-    assert.equal(v2.edit_sources?.length, 1)
-    assert.equal(v2.shots.length, 1)
-    assert.equal(v2.clips.length, 1)
+    const v2 = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 240,
+      edit_sources: [{ id: "source-0", at: 0, in: 0, out: 240, take_id: "take-1", sha256: `sha256:${SHA1}`, retain_audio: true }],
+      shots: [{ id: "shot_1", frames: 120, prompt: "Add snow" }],
+      clips: [{ id: "clip-shot_1", shot_id: "shot_1", track: "V1", at: 120, in: 0, out: 120 }],
+    }
     assert.equal(validPlanV2(v2), true)
     assert.equal(validPlan(v2), true)
 
@@ -156,37 +158,16 @@ describe("videoPlan: sourceFrames, initialPlan, validPlan, and splitAt", () => {
     assert.equal(classifySavedPlan(v2).kind, "readonly_v2")
     assert.equal(classifySavedPlan({ version: 2, fps: { num: 24, den: 1 }, frames: 0, shots: [], clips: [] }).kind, "invalid")
 
-    // `upgradePlan` chunks >362-frame v1 spans (both source-overlapping edits and standalone gens)
-    // and sanitizes spaces/punctuation in span IDs so upgraded v2 plans always pass `validPlanV2`.
-    const longEditV1 = {
-      version: 1,
+    // Accepts an undivided >362-frame standalone V1 shot served by Calcifer from a legacy v1 draft.
+    const undividedLong = {
+      version: 2,
       fps: { num: 24, den: 1 },
       frames: 720,
-      source: { at: 0, in: 0, out: 720, sha256: `sha256:${SHA1}` },
-      generate: [{ id: "Shot 1: intro!", start: 0, end: 720, cut: true, prompt: "Swap coat" }],
+      shots: [{ id: "long_walk", frames: 720, prompt: "A 30-second walk across town." }],
+      clips: [{ id: "clip-long_walk", shot_id: "long_walk", track: "V1", at: 0, in: 0, out: 720 }],
     }
-    const longEditV2 = upgradePlan(longEditV1)
-    assert.equal(validPlanV2(longEditV2), true)
-    assert.deepEqual(
-      longEditV2.shots.map((s) => s.frames),
-      [362, 358],
-    )
-    assert.ok(longEditV2.shots.every((s) => s.edit_mode === "vfx_edit" && s.continue_from == null))
-
-    const longGenV1 = {
-      version: 1,
-      fps: { num: 24, den: 1 },
-      frames: 1440,
-      generate: [{ id: "walk: 1m", start: 0, end: 1440, cut: true, prompt: "A minute walk" }],
-    }
-    const longGenV2 = upgradePlan(longGenV1)
-    assert.equal(validPlanV2(longGenV2), true)
-    assert.equal(longGenV2.shots.length, 5)
-    assert.ok(longGenV2.shots.every((s) => s.frames <= 362))
-    assert.equal(longGenV2.shots[0].continue_from, undefined)
-    for (let i = 1; i < longGenV2.shots.length; i += 1) {
-      assert.equal(longGenV2.shots[i].continue_from?.shot_id, longGenV2.shots[i - 1].id)
-    }
+    assert.equal(validPlanV2(undividedLong), true)
+    assert.equal(classifySavedPlan(undividedLong).kind, "readonly_v2")
 
     // `planAsV1View` emits unique span IDs even when a single shot has 2 V1 clips.
     const splitV2 = {

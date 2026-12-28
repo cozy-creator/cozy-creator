@@ -18,7 +18,6 @@ use super::{
 pub(super) mod request_vocab;
 
 pub(super) const MIGRATION_EDIT_TAG: &str = "migration:prompt_v1";
-pub(super) const MIGRATION_TIMELINE_V2_TAG: &str = "migration:video_timeline_v2";
 
 const INSTRUCTIONS: &str = "instructions";
 const STRENGTH: &str = "strength";
@@ -48,87 +47,11 @@ pub(super) struct MigrationOutcome {
     pub warnings: Vec<String>,
 }
 
-/// Runs the project-open migrations on `folder`: legacy prompt fields, legacy v1 `video_timeline`
-/// (`Span.segments` -> canonical v2 `Shot`+`Clip`, `cl-1846`), then Diffusers' request words
+/// Runs the project-open migrations on `folder`: legacy prompt fields, then Diffusers' request words
 /// (`request_vocab`, xs-282). Each is zero-op where clean.
 pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
     let mut warnings = prompt_fields_on_open(folder)?;
-    warnings.extend(video_timeline_v2_on_open(folder)?);
     warnings.extend(request_vocab::on_open(folder)?);
-    Ok(warnings)
-}
-
-fn has_legacy_v1_timelines(written: &Written) -> bool {
-    written.boxes.iter().any(|b| {
-        b.get(format::VIDEO_TIMELINE)
-            .and_then(|v| v.get("version"))
-            .and_then(Value::as_u64)
-            == Some(u64::from(strassen_media::timeline::TIMELINE_V1))
-    })
-}
-
-/// One-shot, undoable project-open migration converting any legacy `version: 1` `video_timeline`
-/// (including `Span.segments` / `Span.same`) into canonical v2 `Shot` + `Clip` entries chained
-/// with `continue_from` (`carried_frames: 22`, `cl-1846` §6).
-fn video_timeline_v2_on_open(folder: &Folder) -> Result<Vec<String>, Error> {
-    if !folder.reading_boxes(has_legacy_v1_timelines)?
-        || history::has_active_undone_tag(folder, MIGRATION_TIMELINE_V2_TAG)
-    {
-        return Ok(vec![]);
-    }
-    let committed = folder.act(|| {
-        if history::has_active_undone_tag(folder, MIGRATION_TIMELINE_V2_TAG) {
-            return Ok(None);
-        }
-        let before = folder.written()?;
-        let mut after = before.clone();
-        let mut migrated = Vec::new();
-        let mut warnings = Vec::new();
-        for boxed in &mut after.boxes {
-            let Some(raw) = boxed.get(format::VIDEO_TIMELINE).cloned() else { continue };
-            if raw.get("version").and_then(Value::as_u64)
-                != Some(u64::from(strassen_media::timeline::TIMELINE_V1))
-            {
-                continue;
-            }
-            match strassen_media::timeline::Timeline::from_value(&raw) {
-                Ok(v2) => {
-                    if let Ok(encoded) = serde_json::to_value(&v2) {
-                        boxed.set(format::VIDEO_TIMELINE, encoded);
-                        migrated.push(boxed.name.clone());
-                    }
-                }
-                Err(err) => {
-                    warnings.push(format!(
-                        "{}: kept legacy v1 video_timeline as-is because automatic v2 upgrade failed ({err}).",
-                        boxed.name
-                    ));
-                }
-            }
-        }
-        if migrated.is_empty() {
-            return Ok(Some((None, warnings)));
-        }
-        after.in_stored_order();
-        let names: Vec<&str> = migrated.iter().map(String::as_str).collect();
-        let words = format!(
-            "Upgraded legacy v1 video timeline to v2 on {}",
-            history::listing(&names)
-        );
-        let entries = history::prepare_system_entry(
-            folder,
-            words,
-            MIGRATION_TIMELINE_V2_TAG,
-            &before,
-            &after,
-        )?;
-        folder.replace_written(after)?;
-        Ok(Some((entries, warnings)))
-    })?;
-    let Some((entries, warnings)) = committed else {
-        return Ok(vec![]);
-    };
-    history::committed(folder, entries);
     Ok(warnings)
 }
 

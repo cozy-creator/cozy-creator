@@ -2103,7 +2103,7 @@ fn replace_plan_preserves_shot_metadata_takes_staleness_and_warns_on_dropped_ren
         let initial_says = {
             let lock = project.folder.lock().unwrap();
             let stand = doc.stand(&lock);
-            video_timeline::shots_now(&base, &schedule.order, &doc, &lock, &stand, node_idx, &BTreeSet::new()).says
+            video_timeline::shots_now(&base, &schedule.order, &doc, &lock, &stand, node_idx, &BTreeSet::new(), None).says
         };
         project.folder.update_lock(|lock| {
             for (i, shot) in base.shots.iter().enumerate() {
@@ -2184,7 +2184,7 @@ fn replace_plan_preserves_shot_metadata_takes_staleness_and_warns_on_dropped_ren
             &lock,
             &stand,
             node_idx,
-            &BTreeSet::new(),
+            &BTreeSet::new(), None,
         );
         assert!(after_shots.plays.contains_key("shot-1"), "shot-1 must remain fresh");
         assert!(!after_shots.plays.contains_key("shot-2"), "shot-2 must be stale after prompt change");
@@ -3181,7 +3181,7 @@ fn a_new_plan_keeps_what_was_rendered() {
         let initial_says = {
             let lock = project.folder.lock().unwrap();
             let stand = doc.stand(&lock);
-            video_timeline::shots_now(&before, &sched.order, &doc, &lock, &stand, node_idx, &BTreeSet::new()).says
+            video_timeline::shots_now(&before, &sched.order, &doc, &lock, &stand, node_idx, &BTreeSet::new(), None).says
         };
         project.folder.update_lock(|lock| {
             let mut seq = 0u32;
@@ -3236,7 +3236,7 @@ fn a_new_plan_keeps_what_was_rendered() {
         let after_sched = after.schedule().unwrap();
         let lock = project.folder.lock().unwrap();
         let stand = doc.stand(&lock);
-        let plays = video_timeline::shots_now(&after, &after_sched.order, &doc, &lock, &stand, node_idx, &BTreeSet::new()).plays;
+        let plays = video_timeline::shots_now(&after, &after_sched.order, &doc, &lock, &stand, node_idx, &BTreeSet::new(), None).plays;
         assert!(plays.contains_key("a") && !plays.contains_key("b") && plays.contains_key("c"), "only shot b should be stale: {:?}", plays.keys().collect::<Vec<_>>());
         drop(lock);
         api.down().await.unwrap();

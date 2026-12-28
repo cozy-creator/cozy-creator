@@ -855,20 +855,24 @@ impl Doc {
         }
         let mut said = vec![];
         for i in 0..self.assets.len() {
-            if self.assets[i].tool.as_deref().is_none_or(made_here) {
+            let has_timeline = self.assets[i].video_timeline.as_ref().is_some_and(|v| !v.is_null());
+            let runs_tool = self.assets[i].tool.as_deref().is_some_and(|t| !made_here(t));
+            if !runs_tool && !has_timeline {
                 continue;
             }
             let tags = self.tags(i).cloned().unwrap_or_default();
-            let active_enh = self.assets[i].shown_enhanced().cloned();
+            let active_enh = runs_tool.then(|| self.assets[i].shown_enhanced().cloned()).flatten();
             let override_neg = active_enh.as_ref().is_some_and(|ep| ep.negative_non_empty().is_some());
             let (mut inputs, mut took) = (self.assets[i].inputs.clone(), vec![]);
-            for (field, value) in &mut inputs {
-                // Original owns attachments even when Enhanced supplies the rendered words.
-                // Expand text boxes here so nested references and slots join the same graph.
-                if override_neg && field == NEGATIVE_PROMPT_FIELD {
-                    continue;
+            if runs_tool {
+                for (field, value) in &mut inputs {
+                    // Original owns attachments even when Enhanced supplies the rendered words.
+                    // Expand text boxes here so nested references and slots join the same graph.
+                    if override_neg && field == NEGATIVE_PROMPT_FIELD {
+                        continue;
+                    }
+                    self.inline_in(value, &tags, &texts, &mut took, &mut said);
                 }
-                self.inline_in(value, &tags, &texts, &mut took, &mut said);
             }
             let mut inlined_enh = None;
             if let Some(mut ep) = active_enh {
@@ -891,9 +895,14 @@ impl Doc {
                     inlined_enh = Some(ep);
                 }
             }
+            if let Some(timeline) = self.assets[i].video_timeline.as_ref().filter(|v| !v.is_null()) {
+                for text in timeline_prompt_strings(timeline) {
+                    let _ = self.with_words(text, &tags, &texts, &mut vec![], &mut took, &mut said);
+                }
+            }
             if !took.is_empty() {
                 let asset = &mut self.assets[i];
-                if inputs != asset.inputs {
+                if runs_tool && inputs != asset.inputs {
                     asset.written = Some(std::mem::replace(&mut asset.inputs, inputs));
                 }
                 asset.shown_enhanced_inlined = inlined_enh;
@@ -979,20 +988,145 @@ impl Doc {
         })
     }
 
-    /// The Original inputs (including expanded text boxes) own all media references,
-    /// edit targets and slots. Enhanced contains model text such as `<image1>`, which
-    /// must never invent a dependency, even if a project box has the same name.
+    /// Collect canvas mentions referenced inside `asset.video_timeline` (shots' `prompt`,
+    /// `refs`, `keyframes`, `edit_sources[].source_mention`, `audio_tracks[].source_mention`,
+    /// and legacy v1 `generate` spans), paired with their field paths. Local v2 shot IDs shadow
+    /// canvas box names inside `shots[]` (`cl-1845` §2.3) and are excluded.
+    fn timeline_mentions_of(&self, i: usize, include_raw_text: bool) -> Vec<(String, String)> {
+        let Some(timeline) = self.assets[i].video_timeline.as_ref().filter(|v| !v.is_null()) else {
+            return Vec::new();
+        };
+        // A plan that goes the ordinary way is read as its box's own words, once it's rendered.
+        if !include_raw_text && super::video_timeline::is_plain(Some(timeline)) {
+            return Vec::new();
+        }
+        let tags = self.tags(i).cloned().unwrap_or_default();
+        let shot_ids: BTreeSet<String> = timeline
+            .get("shots")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.get("id").and_then(Value::as_str))
+            .map(name_key)
+            .collect();
+        let is_local_shot = |inner: &str| {
+            graph::mention(inner).is_some_and(|m| shot_ids.contains(&name_key(m.name)))
+        };
+        let mut out = Vec::new();
+        let push_text = |out: &mut Vec<(String, String)>, text: &str, place: String, filter_local: bool| {
+            if include_raw_text {
+                for raw in mentions(text) {
+                    if !filter_local || !is_local_shot(raw) {
+                        out.push((raw.to_owned(), place.clone()));
+                    }
+                }
+            }
+            let expanded = self.expand_text_mentions(text, &tags);
+            for raw in mentions(&expanded) {
+                if !filter_local || !is_local_shot(raw) {
+                    out.push((raw.to_owned(), place.clone()));
+                }
+            }
+        };
+
+        // Legacy v1 spans (`generate[].prompt`, `generate[].segments[].prompt`, `generate[].same`)
+        if let Some(spans) = timeline.get("generate").and_then(Value::as_array) {
+            for (si, span) in spans.iter().enumerate() {
+                if let Some(prompt) = span.get("prompt").and_then(Value::as_str) {
+                    push_text(&mut out, prompt, format!("{VIDEO_TIMELINE}.generate[{si}].prompt"), false);
+                }
+                if let Some(segs) = span.get("segments").and_then(Value::as_array) {
+                    for (pi, seg) in segs.iter().enumerate() {
+                        if let Some(prompt) = seg.get("prompt").and_then(Value::as_str) {
+                            push_text(&mut out, 
+                                prompt,
+                                format!("{VIDEO_TIMELINE}.generate[{si}].segments[{pi}].prompt"),
+                                false,
+                            );
+                        }
+                    }
+                }
+                if let Some(same) = span.get("same").filter(|v| !v.is_null()) {
+                    for raw in mentions_in(same) {
+                        out.push((raw, format!("{VIDEO_TIMELINE}.generate[{si}].same")));
+                    }
+                }
+            }
+        }
+
+        // Canonical v2 shots (`prompt`, `refs` mention items, `keyframes[].image`)
+        if let Some(shots) = timeline.get("shots").and_then(Value::as_array) {
+            for (si, shot) in shots.iter().enumerate() {
+                if let Some(prompt) = shot.get("prompt").and_then(Value::as_str) {
+                    push_text(&mut out, prompt, format!("{VIDEO_TIMELINE}.shots[{si}].prompt"), true);
+                }
+                if let Some(refs) = shot.get("refs").and_then(Value::as_array) {
+                    for (ri, r) in refs.iter().enumerate() {
+                        if r.get("kind").and_then(Value::as_str) == Some("mention")
+                            && let Some(m) = r.get("mention").and_then(Value::as_str)
+                        {
+                            for raw in mentions(m) {
+                                if !is_local_shot(raw) {
+                                    out.push((
+                                        raw.to_owned(),
+                                        format!("{VIDEO_TIMELINE}.shots[{si}].refs[{ri}].mention"),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(kfs) = shot.get("keyframes").and_then(Value::as_array) {
+                    for (ki, kf) in kfs.iter().enumerate() {
+                        if let Some(img) = kf.get("image").and_then(Value::as_str) {
+                            for raw in mentions(img) {
+                                if !is_local_shot(raw) {
+                                    out.push((
+                                        raw.to_owned(),
+                                        format!("{VIDEO_TIMELINE}.shots[{si}].keyframes[{ki}].image"),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Time-aligned Edit Sources & Audio Tracks always name canvas boxes (`source_mention`).
+        for key in ["edit_sources", "audio_tracks"] {
+            if let Some(clips) = timeline.get(key).and_then(Value::as_array) {
+                for (ci, clip) in clips.iter().enumerate() {
+                    if let Some(m) = clip.get("source_mention").and_then(Value::as_str) {
+                        for raw in mentions(m) {
+                            out.push((
+                                raw.to_owned(),
+                                format!("{VIDEO_TIMELINE}.{key}[{ci}].source_mention"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The Original inputs (including expanded text boxes and `video_timeline` shots/refs/keyframes/tracks)
+    /// own all media references, edit targets and slots. Enhanced contains model text such as `<image1>`,
+    /// which must never invent a dependency, even if a project box has the same name.
     pub(super) fn effective_mentions_of(&self, i: usize) -> Vec<String> {
         let asset = &self.assets[i];
         let override_neg = asset.shown_enhanced_effective().is_some_and(|ep| ep.negative_non_empty().is_some());
-        asset.inputs.iter()
+        let mut out: Vec<String> = asset.inputs.iter()
             .filter(|(field, _)| !(override_neg && field.as_str() == NEGATIVE_PROMPT_FIELD))
             .flat_map(|(field, value)| match field.as_str() {
                 // Editorial notes and captions cannot create render dependencies.
                 "character" if asset.character().is_some() => mentions_in(&value["raws"]),
                 _ => mentions_in(value),
             })
-            .collect()
+            .collect();
+        out.extend(self.timeline_mentions_of(i, false).into_iter().map(|(m, _)| m));
+        out
     }
 
     /// Reserved spellings in Original are literal only if they do not name media.
@@ -1012,7 +1146,7 @@ impl Doc {
                 said.push(Warning::of(&asset.name, format!("{0} is a tag of {tool}, so a text box can't use that name. Rename {0}.", asset.name)));
             }
         }
-        for i in 0..n {
+        for i in 0..self.assets.len() {
             let asset = &self.assets[i];
             let tags = self.tags(i);
             for mention in self.effective_mentions_of(i) {
@@ -1036,7 +1170,7 @@ impl Doc {
                     // Left by a cycle of text assets. What has no tool sends its words nowhere, so it reads nothing by them.
                     // A Character's unpinned raw photos track their source boxes as reads without creating upstream render edges.
                     Some((j, None)) if self.assets[j].text.is_some() => {}
-                    Some((j, None)) if asset.tool.is_none() => {
+                    Some((j, None)) if asset.tool.is_none() && asset.video_timeline.as_ref().is_none_or(Value::is_null) => {
                         if asset.character().is_some()
                             && j != i
                             && !reads[i].iter().any(|read: &Reading| read.asset == j && read.number.is_none())
@@ -1227,6 +1361,7 @@ impl Doc {
                 _ => said_in(value, field.clone(), &mut said),
             }
         }
+        said.extend(self.timeline_mentions_of(i, true));
         // Show where Enhanced actually inlined a text box. Native labels and media-like
         // words from the rewriter are never places where an attachment was authored.
         if let (Some(model_key), Some(ep)) = (asset.active_model_key(), active_enh) {
@@ -1835,6 +1970,27 @@ fn said_in(value: &Value, place: String, found: &mut Vec<(String, String)>) {
         Value::Object(fields) => fields.iter().for_each(|(field, item)| said_in(item, format!("{place}.{field}"), found)),
         _ => {}
     }
+}
+
+/// Prompt strings inside a `video_timeline` (v1 spans/segments or v2 shots) that can reference text boxes.
+fn timeline_prompt_strings(timeline: &Value) -> Vec<&str> {
+    let mut out = Vec::new();
+    for span in timeline.get("generate").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(p) = span.get("prompt").and_then(Value::as_str) {
+            out.push(p);
+        }
+        for seg in span.get("segments").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(p) = seg.get("prompt").and_then(Value::as_str) {
+                out.push(p);
+            }
+        }
+    }
+    for shot in timeline.get("shots").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(p) = shot.get("prompt").and_then(Value::as_str) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// Each text under `value` with nothing after its last word.

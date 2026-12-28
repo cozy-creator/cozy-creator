@@ -82,8 +82,8 @@ impl Film {
     /// Renders, and nothing is made for it.
     async fn plays_what_is_there(&self, runs: usize, versions: usize) {
         self.renders().await;
-        self.lands(versions).await;
-        assert_eq!(self.runs().await, runs, "a finished shot was made and paid again");
+        self.is_over().await;
+        assert_eq!((self.runs().await, self.versions().len()), (runs, versions), "runs and takes: a finished shot was made and paid again, or a take is missing");
     }
 
     async fn renders(&self) {
@@ -100,13 +100,15 @@ impl Film {
     }
 
     /// Its machine has made run `number`'s film.
-    async fn makes(&self, number: u64) {
+    async fn makes(&self, number: u64) { self.makes_a(number, &self.clip).await }
+
+    async fn makes_a(&self, number: u64, clip: &std::path::Path) {
         self.accepted(number).await;
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
         let run = store.run_by_number(number).unwrap().unwrap();
-        let bytes = std::fs::read(&self.clip).unwrap();
+        let bytes = std::fs::read(clip).unwrap();
         self.told.made.lock().unwrap().insert((run.sent_id().as_str().to_owned(), "video".to_owned()), bytes.clone().into());
-        let product = json!({"output": "video", "index": 0, "rev": 1, "length": bytes.len(), "digest": super::folder::hash(&self.clip).unwrap(), "media_type": "video/mp4"});
+        let product = json!({"output": "video", "index": 0, "rev": 1, "length": bytes.len(), "digest": super::folder::hash(clip).unwrap(), "media_type": "video/mp4"});
         let events = store.settle(run.id.as_str(), &serde_json::from_value(json!({"status": "succeeded", "outputs": [product]})).unwrap(), 1).unwrap();
         self.api.calcifer.publish(&run.id, events);
         self.api.calcifer.wake(&run.id);
@@ -124,6 +126,12 @@ impl Film {
         let (status, words) = (said.status(), said.text().await.unwrap());
         assert!(status.is_success(), "{what}: {status} {words}");
         serde_json::from_str(&words).unwrap_or_default()
+    }
+
+    /// Every render asked is done.
+    async fn is_over(&self) {
+        let over = async { while !self.project.folder.walk_now().unwrap().walk.asks.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(60), over).await.unwrap_or_else(|_| panic!("it isn't over: {:?}", self.project.jobs.board().ended));
     }
 
     async fn undoes(&self) -> String {
@@ -179,7 +187,7 @@ fn undo_after_a_render_takes_back_the_edit_and_leaves_the_shots() {
         assert_eq!(film.takes(), [1, 1], "Undo took a finished shot away: {undone}");
         // The film for the words of before is found again.
         film.changes(|plan| plan["shots"][1]["prompt"] = json!("Gulls over the bay, in the rain.")).await;
-        film.plays_what_is_there(2, 2).await;
+        film.plays_what_is_there(2, 1).await;
         film.api.down().await.unwrap();
     });
 }
@@ -279,8 +287,16 @@ fn an_older_film_is_chosen_and_a_deleted_one_comes_back() {
         film.plays_what_is_there(3, 3).await;
         film.asks(Method::DELETE, &at(&first[0]), json!({})).await;
         assert_eq!(film.films("s1").len(), 1);
+        let kept = {
+            let (doc, lock) = (super::Doc::load(&film.project.folder).unwrap(), film.project.folder.lock().unwrap());
+            let video = lock.asset("Movie").unwrap().discarded[0].files["video"].clone();
+            super::purge::kept(&doc, &lock, &[], &Default::default()).contains(&video)
+        };
+        assert!(kept, "the file of a film that can come back stays");
         let gone = film.asks(Method::GET, "deleted", json!({})).await["items"].clone();
-        assert_eq!([&gone[0]["name"], &gone[0]["take"], &gone[0]["noun"]], [&json!("Movie"), &json!(1), &json!("film")], "{gone}");
+        // The first two were made side by side, and landed in any order.
+        assert_eq!([&gone[0]["name"], &gone[0]["noun"]], [&json!("Movie"), &json!("film")], "{gone}");
+        assert!([json!(1), json!(2)].contains(&gone[0]["take"]), "{gone}");
         film.asks(Method::POST, &format!("deleted/{}", gone[0]["id"].as_str().unwrap()), json!({})).await;
         assert_eq!(film.films("s1").len(), 2);
 
@@ -315,6 +331,207 @@ fn a_film_is_no_take_of_a_box_that_has_none() {
         let files = doc.version_files(doc.find("Performer").unwrap(), 1, &lock);
         assert_eq!(files.as_ref().and_then(super::folder::main_of), Some(&sha));
         api.down().await.unwrap();
+    });
+}
+
+/// What a box is made with counts for its shots: with a LoRA all of them are to be made, and without it the films of before play again.
+#[test]
+fn a_lora_or_another_model_asks_for_new_films() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        for (lora, suits) in [(json!([{"ref": "fog", "strength": 0.5}]), false), (Value::Null, true)] {
+            film.asks(Method::PATCH, "assets/Movie", json!({"fields": {"lora": lora}})).await;
+            assert_eq!(film.shown().await.iter().map(|(_, _, suits)| *suits).collect::<Vec<_>>(), [suits, suits], "{lora}");
+        }
+        film.api.down().await.unwrap();
+    });
+}
+
+/// The rental that a shot was to go to never comes: nothing was made, the shots after it aren't sent, and the video is still owed.
+#[test]
+fn a_shot_no_machine_took_leaves_its_video_owed() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        // Still booting, so what's sent there waits.
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let made = json!({"name": "Movie", "exact": true, "kind": "video", "fields": {}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let at = served(&api, &project).await;
+        let film = Film { api: api.clone(), project: project.clone(), told: Default::default(), clip: PathBuf::new(), at };
+        let mut plan = two_shots();
+        plan["shots"][1]["prompt"] = json!("Gulls in the light of <s1:last>.");
+        film.saves(plan).await;
+        film.renders().await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let sent = async { while store.run_by_number(1).unwrap().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(60), sent).await.expect("the first shot is sent");
+        // Nobody ever reached it.
+        let state = rusqlite::Connection::open(api.machines.hubs.home().calcifer().join("state.db")).unwrap();
+        assert_eq!(state.execute("UPDATE machines SET served = 0 WHERE name = 'rental'", []).unwrap(), 1);
+        api.calcifer.machine_ended("rental", "no rtx-a4000 x1 is on sale from any provider").unwrap();
+        let back = async { while !project.folder.walk_now().unwrap().pending.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(60), back).await.expect("its run is over");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let walk = project.folder.walk_now().unwrap();
+        assert_eq!(walk.walk.asks.iter().map(|ask| ask.takes.len()).collect::<Vec<_>>(), [1], "the video is owed: {:?}", project.jobs.board().ended);
+        assert_eq!(film.runs().await, 1, "the second shot was sent though the first isn't there");
+        assert!(project.folder.lock().unwrap().asset("Movie").is_none_or(|held| held.failed.is_none()));
+        api.down().await.unwrap();
+    });
+}
+
+/// "Render shot" of three that aren't made: that one alone, and with it only the shot whose frame it shows. The video isn't put together of what's there.
+/// A gap elsewhere is no matter. And a second render at the same time makes none of them again.
+#[test]
+fn one_shot_alone_is_made_and_no_shot_is_made_twice() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| {
+            plan["frames"] = json!(400);
+            plan["shots"].as_array_mut().unwrap().push(json!({"id": "s3", "frames": 120, "prompt": "The light of <s1:last> over the town."}));
+            plan["clips"].as_array_mut().unwrap().push(json!({"id": "c3", "shot_id": "s3", "track": "V1", "at": 280, "in": 0, "out": 120}));
+        }).await;
+        let one = |shot: &str| json!({"names": ["Movie"], "video_shot": shot, "on": ["rental"]});
+        let told = async |of: &str| film.asks(Method::GET, "assets/Movie", json!({})).await["asset"]["will_make"][of].clone();
+        assert_eq!(told("shots").await["s3"], json!({"shots": ["s1", "s3"]}), "what the page says before it's paid");
+        assert!(told("video").await["refused"].as_str().is_some_and(|why| why.contains("no video clip")));
+        let render = async |ask: Value| super::render(&film.api, &film.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0);
+        render(one("s3")).await.unwrap();
+        film.makes(1).await;
+        film.makes(2).await;
+        film.is_over().await;
+        assert_eq!((film.runs().await, film.takes(), film.films("s3").len(), film.versions().len()), (2, [1, 0], 1, 0));
+
+        // The gap closed: two renders asked one after the other make the one shot that's missing once.
+        film.changes(|plan| {
+            plan["frames"] = json!(360);
+            plan["clips"][2]["at"] = json!(240);
+        }).await;
+        assert_eq!(told("video").await, json!({"shots": ["s2"]}));
+        // Shown another number than it makes now, nothing is sent.
+        let less = render(json!({"names": ["Movie"], "video_makes": [], "on": ["rental"]})).await.map(|_| ()).unwrap_err();
+        assert_eq!((less.code.as_str(), film.runs().await), ("video_makes_more", 2), "{less:?}");
+        render(json!({"names": ["Movie"], "video_makes": ["s1", "s2"], "on": ["rental"]})).await.unwrap();
+        film.accepted(3).await;
+        film.renders().await;
+        film.makes(3).await;
+        film.lands(1).await;
+        film.is_over().await;
+        assert_eq!((film.runs().await, film.takes(), film.versions().len()), (3, [1, 1], 1), "made and paid twice, or the same video taken twice");
+        // Several at once would be the same film several times.
+        let several = render(json!({"names": ["Movie"], "n": 3, "on": ["rental"]})).await.map(|_| ()).unwrap_err();
+        assert!(several.message.contains("once at a time"), "{several:?}");
+        // The first anew: the others keep their films, and only the one that shows it is outdated.
+        render(one("s1")).await.unwrap();
+        let other = root.path().join("other.mp4");
+        filmed(&other, "testsrc=", 10);
+        film.makes_a(4, &other).await;
+        film.is_over().await;
+        assert_eq!((film.runs().await, film.versions().len()), (4, 1));
+        assert_eq!(film.shown().await.iter().filter(|(_, plays, _)| *plays).map(|(shot, _, suits)| (shot.as_str(), *suits)).collect::<Vec<_>>(), [("s1", true), ("s2", true), ("s3", false)]);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// What a box is set to reaches its shots' runs, and counts for their films.
+#[test]
+fn the_boxs_settings_reach_its_shots() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.asks(Method::PATCH, "assets/Movie", json!({"tool": "_/minimax-h3/generate", "fields": {"steps": 21, "seed": 77, "quality": "high"}})).await;
+        film.renders().await;
+        film.accepted(1).await;
+        let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
+        let sent: Value = serde_json::from_str(store.run_by_number(1).unwrap().unwrap().spec.payload.as_ref().unwrap().get()).unwrap();
+        assert_eq!([&sent["steps"], &sent["seed"]], [&json!(21), &json!(77)], "{sent}");
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        film.asks(Method::PATCH, "assets/Movie", json!({"fields": {"steps": 30}})).await;
+        assert!(film.shown().await.iter().all(|(_, _, suits)| !suits));
+        film.api.down().await.unwrap();
+    });
+}
+
+/// An old plan's words can be corrected by typing alone, though its project still holds it in the old form.
+#[test]
+fn the_words_of_an_old_plan_can_be_corrected() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let old = json!({"version": 1, "fps": {"num": 24, "den": 1}, "frames": 240, "generate": [{"id": "s1", "start": 0, "end": 240, "cut": true, "prompt": "A ferry leaves the quay."}]});
+        let made = json!({"name": "Movie", "exact": true, "kind": "video", "fields": {"video_timeline": old}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let film = Film { at: served(&api, &project).await, api, project, told: Default::default(), clip: PathBuf::new() };
+        let read = film.asks(Method::GET, "assets/Movie", json!({})).await;
+        assert_eq!(read["asset"]["fields"]["video_timeline"]["version"], 2, "{read}");
+        let typed = json!({"typed": {"heads": read["heads"], "fields": {"video_timeline.shots.0.prompt": [{"at": 24, "delete": 0, "insert": " Gulls follow."}]}, "to": {"video_timeline.shots.0.prompt": "A ferry leaves the quay. Gulls follow."}}});
+        film.asks(Method::PATCH, "assets/Movie", typed).await;
+        let read = film.asks(Method::GET, "assets/Movie", json!({})).await;
+        assert_eq!(read["asset"]["fields"]["video_timeline"]["shots"][0]["prompt"], "A ferry leaves the quay. Gulls follow.");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A copied box has films of its own: nothing is made again for it, and deleting one leaves the first box's.
+#[test]
+fn a_copied_box_plays_films_of_its_own() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        let copied = film.asks(Method::POST, "copies", json!({"boxes": [{"from": "Movie"}]})).await;
+        let copy = copied["made"][0]["name"].as_str().unwrap().to_owned();
+        let ids = |of: &str| film.project.folder.lock().unwrap().asset(of).unwrap().films.iter().map(|film| film.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&copy).len(), 2);
+        assert!(ids(&copy).iter().all(|id| !ids("Movie").contains(id)));
+        let ask = json!({"names": [copy], "on": ["rental"]});
+        super::render(&film.api, &film.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap();
+        film.is_over().await;
+        assert_eq!(film.runs().await, 2, "a copy's shots were made and paid again");
+        film.asks(Method::DELETE, &format!("assets/{copy}/films/{}", ids(&copy)[0]), json!({})).await;
+        assert_eq!((ids(&copy).len(), ids("Movie").len()), (1, 2));
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A shot is taken out of the plan while it's made: its film is kept with the box, and Undo of the removal finds it.
+#[test]
+fn a_shot_taken_out_while_its_made_keeps_its_film() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.renders().await;
+        film.accepted(1).await;
+        film.accepted(2).await;
+        film.changes(|plan| {
+            plan["frames"] = json!(120);
+            plan["shots"].as_array_mut().unwrap().pop();
+            plan["clips"].as_array_mut().unwrap().pop();
+        }).await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        assert_eq!(film.takes(), [1, 1]);
+        assert_eq!(film.shown().await.last(), Some(&("s2".to_owned(), false, false)), "it's listed, and no shot plays it");
+        film.undoes().await;
+        assert_eq!(film.shown().await.iter().map(|(_, plays, suits)| (*plays, *suits)).collect::<Vec<_>>(), [(true, true), (true, true)]);
+        film.api.down().await.unwrap();
     });
 }
 

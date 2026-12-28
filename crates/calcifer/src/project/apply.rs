@@ -2052,11 +2052,11 @@ impl Worked {
         if !self.kept.is_empty() {
             super::measure_soon(api, project);
         }
-        let approving = self.wrote().any(|planned| matches!(&planned.write, Some(Write::Edit { approved: Some(_), .. })));
         let Self { mut answer, planned, .. } = self;
         answer.applied = true;
-        if approving {
-            answer.warnings.extend(super::settle(api, project).await.into_iter().map(|said| Said::new("", said)));
+        let approved: Vec<&str> = planned.iter().filter(|planned| matches!(&planned.write, Some(Write::Edit { approved: Some(_), .. }))).map(|planned| planned.name.as_str()).collect();
+        if !approved.is_empty() {
+            answer.warnings.extend(super::settle(api, project, &approved).await.into_iter().map(|said| Said::new("", said)));
         }
         super::chat_work::go_on(api, project);
         let names: Vec<String> = answer.nodes.iter().map(|node| node.name.clone()).collect();
