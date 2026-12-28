@@ -961,11 +961,13 @@ pub(super) fn resolve_pickup_handoff(
     prev_take: &ShotTake,
     cf: &ContinueFrom,
     shot: &Shot,
+    allow_latents: bool,
 ) -> Result<PickupHandoff, Error> {
     let out = cf.out_frame.unwrap_or(prev_shot.frames);
     let audio_compatible = prev_shot.generate_audio.unwrap_or(true) == shot.generate_audio.unwrap_or(true)
         && prev_shot.hear_source_audio.unwrap_or(false) == shot.hear_source_audio.unwrap_or(false);
-    let can_use_latents = out == prev_take.model_frames
+    let can_use_latents = allow_latents
+        && out == prev_take.model_frames
         && prev_take.latents_sha256.is_some()
         && prev_take.latents_carry_frames == cf.carried_frames
         && audio_compatible;
@@ -1021,6 +1023,7 @@ pub(super) fn prepare_shot_inputs(
     lock: &Lock,
     stand: &[format::Standing],
     explicit_seed: Option<u64>,
+    allow_pickup_latents: bool,
 ) -> Result<PreparedShotInputs, Error> {
     let is_edit = assembly.edit_plates.contains_key(&shot.id);
     if is_edit && !shot.keyframes.is_empty() {
@@ -1317,7 +1320,13 @@ pub(super) fn prepare_shot_inputs(
                     prev_shot.id
                 ))
             })?;
-            pickup_handoff = Some(resolve_pickup_handoff(prev_shot, prev_take, cf, shot)?);
+            pickup_handoff = Some(resolve_pickup_handoff(
+                prev_shot,
+                prev_take,
+                cf,
+                shot,
+                allow_pickup_latents,
+            )?);
             cf.carried_frames
         } else {
             timeline.max_downstream_carried_frames(&shot.id)

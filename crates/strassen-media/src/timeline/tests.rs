@@ -614,3 +614,116 @@ fn assembly_plan_suppresses_double_audio_only_when_unmuted_audio_track_overlaps_
     );
     assert!(plan_muted.audio_lanes.is_empty());
 }
+
+#[test]
+fn assembly_plan_double_audio_suppression_matches_h3_generate_and_edit_defaults() {
+    // 1. Generate shot with default `hear_source_audio: None` (auto-enabled by `prepare_shot_inputs`)
+    //    and `generate_audio: Some(false)` MUST be suppressed under an unmuted `feed_to_model` track.
+    let mut gen_default_hear_copy = shot("gen_copy", 120, "Lipsync with default hear_source_audio");
+    gen_default_hear_copy.hear_source_audio = None;
+    gen_default_hear_copy.generate_audio = Some(false);
+
+    // 2. Generate shot with explicit `hear_source_audio: Some(false)` + `generate_audio: Some(false)`
+    //    opted out of hearing source audio -> NOT suppressed.
+    let mut gen_opt_out_hear = shot("gen_no_hear", 120, "Explicitly ignores audio track");
+    gen_opt_out_hear.hear_source_audio = Some(false);
+    gen_opt_out_hear.generate_audio = Some(false);
+
+    // 3. Generate shot with defaults (`hear_source_audio: None`, `generate_audio: None` -> true)
+    //    synthesizes its own audio -> NOT suppressed.
+    let gen_defaults = shot("gen_default", 120, "Default generate shot");
+
+    // 4. Edit shot over `retain_audio: false` source with defaults (`hear_source_audio: None`,
+    //    `generate_audio: None` -> EditInput defaults to `hear_source_audio=true, generate_audio=false`)
+    //    copies the sliced audio track verbatim -> MUST be suppressed.
+    let mut edit_defaults = shot("edit_default", 120, "Default edit shot over silent plate");
+    edit_defaults.edit_mode = Some(ShotEditMode::VfxEdit);
+
+    // 5. Edit shot over `retain_audio: false` source with `generate_audio: Some(true)`
+    //    synthesizes new audio -> NOT suppressed.
+    let mut edit_gen_audio = shot("edit_gen", 120, "Edit shot synthesizing new audio");
+    edit_gen_audio.edit_mode = Some(ShotEditMode::VfxEdit);
+    edit_gen_audio.generate_audio = Some(true);
+
+    // 6. Edit shot over `retain_audio: false` source with `hear_source_audio: Some(false)`
+    //    opted out of hearing source audio -> NOT suppressed.
+    let mut edit_opt_out_hear = shot("edit_no_hear", 120, "Edit shot opting out of source audio");
+    edit_opt_out_hear.edit_mode = Some(ShotEditMode::VfxEdit);
+    edit_opt_out_hear.hear_source_audio = Some(false);
+
+    let tl = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 720,
+        shots: vec![
+            gen_default_hear_copy,
+            gen_opt_out_hear,
+            gen_defaults,
+            edit_defaults,
+            edit_gen_audio,
+            edit_opt_out_hear,
+        ],
+        clips: vec![
+            clip("c1", "gen_copy", VideoTrack::V1, 0, 0, 120),
+            clip("c2", "gen_no_hear", VideoTrack::V1, 120, 0, 120),
+            clip("c3", "gen_default", VideoTrack::V1, 240, 0, 120),
+            clip("c4", "edit_default", VideoTrack::V1, 360, 0, 120),
+            clip("c5", "edit_gen", VideoTrack::V1, 480, 0, 120),
+            clip("c6", "edit_no_hear", VideoTrack::V1, 600, 0, 120),
+        ],
+        edit_sources: vec![EditSourceClip {
+            id: "es1".into(),
+            at: 360,
+            start: 0,
+            end: 360,
+            take_id: None,
+            sha256: sha('e'),
+            source_mention: None,
+            retain_audio: false,
+        }],
+        audio_tracks: vec![AudioTrackClip {
+            id: "song".into(),
+            lane: 0,
+            at: 0,
+            start_s: 0.0,
+            end_s: 30.0,
+            take_id: None,
+            sha256: sha('f'),
+            source_mention: Some("<Song>".into()),
+            feed_to_model: true,
+            gain_db: 0.0,
+            muted: false,
+        }],
+    };
+    let plan = tl.compile_assembly(&H3_DEFAULT_GOES).unwrap();
+    let sources: Vec<AudioPieceSource> = plan.bed_audio.iter().map(|p| p.source.clone()).collect();
+    assert_eq!(
+        sources,
+        vec![
+            AudioPieceSource::Silence,
+            AudioPieceSource::Shot { shot_id: "gen_no_hear".into() },
+            AudioPieceSource::Shot { shot_id: "gen_default".into() },
+            AudioPieceSource::Silence,
+            AudioPieceSource::Shot { shot_id: "edit_gen".into() },
+            AudioPieceSource::Shot { shot_id: "edit_no_hear".into() },
+        ]
+    );
+
+    // Muting the `feed_to_model` audio track disables suppression for both default-hear generate and default edit shots.
+    let mut tl_muted = tl;
+    tl_muted.audio_tracks[0].muted = true;
+    let plan_muted = tl_muted.compile_assembly(&H3_DEFAULT_GOES).unwrap();
+    let muted_sources: Vec<AudioPieceSource> =
+        plan_muted.bed_audio.iter().map(|p| p.source.clone()).collect();
+    assert_eq!(
+        muted_sources,
+        vec![
+            AudioPieceSource::Shot { shot_id: "gen_copy".into() },
+            AudioPieceSource::Shot { shot_id: "gen_no_hear".into() },
+            AudioPieceSource::Shot { shot_id: "gen_default".into() },
+            AudioPieceSource::Shot { shot_id: "edit_default".into() },
+            AudioPieceSource::Shot { shot_id: "edit_gen".into() },
+            AudioPieceSource::Shot { shot_id: "edit_no_hear".into() },
+        ]
+    );
+}

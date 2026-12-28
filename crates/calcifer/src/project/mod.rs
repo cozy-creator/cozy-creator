@@ -8633,12 +8633,14 @@ impl Walk {
             }
         }
 
-        // Prefetch cached shot videos ONLY for fresh shots; if a fresh cached shot's video is
-        // unreachable (`Reach::Gone`), force-regenerate it and its downstream closure cleanly
+        let required_set: BTreeSet<String> = assembly.required_shots.iter().cloned().collect();
+
+        // Prefetch cached shot videos ONLY for required fresh shots; if a fresh cached shot's video
+        // is unreachable (`Reach::Gone`), force-regenerate it and its downstream closure cleanly
         // instead of failing the render unnecessarily.
         let mut gone_fresh_shots: Vec<String> = Vec::new();
         for s in &timeline.shots {
-            if !initial_digests.fresh.contains(&s.id) {
+            if !required_set.contains(&s.id) || !initial_digests.fresh.contains(&s.id) {
                 continue;
             }
             let Some(take) = &s.take else { continue };
@@ -8675,7 +8677,6 @@ impl Walk {
 
         let explicit_seed = next.take.as_ref().and_then(|t| t.seed);
         let priority = next.take.as_ref().map(|t| t.priority()).unwrap_or_default();
-        let required_set: BTreeSet<String> = assembly.required_shots.iter().cloned().collect();
         let mut all_warnings: Vec<String> = prepared_assembly.warnings.clone();
         let home = self.host.home();
 
@@ -8757,6 +8758,26 @@ impl Walk {
                 let ask_id = ask.id.clone();
 
                 wave_futs.push(async move {
+                    // Only take the `continue_from` latent fast-path when the upstream take's
+                    // latents are local or already held on a target machine (`Reach::Here |
+                    // Reach::There(_)`). If its rental terminated (`Reach::Gone`) or lives on a
+                    // different rental (`Reach::Fetch`), suppress latents so `resolve_pickup_handoff`
+                    // falls back cleanly to local video pickup (`pickup.take.file`).
+                    let allow_pickup_latents = match shot
+                        .continue_from
+                        .as_ref()
+                        .and_then(|cf| timeline_snap.shot(&cf.shot_id))
+                        .and_then(|up| up.take.as_ref())
+                        .and_then(|take| take.latents_sha256.as_deref())
+                        .and_then(|sha| lock_snap.files.get(sha))
+                    {
+                        Some(lat_file) => matches!(
+                            self.reach(lat_file, &target_clone.on).await,
+                            Reach::Here | Reach::There(_)
+                        ),
+                        None => false,
+                    };
+
                     let prep = {
                         let access = vault::admit_work(&self.project).await?;
                         let _row = self.films(&name_clone, &format!("preparing shot {}", shot.id));
@@ -8775,6 +8796,7 @@ impl Walk {
                                 &lock_snap,
                                 stand,
                                 shot_seed,
+                                allow_pickup_latents,
                             )
                         })?
                     };
@@ -8837,8 +8859,9 @@ impl Walk {
                         for entry in refs {
                             if entry.get("type").and_then(Value::as_str) == Some("audio")
                                 && let Some(ref_key) = entry.get("key").and_then(Value::as_str)
-                                && let Some(owner) =
-                                    prep.mention_voice_owners.get(&graph::name_key(ref_key))
+                                && let Some(owner) = prep.mention_voice_owners.get(&graph::name_key(
+                                    graph::mention(ref_key).map_or(ref_key, |m| m.name),
+                                ))
                             {
                                 entry["voice_owner"] = json!(owner);
                             }
@@ -9173,9 +9196,15 @@ impl Walk {
             target_shot,
             asset.video_timeline
         ]));
+        let created_at_ms = next
+            .take
+            .as_ref()
+            .and_then(|take| take.created_at_ms)
+            .or_else(|| Some(now_ms()));
         let mut version = Version {
             id: key.clone(),
             number,
+            created_at_ms,
             inputs: inputs_key,
             warnings: all_warnings,
             text: doc.text(i, false),
