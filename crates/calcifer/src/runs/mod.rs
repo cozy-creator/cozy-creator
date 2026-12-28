@@ -3067,7 +3067,7 @@ pub(crate) mod tests {
             let (by_box, by_run) = (json!(WORDS), with_pictures(WORDS, ["Mara", "Stage"], None));
             for (tool, words) in [
                 ("flux.3-klein/image", "image 2 takes the seat of the woman in image 1. Nobody but image 2 wears a hat."),
-                ("ideogram-4-6/generate", "image 2 takes the seat of the woman in image 1. Nobody but image 2 wears a hat."),
+                ("ideogram-4-6/image", "image 2 takes the seat of the woman in image 1. Nobody but image 2 wears a hat."),
                 ("minimax-h3/generate", "<Mara> takes the seat of the woman in <Stage>. Nobody but <Mara> wears a hat."),
                 ("qwen-image-2/image", "<image2> takes the seat of the woman in <image1>. Nobody but <image2> wears a hat."),
                 ("minimax-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
