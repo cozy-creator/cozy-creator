@@ -760,6 +760,7 @@ async fn takes_and_queued_renders_keep_what_ran() {
             words: None,
             target: Default::default(),
             stopped: false,
+            box_id: String::new(),
         });
     }).unwrap();
 

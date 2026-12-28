@@ -229,9 +229,18 @@ fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> Option<i64>
     }
 }
 
-/// Every box deleted in the project at `dir` is gone for good, as if its window had ended.
+/// Whether something in the project at `dir` is still being made.
 #[cfg(test)]
-pub(crate) fn past_undo(dir: &Path) {
+pub(crate) fn renders(dir: &Path) -> bool {
+    !Folder::at(dir).walk_now().unwrap().is_empty()
+}
+
+/// Every box deleted in the project at `dir` is gone for good, as if its window had ended. Its renders have to be over: while one goes, a purge
+/// puts itself off.
+#[cfg(test)]
+pub(crate) async fn past_undo(dir: &Path) {
+    let over = async { while renders(dir) { tokio::time::sleep(Duration::from_millis(20)).await } };
+    assert!(tokio::time::timeout(Duration::from_secs(60), over).await.is_ok(), "its renders aren't over");
     purge(&Folder::at(dir), now_ms() + window_ms() + 1, &[]).unwrap();
 }
 
@@ -253,7 +262,8 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
         let lock = folder.lock()?;
         // A render asked for may still read what's set aside, as it was asked (a pickup from a take deleted since, a mention of a box deleted
         // since): while renders wait or go, nothing set aside goes, and the walk's end looks again (`opened`), so no purge fails a render.
-        let rendering = !lock.walk.asks.is_empty() || !lock.pending.is_empty();
+        // Nor while a run's files are on their way: one that came after its take was gone would be named by nothing, and stay.
+        let rendering = !lock.walk.asks.is_empty() || !lock.pending.is_empty() || !lock.walk.runs.is_empty();
         let gone: Vec<String> = match rendering {
             true => vec![],
             false => lock.assets.iter().filter(|(key, held)| set_aside(key) && ended(held)).map(|(key, _)| key.clone()).collect(),

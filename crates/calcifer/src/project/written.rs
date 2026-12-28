@@ -96,6 +96,11 @@ impl Written {
         self.boxes.iter().any(|held| held.id == id && name_key(&read_as(&held.name)) == name_key(&read_as(name)))
     }
 
+    /// What the box of `id` is called now, if it's in this.
+    pub(crate) fn name_of(&self, id: &str) -> Option<&str> {
+        self.boxes.iter().find(|held| held.id == id).map(|held| held.name.as_str())
+    }
+
     pub(super) fn get_mut(&mut self, name: &str) -> Result<&mut Boxed, Error> {
         let at = self.find(name).ok_or_else(|| unknown(name))?;
         Ok(&mut self.boxes[at])

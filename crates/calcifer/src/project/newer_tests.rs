@@ -131,7 +131,7 @@ fn walk() -> WalkFile {
     let message = chat_line::Message { key: "take-8".into(), of: "box-1".into(), text: "And gulls?".into(), pasted: vec![(0, 1)], after: Some("take-1".into()), returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], target: target(), goes: chat_line::Goes::Held, failure: Some(refusal()) };
     WalkFile {
         bound: None,
-        pending: BTreeMap::from([("take-7".into(), Pending { kind: "image".into(), job: "take-7".into(), ask: "render-1".into(), asset: BOX.into(), version: version(7), run: 6, take: Some(Box::new(take("take-7"))), words: Some("text".into()), target: target(), stopped: true })]),
+        pending: BTreeMap::from([("take-7".into(), Pending { kind: "image".into(), job: "take-7".into(), ask: "render-1".into(), asset: BOX.into(), version: version(7), run: 6, take: Some(Box::new(take("take-7"))), words: Some("text".into()), target: target(), stopped: true, box_id: "box-1".into() })]),
         walk: Owed {
             asks: vec![Ask { id: "render-1".into(), digest: "asked-1".into(), target: target(), sent: BTreeSet::from(["pier".into()]), takes: vec![take("take-3")], order: Some(RenderOrder { sku: "small".into(), gpus: Some(1), agreed: Agreed { usd_micros_per_hour: 5 } }) }],
             asked: BTreeMap::from([("key-1".into(), "digest".into())]), renames: vec![("lamp".into(), BOX.into())],
