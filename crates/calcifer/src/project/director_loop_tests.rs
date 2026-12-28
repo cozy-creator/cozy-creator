@@ -427,7 +427,7 @@ async fn insert_metered_run_row(
             entrypoint: "generate".to_owned(),
             ..v1::RunSpec::default()
         },
-        out_dir: project.folder.dir.clone(),
+        out_dir: super::landing(&project.root),
         warnings: vec![],
         inputs: vec![],
         wants: Some(machine.to_owned()),
@@ -597,6 +597,18 @@ fn never_starts_by_itself_and_requires_explicit_http_approval_with_idempotency_k
             })
             .unwrap();
         let _local = silent_machine(&api, "local", root.path().join("local.key")).await;
+        api.machines.record_test_frame(
+            "local",
+            v1::StatusFrame {
+                gpus: vec![v1::Gpu {
+                    name: "NVIDIA RTX 4090".into(),
+                    memory_bytes: 24 << 30,
+                    ..Default::default()
+                }],
+                serving_gpus: 1,
+                ..Default::default()
+            },
+        );
         let local_thread = director_chat::read(
             State(api.clone()),
             AxumPath((project.id.clone(), "Movie".to_owned())),

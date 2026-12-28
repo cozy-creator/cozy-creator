@@ -332,8 +332,10 @@ pub(super) fn quote_ready_machine(
             if !platform::Os::CURRENT.local_inference() {
                 continue;
             }
-            if let Some(frame) = api.machines.frame(&name)
-                && frame.gpus.is_empty()
+            if api
+                .machines
+                .frame(&name)
+                .is_none_or(|frame| frame.gpus.is_empty())
             {
                 continue;
             }
@@ -1465,7 +1467,16 @@ pub(super) fn record_rendered_film(
         .map_err(|_| Error::new(Kind::Validation, "timeline_cycle", "Cyclic shot dependency."))?
         .order;
     let stand = doc.stand(&lock);
-    let says = video_timeline::shots_now(&timeline, &order, &doc, &lock, &stand, idx, &BTreeSet::new())
+    let says = video_timeline::shots_now(
+        &timeline,
+        &order,
+        &doc,
+        &lock,
+        &stand,
+        idx,
+        &BTreeSet::new(),
+        None,
+    )
         .says
         .remove(&shot.id)
         .unwrap_or_default();
@@ -1566,7 +1577,16 @@ impl LoopExecutor for CalciferLoopExecutor {
                         format!("Cyclic shot dependency: {}.", cycle.cycle_shots.join(" -> ")),
                     )
                 })?;
-                video_timeline::shots_now(&timeline, &schedule.order, &doc, &lock, &stand, i, &BTreeSet::new())
+                video_timeline::shots_now(
+                    &timeline,
+                    &schedule.order,
+                    &doc,
+                    &lock,
+                    &stand,
+                    i,
+                    &BTreeSet::new(),
+                    None,
+                )
                     .put_in(&mut timeline);
                 let goes = video_timeline::h3_goes();
                 let assembly = timeline
@@ -1711,7 +1731,16 @@ impl LoopExecutor for CalciferLoopExecutor {
                         format!("Cyclic shot dependency: {}.", cycle.cycle_shots.join(" -> ")),
                     )
                 })?;
-                video_timeline::shots_now(&timeline, &schedule.order, &doc, &lock, &stand, i, &BTreeSet::new())
+                video_timeline::shots_now(
+                    &timeline,
+                    &schedule.order,
+                    &doc,
+                    &lock,
+                    &stand,
+                    i,
+                    &BTreeSet::new(),
+                    None,
+                )
                     .put_in(&mut timeline);
 
                 let goes = video_timeline::h3_goes();
@@ -3984,7 +4013,16 @@ fn count_uncached_cutouts_for_shot(
         return 0;
     };
     let stand = doc.stand(&lock);
-    video_timeline::shots_now(&timeline, &schedule.order, &doc, &lock, &stand, i, &BTreeSet::new())
+    video_timeline::shots_now(
+        &timeline,
+        &schedule.order,
+        &doc,
+        &lock,
+        &stand,
+        i,
+        &BTreeSet::new(),
+        None,
+    )
         .put_in(&mut timeline);
     let Some(shot) = timeline.shot(shot_id) else {
         return 0;
@@ -4024,7 +4062,16 @@ fn promote_film_in_asset(
         .and_then(|raw| video_timeline::parse(raw).ok().flatten());
     let says = plan.as_ref().and_then(|tl| {
         let order = tl.schedule().ok()?.order;
-        video_timeline::shots_now(tl, &order, &doc, &lock, &doc.stand(&lock), idx, &BTreeSet::new())
+        video_timeline::shots_now(
+            tl,
+            &order,
+            &doc,
+            &lock,
+            &doc.stand(&lock),
+            idx,
+            &BTreeSet::new(),
+            None,
+        )
             .says
             .remove(shot_id)
     });
