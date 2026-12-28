@@ -1291,6 +1291,12 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let several = submit.goes.as_ref().map_or(1, |goes| goes.count() as u32);
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
+    // What its package won't do is said before a machine is asked, a rental priced or anything downloaded (cr-760).
+    if ask.code.is_none()
+        && let Some(refused) = input.as_ref().and_then(|request| crate::placement::request_refused(package, &callable.name, &submit.spec.attention_kernel, request, &submit.spec.inputs))
+    {
+        return Err(Error::new(Kind::Validation, "invalid_request", refused.message));
+    }
     // Its size and cost as its function's estimate reads the payload (cl-1286): its own variables, else the guess.
     let cost = match input.as_ref() {
         Some(inp) => {
@@ -3996,6 +4002,30 @@ pub(crate) mod tests {
 
         machines.close();
         calcifer.close();
+    }
+
+    /// The packages aren't in this crate: LTX's answer to 20 s stands in for them.
+    pub(crate) fn ltx_makes_no_20_seconds() {
+        ::api::builtins::asked_through(|package, _, _, request| (package == "_/ltx-2.5" && request["duration_s"].as_f64() == Some(20.0)).then(|| "up to 12 seconds".into()));
+    }
+
+    /// cr-760: 20 s at 1080p of a model that makes 12 were quoted, a card rented for them and 38 GB downloaded before it said no.
+    #[test]
+    fn what_a_package_wont_do_is_said_before_a_rental_is_quoted() {
+        ltx_makes_no_20_seconds();
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            // Its Hub answers nobody: a quote would fail otherwise.
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            let ask = |seconds: u32| RunRequest {
+                target: "ltx-2.5/generate".into(), on: vec![super::On::New("rtx-4090".into())], project: Some(id.clone()),
+                input: serde_json::json!({"prompt": "Rain on a tin roof.", "resolution": "1080p", "duration_s": seconds}).as_object().cloned(), ..Default::default()
+            };
+            let refused = super::priced(&api, ask(20)).await.map(drop).unwrap_err();
+            assert_eq!((refused.code.as_str(), refused.message.as_str()), ("invalid_request", "up to 12 seconds"));
+            assert_ne!(super::priced(&api, ask(6)).await.map(drop).map_err(|refused| refused.code.clone()), Err("invalid_request".into()));
+            api.down().await.unwrap();
+        });
     }
 
     #[tokio::test]

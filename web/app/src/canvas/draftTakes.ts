@@ -165,8 +165,9 @@ export function ensureActiveDraft(
 }
 
 /**
- * Prepends a new independent draft take slot inheriting `source`, assigned the next unified
- * `vN` take number (`max(state.nextNumber, maxExistingDraft + 1, minNumber + 1)`), and selects it as active.
+ * Prepends a new independent draft take slot inheriting `source`, assigned the next draft
+ * number (`max(1, maxExistingDraft + 1, minNumber + 1)`) without ratcheting past discarded
+ * drafts, and selects it as active.
  */
 export function createDraftTake(
   state: NodeDraftState,
@@ -177,13 +178,14 @@ export function createDraftTake(
 ): { state: NodeDraftState; draft: DraftTake } {
   const maxExisting = state.drafts.reduce((max, draft) => Math.max(max, draft.number), 0)
   const floor = Number.isFinite(minNumber) && minNumber > 0 ? Math.floor(minNumber) : 0
-  const number = Math.max(1, state.nextNumber, maxExisting + 1, floor + 1)
+  const number = Math.max(1, maxExisting + 1, floor + 1)
+  const createdAt = Number.isFinite(now) ? Math.trunc(now) : 0
   const draft: DraftTake = {
     id: createId(),
     number,
     tool: source.tool ?? null,
     fields: snapshotDraftFields(source.fields),
-    createdAt: now,
+    createdAt,
   }
   return {
     draft,
@@ -264,9 +266,12 @@ export function removeDraftTake(
     }
   }
 
+  // Recompute `nextNumber` from remaining drafts so discarding a draft never inflates later drafts (`cl-1854`).
+  const nextNumber = remaining.reduce((max, draft) => Math.max(max, draft.number), 0) + 1
+
   if (!wasActive) {
     return {
-      state: { ...state, drafts: remaining },
+      state: { ...state, drafts: remaining, nextNumber },
       removed,
       wasActive: false,
       nextDraft: null,
@@ -275,7 +280,7 @@ export function removeDraftTake(
 
   if (options.clearActiveOnRemove) {
     return {
-      state: { ...state, drafts: remaining, activeDraftId: null },
+      state: { ...state, drafts: remaining, nextNumber, activeDraftId: null },
       removed,
       wasActive: true,
       nextDraft: null,
@@ -284,7 +289,7 @@ export function removeDraftTake(
 
   const nextDraft = remaining[Math.min(index, remaining.length - 1)]
   return {
-    state: { ...state, drafts: remaining, activeDraftId: nextDraft.id },
+    state: { ...state, drafts: remaining, nextNumber, activeDraftId: nextDraft.id },
     removed,
     wasActive: true,
     nextDraft,
@@ -300,10 +305,11 @@ export function settleSent(state: NodeDraftState, sent: readonly DraftTake[], go
   const stay = state.drafts.filter(isOne)
   const back = sent.filter((draft) => isOne(draft) && !stay.some((one) => one.id === draft.id))
   if (!back.length && stay.length === state.drafts.length && !sent.some((draft) => !going.has(draft.id))) return { state, sent: [...sent], back }
+  const drafts = [...stay, ...back].sort((a, b) => (b.createdAt - a.createdAt) || (b.number - a.number))
   return {
     state: {
-      ...state,
-      drafts: [...stay, ...back].sort((a, b) => b.number - a.number),
+      drafts,
+      nextNumber: drafts.reduce((max, draft) => Math.max(max, draft.number), 0) + 1,
       activeDraftId: stay.some((draft) => draft.id === state.activeDraftId) ? state.activeDraftId : null,
     },
     sent: [...sent, ...state.drafts].filter((draft, at, all) => going.has(draft.id) && all.findIndex((one) => one.id === draft.id) === at),
@@ -381,11 +387,9 @@ function sanitizeNodeDraftState(raw: unknown): NodeDraftState | null {
     drafts.push({ id, number, tool, fields, createdAt })
   }
   if (!drafts.length) return null
+  drafts.sort((a, b) => (b.createdAt - a.createdAt) || (b.number - a.number))
   const maxNumber = drafts.reduce((max, draft) => Math.max(max, draft.number), 0)
-  const nextNumber =
-    typeof raw.nextNumber === "number" && Number.isInteger(raw.nextNumber) && raw.nextNumber > maxNumber
-      ? raw.nextNumber
-      : maxNumber + 1
+  const nextNumber = maxNumber + 1
   const activeDraftId =
     typeof raw.activeDraftId === "string" && seenIds.has(raw.activeDraftId) ? raw.activeDraftId : null
   return { drafts, nextNumber, activeDraftId }

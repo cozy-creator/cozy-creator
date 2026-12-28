@@ -241,6 +241,61 @@ it("a draft from the browser keeps its words when the box says something else by
   assert.deepEqual(await opened(calcifer), ["d a/paint typed here", "new* a/paint from elsewhere"])
 })
 
+it("preserves draft creation order across discards, renders, and Calcifer reload without forcing drafts to the top (cl-1854)", async () => {
+  const { projectNodeTakes } = await vite.ssrLoadModule("/src/canvas/takeOrder.ts")
+  const now = Date.now()
+  const base = {
+    rev: 1,
+    takes: [
+      { id: "d1", number: 1, at_ms: now - 4000, active: false, tool: "a/paint", fields: { prompt: "draft one" } },
+      { id: "d2", number: 2, at_ms: now - 2000, active: true, tool: "a/paint", fields: { prompt: "draft two" } },
+    ],
+    fields: { prompt: "draft two" },
+  }
+  const { store, calcifer, client, all } = await page(base)
+  const versionInputs = [
+    { number: 1, made_by: "a/paint", fields: { prompt: "from take one" } },
+    { number: 2, made_by: "a/paint", fields: { prompt: "from take two" } },
+  ]
+  client.asset = async () => ({ versions: versionInputs })
+  // Simulate Calcifer's `ORDER BY at_ms DESC, number DESC` and real rendered takes with `created_at_ms`.
+  const prefixes = [
+    { number: 1, id: "take-1", prefix: "aaa", created_at_ms: now - 3000 },
+    { number: 2, id: "take-2", prefix: "bbb", created_at_ms: now - 1000 },
+  ]
+  const applyPrefixes = (targetStore, list) => {
+    const rec = targetStore.getById(ID)
+    const asset = { ...rec.asset, versions: list.length, last_number: list.length, prefixes: list }
+    targetStore.commitRecord({ ...rec, asset, serverAsset: asset })
+  }
+  applyPrefixes(store, [prefixes[0]])
+  // Discard Draft 2 and create Draft 3 — Draft 3 must clone top-most Take 1 and not inflate above Take 2.
+  store.discardDraftTake("hero", "d2")
+  await all()
+  assert.equal(store.draftStateOf("hero").nextNumber, 2)
+  const d3 = await store.newDraftTake("hero")
+  assert.equal(d3.number, 2)
+  assert.equal(d3.fields.prompt, "from take one")
+  // Place Take 2 chronologically after Draft 3 and verify order stays `[v2, d3, v1, d1]`.
+  prefixes[1].created_at_ms = d3.createdAt + 500
+  applyPrefixes(store, prefixes)
+  const railOf = (targetStore) =>
+    projectNodeTakes(targetStore.getById(ID), targetStore.draftTakesOf("hero")).items.map((item) =>
+      item.kind === "draft" ? `draft:${item.draft.id}` : `v${item.number}`,
+    )
+  assert.deepEqual(railOf(store), ["v2", `draft:${d3.id}`, "v1", "draft:d1"])
+  await all()
+
+  // Simulate full page reload from Calcifer (`ORDER BY at_ms DESC, number DESC`): order is identical.
+  const reloaded = await page({
+    rev: calcifer.rev,
+    takes: [...calcifer.takes].sort((a, b) => (b.at_ms - a.at_ms) || (b.number - a.number)),
+    fields: { ...calcifer.fields },
+  })
+  applyPrefixes(reloaded.store, prefixes)
+  assert.deepEqual(railOf(reloaded.store), ["v2", `draft:${d3.id}`, "v1", "draft:d1"])
+})
+
 /** `hero`, on whose newest draft b another take is asked for: its id, and the box read again with that take on its way or not, and with these takes there. */
 const rendered = async (calcifer) => {
   const it = await page(calcifer)

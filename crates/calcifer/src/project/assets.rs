@@ -404,6 +404,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
         let versions = (lock.asset(&asset.name).into_iter().flat_map(|held| &held.versions))
             .map(|version| VersionRow {
                 number: version.number,
+                created_at_ms: version.created_at_ms,
                 files: listed(lock, &version.files).into_iter().map(|(output, mut file)| {
                     file.metadata = version.metadata.get(&output).cloned().unwrap_or_default();
                     (output, file)
