@@ -2068,7 +2068,9 @@ impl PluginHost {
                         Ok(Arc::new(host))
                     },
                 )?;
-                if let Some(ctrl) = run_ctx.yield_gate().and_then(|g| g.vram_cap_controller()) {
+                if let Some(ctrl) = crate::server::active_yield_gate(run_ctx.request_id())
+                    .and_then(|g| g.vram_cap_controller())
+                {
                     worker.set_vram_cap_controller(Some(ctrl));
                 }
 

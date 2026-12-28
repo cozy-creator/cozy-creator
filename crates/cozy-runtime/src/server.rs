@@ -1677,10 +1677,6 @@ impl ExecutorSession {
         Arc::clone(&self.vram_cap_controller)
     }
 
-    pub(crate) fn vram_authority(&self) -> Arc<GpuMemoryAuthority> {
-        Arc::clone(&self.vram_authority)
-    }
-
     /// Returns `true` once any CUDA device bound to this session (or the whole process for an
     /// unattributed/standalone fault) has been poisoned by a sticky fatal driver fault
     /// (`cl-1415` / RB-1). Healthy sibling GPU lanes in the same daemon return `false` so they
@@ -1882,7 +1878,7 @@ impl ExecutorSession {
 
         let mut max_runner_actual = 0u64;
         for loaded in self.constructions.values() {
-            let (runner_actual, _) = loaded.warm_cache.apply_live_vram_cap(pending.cap_bytes);
+            let (runner_actual, _) = loaded.warm_runner.apply_live_vram_cap(pending.cap_bytes);
             max_runner_actual = max_runner_actual.max(runner_actual);
         }
 

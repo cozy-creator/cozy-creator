@@ -582,7 +582,7 @@ impl GpuDeviceResidency {
             }
         }
         let snap = self.snapshot();
-        (snap.total_model_weight_vram_bytes, 0)
+        (snap.model_weight_vram_bytes, 0)
     }
 
     pub fn snapshot(&self) -> GpuResidencySnapshot {
