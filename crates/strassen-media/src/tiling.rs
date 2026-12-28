@@ -2969,12 +2969,14 @@ mod tests {
         .unwrap();
         assert_eq!(contrast_sel.bypass_reason(), Some(RoiBypassReason::ActiveCellFractionExceeded));
 
-        // 7. Global-Edit Auto-Bypass: large edit pushing dilated active tiles > 60%.
+        // 7. Global-Edit Auto-Bypass: large zero-mean edit pushing dilated active tiles > 60%
+        //    without tripping `GlobalMeanShift` first.
         let mut z_large = z_src.clone();
         for ch in 0..c {
             for y in 12..52 {
                 for x in 12..52 {
-                    z_large[(ch * h_lat + y) * w_lat + x] += 1.5;
+                    let sign = if (x + y) % 2 == 0 { 1.0 } else { -1.0 };
+                    z_large[(ch * h_lat + y) * w_lat + x] += 1.5 * sign;
                 }
             }
         }
