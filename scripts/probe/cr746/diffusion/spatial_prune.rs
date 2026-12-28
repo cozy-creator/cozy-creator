@@ -1622,7 +1622,7 @@ pub fn compress_spatial_ref_tokens_with_rgb_guide(
 ///   image border with near-pure-white RGB and low intra-patch texture — leaving normal outdoor,
 ///   room, and colored-wall scenes (`PR #6025`) 100% untouched.
 /// - Never touches interior white clothing/teeth/eyes (isolated from the outer border by the
-///   subject outline).
+///   subject outline), nor white clothing that runs out at the bottom edge.
 /// - Preserves a full 8-connected safety halo ([`Self::halo_radius`], default `1` = `3×3`) around
 ///   every foreground patch at exact 1×1 integer `(y, x)` RoPE coordinates (no 2×2 pooling).
 /// - Defaults to `border_anchor_stride = 0` so no blank pure-white border ring survives to bias
@@ -1870,36 +1870,42 @@ pub fn prune_white_margin_tokens_guide(
         }
     }
 
-    // 2. 4-connected BFS flood-fill strictly from outer image border patches so white clothing,
-    //    teeth, hats, or eyes enclosed inside a subject are 100% unreachable and NEVER pruned.
+    // 2. Every 4-connected white region that touches the picture's edge is margin, so white clothing, teeth, hats or eyes inside a visible
+    //    outline aren't. Nor is a region that reaches the bottom edge and no edge of the upper half: that's white clothes running out of
+    //    the picture. The margin round a person reaches the upper half, or in a lower row of portraits ends at the shoulders.
     let mut border_white = vec![false; total_tokens];
-    let mut queue = VecDeque::new();
-    for y in 0..height.div_ceil(2) {
-        for x in 0..width {
-            if !is_border_cell(y, x, height, width) {
-                continue;
-            }
-            let idx = y * width + x;
-            if candidate_white[idx] && !border_white[idx] {
-                border_white[idx] = true;
-                queue.push_back((y, x));
+    let mut border_white_tokens = 0;
+    let mut seen = vec![false; total_tokens];
+    for start in 0..total_tokens {
+        if seen[start] || !candidate_white[start] || !is_border_cell(start / width, start % width, height, width) {
+            continue;
+        }
+        seen[start] = true;
+        let mut region = vec![start];
+        let (mut upper, mut bottom) = (false, false);
+        let mut next = 0;
+        while let Some(&idx) = region.get(next) {
+            next += 1;
+            let (y, x) = (idx / width, idx % width);
+            upper |= y < height.div_ceil(2) && is_border_cell(y, x, height, width);
+            bottom |= y + 1 == height;
+            let neighbors = [
+                (y > 0).then(|| idx - width),
+                (y + 1 < height).then(|| idx + width),
+                (x > 0).then(|| idx - 1),
+                (x + 1 < width).then(|| idx + 1),
+            ];
+            for n_idx in neighbors.into_iter().flatten() {
+                if candidate_white[n_idx] && !seen[n_idx] {
+                    seen[n_idx] = true;
+                    region.push(n_idx);
+                }
             }
         }
-    }
-    let mut border_white_tokens = queue.len();
-    while let Some((cy, cx)) = queue.pop_front() {
-        let neighbors = [
-            (cy > 0).then(|| (cy - 1, cx)),
-            (cy + 1 < height).then(|| (cy + 1, cx)),
-            (cx > 0).then(|| (cy, cx - 1)),
-            (cx + 1 < width).then(|| (cy, cx + 1)),
-        ];
-        for (ny, nx) in neighbors.into_iter().flatten() {
-            let n_idx = ny * width + nx;
-            if candidate_white[n_idx] && !border_white[n_idx] {
-                border_white[n_idx] = true;
-                border_white_tokens += 1;
-                queue.push_back((ny, nx));
+        if upper || !bottom {
+            border_white_tokens += region.len();
+            for idx in region {
+                border_white[idx] = true;
             }
         }
     }
