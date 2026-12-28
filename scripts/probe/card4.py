@@ -54,7 +54,7 @@ for which in ("rc", "mine"):
     if which == "rc": stop()
 for (a, b), what in zip(zip(seen["rc"], seen["mine"]), ("sea 1", "sea 2", "wide 1", "sea 3", "wide 2", "sea 4")): say(f"A. {what}: rc {a[0]:.1f} s, mine {b[0]:.1f} s,", "the same picture" if a[1] == b[1] and a[1] != "-" else f"ANOTHER picture {a[1]} {b[1]}")
 have = held(); say("== B. held:", have, f"{taken():.1f} GB")
-flux = sum(v for k, v in have.items() if "flux" in k or "klein" in k); rest = taken() - flux; budget = int(taken() - min(flux, rest) / 2); say(f"flux and its own {flux:.1f}, the rest {rest:.1f}: the budget is {budget} GB")
+flux = sum(v for k, v in have.items() if "flux" in k or "klein" in k); rest = taken() - flux; budget = 28 ; say(f"flux and its own {flux:.1f}, the rest {rest:.1f}: the budget is {budget} GB")
 o, *_ = render("wide", 3); run("model", "uninstall", next(k for k in have if "flux-3" in k)); say("  FLUX.3 removed:", held(), f"{taken():.1f} GB"); run("config", "set", "machine.models_budget", f"{budget}GB"); time.sleep(4)
 for name, other in (("sea", "wide"), ("wide", "sea")):
     before = held(); say(f"  {name} needs what {other} takes; loaded now: {card()}"); o, took, digest = render(name, 5); after = held(); say("   ", words(o)); say("    gone by themselves:", sorted(set(before) - set(after)), "| here:", after, f"| {taken():.1f} GB, within {budget}:", "PASS" if taken() <= budget + .5 else "FAIL", "| made:", "PASS" if digest != "-" else "FAIL", "| went:", "PASS" if set(before) - set(after) else "FAIL")
@@ -65,7 +65,7 @@ try: told = w.communicate(timeout=30)[0]
 except subprocess.TimeoutExpired: w.kill(); told = w.communicate()[0]
 more = runs()[: len(runs()) - before]; say("   ", words(o)); say("    wide ended with", w.returncode, "| runs:", [(r.get("name"), r.get("status")) for r in more], "| both:", "PASS" if w.returncode == 0 and digest != "-" else "FAIL", "| not sent again and again:", "PASS" if len(more) <= 4 else "FAIL")
 run("config", "set", "machine.models_budget", "5GB"); time.sleep(4)
-p = subprocess.Popen([cozy, "render", "sea", "--seed", "7", "--on", "local"], cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT); time.sleep(15); p.kill(); text = re.sub(r"\s+", " ", p.communicate()[0]); say("  with 5 GB:", text[-900:]); say("    says what's missing:", "PASS" if "Cozy's models may use 5 GB here" in text else "FAIL")
+p = subprocess.Popen([cozy, "render", "wide", "--seed", "7", "--on", "local"], cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT); time.sleep(15); p.kill(); text = re.sub(r"\s+", " ", p.communicate()[0]); say("  with 5 GB:", text[-900:]); say("    says what's missing:", "PASS" if "Cozy's models may use 5 GB here" in text else "FAIL")
 for log in Path(HOME, ".cozy").rglob("*.log*"):
     for line in log.read_text(errors="replace").splitlines():
         if any(w in line for w in ("let go of", "a download may take", "room check", "panicked")): say("LOG", line[:260])

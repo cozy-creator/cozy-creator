@@ -1,6 +1,6 @@
 """cl-1762: the question where a model's bytes would begin to come. A model from Hugging Face, whose size no plan knows, and Auto, below 100 GB."""
 from floor_page import *
-FAR = {"kind": "image", "rewriter": "off", "models": {"model": {"ref": "hf://black-forest-labs/FLUX.2-klein-4B/flux-2-klein-4b.safetensors"}}, "flux.3-klein/image": PROMPT}
+FAR = {"kind": "image", "rewriter": "off", "flux.3-klein/image": {**PROMPT, "model": "hf://black-forest-labs/FLUX.2-klein-4B/flux-2-klein-4b.safetensors"}}
 AUTO = {"kind": "image", "rewriter": "off", "cozy/auto": PROMPT}
 s = Page(300, boat=FLUX, far=FAR, any=AUTO); p, h = s.page, s.h
 def gone(): return sum(f.stat().st_blocks for f in (s.vol.at / "store").rglob("*") if f.is_file()) * 512 / 1e9
@@ -17,7 +17,7 @@ def over(n, secs=900):
         if len([r for r in s.runs() if r[1] not in ("queued", "in_progress")]) >= n: return True
         time.sleep(2)
     return False
-far = FAR["models"]["model"]["ref"]
+far = FAR["flux.3-klein/image"]["model"]
 o = s.p.cozy("run", "flux.3-klein/image", "prompt=a wooden boat", "--no-enhance", "--model", f"model={far}"); words = said(o); say("cozy run ::", words)
 check("a script stops and names the command", o.code != 0 and "cozy config set machine.models_budget" in words, words); check("nothing came for it", gone() < 0.3, f"{gone():.2f} GB")
 say(said(h.cozy("config", "set", "machine.models_budget", "60GB"))); s.box("boat"); s.render(); words, b = asks("boat", 90); b and b.click(); n = len(s.runs())
