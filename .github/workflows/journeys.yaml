@@ -119,7 +119,7 @@ jobs:
           pnpm --dir web/app install --frozen-lockfile
           pnpm --dir web/app build
           at=target/$([ "$PROFILE" = dev ] && echo debug || echo "$PROFILE"); mkdir -p "$RUNNER_TEMP/out"
-          cargo build --locked --profile "$PROFILE" -p cozy --bin cozy --features dev-unpinned-kernels && cp "$at/cozy" "$RUNNER_TEMP/out/"
+          cargo build --locked --profile "$PROFILE" -p cozy --bin cozy --features dev-unpinned-kernels || exit 1; cp "$at/cozy" "$RUNNER_TEMP/out/"
           [ "$SIDE" = rc ] || { cargo build --locked --profile "$PROFILE" -p cozy-journeys --bin cozy-journeys && cp "$at/cozy-journeys" "$RUNNER_TEMP/out/"; }
           (cd "$RUNNER_TEMP/out" && sha256sum * | tee SHA256SUM); ls -la "$RUNNER_TEMP/out"
           rustup target add wasm32-wasip2 && cargo build --locked -p hero-shot-workflow --lib --release --target wasm32-wasip2 && cp target/wasm32-wasip2/release/hero_shot_workflow.wasm "$RUNNER_TEMP/out/" || echo "::warning::the example wasn't built"
