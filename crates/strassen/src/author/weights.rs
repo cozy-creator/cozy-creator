@@ -23,7 +23,6 @@ use crate::author::host_tensor::HostTensor;
 use crate::author::net::{AuthorError, AuthorResult, WeightMeta, WeightResolver, WeightSlot};
 use crate::author::pipeline::{decode_f32_slice, encode_f32_into, encode_f32_slice};
 use crate::exec::adapter_cache::{
-    DenseWeightSpec, bake_dense_weight_bytes,
     BakedWeightCache, BakedWeightKey, NVFP4_BLOCK, WeightAdapters, bake_fp8_rowwise_weight_bytes,
     bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes, compute_adapter_stack_digest,
     next_source_instance_id,
@@ -417,8 +416,7 @@ pub fn apply_adapter_overlay_bytes(
         });
     }
     match encoding {
-        WeightEncoding::Bf16 => bake_dense_weight_bytes(loras, module_key, base_bytes, DenseWeightSpec::new(encoding, out_f, in_f))
-            .map_err(AuthorError::Exec),
+        WeightEncoding::Bf16 => Ok(loras.bake_bf16_weight(module_key, base_bytes, out_f, in_f)?),
         WeightEncoding::F16 => Ok(loras.bake_fp16_weight(module_key, base_bytes, out_f, in_f)?),
         WeightEncoding::F32 => encode_f32_slice(
             &loras.bake_f32_weight(

@@ -8256,12 +8256,7 @@ fn merged_alike(
 ) -> Result<(), String> {
     let weight = WeightRef::new("model", "proj.weight", base.len() as u64, spec.encoding);
     let here = bake_weight_bytes(set, "proj", base, spec).map_err(|e| e.to_string())?;
-    let values = spec.out_features * spec.in_features;
-    let codes = match spec.encoding {
-        WeightEncoding::NvFp4 => values / 2,
-        WeightEncoding::Bf16 => values * 2,
-        _ => values,
-    };
+    let codes = spec.out_features * spec.in_features / if spec.encoding == WeightEncoding::NvFp4 { 2 } else { 1 };
     for room in [true, false] {
         let card = merged_on_gpu_with(engine, store, &weight, room)?;
         let other = card[..codes].iter().zip(&here[..codes]).filter(|(a, b)| a != b).count();
@@ -8353,7 +8348,6 @@ fn large_weights_merged_alike(engine: &Arc<Engine>) -> Result<(), String> {
         (WeightEncoding::Int8, encode_int8_convrot_packed(&plain, n, k)),
         (WeightEncoding::Fp8, encode_fp8_rowwise_packed(&plain, n, k)),
         (WeightEncoding::NvFp4, encode_nvfp4_packed(&plain, n, k)),
-        (WeightEncoding::Bf16, encode_f32_slice(&plain, DType::Bf16).map_err(|e| ExecError::Backend { context: "bf16".into(), detail: e.to_string() })),
     ] {
         let base = base.map_err(|e| e.to_string())?;
         let store = Arc::new(CheckpointWeightStore::new());

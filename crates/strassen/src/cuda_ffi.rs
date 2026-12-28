@@ -7784,34 +7784,6 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Adds a change to a BF16 weight (`src -> dst`, which may be the same). Without `src`, `delta` is the whole sum.
-    pub fn lora_bake_bf16(
-        &self,
-        src: Option<CuDevicePtr>,
-        dst: CuDevicePtr,
-        rows: i32,
-        cols: i32,
-        delta: &LoraBakeDeltaArgs,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let func = self
-            .sidecar
-            .quant()
-            .lora_bake_bf16
-            .ok_or_else(|| Error::Unsupported("the kernel library has no lora_bake_bf16".into()))?;
-        // SAFETY: the caller's addresses hold `[rows, cols]`.
-        check_cu("lora_bake_bf16", unsafe {
-            func(
-                src.map_or(std::ptr::null(), |p| p as *const c_void),
-                dst as *mut c_void,
-                rows,
-                cols,
-                &delta.to_abi(),
-                stream.raw(),
-            )
-        })
-    }
-
     /// Bake a change into an `fp8.rowwise` weight (`src -> dst`).
     ///
     /// Passing `dst != src` performs single-launch copy-on-write baking without touching `src`.

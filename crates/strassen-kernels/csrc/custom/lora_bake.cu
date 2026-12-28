@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // Merges LoRAs into a weight on the card, in its own encoding:
-//   - `bf16`:          the low 16 bits of the sum are rounded off
 //   - `fp8.rowwise`:   E4M3 weights + an FP32 scale per row, which is taken anew
 //   - `int8.convrot`:  INT8 weights in the regular Hadamard-256 basis (`H4^4 / 16`) + an FP32 scale per row, which is taken anew.
 //                      The change is rotated here.
@@ -270,46 +269,7 @@ __device__ __forceinline__ float eval_delta_elem(
 }
 
 // ============================================================================
-// 1. BF16. `src` may be null: then the change is the whole sum.
-// ============================================================================
-
-__device__ __forceinline__ uint16_t encode_bf16_stochastic(float sum, uint32_t noise) {
-    const uint32_t bits = __float_as_uint(sum);
-    if ((bits & 0x7FFFFFFFu) >= 0x7F7F0000u) {
-        // The largest value, infinity and NaN: nothing to round up to.
-        return static_cast<uint16_t>(bits >> 16u);
-    }
-    return static_cast<uint16_t>((bits + (noise >> 16u)) >> 16u);
-}
-
-__global__ void __launch_bounds__(kBlockThreads) lora_bake_bf16_kernel(
-    const uint16_t* __restrict__ src_weight,
-    uint16_t* __restrict__ dst_weight,
-    int32_t rows,
-    int32_t cols,
-    StrassenLoraBakeDelta delta) {
-    __shared__ float s_up[kMaxSmemRank];
-
-    const int32_t row = static_cast<int32_t>(blockIdx.x);
-    if (row >= rows) {
-        return;
-    }
-    load_up_row_smem(delta, row, s_up);
-    __syncthreads();
-
-    const int64_t first = static_cast<int64_t>(row) * cols;
-    for (int32_t col = static_cast<int32_t>(threadIdx.x); col < cols; col += kBlockThreads) {
-        const int64_t at = first + col;
-        const float base = (src_weight != nullptr)
-            ? __uint_as_float(static_cast<uint32_t>(src_weight[at]) << 16u)
-            : 0.0f;
-        const float sum = base + eval_delta_elem(delta, s_up, row, col, cols);
-        dst_weight[at] = encode_bf16_stochastic(sum, philox_u32(delta.seed, static_cast<uint64_t>(at)));
-    }
-}
-
-// ============================================================================
-// 2. FP8, a scale per row. 1 CTA (256 threads) = 1 row.
+// 1. FP8, a scale per row. 1 CTA (256 threads) = 1 row.
 // ============================================================================
 
 __global__ void __launch_bounds__(kBlockThreads, 2) lora_bake_fp8_rowwise_kernel(
@@ -355,7 +315,7 @@ __global__ void __launch_bounds__(kBlockThreads, 2) lora_bake_fp8_rowwise_kernel
 }
 
 // ============================================================================
-// 3. INT8 in the rotated basis. 1 CTA (256 threads) = 1 row, 1024 columns at a time.
+// 2. INT8 in the rotated basis. 1 CTA (256 threads) = 1 row, 1024 columns at a time.
 // ============================================================================
 
 __device__ __forceinline__ void fwht256_regular_4groups_smem(
@@ -499,7 +459,7 @@ __global__ void __launch_bounds__(kBlockThreads, 2) lora_bake_int8_hadamard_kern
 }
 
 // ============================================================================
-// 4. NVFP4. 1 CTA (256 threads) = 1 row, each thread takes blocks of 16 values.
+// 3. NVFP4. 1 CTA (256 threads) = 1 row, each thread takes blocks of 16 values.
 //    `t[16]` is only read and written at places the compiler knows, so it stays in registers.
 // ============================================================================
 
@@ -592,7 +552,7 @@ __global__ void __launch_bounds__(kBlockThreads) lora_bake_nvfp4_kernel(
 }
 
 // ============================================================================
-// 5. W4A8. 1 CTA (256 threads) = 1 row, 1024 columns at a time: 64 groups of 16 values, 512 bytes of codes.
+// 4. W4A8. 1 CTA (256 threads) = 1 row, 1024 columns at a time: 64 groups of 16 values, 512 bytes of codes.
 //    `W4a8` and `bake_w4a8_cpu` in `adapter_cache.rs` do the same on the CPU.
 // ============================================================================
 
@@ -747,7 +707,7 @@ __global__ void __launch_bounds__(kBlockThreads, 2) lora_bake_w4a8_kernel(
 }
 
 // ============================================================================
-// 6. `scale * kron(w1, w2)` for some rows, into BF16 or FP32.
+// 5. `scale * kron(w1, w2)` for some rows, into BF16 or FP32.
 // ============================================================================
 
 template <bool OutBf16, bool Accumulate>
@@ -807,29 +767,6 @@ inline bool valid(const StrassenLoraBakeDelta* delta, int32_t rows, int32_t cols
 }  // namespace strassen_lora_bake
 
 extern "C" {
-
-STRASSEN_EXPORT int lora_bake_bf16(
-    const void* src_weight,
-    void* dst_weight,
-    int32_t rows,
-    int32_t cols,
-    const StrassenLoraBakeDelta* delta,
-    cudaStream_t stream) {
-    if (!strassen_lora_bake::valid(delta, rows, cols) || dst_weight == nullptr ||
-        (src_weight == nullptr && delta->dense == nullptr)) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    if (rows == 0 || cols == 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    strassen_lora_bake::lora_bake_bf16_kernel<<<
-        static_cast<unsigned int>(rows),
-        strassen_lora_bake::kBlockThreads,
-        0,
-        stream>>>(
-        static_cast<const uint16_t*>(src_weight), static_cast<uint16_t*>(dst_weight), rows, cols, *delta);
-    return static_cast<int>(cudaGetLastError());
-}
 
 STRASSEN_EXPORT int lora_bake_fp8_rowwise(
     const uint8_t* src_weight,

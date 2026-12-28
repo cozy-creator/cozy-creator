@@ -1350,7 +1350,7 @@ fn bake_int8_convrot_cpu(
     Ok(out)
 }
 
-/// Rounds a merged weight up as often as the value is near the next step, so a change much smaller than a step arrives on
+/// Rounds a merged quantized weight up as often as the value is near the next step, so a change much smaller than a step arrives on
 /// average; to the nearest step it would be lost, as the weight lies on the steps already.
 ///
 /// The numbers come from the weight's name and the place in it alone, the same on every card, and here as in `lora_bake.cu`. Not from the
@@ -1402,13 +1402,6 @@ const MERGED_AT_ONCE: usize = 8 * 1024 * 1024;
 /// [0, 1), as `lora_bake.cu::noise_to_unit_f32`.
 fn unit(bits: u32) -> f32 {
     (bits >> 8) as f32 * (1.0 / 16_777_216.0)
-}
-
-/// As `lora_bake.cu::encode_bf16_stochastic`.
-fn encode_bf16_stochastic(sum: f32, noise: u32) -> u16 {
-    let bits = sum.to_bits();
-    let up = if bits & 0x7FFF_FFFF >= 0x7F7F_0000 { 0 } else { noise >> 16 };
-    ((bits + up) >> 16) as u16
 }
 
 /// As `lora_bake.cu::encode_e4m3_stochastic`.
@@ -1734,7 +1727,7 @@ pub fn bake_weight_bytes(
     }
 }
 
-/// Merges `loras` into dense bytes on the CPU, in `f64`, DoRA included. BF16 is rounded as on the card.
+/// Merges `loras` into dense bytes on the CPU, in `f64`, DoRA included.
 pub fn bake_dense_weight_bytes(
     loras: &LoraSet,
     module_key: &str,
@@ -1755,21 +1748,9 @@ pub fn bake_dense_weight_bytes(
         detail: e.to_string(),
     };
     let baked = match dtype {
-        DType::Bf16 if loras.deltas_for(module_key).is_empty() => base_bytes.to_vec(),
-        DType::Bf16 => {
-            let (rows, cols) = (spec.out_features, spec.in_features);
-            let (halves, rest) = base_bytes.as_chunks::<2>();
-            if halves.len() != rows * cols || !rest.is_empty() {
-                return Err(map_err(crate::Error::Weights(format!("{} bytes for BF16 [{rows}, {cols}]", base_bytes.len()))));
-            }
-            let base: Vec<f32> = halves.iter().map(|&b| f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)).collect();
-            let merged = loras.bake_f32_weight(module_key, &base, rows, cols).map_err(map_err)?;
-            let rounding = MergeRounding::new(module_key, 0, 0);
-            let bits = |(at, &v): (usize, &f32)| {
-                encode_bf16_stochastic(v, rounding.bits(WeightEncoding::Bf16, (rows, cols), at / cols, at % cols)).to_le_bytes()
-            };
-            merged.iter().enumerate().flat_map(bits).collect()
-        }
+        DType::Bf16 => loras
+            .bake_bf16_weight(module_key, base_bytes, spec.out_features, spec.in_features)
+            .map_err(map_err)?,
         DType::Fp16 => loras
             .bake_fp16_weight(module_key, base_bytes, spec.out_features, spec.in_features)
             .map_err(map_err)?,
@@ -1865,18 +1846,6 @@ mod tests {
         nvfp4_scales_in_order(&rows, n, k, &mut card).unwrap();
         assert!((0..n * 6).all(|i| card[nvfp4_scale_at(i / 6, i % 6, 6)] == rows[i]));
         assert!(nvfp4_scales_in_order(&rows[1..], n, k, &mut card).is_err());
-    }
-
-    #[test]
-    fn bf16_keeps_a_change_smaller_than_its_step_on_average() {
-        // A fifth of the step at 1.0, and nothing at the largest value, where there is no step up.
-        let (step, noise) = (2f32.powi(-7), MergeRounding::new("proj", 0, 0));
-        let rounded = |v: f32, n: usize| {
-            encode_bf16_stochastic(v, noise.bits(WeightEncoding::Bf16, (1, 10_000), 0, n))
-        };
-        let up = (0..10_000).filter(|&n| rounded(1.0 + step / 5.0, n) != 0x3F80).count();
-        assert!((1_800..2_200).contains(&up), "{up}");
-        assert!((0..1_000).all(|n| rounded(-1.0, n) == 0xBF80 && rounded(f32::MAX, n) == 0x7F7F));
     }
 
     #[test]

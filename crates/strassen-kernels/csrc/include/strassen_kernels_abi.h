@@ -451,7 +451,7 @@ typedef struct StrassenQsaSparseAttnDesc {
 } StrassenQsaSparseAttnDesc;
 
 /* ============================================================================
- * C-ABI kernel prototypes (226 slots)
+ * C-ABI kernel prototypes (225 slots)
  * ============================================================================ */
 
 #ifdef __cplusplus
@@ -814,9 +814,6 @@ STRASSEN_EXPORT CuResult layer_scale_residual_f16_f32(void* x, const void* y, co
 
 STRASSEN_KERNEL(fn_type = "FnStrassenLokrExpandChunk", unit = "custom/lora_bake.cu", group = "quant", precision = "ieee", sm = "all", os = "all")
 STRASSEN_EXPORT CuResult lokr_expand_chunk(const float* w1, const float* w2, const int32_t* row_indices, void* out, int32_t out_is_bf16, int32_t accumulate, int32_t row_start, int32_t chunk_rows, int32_t w1_rows, int32_t w1_cols, int32_t w2_rows, int32_t w2_cols, float scale, cudaStream_t stream);
-
-STRASSEN_KERNEL(fn_type = "FnStrassenLoraBakeBf16", unit = "custom/lora_bake.cu", group = "quant", precision = "ieee", sm = "all", os = "all", domain = "bf16")
-STRASSEN_EXPORT CuResult lora_bake_bf16(const void* src_weight, void* dst_weight, int32_t rows, int32_t cols, const StrassenLoraBakeDelta* delta, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenLoraBakeFp8Rowwise", unit = "custom/lora_bake.cu", group = "quant", precision = "ieee", sm = "all", os = "all", domain = "fp8_e4m3")
 STRASSEN_EXPORT CuResult lora_bake_fp8_rowwise(const uint8_t* src_weight, const float* src_scale, uint8_t* dst_weight, float* dst_scale, int32_t rows, int32_t cols, const StrassenLoraBakeDelta* delta, cudaStream_t stream);
@@ -1318,7 +1315,6 @@ STRASSEN_BUNDLE_FIELD(svdq_gemm, svdquant_gemm, false)
 STRASSEN_BUNDLE_FIELD(w4a8_unpack, w4a8_unpack, false)
 STRASSEN_BUNDLE_FIELD(nvfp4_gemv, gemv_nvfp4, false)
 STRASSEN_BUNDLE_FIELD(nvfp4_quantize, quantize_nvfp4, false)
-STRASSEN_BUNDLE_FIELD(lora_bake_bf16, lora_bake_bf16, false)
 STRASSEN_BUNDLE_FIELD(lora_bake_fp8_rowwise, lora_bake_fp8_rowwise, false)
 STRASSEN_BUNDLE_FIELD(lora_bake_int8_convrot, lora_bake_int8_hadamard, false)
 STRASSEN_BUNDLE_FIELD(lora_bake_nvfp4, lora_bake_nvfp4, false)
