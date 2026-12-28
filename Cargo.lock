@@ -4195,6 +4195,7 @@ dependencies = [
  "tempfile",
  "tensorfs",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

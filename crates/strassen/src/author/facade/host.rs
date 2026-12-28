@@ -154,7 +154,7 @@ pub enum MemoryPhase {
     /// it takes, those first that nobody has read for longest. No step reads them while the caller holds its bytes, or makes them again.
     NeedsRam { bytes: u64 },
     /// Whether steps from here on may go in parts of the picture's rows where they don't fit whole ([`crate::exec::parts`]).
-    /// For a caller with nothing smaller of its own to try. One that has, such as a decoder with tiles, is refused and tries that.
+    /// The caller says so for the steps that had better go so than its own smaller way, or have none.
     MayGoInParts(bool),
 }
 
