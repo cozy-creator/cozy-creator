@@ -253,7 +253,7 @@ pub fn validate_prompt_body(
             if map.is_empty() {
                 return Err(ValidationError::Empty);
             }
-            let mut body = PromptBody::JsonObject(map);
+            let body = PromptBody::JsonObject(map);
             let mut leaf_err: Option<ValidationError> = None;
             body.visit_strings(&mut |leaf| {
                 if leaf_err.is_some() {

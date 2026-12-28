@@ -14,7 +14,7 @@ use api::{
     interface::{Callable, Field, PromptSpec, Snap, Struct, Type, Wire},
     invocation_plan::{
         AssetRole, AvailableAsset, InvocationPlan, PromptBody, PromptBundle, PromptForm,
-        PromptFormKind, RefLimits, SelectedRef, asset_key, compile_direct_plan,
+        RefLimits, SelectedRef, asset_key, compile_direct_plan,
     },
     calcifer::project::{Pickup, Unused},
     calcifer::tool::{MEDIA, PLATFORM, snap},
