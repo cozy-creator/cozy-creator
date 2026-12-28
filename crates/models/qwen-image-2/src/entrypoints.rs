@@ -26,6 +26,7 @@ use strassen_media::edit_frame::{
     outpaint_paste_allowed, settle_pure_outpaint,
 };
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
+use strassen_media::image::rgba8_to_rgb8;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
@@ -34,8 +35,9 @@ use strassen_model::diffusion::{
     prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
     resize_rgba8_and_white_rgb8, validate_text_hidden_seq,
 };
-use strassen_model::geometry::validate_megapixels;
+use strassen_model::geometry::{EXTENSION_TRIES, keep_extension, validate_megapixels};
 use strassen_model::staged_media::take_edit_references;
+use strassen_model::step_checkpoint::resumed_try;
 use strassen_model::prepare::positive_steps;
 use strassen_model::{
     BoundaryOverrides, BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints,
@@ -972,10 +974,18 @@ fn decode_qwen2_resume_checkpoint(
     Ok(Qwen2ResumeState { next_step, meta, latent, prompt_embeds, ref_latents, image_pad_mask, outpaint_mask, edit_source })
 }
 
-async fn run_qwen2_entrypoint<'r>(
-    req: &mut Request<'r>,
-    layout: &Qwen2ResolvedLayout,
-) -> Result<Image> {
+async fn run_qwen2_entrypoint(req: &mut Request<'_>, layout: &Qwen2ResolvedLayout) -> Result<Image> {
+    let (mut attempt, mut resume) = resumed_try(req)?;
+    loop {
+        if let Some(image) = paint(req, &layout.tried(attempt), attempt, resume.take()).await? {
+            return Ok(image);
+        }
+        attempt += 1;
+    }
+}
+
+/// The picture, or `None` if it's to be made once more, as an extension's added sides weren't painted (cr-637).
+async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt: u64, resume: Option<Vec<u8>>) -> Result<Option<Image>> {
     let t_req0 = std::time::Instant::now();
     let cfg: QwenImage2Config = req.config(DIT_SLOT)?;
     let vae_cfg: QwenImage21VaeConfig = req.config(VAE_SLOT)?;
@@ -1033,7 +1043,7 @@ async fn run_qwen2_entrypoint<'r>(
         outpaint_mask,
         edit_source,
         init_f32,
-    ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
+    ) = if let Some(resume_bytes) = resume {
         let ckpt = decode_qwen2_resume_checkpoint(
             &resume_bytes,
             layout,
@@ -1269,7 +1279,7 @@ async fn run_qwen2_entrypoint<'r>(
                 ref_compressed_coords,
                 by_block: !whole,
             };
-            let mut w = StepCheckpointWriter::new(QWEN2_CHECKPOINT_KIND, next_step, total_steps, meta);
+            let mut w = StepCheckpointWriter::new(QWEN2_CHECKPOINT_KIND, next_step, total_steps, meta).in_try(attempt);
             w.push_tensor(req, "latent", &latent).await?;
             w.push_tensor(req, "prompt_embeds", &prompt_embeds).await?;
             w.push_opt_tensor(req, "ref_latents", ref_latents.as_ref()).await?;
@@ -1332,6 +1342,9 @@ async fn run_qwen2_entrypoint<'r>(
                     detail: e.to_string(),
                 }
             })?;
+            if !keep_extension(req, &rgba8_to_rgb8(&rgba), canvas, mask, attempt + 1 >= EXTENSION_TRIES, "qwen-image-2")? {
+                return Ok(None);
+            }
         }
     } else {
         rgba = maybe_apply_in_place_edit_snapback_rgba8(
@@ -1374,7 +1387,7 @@ async fn run_qwen2_entrypoint<'r>(
         "Qwen-Image 2.1 pure #[entrypoint] stage timings"
     );
     req.set_output_meta("steps", serde_json::json!(actual_steps));
-    finish_rgba8_webp_output(req, rgba, out_w, out_h, None).await
+    finish_rgba8_webp_output(req, rgba, out_w, out_h, None).await.map(Some)
 }
 
 // ============================================================================
@@ -1745,6 +1758,7 @@ mod tests {
     use strassen::exec::WeightByteSource;
     use strassen::yield_gate::StepYieldGate;
     use strassen::{SmArch, WeightResolver};
+    use strassen_model::step_checkpoint::try_of;
     use strassen_model::{
         HostAuthorSession, InvocationEnv, InvokeMeta, LocalRunHarness, PrepareMeta,
         VRAM_CAP_BYTES_RESOURCE_KEY, read_pdd_plan,
@@ -2558,9 +2572,10 @@ mod tests {
         let asked = json!({"prompt": "fox", "width": 64, "height": 64, "seed": 42});
         let asked = package().prepare_invocation("generate", asked, &PrepareMeta::default(), None).unwrap();
         let layout = asked.prepared_state::<Qwen2ResolvedLayout>().unwrap().as_ref().clone();
-        for by_block in [false, true] {
+        // The third was paused in the second try at an extension, which has a seed of its own (cr-637).
+        for (by_block, attempt) in [(false, 0), (true, 0), (false, 1)] {
             let meta = Qwen2ResumeMeta {
-                seed: 42,
+                seed: 42 + attempt,
                 eff_w: 64,
                 eff_h: 64,
                 turbo: false,
@@ -2571,7 +2586,7 @@ mod tests {
                 ref_compressed_coords: None,
                 by_block,
             };
-            let mut first = StepCheckpointWriter::new(QWEN2_CHECKPOINT_KIND, 1, 40, meta);
+            let mut first = StepCheckpointWriter::new(QWEN2_CHECKPOINT_KIND, 1, 40, meta).in_try(attempt);
             first.push_host_tensor("latent", HostTensor::from_f32(&[0.25; 64], [1, 16, 4]).unwrap()).unwrap();
             let prompt = HostTensor::from_f32_as(&[1.0; 12], [1, 3, 4], DType::Bf16).unwrap();
             first.push_host_tensor("prompt_embeds", prompt).unwrap();
@@ -2594,8 +2609,8 @@ mod tests {
                 Err(ModelError::Paused { state: Some(state), .. }) => state,
                 other => panic!("{:?}", other.err()),
             };
-            let second = decode_qwen2_resume_checkpoint(state.bytes(), &layout, &cfg, 64, 64, 16, 40).unwrap();
-            assert_eq!((second.next_step, second.meta.by_block), (2, by_block));
+            let second = decode_qwen2_resume_checkpoint(state.bytes(), &layout.tried(attempt), &cfg, 64, 64, 16, 40).unwrap();
+            assert_eq!((second.next_step, second.meta.by_block, try_of(state.bytes()).unwrap()), (2, by_block, attempt));
         }
     }
 
