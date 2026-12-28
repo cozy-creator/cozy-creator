@@ -1551,7 +1551,7 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             && scope == Some(SCOPE_CANVAS)
             && let Some(reason) = now.creation_protected(entry)
         {
-            return Err(conflict(entry, &reason, way, false));
+            return Err(Error::new(Kind::Conflict, "history_conflict", reason).next("cozy open"));
         }
         let projected = now.resolved_for_node_scope(entry);
         let expected_changes = projected.as_ref().map(|e| &e.changes).unwrap_or(&entry.changes);

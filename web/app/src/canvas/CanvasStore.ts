@@ -6270,6 +6270,8 @@ export class CanvasStore {
         dismiss(note)
         if (error instanceof ApiError && error.body.code === "history_unknown" && target.edit) {
           this.history.forget(target.edit)
+        } else if (error instanceof ApiError && error.body.code === "history_conflict") {
+          this.note(error.message, error)
         } else {
           this.note(`Couldn't ${verb} ${words}`, error)
         }

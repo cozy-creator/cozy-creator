@@ -558,9 +558,9 @@ async fn canvas_undo_refuses_created_box_with_node_edits_without_skipping_older_
     // Unnamed canvas Undo must return 409 Conflict with reason, leaving NodeA, its card, and NodeB untouched.
     let (status, body) = page.step_raw("undo", json!({ "scope": SCOPE_CANVAS })).await;
     assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "history_conflict", "{body}");
+    assert_eq!(body["error"]["code"], "history_conflict", "{body}");
     assert!(
-        body["message"].as_str().unwrap_or_default().contains("NodeA has changed since. Delete it instead."),
+        body["error"]["message"].as_str().unwrap_or_default().contains("NodeA has changed since. Delete it instead."),
         "expected clear refusal message, got: {body}"
     );
     assert_eq!(text_of("NodeA"), "an hour of work");
@@ -572,9 +572,9 @@ async fn canvas_undo_refuses_created_box_with_node_edits_without_skipping_older_
         .step_raw("undo", json!({ "entry": create_a_id, "scope": SCOPE_CANVAS }))
         .await;
     assert_eq!(status_named, reqwest::StatusCode::CONFLICT, "{body_named}");
-    assert_eq!(body_named["code"], "history_conflict", "{body_named}");
+    assert_eq!(body_named["error"]["code"], "history_conflict", "{body_named}");
     assert!(
-        body_named["message"].as_str().unwrap_or_default().contains("NodeA has changed since. Delete it instead."),
+        body_named["error"]["message"].as_str().unwrap_or_default().contains("NodeA has changed since. Delete it instead."),
         "{body_named}"
     );
     assert_eq!(text_of("NodeA"), "an hour of work");
@@ -657,9 +657,9 @@ async fn canvas_undo_refuses_created_box_with_rendered_or_pending_take_and_no_fi
     ] {
         let (status, body) = page.step_raw("undo", payload).await;
         assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["code"], "history_conflict", "{body}");
+        assert_eq!(body["error"]["code"], "history_conflict", "{body}");
         assert!(
-            body["message"].as_str().unwrap_or_default().contains("NodeA has changed since. Delete it instead."),
+            body["error"]["message"].as_str().unwrap_or_default().contains("NodeA has changed since. Delete it instead."),
             "{body}"
         );
     }
@@ -696,8 +696,9 @@ async fn canvas_undo_refuses_created_box_with_rendered_or_pending_take_and_no_fi
     assert_eq!(page.history(Some(SCOPE_CANVAS)).await.undo.as_deref(), Some(create_p_id.as_str()));
     let (status_p, body_p) = page.step_raw("undo", json!({ "scope": SCOPE_CANVAS })).await;
     assert_eq!(status_p, reqwest::StatusCode::CONFLICT, "{body_p}");
+    assert_eq!(body_p["error"]["code"], "history_conflict", "{body_p}");
     assert!(
-        body_p["message"].as_str().unwrap_or_default().contains("NodePending has changed since. Delete it instead."),
+        body_p["error"]["message"].as_str().unwrap_or_default().contains("NodePending has changed since. Delete it instead."),
         "{body_p}"
     );
     assert!(project.folder.written().unwrap().get("NodePending").is_some());
