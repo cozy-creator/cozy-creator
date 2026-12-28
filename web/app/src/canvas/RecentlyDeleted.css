@@ -102,3 +102,20 @@
 .gone-what > span {
   color: var(--mute);
 }
+/* Beside the bar's first buttons it no longer fits: across the window. */
+@media (max-width: 720px) {
+  .gone-list {
+    position: fixed;
+    top: var(--top);
+    left: 8px;
+    right: 8px;
+    width: auto;
+  }
+  .gone-item {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .gone-what {
+    flex: 1 1 50%;
+  }
+}
