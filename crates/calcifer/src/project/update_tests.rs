@@ -98,7 +98,7 @@ async fn a_canceled_update_changes_nothing_and_starts_when_asked_again() {
     let none = cozy::update_for(&api, "acme/lantern", lacking(">=0.99.0"), lantern()).await.unwrap_err();
     assert_eq!(none.message, format!("acme/lantern needs Cozy 0.99.0 or newer, and the newest there is is {}. It isn't installed.", ::api::RELEASE));
     // An older one would meet it, and this one never goes back.
-    let older = lacking("<0.2");
+    let older = lacking("<0.1");
     assert_eq!(cozy::update_for(&api, "acme/lantern", older.clone(), lantern()).await.unwrap_err(), older);
     assert!(api.calcifer.store().unsettled_here().unwrap().is_empty());
     close(&api);
