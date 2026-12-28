@@ -51,6 +51,7 @@ test("leftover files are looked at, all of them, and go only on a yes", async ({
     await tiles.first().getByRole("button").first().click()
     await expect(section.locator(".leftover.large")).toHaveCount(1)
     await expect(section.locator(".leftover.large video")).toBeVisible()
+    await expect.poll(() => section.locator(".leftover.large video").evaluate((video: HTMLVideoElement) => video.currentTime)).toBeGreaterThan(0)
     await shots.snap(page, "large")
 
     await section.getByRole("button", { name: "Delete files" }).click()

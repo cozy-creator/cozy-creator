@@ -28,7 +28,7 @@ function Tile({ id, file, large, onLarge }: { id: string; file: Leftover; large:
   const picture = image.src && <img key={image.request} src={image.src} alt="" draggable={false} onLoad={image.onLoad} onError={image.onError} />
   return (
     <li className={large ? "leftover large" : "leftover"}>
-      {large && kind && kind !== "image" && <div className={`leftover-play ${kind}`}><Player field={kind} path={client.file(id, file.path)} /></div>}
+      {large && kind && kind !== "image" && <div className={`leftover-play ${kind}`}><Player field={kind} path={client.file(id, file.path)} auto /></div>}
       {!(large && kind !== "image") && (kind
         ? <button type="button" className="leftover-look" aria-expanded={large} aria-label={`${said}, ${made}`} onClick={onLarge}>{picture || said}</button>
         : <span className="leftover-look muted">No preview</span>)}
@@ -53,7 +53,7 @@ export function LeftoverFiles({ id }: { id: string }) {
   const seen = all ? left : left.slice(0, FIRST)
   const remove = () => void ask.run(async () => {
     const gone = await client.deleteLeftovers(id, left.map((file) => file.sha256))
-    await queries.invalidateQueries({ queryKey: ["leftovers", id] })
+    await queries.invalidateQueries({ queryKey: ["project-leftovers", id] })
     const kept = left.length - gone.files.length
     say(`Deleted ${files(gone.files.length)} (${diskBytes(gone.bytes)}).${kept ? ` Cozy left ${files(kept)}, as they're in use or changed since.` : ""}`)
   })

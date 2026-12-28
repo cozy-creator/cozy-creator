@@ -188,10 +188,11 @@ export const appearanceQuery = (client: Client) =>
     queryFn: ({ signal }) => client.appearance(signal),
   })
 
-/** Files the project's renders made and nothing in it uses any more. Asked again each time its settings open. */
+/** Files the project's renders made and nothing in it uses any more. Asked again each time its settings open, and forgotten as it's locked
+ *  (`isPrivateProjectQuery`, by the key's first word). */
 export const leftoversQuery = (client: Client, id: string) =>
   queryOptions({
-    queryKey: ["leftovers", id],
+    queryKey: ["project-leftovers", id],
     queryFn: ({ signal }) => client.leftovers(id, signal),
     staleTime: 0,
   })
