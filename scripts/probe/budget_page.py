@@ -1,4 +1,5 @@
 """cl-1762: Cozy's models keep to a budget on a person's own computer: told once, then within it, asked below 100 GB, raised where it isn't enough."""
+import signal
 from floor_page import *
 s = Page(300, boat=FLUX, pier=QWEN); p, h = s.page, s.h
 def gone(): return sum(f.stat().st_blocks for f in (s.vol.at / "store").rglob("*") if f.is_file()) * 512 / 1e9
@@ -33,7 +34,10 @@ def lines(*of):
     for f in (h.dir / ".cozy").rglob("*.log*"):
         for line in f.read_text(errors="replace").splitlines():
             if any(w in line for w in of): print("   LOG", line[:330])
-disk("before pier"); say("leases", leases()); s.box("pier"); s.render(); words = notice("budget-5-small-asks", "Before it downloads"); check("below 100 GB it asks for each", "Download " in words and " and render" in words and "of the 40 GB" in words, words)
+def anew():
+    """No worker holds a model any more: a render that failed for want of a card left its one held (on a computer with a card it's let go of)."""
+    h.kill(signal.SIGTERM); h.start(); s.p.cozy("machine", "use", "local"); p.goto(s.p.cozy("open", "--json").json()["url"]); p.locator(".canvas-root").wait_for(timeout=60000); s.base = p.url.split("?")[0].rstrip("/"); time.sleep(8)
+anew(); disk("before pier"); say("leases", leases()); s.box("pier"); s.render(); words = notice("budget-5-small-asks", "Before it downloads"); check("below 100 GB it asks for each", "Download " in words and " and render" in words and "of the 40 GB" in words, words)
 asked = float(re.search(r"Download ([\d.]+) GB and render", words).group(1)) if "Download" in words else 0; full = 0; t0 = time.time()
 while time.time() - t0 < 90:
     b = p.get_by_role("button", name=re.compile("^Download .* and render"))
@@ -48,7 +52,7 @@ check("what was unused longest went by itself", bool(set(had) - set(now)), sorte
 try: p.mouse.click(27, 870); p.wait_for_timeout(700); s.shot("budget-6-bell")
 except Exception as e: say("bell:", str(e)[:150])
 rows = [(a.get("kind"), a.get("display_label") or a.get("subject"), a.get("detail") or a.get("message")) for a in (h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}).get("finished") or []]; say("finished rows", rows[:8]); p.keyboard.press("Escape")
-say(said(h.cozy("config", "set", "machine.models_budget", "10GB"))); time.sleep(5)
+p.keyboard.press("Escape"); anew(); say(said(h.cozy("config", "set", "machine.models_budget", "10GB"))); time.sleep(5); disk("before boat")
 s.box("boat"); s.render(); words = notice("budget-7-not-enough", "Waiting for disk space"); check("it says how much more it needs", "more than the 10 GB that Cozy's models may use here" in words and "OK, render" in words, words)
 p.goto(f"{s.base}"); p.wait_for_timeout(2000)
 try: p.locator(".main-menu-trigger").first.click(timeout=5000); p.get_by_role("menuitem", name="Settings", exact=True).first.click(timeout=5000); p.get_by_text("Models on this computer").first.scroll_into_view_if_needed(timeout=8000); p.mouse.move(1150, 700); p.mouse.wheel(0, 2000); s.shot("budget-8-settings")
