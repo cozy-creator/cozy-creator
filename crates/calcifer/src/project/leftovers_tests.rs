@@ -131,54 +131,46 @@ async fn a_file_that_only_its_boxs_own_undo_brings_back_is_no_leftover() {
     server.abort();
 }
 
-/// Cut had the first film, got the second, and was deleted. While it can come back, no matter how much was done since, the history names both, so neither
-/// is a leftover. Deleted for good it takes both along, but not one that another box had too: that one's Undo puts it back.
+/// Cut was made with the first film, got the second, and was deleted. While it can come back, no matter how much was done since, the history names both,
+/// so neither is a leftover. Once it's deleted for good, the second goes with it, and the first, which only its past had, is one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_films_of_a_deleted_box_go_only_once_it_is_gone_for_good() {
-    for shared in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let (api, project, _) = plain_tests::stage(root.path()).await;
-        let folder = &project.folder;
-        let ((first, past), (second, last)) = (film(&project, "the first film"), film(&project, "the second film"));
-        let mut made = made_by_a_run(&first, "the first film");
-        made.extend(made_by_a_run(&second, "the second film"));
-        let left = || found(&project, &made).unwrap().unwrap().into_iter().map(|(file, _)| file.sha256).collect::<Vec<_>>();
-        let named = |film: &str| history::named(folder).unwrap().unwrap().has(film);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
-        let routes = super::super::routes(&api).with_state(api.clone());
-        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        let http = reqwest::Client::new();
-        let ask = async |method: &str, path: &str, body: Value| {
-            let answer = http.request(method.parse().unwrap(), format!("{base}/{path}")).json(&body).send().await.unwrap();
-            let (status, said) = (answer.status(), answer.text().await.unwrap());
-            assert!(status.is_success(), "{method} {path}: {said}");
-            said
-        };
-        let shows = |film: &str| json!({"video_timeline": {"version": 1, "fps": {"num": 24, "den": 1}, "frames": 48, "source": {"at": 0, "in": 0, "out": 48, "take_id": null, "sha256": film}, "generate": []}});
-        ask("POST", "assets", json!({"name": "Cut", "exact": true, "kind": "video", "fields": {}})).await;
-        ask("PATCH", "assets/Cut", json!({"fields": shows(&first)})).await;
-        ask("PATCH", "assets/Cut", json!({"fields": shows(&second)})).await;
-        ask("PUT", "assets/Cut/drafts/a", json!({"number": 1, "at_ms": 1, "active": false, "tool": "fixture/video", "fields": shows(&first)})).await;
-        if shared {
-            ask("POST", "assets", json!({"name": "Other", "exact": true, "kind": "video", "fields": {}})).await;
-            ask("PATCH", "assets/Other", json!({"fields": shows(&first)})).await;
-            ask("PATCH", "assets/Other", json!({"fields": {"video_timeline": null}})).await;
-        }
-        ask("DELETE", "assets/Cut", Value::Null).await;
-        for n in 0..205 {
-            ask("PATCH", "canvas", json!({"cards": {"Slogan": {"x": n, "y": 0}}})).await;
-        }
-        assert!(named(&first) && named(&second) && left().is_empty());
-
-        let listed: api::calcifer::project::Deleted = serde_json::from_str(&ask("GET", "deleted", Value::Null).await).unwrap();
-        ask("DELETE", &format!("deleted/{}", listed.items[0].id), Value::Null).await;
-        purge::purge(folder, now_ms(), &[]).unwrap();
-        assert_eq!((named(&first), named(&second)), (shared, false));
-        assert_eq!((left(), past.exists(), last.exists()), (vec![], shared, false));
-        assert!(draft_takes::stored(folder, None).unwrap().is_empty(), "its drafts went with it");
-        server.abort();
+async fn the_films_of_a_deleted_box_are_leftovers_only_once_it_is_gone_for_good() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let folder = &project.folder;
+    let ((first, kept), (second, gone)) = (film(&project, "the first film"), film(&project, "the second film"));
+    let mut made = made_by_a_run(&first, "the first film");
+    made.extend(made_by_a_run(&second, "the second film"));
+    let left = || found(&project, &made).unwrap().unwrap().into_iter().map(|(file, _)| file.sha256).collect::<Vec<_>>();
+    let named = |film: &str| history::named(folder).unwrap().unwrap().has(film);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
+    let routes = super::super::routes(&api).with_state(api.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let http = reqwest::Client::new();
+    let ask = async |method: &str, path: &str, body: Value| {
+        let answer = http.request(method.parse().unwrap(), format!("{base}/{path}")).json(&body).send().await.unwrap();
+        let (status, said) = (answer.status(), answer.text().await.unwrap());
+        assert!(status.is_success(), "{method} {path}: {said}");
+        said
+    };
+    let shows = |film: &str| json!({"video_timeline": {"version": 1, "fps": {"num": 24, "den": 1}, "frames": 48, "source": {"at": 0, "in": 0, "out": 48, "take_id": null, "sha256": film}, "generate": []}});
+    ask("POST", "assets", json!({"name": "Cut", "exact": true, "kind": "video", "fields": {}})).await;
+    ask("PATCH", "assets/Cut", json!({"fields": shows(&first)})).await;
+    ask("PATCH", "assets/Cut", json!({"fields": shows(&second)})).await;
+    ask("PUT", "assets/Cut/drafts/a", json!({"number": 1, "at_ms": 1, "active": false, "tool": "fixture/video", "fields": shows(&first)})).await;
+    ask("DELETE", "assets/Cut", Value::Null).await;
+    for n in 0..205 {
+        ask("PATCH", "canvas", json!({"cards": {"Slogan": {"x": n, "y": 0}}})).await;
     }
+    assert!(named(&first) && named(&second) && left().is_empty());
+
+    let listed: api::calcifer::project::Deleted = serde_json::from_str(&ask("GET", "deleted", Value::Null).await).unwrap();
+    ask("DELETE", &format!("deleted/{}", listed.items[0].id), Value::Null).await;
+    purge::purge(folder, now_ms(), &[]).unwrap();
+    assert!(!named(&first) && !named(&second) && draft_takes::stored(folder).unwrap().is_empty());
+    assert_eq!((left(), kept.exists(), gone.exists()), (vec![first], true, false));
+    server.abort();
 }
 
 /// A lock that comes while the films are read waits for that, and ends it: nothing is deleted.

@@ -118,7 +118,7 @@ fn found(project: &Project, made: &BTreeMap<String, Made>) -> Result<Result<Vec<
         let said = "A newer Cozy has edited this project, and this one can't tell which files that still needs. Update Cozy, then look again.";
         return Ok(Err(Error::new(Kind::Conflict, "project_newer", said).next("cozy update")));
     };
-    draft_takes::stored(folder, None)?.into_iter().for_each(|draft| named.add("", &draft.into()));
+    draft_takes::stored(folder)?.into_iter().for_each(|draft| named.add("", &draft.into()));
     let going = |run: u64| used.runs.contains(&run) || lock.pending.values().any(|pending| pending.run == run);
     let mut left: Vec<(Leftover, PathBuf)> = made.values()
         .filter(|made| !kept.contains(&made.digest) && !named.has(&made.digest) && !going(made.run))

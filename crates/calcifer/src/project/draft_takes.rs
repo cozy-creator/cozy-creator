@@ -63,10 +63,9 @@ pub(super) fn read(folder: &Folder) -> Result<Kept, Error> {
     Ok(found.into_iter().map(|(held, takes)| (held, Drafts { rev: rev(), takes })).collect())
 }
 
-/// Every draft on record as it's stored, one that can't be read too, and those of a deleted box that Undo can bring back; but for box `ended`'s.
-pub(super) fn stored(folder: &Folder, ended: Option<&Boxed>) -> Result<Vec<String>, Error> {
-    let ended = ended.map(id_of);
-    let records = |conn: &Connection| Ok(conn.prepare("SELECT record FROM project_drafts WHERE ?1 IS NULL OR box <> ?1")?.query_map([&ended], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?);
+/// Every draft on record as it's stored, one that can't be read too, and those of a deleted box that Undo can bring back.
+pub(super) fn stored(folder: &Folder) -> Result<Vec<String>, Error> {
+    let records = |conn: &Connection| Ok(conn.prepare("SELECT record FROM project_drafts")?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?);
     folder.journal_read(records).map_err(|_| unavailable())
 }
 
