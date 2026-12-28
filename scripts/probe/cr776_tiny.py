@@ -15,7 +15,9 @@ if what == "make":
         for name, p in model.named_parameters():
             if p.dim() >= 2: p.copy_(torch.randn_like(p) * (1.0 if "embed_tokens" in name else 3.0 / p.shape[-1] ** .5))
             elif "norm" in name and "visual" not in name and "linear_attn" not in name: p.copy_(torch.randn_like(p) * .2)
-    model.to(torch.bfloat16).save_pretrained(at)
+    model.to(torch.bfloat16)
+    # In the form of the published originals, a bank a layer; `save_pretrained` of 5.14 writes every expert by itself.
+    import os; from safetensors.torch import save_file; os.makedirs(at, exist_ok=True); model.config.architectures = ["Qwen3_5MoeForConditionalGeneration"]; model.config.save_pretrained(at); save_file({k: v.contiguous().clone() for k, v in model.state_dict().items()}, f"{at}/model.safetensors", metadata={"format": "pt"})
     for f in ("tokenizer.json", "tokenizer_config.json", "preprocessor_config.json", "chat_template.jinja"):
         urllib.request.urlretrieve(f"https://huggingface.co/Qwen/Qwen3.6-35B-A3B/resolve/995ad96eacd98c81ed38be0c5b274b04031597b0/{f}", f"{at}/{f}")
     print(sorted(k for k in model.state_dict() if "layers.0." in k and "visual" not in k)); sys.exit()
