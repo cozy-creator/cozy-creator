@@ -186,7 +186,7 @@ fn encode(ffmpeg: &crate::tools::Ffmpeg, source: &Path, range: Range, fps: f64, 
     sweep(dir);
     let suffix = clip.extension().map_or_else(String::new, |extension| format!(".{}", extension.to_string_lossy()));
     let part = tempfile::Builder::new()
-        .prefix(".cut-")
+        .prefix(UNFINISHED)
         .suffix(&suffix)
         .tempfile_in(dir)
         .map_err(failed)?;
@@ -288,6 +288,9 @@ fn key(source: &Path, range: Range, fps: f64) -> Option<String> {
     let named = format!("{}\0{}\0{modified}\0{cut}\0{fps}\0{}", path.display(), meta.len(), encode.join(" "));
     Some(hex::encode(Sha256::digest(named.as_bytes()))[..16].to_owned())
 }
+
+/// How the name of a clip begins while it's cut.
+pub(crate) const UNFINISHED: &str = ".cut-";
 
 /// How much of its source's name a clip's has.
 const STEM: usize = 48;

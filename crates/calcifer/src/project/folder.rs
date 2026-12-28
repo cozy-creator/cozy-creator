@@ -43,7 +43,7 @@ pub(super) const UNREAD: &str = "unread";
 const MACHINES: &str = "machines";
 /// Those of `MACHINES` that ended last, while no run has said so.
 const MACHINES_ENDED: &str = "machines_ended";
-/// `meta`'s key of the copies of what was deleted for good (`copies`): none, from a Cozy that left them, `owed` or `gone`.
+/// `meta`'s key of the copies of what was deleted for good (`copies`): none, from a Cozy that left them, `gone`, or when the last file was deleted whose copies are owed.
 const COPIES: &str = "copies";
 const COPIES_GONE: &str = "gone";
 /// How the page looks with it open (cl-1097), as JSON: none, as everywhere.
@@ -2194,14 +2194,14 @@ impl Folder {
         Ok(match kept.as_deref() {
             None => Copies::NeverLooked,
             Some(COPIES_GONE) => Copies::Gone,
-            Some(_) => Copies::Owed,
+            Some(since) => Copies::Owed { since_ms: since.parse().unwrap_or(i64::MAX) },
         })
     }
 
     /// In the act that takes a file out of `files/`: its copies are to follow, by the next Cozy if this one stops.
     pub(super) fn owe_copies(&self) -> Result<(), Error> {
         self.act(|| {
-            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((COPIES.to_owned(), Some("owed".to_owned())));
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((COPIES.to_owned(), Some(super::now_ms().to_string())));
             Ok(())
         })
     }
