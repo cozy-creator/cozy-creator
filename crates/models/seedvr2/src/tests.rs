@@ -421,13 +421,14 @@ fn compute_720p_windows_matches_upstream_resized_round_and_span_trunc() {
 }
 
 #[test]
-fn seedvr2_vae_decode_and_encode_fall_back_to_bf16_on_fp16_overflow() {
+fn seedvr2_vae_decode_and_encode_fall_back_to_bf16_on_fp16_overflow_or_a_declined_convolution() {
     use std::sync::Arc;
     use strassen::author::CheckpointWeightStore;
-    use strassen::exec::WeightEncoding;
+    use strassen::exec::{PlanError, WeightEncoding};
+    use strassen::prelude::{AuthorError, AuthorResult, DType, Request};
     use strassen::toolkit::noise::Noise;
     use crate::config::{SeedVr2VaeConfig, VAE_COMPONENT_NAME};
-    use crate::vae::{VAE_BF16_FALLBACK_SLOT, vae_decode_video, vae_encode_video};
+    use crate::vae::{MemoryState, Slices, VAE_BF16_FALLBACK_SLOT, encode_spatial_tile, in_fp16_or_bf16, vae_decode_video, vae_encode_video};
 
     let cfg = SeedVr2VaeConfig {
         in_channels: 3,
@@ -639,6 +640,38 @@ fn seedvr2_vae_decode_and_encode_fall_back_to_bf16_on_fp16_overflow() {
         dec_out.iter().all(|v| v.is_finite()),
         "BF16 fallback decode output must be finite"
     );
+
+    // cuDNN declining a convolution in the second slice of a tile starts that tile over in BF16, and it comes out as if FP16
+    // had never been tried.
+    let clip: Vec<f32> = (0..3 * 9 * 16 * 16).map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0).collect();
+    let slices = [(0, 5, MemoryState::Initializing), (5, 9, MemoryState::Active)];
+    async fn encode<'r>(
+        req: &mut Request<'r>, (slot, dtype): (&str, DType), cfg: &SeedVr2VaeConfig, clip: &[f32], slices: &[(usize, usize, MemoryState)],
+    ) -> AuthorResult<Option<Vec<f32>>> {
+        let frames = slices.last().unwrap().1;
+        encode_spatial_tile(req, slot, dtype, cfg, clip, 9, 16, 16, 0, 16, 0, 16, frames, 2, 2, slices, &Slices::of(2)).await
+    }
+    let tried = std::cell::RefCell::new(Vec::new());
+    let (started_over, in_bf16) = with_request(&mut host, |req| {
+        block_on_ready(async {
+            let started_over = in_fp16_or_bf16(req, "encoder.conv_in.weight", "vae_encode_video", async |req, slot, dtype| {
+                tried.borrow_mut().push((slot.to_owned(), dtype));
+                if dtype == DType::Fp16 {
+                    encode(req, (slot, dtype), &cfg, &clip, &slices[..1]).await?;
+                    return Err(AuthorError::Exec(PlanError::KernelDeclined { kernel_id: "cudnn_conv3d_ndhwc_f16".into(), node_name: "encoder.conv_in".into() }.into()));
+                }
+                encode(req, (slot, dtype), &cfg, &clip, &slices).await
+            })
+            .await?;
+            let in_bf16 = encode(req, (VAE_BF16_FALLBACK_SLOT, DType::Bf16), &cfg, &clip, &slices).await?.expect("finite");
+            Ok::<_, AuthorError>((started_over, in_bf16))
+        })
+    })
+    .expect("a declined convolution must go to BF16");
+    assert_eq!(*tried.borrow(), [(VAE_COMPONENT_NAME.to_owned(), DType::Fp16), (VAE_BF16_FALLBACK_SLOT.to_owned(), DType::Bf16)]);
+    assert_eq!(started_over.len(), 2 * c_lat * 9 * 2 * 2);
+    assert!(started_over.iter().any(|v| *v != started_over[0]), "the tile isn't one colour");
+    assert_eq!(started_over, in_bf16);
 }
 
 #[test]
