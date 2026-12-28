@@ -1527,6 +1527,7 @@ mod tests {
             rc: None,
             held: None,
             unheld: None,
+            disk_full: None,
             operations: vec![],
         }
     }

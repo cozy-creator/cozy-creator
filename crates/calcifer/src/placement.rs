@@ -395,6 +395,20 @@ pub(crate) struct Offer {
     pub colocation_hits: u32,
 }
 
+/// `models` as a person can remove them: least recently used first, and last those Cozy never removes by itself (`api::builtins::stays`).
+pub(crate) fn removable<'a>(models: impl Iterator<Item = &'a v1::Model>) -> Vec<Removable> {
+    let mut models: Vec<Removable> = models
+        .map(|model| Removable { model: model.model.clone(), label: crate::display_label::human_model_label("", &model.model, None), bytes: model.unique_bytes, size: room::bytes(model.unique_bytes), used_ms: model.used_ms })
+        .collect();
+    models.sort_by_key(|model| (api::builtins::stays(&model.model), model.used_ms, std::cmp::Reverse(model.bytes)));
+    // Two of one name go by their repositories': FLUX.3 Klein, and the one it was distilled from.
+    let labels: Vec<String> = models.iter().map(|model| model.label.clone()).collect();
+    for model in models.iter_mut().filter(|model| labels.iter().filter(|label| **label == model.label).count() > 1) {
+        model.label = model.model.rsplit('/').next().unwrap_or(&model.model).to_owned();
+    }
+    models
+}
+
 /// A disk without room for a job's weights: what it holds, and what a person can remove from it (cl-1762).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Roomless {
@@ -434,15 +448,7 @@ impl Roomless {
         // One that frees less than a twentieth of what's lacking, often only its header, helps nobody; one that's just coming is wanted.
         let coming = |name: &str| frame.activity.iter().any(|one| one.kind == "download" && one.subject.eq_ignore_ascii_case(name));
         let goes = |model: &&v1::Model| model.unique_bytes > short / 20 && !model.model.starts_with("local/") && !coming(&model.model);
-        held.models = frame.models.iter().filter(goes)
-            .map(|model| Removable { model: model.model.clone(), label: crate::display_label::human_model_label("", &model.model, None), bytes: model.unique_bytes, size: room::bytes(model.unique_bytes), used_ms: model.used_ms })
-            .collect();
-        held.models.sort_by_key(|model| (api::builtins::stays(&model.model), model.used_ms, std::cmp::Reverse(model.bytes)));
-        // Two of one name go by their repositories': FLUX.3 Klein, and the one it was distilled from.
-        let labels: Vec<String> = held.models.iter().map(|model| model.label.clone()).collect();
-        for model in held.models.iter_mut().filter(|model| labels.iter().filter(|label| **label == model.label).count() > 1) {
-            model.label = model.model.rsplit('/').next().unwrap_or(&model.model).to_owned();
-        }
+        held.models = removable(frame.models.iter().filter(goes));
         held.keep(reads.iter().map(|read| read.model.as_str()));
         Some(held)
     }

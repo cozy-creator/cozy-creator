@@ -11,11 +11,8 @@ use std::sync::Arc;
 use cozy_model_catalog::models::ideogram_4_6::{
     GenerateInput, ImageInput, SPEC as IDEOGRAM46_SPEC,
 };
-use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
 use qwen_lm::qwen3_vl;
 use serde::{Deserialize, Serialize};
-use strassen::adapter::has_outlier_key_gain;
-use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen_components::vae::autoencoder_kl_net::{
     AutoencoderKlConfig, decode_autoencoder_kl_nchw_adaptive, encode_autoencoder_kl_nchw_adaptive,
@@ -23,18 +20,18 @@ use strassen_components::vae::autoencoder_kl_net::{
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt, is_pure_outpaint,
-    outpaint_paste_allowed, settle_pure_outpaint,
+    settle_pure_outpaint,
 };
 use strassen_media::BINARY_MEGAPIXEL;
-use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
+use strassen_media::edit_preserve::SourceImage;
 use strassen_media::fit::SizeRule;
 use strassen_media::image::{WEBP_VP8L_MAX_DIMENSION, composite_rgba8_over_white, rgb8_to_rgba8};
 use strassen_media::resize::{RoundingMode, resize_bicubic_rgb8, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
-    ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, concat_optional_tensors,
-    decoded_host_tensor_to_rgba8, enter_text_encode_stage, finish_rgba8_webp_output,
-    prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
-    validate_text_hidden_seq,
+    ImageDitEditFinish, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING,
+    concat_optional_tensors, decoded_host_tensor_to_rgba8, encode_image_dit_prompt,
+    finish_image_dit_edit_rgba8, finish_rgba8_webp_output, prepare_staged_image_references,
+    reference_conditioned_torch_cpu_noise, resolve_dense_attention_with_outliers,
 };
 use strassen_model::geometry::{
     aspect_pair_u32, resolve_image_overrides, validate_megapixels, validated_edit_frame,
@@ -46,11 +43,10 @@ use strassen_model::prepare::{
 use strassen_model::staged_media::order_edit_reference;
 use strassen_model::{
     BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints, ImageDitPrepareSummary,
-    ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
-    TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
-    active_primary_edit_frame, apply_in_place_edit_snapback_rgba8, image_dit_package,
-    load_full_res_edit_snapback_source, resolve_prepared_or, should_apply_in_place_edit_snapback,
-    vae_slot_mount,
+    ModelError, OUTLIER_QK_LAYERS_RESOURCE_KEY, PrepareMeta, StepCheckpointReader,
+    StepCheckpointWriter, TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage,
+    TypedPrepareCtx, active_primary_edit_frame, catalog_edit_frame, detect_outlier_qk_norm_layers,
+    image_dit_package, resolve_prepared_or, vae_slot_mount,
 };
 
 use crate::config::{
@@ -73,7 +69,6 @@ use crate::model::{
 const DIT_SLOT: &str = "model";
 const VAE_SLOT: &str = "vae";
 const TE_SLOT: &str = "text_encoder";
-const IDEOGRAM46_OUTLIER_QK_LAYERS_RESOURCE_KEY: &str = "ideogram_4_6.outlier_qk_layers";
 const IDEOGRAM46_CHECKPOINT_KIND: &str = "ideogram-4-6";
 const IDEOGRAM46_I2I_NOISE_DOMAIN: &str = "ideogram-4-6.i2i-noise-stream/1:";
 
@@ -192,13 +187,16 @@ async fn encode_ideogram_prompt<'r>(
         .with_special(false, true)
         .with_max_tokens(IDEOGRAM46_MAX_TEXT_TOKENS as u32)
         .with_overflow(Overflow::Fail);
-    let encoded = req.reusable().encode_text(TE_SLOT, &te_spec).await?;
-    let seq = validate_text_hidden_seq(
-        &encoded.hidden,
+    let (encoded, seq) = encode_image_dit_prompt(
+        req,
+        TE_SLOT,
+        &te_spec,
         expected_dim,
         Some(IDEOGRAM46_MAX_TEXT_TOKENS),
+        true,
         "ideogram_4_6::encode_prompt",
-    )?;
+    )
+    .await?;
     let hidden_bf16 = if encoded.hidden.dtype() == DType::Bf16 {
         encoded.hidden
     } else {
@@ -265,43 +263,6 @@ fn stretched_rgba8(rgba: &[u8], from: (u32, u32), to: (u32, u32)) -> Result<Vec<
         detail: e.to_string(),
     })?;
     Ok(rgb8_to_rgba8(&rgb))
-}
-
-/// Inspect `layers.{i}.attention.{norm_q,norm_k}.weight` via
-/// [`CheckpointWeightStore::read_f32`] and [`strassen::adapter::has_outlier_key_gain`] to find
-/// every transformer block whose Q or K RMSNorm gain carries an outlier channel
-/// (`max(|w|) >= KEY_GAIN_CREST * rms(w)`), always including block `0` (matching
-/// `qwen-image-2` / `minimax-h3` `Int8Mma` protection at `head_dim = 256`).
-pub fn detect_ideogram46_outlier_qk_layers(
-    store: &CheckpointWeightStore,
-    slot: &str,
-    num_layers: usize,
-) -> Vec<usize> {
-    let mut layers = Vec::new();
-    if num_layers > 0 {
-        layers.push(0);
-    }
-    for i in 1..num_layers {
-        let is_outlier = ["norm_q", "norm_k"].iter().any(|norm| {
-            let key = format!("layers.{i}.attention.{norm}.weight");
-            store
-                .read_f32(slot, &key)
-                .ok()
-                .is_some_and(|vals| has_outlier_key_gain(&vals))
-        });
-        if is_outlier {
-            layers.push(i);
-        }
-    }
-    layers
-}
-
-fn resolve_ideogram46_attention(req: &Request<'_>) -> DenseAttention {
-    let base = req.dense_attention();
-    match req.host_resource::<Vec<usize>>(IDEOGRAM46_OUTLIER_QK_LAYERS_RESOURCE_KEY) {
-        Some(layers) => base.with_outlier_layers(layers.iter().copied()),
-        None => base,
-    }
 }
 
 // ============================================================================
@@ -440,7 +401,7 @@ async fn run_ideogram_entrypoint<'r>(
 ) -> Result<Image> {
     let cfg: Ideogram46Config = req.config(DIT_SLOT)?;
     let vae_cfg: AutoencoderKlConfig = req.config(VAE_SLOT)?;
-    let attention = resolve_ideogram46_attention(req);
+    let attention = resolve_dense_attention_with_outliers(req);
 
     let (eff_w, eff_h) = (layout.common.width, layout.common.height);
     if eff_w == 0
@@ -520,7 +481,6 @@ async fn run_ideogram_entrypoint<'r>(
             )
         } else {
             // 1. Prompt encoding via native Qwen3-VL-8B-Instruct 13-layer `LayerPack::Interleaved`.
-            let _ = enter_text_encode_stage(req, TE_SLOT);
             let (llm_bf16, num_text) = encode_ideogram_prompt(
                 req,
                 &layout.common.effective_prompt,
@@ -710,56 +670,29 @@ async fn run_ideogram_entrypoint<'r>(
         eff_h,
         "ideogram_4_6::decode",
     )?;
-    let mut rgba_full = stretched_rgba8(&decoded, (eff_w, eff_h), layout.output)?;
+    let rgba_full = stretched_rgba8(&decoded, (eff_w, eff_h), layout.output)?;
     let (eff_w, eff_h) = layout.output;
 
     // 7. Post-decode edit preservation / Snapback:
     //    - Workflow (1) pure outpaint: crisp feathered `paste_original_rgba8`
     //    - In-place edit / pure crop (`<edit:name>`): `cr-667` drift-less localized edit snapback
     //    - Workflow (2) Edit + Canvas Expansion / plain multi-ref / T2I: raw output
-    let interior_preserve_post = has_references
-        && is_pure_outpaint(
-            layout.common.edit_frame,
-            &layout.common.effective_prompt,
+    let (rgba_out, eff_w, eff_h) = finish_image_dit_edit_rgba8(
+        req,
+        rgba_full,
+        eff_w,
+        eff_h,
+        ImageDitEditFinish::for_layout(
+            &layout.common,
+            outpaint_mask.as_deref(),
+            raw_edit_source.as_ref(),
             layout.common.references.len(),
-        );
-    let rgba_out = if let (Some(mask), Some(canvas), Some(frame), Some(source)) = (
-        &outpaint_mask,
-        &raw_edit_source,
-        &layout.common.edit_frame,
-        layout.common.references.first(),
-    ) {
-        let paste = outpaint_paste_allowed(
-            Some(mask),
-            frame,
-            source.src_width,
-            source.src_height,
-            eff_w,
-            eff_h,
-        );
-        if paste {
-            paste_original_rgba8(&mut rgba_full, canvas, mask, true)
-                .map_err(|e| AuthorError::InvalidOp { op: "ideogram_4_6::paste_original".into(), detail: e.to_string() })?;
-        }
-        rgba_full
-    } else if should_apply_in_place_edit_snapback(
-        layout.common.has_edit_target,
-        false,
-        interior_preserve_post,
-        layout.common.edit_frame,
-        has_references,
-    ) {
-        let src = load_full_res_edit_snapback_source(
-            req,
-            &layout.common.references[0].artifact_id,
-            layout.common.edit_frame,
-            "ideogram_4_6::edit_snapback",
-        )
-        .await?;
-        apply_in_place_edit_snapback_rgba8(&src, rgba_full, eff_w, eff_h, "ideogram-4-6")?
-    } else {
-        rgba_full
-    };
+            (eff_w, eff_h),
+            OutpaintBlendMode::PixelPaste,
+            "ideogram-4-6",
+        ),
+    )
+    .await?;
 
     req.set_output_meta("steps", serde_json::json!(layout.common.steps));
     req.set_output_meta("guidance", serde_json::json!(default_guidance()));
@@ -769,10 +702,6 @@ async fn run_ideogram_entrypoint<'r>(
 // ============================================================================
 // Pure-Rust Typed Preparation & Declarative `TypedEntrypointPackage` (0 Raw JSON!)
 // ============================================================================
-
-fn catalog_edit_frame(f: &CatalogEditFrame) -> EditFrame {
-    EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior)
-}
 
 fn generate_request(i: &GenerateInput) -> ImageDitRequestInput {
     let mut request = ImageDitRequestInput::for_prompt(
@@ -1071,7 +1000,15 @@ fn ideogram46_custom_mounts() -> CustomSlotMountFn {
             .get(DIT_SLOT)
             .and_then(|v| serde_json::from_value::<Ideogram46Config>(v.clone()).ok())
             .map_or_else(|| Ideogram46Config::dev().num_layers, |c| c.num_layers);
-        let outlier_layers = detect_ideogram46_outlier_qk_layers(store, DIT_SLOT, num_layers);
+        let outlier_layers = detect_outlier_qk_norm_layers(
+            store,
+            DIT_SLOT,
+            "layers",
+            "attention",
+            num_layers,
+            &["norm_q", "norm_k"],
+            true,
+        );
         if outlier_layers.len() > 1 {
             tracing::info!(
                 ?outlier_layers,
@@ -1079,7 +1016,7 @@ fn ideogram46_custom_mounts() -> CustomSlotMountFn {
             );
         }
         resources.insert(
-            IDEOGRAM46_OUTLIER_QK_LAYERS_RESOURCE_KEY.to_owned(),
+            OUTLIER_QK_LAYERS_RESOURCE_KEY.to_owned(),
             Arc::new(outlier_layers),
         );
         Ok(())
@@ -1119,6 +1056,8 @@ mod tests {
     use super::*;
     use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs};
     use serde_json::json;
+    use strassen::author::CheckpointWeightStore;
+    use strassen_model::should_apply_in_place_edit_snapback;
 
     fn staged_item(id: &str, path: std::path::PathBuf, sha: &str, w: u32, h: u32) -> ResolvedStagedMedia {
         let mut item = ResolvedStagedMedia::from_path(id, MediaKind::Image, path);
@@ -1483,7 +1422,15 @@ mod tests {
                 )
                 .unwrap();
         }
-        let detected = detect_ideogram46_outlier_qk_layers(&store, DIT_SLOT, 6);
+        let detected = detect_outlier_qk_norm_layers(
+            &store,
+            DIT_SLOT,
+            "layers",
+            "attention",
+            6,
+            &["norm_q", "norm_k"],
+            true,
+        );
         assert_eq!(detected, vec![0, 2, 4]);
     }
 }

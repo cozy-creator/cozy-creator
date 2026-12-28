@@ -182,13 +182,24 @@ pub(crate) fn listing(store: &Store, drive: Option<&Arc<Machine>>) -> Listing {
             return last_used(root, was, listing.clone());
         }
     }
-    let listing = list(store, &ro, &now, drive).unwrap_or_else(|error| {
+    let listing = list(Some(store), &ro, &now, drive).unwrap_or_else(|error| {
         tracing::warn!("held models unreadable: {error}");
         Listing::default()
     });
     let shown = last_used(root, &now, listing.clone());
     *last = Some((root.into(), now, stamp, listing));
     shown
+}
+
+/// The models in the store at `root`, only read, for a computer whose machine doesn't run: which parts of a partial one are here isn't
+/// said (cl-1857).
+pub fn held_models(root: &Path) -> Vec<v1::Model> {
+    let read = || -> io::Result<Listing> {
+        let ro = ReadOnlyStore::open(root).map_err(storage::io_error)?;
+        let seen = seen(&ro)?;
+        Ok(last_used(root, &seen, list(None, &ro, &seen, None)?))
+    };
+    read().map_or_else(|error| { tracing::warn!("held models unreadable: {error}"); vec![] }, |listing| listing.models)
 }
 
 fn ro_holds(ro: &ReadOnlyStore, obj: &ObjectRef) -> bool {
@@ -216,7 +227,7 @@ fn seen(ro: &ReadOnlyStore) -> std::io::Result<Seen> {
     Ok(seen)
 }
 
-fn list(store: &Store, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&Arc<Machine>>) -> std::io::Result<Listing> {
+fn list(store: Option<&Store>, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&Arc<Machine>>) -> std::io::Result<Listing> {
     let mut closures: BTreeMap<&str, Vec<ObjectRef>> = BTreeMap::new();
     let mut holders: HashMap<ObjectRef, usize> = HashMap::new();
     let mut models: Vec<v1::Model> = vec![];
@@ -230,7 +241,7 @@ fn list(store: &Store, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&Arc<Machi
         let (complete, held_bytes) = (absent.is_empty(), held.iter().map(|o| o.length).sum());
         let near = |absent: &[ObjectRef]| drive.filter(|_| !absent.is_empty()).map_or(0, |drive| drive.near(absent));
         let drive_bytes = near(&absent);
-        let components = parsed.as_ref().filter(|_| !complete).map_or(vec![], |parsed| {
+        let components = store.zip(parsed.as_ref()).filter(|_| !complete).map_or(vec![], |(store, parsed)| {
             let files = storage::repo_files_of_id(store, &tree.id(), header);
             parsed.components().iter().map(|component| {
                 let chunks = storage::chunks_with_tables(store, &header.sha256, parsed, files.as_ref(), std::slice::from_ref(&component.name)).objects;

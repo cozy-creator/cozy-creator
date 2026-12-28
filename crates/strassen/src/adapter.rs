@@ -1047,7 +1047,8 @@ impl AttentionPolicy {
     /// - When pinning a sparse backend (`BlockSparseInt8Mma | BlockSparseInt8Fp8Wgmma | BlockSparseFp8Tcgen05`),
     ///   preserves the hybrid dense warmup schedule (`dense_first_steps` / `dense_last_steps`).
     /// - When pinning a non-sparse dense backend, clears `dense_first_steps` and `dense_last_steps`
-    ///   to `0` so explicit dense pins NEVER flip backends mid-denoise.
+    ///   to `0` and sets `dense_step_backend = backend` so explicit dense pins NEVER flip backends
+    ///   mid-denoise or fall back to a stale lossy `dense_step_backend`.
     /// - When pinning a 16-bit lossless backend (`Auto`, `Cudnn`, `FlashAttention`, `Fp16Accum`),
     ///   also sets `exact_backend = backend` so exact/outlier layers honor the explicit pin, while
     ///   lossy pins preserve `exact_backend` so exact layers are never quantized.
@@ -1059,6 +1060,7 @@ impl AttentionPolicy {
         if !backend.is_sparse() {
             self.dense_first_steps = 0;
             self.dense_last_steps = 0;
+            self.dense_step_backend = backend;
         }
         if !backend.is_lossy() {
             self.exact_backend = backend;
@@ -4359,6 +4361,7 @@ mod tests {
                 .unwrap();
             assert_eq!(pinned.dense_first_steps, 0, "dense pin {dense_pin:?} must clear dense_first_steps");
             assert_eq!(pinned.dense_last_steps, 0, "dense pin {dense_pin:?} must clear dense_last_steps");
+            assert_eq!(pinned.dense_step_backend, dense_pin, "dense pin {dense_pin:?} must update dense_step_backend");
             assert_eq!(pinned.min_seq_len, 0, "dense pin {dense_pin:?} must clear min_seq_len");
             for step in 0..8 {
                 assert_eq!(

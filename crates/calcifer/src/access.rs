@@ -117,14 +117,55 @@ struct ReleaseRead {
     checkpoints: Vec<String>,
 }
 
+/// The models `spec` names, those of its warm set too.
+fn choices(spec: &v1::RunSpec) -> impl Iterator<Item = &v1::ModelChoice> {
+    let warm = spec.set.iter().flat_map(|set| &set.items).flat_map(|item| &item.models);
+    spec.models.iter().chain(warm)
+}
+
+/// The words in `value` that may name a model or a LoRA, as a call takes them from its request: `[slot=]<ref>[:components][,strength]`.
+/// Words with a space in them are text.
+fn references(value: &serde_json::Value, found: &mut Vec<String>) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            let slot = |name: &str| name.trim().bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+            let text = text.split_once('=').filter(|(name, _)| slot(name)).map_or(text, |(_, rest)| rest.trim());
+            let text = text.rsplit_once(',').filter(|(_, strength)| strength.trim().parse::<f64>().is_ok()).map_or(text, |(rest, _)| rest.trim());
+            if !text.contains(char::is_whitespace) {
+                found.push(::api::model_ref::components(text).0.to_owned());
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| references(item, found)),
+        Value::Object(fields) => fields.values().for_each(|field| references(field, found)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Of `tokens`, those of the sites that `spec` names a model or a LoRA at, in its choices or its request (a rewrite's `checkpoint`
+/// and `loras`). None: it names none there.
+fn for_its_sources(tokens: &v1::ProviderAccess, spec: &v1::RunSpec) -> Option<v1::ProviderAccess> {
+    use tensorfs::hf_remote::{Spec, parse};
+    let mut given = v1::ProviderAccess::default();
+    let mut asked = vec![];
+    if let Some(request) = spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()) {
+        references(&request, &mut asked);
+    }
+    let sources = choices(spec).flat_map(|choice| std::iter::once(&choice.source).chain(choice.adapters.iter().map(|adapter| &adapter.source)));
+    for source in sources.chain(&asked) {
+        match parse(source) {
+            Ok(Spec::Hf { .. } | Spec::HfDataset { .. }) => given.huggingface.clone_from(&tokens.huggingface),
+            Ok(Spec::Civitai { .. }) => given.civitai.clone_from(&tokens.civitai),
+            Ok(Spec::Url(_) | Spec::Local(_)) | Err(_) => {}
+        }
+    }
+    (given != v1::ProviderAccess::default()).then_some(given)
+}
+
 impl Needs {
     fn add(&mut self, spec: &v1::RunSpec) {
-        let warm = spec
-            .set
-            .iter()
-            .flat_map(|set| &set.items)
-            .flat_map(|item| &item.models);
-        for choice in spec.models.iter().chain(warm) {
+        for choice in choices(spec) {
             self.named_release(
                 &choice.model,
                 &choice.release,
@@ -274,9 +315,9 @@ enum CapabilityTarget {
 impl Machines {
     /// The Hub access and provider tokens the send of `run` as `spec` carries.
     pub(crate) async fn access(&self, run: &RunRow, spec: &v1::RunSpec) -> Result<Access, Denied> {
-        // The tokens are this account's own: only its own machines are given them.
+        // The tokens are this account's own: only its own machines are given them, and only with a run that fetches from their sites.
         let own = run.machine.as_deref().is_some_and(|machine| matches!(self.capability_target(machine), CapabilityTarget::Own));
-        let providers = self.providers.clone().filter(|_| own);
+        let providers = self.providers.as_ref().filter(|_| own).and_then(|tokens| for_its_sources(tokens, spec));
         let origin = match &run.hub {
             Some(hub) => Some(self.hubs.resolve(hub).await),
             None => None,
@@ -657,7 +698,7 @@ mod provider_tests {
     use ::api::calcifer::{Kind as RunKind, MachineKind, MachineState};
 
     #[tokio::test]
-    async fn provider_tokens_go_to_the_accounts_own_machines_alone() {
+    async fn credentials_go_only_with_the_runs_that_need_them() {
         let dir = tempfile::tempdir().unwrap();
         let home = platform::paths::Home::under(dir.path());
         home.open().unwrap();
@@ -674,13 +715,43 @@ mod provider_tests {
                 })
                 .unwrap();
         }
-        // A run on no machine yet is given none.
-        for (at, (machine, given)) in [(Some("rented"), true), (Some("friend"), false), (None, false)].into_iter().enumerate() {
+        let model = |source: &str| v1::RunSpec { models: vec![v1::ModelChoice { source: source.into(), ..Default::default() }], ..Default::default() };
+        let adapters = |sources: &[&str]| {
+            let adapters = sources.iter().map(|source| v1::Adapter { source: (*source).into(), ..Default::default() }).collect();
+            v1::RunSpec { models: vec![v1::ModelChoice { model: "author/model".into(), release: "1.0".into(), adapters, ..Default::default() }], ..Default::default() }
+        };
+        let warm = |spec: v1::RunSpec| {
+            let set = v1::WarmSet { items: vec![v1::WarmItem { models: spec.models, ..Default::default() }] };
+            v1::RunSpec { kind: v1::RunKind::Warm, set: Some(set), ..Default::default() }
+        };
+        let request = |payload: serde_json::Value| v1::RunSpec { payload: Some(v1::Json::parse(payload.to_string()).unwrap()), ..Default::default() };
+        let (hf, civitai) = (("hf_test", ""), ("", "civitai_test"));
+        for (at, (machine, spec, given)) in [
+            (Some("rented"), v1::RunSpec::default(), None),
+            (Some("rented"), adapters(&[]), None),
+            (Some("rented"), model("https://example.com/huggingface.co/a.safetensors"), None),
+            (Some("rented"), model("object://sha256:00/a.safetensors"), None),
+            (Some("rented"), model("hf://author/gated"), Some(hf)),
+            (Some("rented"), model("https://huggingface.co/author/gated"), Some(hf)),
+            (Some("rented"), adapters(&["civitai://123"]), Some(civitai)),
+            (Some("rented"), adapters(&["hf://author/gated/a.safetensors", "civitai://123"]), Some(("hf_test", "civitai_test"))),
+            (Some("rented"), warm(adapters(&["civitai://123"])), Some(civitai)),
+            (Some("rented"), request(json!({"prompt": "a fox", "checkpoint": "hf://author/gated"})), Some(hf)),
+            (Some("rented"), request(json!({"prompt": "a fox", "checkpoint": "civitai://123:text_encoder"})), Some(civitai)),
+            (Some("rented"), request(json!({"prompt": "a fox", "loras": ["author/lora@1.0", "model=civitai://123,0.8"]})), Some(civitai)),
+            (Some("rented"), request(json!({"prompt": "a fox", "loras": ["hf://author/gated/a.safetensors, 0.5"]})), Some(hf)),
+            (Some("rented"), request(json!({"prompt": "a poster that says https://huggingface.co/author/gated", "checkpoint": "author/model@1.0"})), None),
+            (Some("rented"), request(json!({"prompt": {"text": "hf://author/gated in neon", "references": []}, "seed": 7})), None),
+            (Some("friend"), request(json!({"checkpoint": "hf://author/gated"})), None),
+            (Some("friend"), model("hf://author/gated"), None),
+            // On no machine yet.
+            (None, model("hf://author/gated"), None),
+        ].into_iter().enumerate() {
             let key = format!("providers-{at}");
             let (mut run, _) = store
                 .submit(&key, &key, NewRun {
                     project: None, id: ::api::ids::RunId::mint([at as u8 + 1; 12]), kind: RunKind::Call, target: "qwen4/ask".into(),
-                    hub: None, machine: machine.map(str::to_owned), pinned: false, spec: v1::RunSpec::default(),
+                    hub: None, machine: machine.map(str::to_owned), pinned: false, spec: spec.clone(),
                     out_dir: dir.path().to_owned(), warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![],
                     batch: String::new(), job: None, task: Task::None,
                 })
@@ -688,7 +759,8 @@ mod provider_tests {
             // Tokens an earlier send left in the request don't travel either.
             run.spec.providers = Some(v1::ProviderAccess::default());
             let sent = calcifer.sent_spec(&run, "").await.unwrap_or_else(|_| panic!("{machine:?}: denied"));
-            assert_eq!(sent.providers.is_some(), given, "{machine:?}");
+            let sent = sent.providers.as_ref().map(|sent| (sent.huggingface.as_str(), sent.civitai.as_str()));
+            assert_eq!(sent, given, "{machine:?}: {:?} {:?}", spec.models, spec.payload);
         }
     }
 }

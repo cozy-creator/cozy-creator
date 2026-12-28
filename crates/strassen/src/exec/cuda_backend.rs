@@ -1613,6 +1613,12 @@ pub struct LiveExecBackend {
     /// Whether layers are streamed for now whose experts are to come back.
     #[cfg(feature = "cuda")]
     pub(crate) experts_streamed: bool,
+    /// Whether experts that get slots are read from the model's file from then on, and not page-locked in RAM.
+    #[cfg(feature = "cuda")]
+    pub(crate) experts_in_file: bool,
+    /// How they come from there, while some have slots.
+    #[cfg(feature = "cuda")]
+    expert_file_way: Option<Arc<experts::FileWay>>,
     /// [`Self::uncounted_bytes`] without a card.
     #[cfg(test)]
     pub(crate) uncounted: u64,
@@ -1775,6 +1781,10 @@ impl LiveExecBackend {
             refused_beside: None,
             #[cfg(feature = "cuda")]
             experts_streamed: false,
+            #[cfg(feature = "cuda")]
+            experts_in_file: false,
+            #[cfg(feature = "cuda")]
+            expert_file_way: None,
             #[cfg(test)]
             uncounted: 0,
             engine,
@@ -2200,6 +2210,17 @@ impl LiveExecBackend {
         false
     }
 
+    /// Whether the experts of `layers` can be read from the model's file, step by step. Not on Windows, where nobody has tried what becomes
+    /// of a card whose stream waits for a disk.
+    pub(crate) fn can_read_experts(&self, layers: &[ExpertLayer]) -> bool {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if self.engine.is_cuda() {
+            return self.experts_are_in_files(layers);
+        }
+        let _ = layers;
+        false
+    }
+
     /// Whether the experts of `layers` can be page-locked.
     pub(crate) fn has_ram_for_experts(&self, layers: &[ExpertLayer]) -> bool {
         #[cfg(feature = "cuda")]
@@ -2287,7 +2308,7 @@ impl LiveExecBackend {
     pub fn keeps_experts_in_ram(&self) -> bool {
         #[cfg(feature = "cuda")]
         if let Some(state) = &self.cuda_state {
-            return !state.experts_in_ram.is_empty() || experts::has_slots(&state.pinned);
+            return experts::in_ram(state).next().is_some();
         }
         false
     }
@@ -11449,6 +11470,7 @@ impl LiveExecBackend {
             state.warm_graph_fast_paths.clear();
             self.stats.resident_pinned_bytes = state.pinned.total_bytes();
             self.stats.captured_graph_count = state.captured_plans.len() as u64;
+            self.leave_file_way();
         }
         (count, freed)
     }
@@ -13887,7 +13909,12 @@ impl LiveExecBackend {
         rooms.retain(|k, _| required_pinned.contains_key(k) && !state.pinned.contains_key(k));
         let in_ram = &mut state.experts_in_ram;
         let unread = rooms.values().filter(|(_, weights, _)| !in_ram.contains_key(&weights.up_proj.scoped_cache_key()));
-        experts::room_in_ram(unread.map(|(slots, _, experts)| slots.stride as usize * experts).sum())?;
+        // It went with the last slots, if the model had to leave the card in between.
+        let stride = rooms.values().map(|(slots, ..)| slots.stride as usize).max().filter(|_| self.experts_in_file);
+        let file_way = stride.map(|stride| experts::FileWay::of(&mut self.expert_file_way, cuda, stride)).transpose()?;
+        if file_way.is_none() {
+            experts::room_in_ram(unread.map(|(slots, _, experts)| slots.stride as usize * experts).sum())?;
+        }
         let mut missing_keys: Vec<(WeightKey, u64)> = required_pinned
             .iter()
             .filter(|(k, _)| {
@@ -14227,7 +14254,7 @@ impl LiveExecBackend {
                 let layer = weights.up_proj.scoped_cache_key();
                 let all = match in_ram.get(&layer) {
                     Some(all) => Arc::clone(all),
-                    None => Arc::new(experts::read(cuda, slots, weights, experts, load)?),
+                    None => Arc::new(experts::read(cuda, slots, weights, experts, file_way, load)?),
                 };
                 signs.give();
                 // They stay in RAM if there is no room for the slots.
@@ -22994,9 +23021,7 @@ fn launch_cuda_moe_packed_ggml(
             let mut table = slots.table(stream)?;
             let (mut up_tiles, mut dn_tiles) = (Vec::new(), Vec::new());
             for wave in table.waves(&picked) {
-                for (expert, slot) in table.place(&wave) {
-                    slots.copy(expert, slot, stream)?;
-                }
+                slots.copy(cuda, &table.place(&wave), stream)?;
                 let up = Some((&table, wave.as_slice(), &mut up_tiles));
                 launch_mmq(up_w, up_wt, Some(gate_w), x_f32, mid_a_f32, hidden, in_features, 1, up)?;
                 let dn = Some((&table, wave.as_slice(), &mut dn_tiles));

@@ -26,7 +26,7 @@ use platform::{
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 
-pub use crate::reclaim::share;
+pub use crate::{held_models::held_models, reclaim::share};
 use crate::{
     api::{
         auth::VerifiedActor,
@@ -163,6 +163,11 @@ pub struct LocalBootOptions {
     pub on_restart: Option<Arc<dyn Fn(i32) + Send + Sync>>,
     /// Optional callback invoked when the local machine's idle clock expires and it stops itself.
     pub on_idle_stop: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Where the store of this computer's machine is, whether it runs or not.
+pub fn local_store(home: &Home, config: &::api::config::Config) -> io::Result<PathBuf> {
+    Ok(crate::config::for_local(home, config)?.grant.layout.store)
 }
 
 /// Single daemon-owned TensorFS [`tensorfs::store::StoreWriter`] handle shared with Calcifer.
