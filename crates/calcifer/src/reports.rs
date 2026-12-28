@@ -286,7 +286,7 @@ fn report(row: &RunRow, outcome: &v1::Outcome, frame: Option<&v1::StatusFrame>) 
     let software = &measured["software"];
     let construction = &measured["execution"]["construction"];
     let warm = warm(row, &measured);
-    let took = row.started_at_ms.and_then(|started| Took::of("", "", started, outcome.execution_ms, outcome.measurements.as_ref()?.get(), None));
+    let took = row.started_at_ms.and_then(|started| Took::of("", started, outcome, None));
     let steps = took.as_ref().and_then(|took| {
         let main = took.stages.iter().filter_map(|stage| stage.steps.map(|steps| (stage.ms, steps))).max_by(|a, b| a.0.total_cmp(&b.0));
         main.map(|(_, steps)| steps)
