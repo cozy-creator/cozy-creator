@@ -184,7 +184,7 @@ async fn remove_background(
         resize_bilinear_planes_f32(&raw_alpha, 1, s, s, ih as usize, iw as usize)
             .map_err(media_author_err)?;
     let alpha =
-        AlphaMatte::from_f32(iw as usize, ih as usize, resized_alpha).map_err(media_author_err)?;
+        AlphaMatte::from_f32(iw as usize, ih as usize, &resized_alpha).map_err(media_author_err)?;
 
     if req.tap_enabled() {
         let alpha_f32: Vec<f32> = alpha.alpha_u8.iter().map(|&a| f32::from(a) / 255.0).collect();
