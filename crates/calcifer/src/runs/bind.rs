@@ -394,7 +394,7 @@ impl Binder<'_> {
                 return Err(usage("reference_file_missing", format!("references: {name}'s {kind}, {text}, isn't a file sent with this run or one Cozy has."))
                     .remedy("A relative path in an --input file starts at that file's folder; one on the command line starts at the working directory."));
             };
-            own.push((crate::project::Inline { name: name.to_owned(), kind: kind.to_owned(), file: digest.to_string() }, path));
+            own.push((crate::project::Inline { name: name.to_owned(), kind: kind.to_owned(), file: digest.to_string(), ..Default::default() }, path));
         }
         Ok(own)
     }

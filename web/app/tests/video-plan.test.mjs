@@ -312,5 +312,109 @@ describe("videoPlan: sourceFrames, initialPlan, validPlan, and splitAt", () => {
 
     // Rejects invalid ContinuityLedger version
     assert.equal(validPlanV2({ ...valid, continuity: { ...valid.continuity, version: 2 } }), false)
+
+    // Parity with Rust & JSON Schema: exact ID dedupe (`red_lamp` + `red-lamp` both allowed),
+    // empty `name` allowed, slug regex enforced, entity kind/origin + state_log fields + deltas <= 12,
+    // AnchorTime::Auto `from_s < until_s`, and ShotAnchor.key forbids `<` / `>` / `\n`.
+    assert.equal(
+      validPlanV2({
+        ...valid,
+        continuity: {
+          ...valid.continuity,
+          setting: {
+            location: "Bar",
+            props: [
+              { id: "red_lamp", name: "", position: "left", state: "lit" },
+              { id: "red-lamp", name: "Second lamp", position: "right", state: "off" },
+            ],
+          },
+          entities: [
+            { id: "hero_1", name: "", kind: "character", origin: { kind: "planned" } },
+            { id: "hero-1", name: "Double", kind: "character", origin: { kind: "user_referenced", mention: "<Hero>" } },
+          ],
+        },
+      }),
+      true,
+    )
+    // Rejects uppercase/bad slug IDs
+    assert.equal(
+      validPlanV2({
+        ...valid,
+        continuity: {
+          ...valid.continuity,
+          entities: [{ id: "BadSlug!", name: "Elena", kind: "character", origin: { kind: "planned" } }],
+        },
+      }),
+      false,
+    )
+    // Rejects invalid entity kind or origin
+    assert.equal(
+      validPlanV2({
+        ...valid,
+        continuity: {
+          ...valid.continuity,
+          entities: [{ id: "elena", name: "Elena", kind: "vehicle", origin: { kind: "planned" } }],
+        },
+      }),
+      false,
+    )
+    assert.equal(
+      validPlanV2({
+        ...valid,
+        continuity: {
+          ...valid.continuity,
+          entities: [{ id: "elena", name: "Elena", kind: "character", origin: { kind: "invented_in_shot", shot_id: "shot_1" } }],
+        },
+      }),
+      false,
+    )
+    // Rejects state_log missing required fields or >12 deltas
+    assert.equal(
+      validPlanV2({
+        ...valid,
+        continuity: {
+          ...valid.continuity,
+          state_log: [{ shot_id: "shot_1", summary: "missing take_id/observed_at_ms/source" }],
+        },
+      }),
+      false,
+    )
+    assert.equal(
+      validPlanV2({
+        ...valid,
+        continuity: {
+          ...valid.continuity,
+          state_log: [{ ...valid.continuity.state_log[0], deltas: Array.from({ length: 13 }, (_, i) => `d${i}`) }],
+        },
+      }),
+      false,
+    )
+    // Rejects AnchorTime::Auto with from_s >= until_s and ShotAnchor.key with angle brackets
+    assert.equal(
+      validPlanV2({
+        ...valid,
+        shots: [
+          valid.shots[0],
+          {
+            ...valid.shots[1],
+            refs: [{ ...valid.shots[1].refs[0], at: { kind: "auto", from_s: 4.0, until_s: 2.0 } }],
+          },
+        ],
+      }),
+      false,
+    )
+    assert.equal(
+      validPlanV2({
+        ...valid,
+        shots: [
+          valid.shots[0],
+          {
+            ...valid.shots[1],
+            refs: [{ ...valid.shots[1].refs[0], key: "<elena>" }],
+          },
+        ],
+      }),
+      false,
+    )
   })
 })

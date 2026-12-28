@@ -192,8 +192,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
                 json!({
                     "name": {"type": "string", "description": "Video node name holding the timeline (optional when chatting inside the video node itself)"},
                     "shot_id": {"type": "string", "description": "ID of the shot in this video timeline to render"},
-                    "wait": {"type": "boolean", "description": "Wait for the GPU render to complete before returning (default: true)"},
-                    "include_upstream": {"type": "boolean", "description": "If upstream DAG dependencies are unrendered, render them in topological order first (default: false)"},
+                    "include_upstream": {"type": "boolean", "description": "If upstream DAG dependencies are unrendered or stale, render them in topological order first (default: false)"},
                 }),
                 &["shot_id"],
             ),
@@ -311,9 +310,27 @@ pub(super) fn theirs(tools: &mut Value) -> Vec<Value> {
 /// app has another of by that name. When no person asked (`asked`), it never has to call something, or it would never end.
 pub(super) fn offered(payload: &mut Map<String, Value>, accepts: &BTreeSet<String>, asked: bool) -> BTreeSet<String> {
     let calls = accepts.contains(FIELD);
+    let offered_ours = if calls {
+        let mut tools = payload.remove(FIELD).filter(Value::is_object).unwrap_or_else(|| json!({}));
+        let theirs = theirs(&mut tools);
+        let ours: Vec<&Function> = FUNCTIONS.iter().filter(|function| theirs.iter().all(|other| other["name"] != function.name)).collect();
+        let written = ours.iter().map(|Function { name, description, parameters, .. }| json!({"name": name, "description": description, "parameters": parameters}));
+        tools["functions"] = written.chain(theirs).collect();
+        if !asked && tools["choice"] == "required" {
+            tools["choice"] = json!("auto");
+        }
+        payload.insert(FIELD.into(), tools);
+        ours
+    } else {
+        vec![]
+    };
     if accepts.contains(SYSTEM) {
         let own = payload.get(SYSTEM).and_then(Value::as_str).unwrap_or_default().trim();
-        let director_guide = if calls { director::DIRECTOR_RUBRIC } else { "" };
+        let director_guide = if offered_ours.iter().any(|f| f.name == "render_shot") {
+            director::DIRECTOR_RUBRIC
+        } else {
+            ""
+        };
         let said = [HERE, if calls { ABLE } else { UNABLE }, director_guide, MATERIAL, own]
             .into_iter()
             .filter(|part| !part.is_empty())
@@ -321,19 +338,7 @@ pub(super) fn offered(payload: &mut Map<String, Value>, accepts: &BTreeSet<Strin
             .join("\n\n");
         payload.insert(SYSTEM.into(), said.into());
     }
-    if !calls {
-        return BTreeSet::new();
-    }
-    let mut tools = payload.remove(FIELD).filter(Value::is_object).unwrap_or_else(|| json!({}));
-    let theirs = theirs(&mut tools);
-    let ours: Vec<&Function> = FUNCTIONS.iter().filter(|function| theirs.iter().all(|other| other["name"] != function.name)).collect();
-    let written = ours.iter().map(|Function { name, description, parameters, .. }| json!({"name": name, "description": description, "parameters": parameters}));
-    tools["functions"] = written.chain(theirs).collect();
-    if !asked && tools["choice"] == "required" {
-        tools["choice"] = json!("auto");
-    }
-    payload.insert(FIELD.into(), tools);
-    ours.into_iter().map(|function| function.name.to_owned()).collect()
+    offered_ours.into_iter().map(|function| function.name.to_owned()).collect()
 }
 
 /// What a chat last knew of a box: `whole` but for `fields`, or only `fields`.
@@ -447,6 +452,9 @@ pub(crate) struct Wants {
     /// The boxes it's for, each one's name by its id. Their yes is to these boxes, their no to these names, until they write again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub of: BTreeMap<String, String>,
+    /// Whether agreeing may optionally grant an autonomous video director budget (`cl-1848`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub director_eligible: bool,
 }
 
 enum Then {
@@ -508,7 +516,7 @@ pub(crate) struct Started {
 }
 
 /// Where a call that takes a machine goes: nowhere said, wherever the project's renders do.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Goes {
     pub on: Vec<On>,
     pub gpus: Option<u32>,
@@ -517,6 +525,8 @@ pub(super) struct Goes {
     pub receipt: bool,
     /// `(attempt, max_attempts, session_renders_used, session_renders_budget)` for `render_shot`.
     pub director_meta: Option<(u32, u32, u32, u32)>,
+    /// Pre-dispatch micro-USD estimate reserved in `DirectorBudget` for post-run reconciliation.
+    pub estimated_usd_micros: u64,
 }
 
 /// Said in the transaction a call is done in: whether it's still wanted, and what it came to. An error undoes it all.
@@ -525,6 +535,8 @@ pub(super) struct Kept<'a> {
     pub came: &'a (dyn Fn(Came) -> Result<(), Error> + Send + Sync),
     /// What a render it started answers, in that transaction too.
     pub asked: Option<&'a (dyn Fn(&Asked) + Send + Sync)>,
+    /// Optional actual metered micro-USD reported by a synchronous GPU tool (`extract_subject_anchor`).
+    pub metered_usd: Option<&'a (dyn Fn(u64) + Send + Sync)>,
 }
 
 /// What a call of `name` with `arguments` comes to, nothing of it done yet. An error is its caller's to read.
@@ -668,6 +680,7 @@ impl Doing {
         }
         if let Then::RenderShot { box_name, box_id, shot_id, shots_to_render, timeline_digest_before } = then {
             let (attempt, max_attempts, used, budget) = goes.director_meta.unwrap_or((1, 1, 1, 1));
+            let estimated_usd_micros = goes.estimated_usd_micros;
             let with = |ask: &Ask| {
                 (kept.wanted)()?;
                 if !box_id.is_empty() && !folder.reading_boxes(|now| now.calls(&box_id, &box_name))? {
@@ -688,6 +701,7 @@ impl Doing {
                         max_attempts,
                         session_renders_used: used,
                         session_renders_budget: budget,
+                        estimated_usd_micros,
                     }),
                 }))
             };
@@ -695,12 +709,19 @@ impl Doing {
             runs.gpus = goes.gpus;
             runs.agreed = goes.agreed;
             runs.video_shot = Some(shot_id.clone());
-            let how = Terms { receipt: goes.receipt, whole: true, with: Some(&with), says: kept.asked, ..Terms::default() };
+            let how = Terms {
+                receipt: goes.receipt,
+                whole: true,
+                with: Some(&with),
+                says: kept.asked,
+                scoped_video_shots: Some(&shots_to_render),
+                ..Terms::default()
+            };
             return render_scoped(api, &project.id, runs, how).await.map(drop).map_err(|Refusal(why)| why);
         }
         if let Then::ExtractAnchor { chat_box, params } = then {
             let hub = api.machines.hubs.default_origin();
-            let (extracted_did, _tag) = director::execute_extract_subject_anchor(
+            let (extracted_did, _tag, actual_usd) = director::execute_extract_subject_anchor(
                 api,
                 project,
                 chat_box.as_deref(),
@@ -709,6 +730,9 @@ impl Doing {
                 *params,
             )
             .await?;
+            if let (Some(cb), Some(actual)) = (kept.metered_usd, actual_usd) {
+                cb(actual);
+            }
             return folder.act(|| {
                 (kept.wanted)()?;
                 (kept.came)(Came::Did(extracted_did.clone()))
@@ -846,7 +870,7 @@ pub(super) async fn call(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
         answer.0.renders = Some(asked.clone());
         keyed::answering(StatusCode::OK, &answer.0);
     };
-    let kept = Kept { wanted: &|| Ok(()), came: &came, asked: Some(&asked) };
+    let kept = Kept { wanted: &|| Ok(()), came: &came, asked: Some(&asked), metered_usd: None };
     doing.done(&api, &project, Goes { receipt: true, ..Goes::default() }, kept).await.map_err(Refusal)?;
     let (mut answer, saw) = answer.into_inner().expect("answer lock");
     // The revision its edit left the project at, unless someone has changed that box since.
@@ -1508,7 +1532,7 @@ async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         Some((last, rest)) if !rest.is_empty() => format!("render {} and {last}", rest.join(", ")),
         _ => format!("render {}", each.join("")),
     };
-    let wants = Wants { what, takes: takes.clone(), of: boxes.clone() };
+    let wants = Wants { what, takes: takes.clone(), of: boxes.clone(), director_eligible: false };
     Ok(Doing { did: Did::default(), asks: Some(wants), director_shots: Vec::new(), director_target: None, edit_tag: None, then: Then::Render { names, n, takes, boxes, said } })
 }
 
@@ -1522,7 +1546,7 @@ fn render_shot(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     } else {
         BTreeMap::from([(prep.box_id.clone(), prep.box_name.clone())])
     };
-    let wants = Wants { what: prep.what, takes, of };
+    let wants = Wants { what: prep.what, takes, of, director_eligible: true };
     Ok(Doing {
         did: Did::default(),
         asks: Some(wants),
@@ -1660,6 +1684,7 @@ fn extract_subject_anchor(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> 
         what: format!("extract anchor `{key}` from `{shot_id}` on {box_name}"),
         takes: BTreeMap::from([(box_name.clone(), 1)]),
         of: BTreeMap::new(),
+        director_eligible: false,
     };
     let edit_tag = Some(format!("director:anchor:{shot_id}:{key}"));
     Ok(Doing {

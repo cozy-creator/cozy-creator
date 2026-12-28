@@ -1091,6 +1091,10 @@ pub(crate) struct Take {
     /// Legacy v1 alias for `video_shot`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_span: Option<String>,
+    /// Explicit scoped shot IDs for `render_shot` (`cl-1848`): when non-empty, renders strictly
+    /// these shots (without forcing downstream closure or running full composite assembly).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub video_shots_scope: Vec<String>,
     /// Explicit seed override for this take (`cozy render --seed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,

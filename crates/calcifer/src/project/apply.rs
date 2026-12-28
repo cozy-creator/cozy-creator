@@ -150,7 +150,7 @@ impl Wrote {
 }
 
 /// Node `name` as the file writes it, each of its keys checked.
-fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
+fn wrote(name: &str, value: &Value, prior_timeline: Option<&Value>, told: &mut Told) -> Option<Wrote> {
     let Value::Object(node) = value else {
         told.error(name, "a node is a mapping of its fields: kind, its tool's id, approved…");
         return None;
@@ -191,9 +191,11 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
                 None => told.error(path, format!("kind is image, video, audio, text or edit, not {value}")),
             },
             VIDEO_TIMELINE => {
-                let issues = super::video_timeline::validate_issues(value);
+                let normalized =
+                    super::video_timeline::prune_deleted_shots_against_prior(value, prior_timeline);
+                let issues = super::video_timeline::validate_issues(&normalized);
                 if issues.is_empty() {
-                    wrote.video_timeline = Some(value.clone());
+                    wrote.video_timeline = Some(normalized);
                 } else {
                     for issue in issues {
                         let field_path = if issue.path.is_empty() {
@@ -1879,7 +1881,14 @@ pub(super) async fn worked(api: &Arc<Api>, project: &Arc<Project>, asked: &Apply
     let lock = folder.lock()?;
     let canvas_rows = folder.canvas()?;
     let mut told = Told::default();
-    let wrote: Vec<Wrote> = asked.nodes.iter().filter_map(|(name, value)| wrote(name, value, &mut told)).collect();
+    let wrote: Vec<Wrote> = asked
+        .nodes
+        .iter()
+        .filter_map(|(name, value)| {
+            let prior_tl = written.get(name).and_then(|b| b.get(VIDEO_TIMELINE));
+            wrote(name, value, prior_tl, &mut told)
+        })
+        .collect();
     let bases = bases(&document, &wrote, &mut told);
     // Every tool the file, the boxes now and at their revs name.
     let mut named: Vec<String> = wrote.iter().filter_map(|wrote| Some(wrote.tool.as_ref()?.0.clone())).collect();
@@ -2627,7 +2636,7 @@ mod tests {
 
         let plan_batch = |entries: &[(&str, Value)]| {
             let mut told = Told::default();
-            let parsed: Vec<Wrote> = entries.iter().filter_map(|(name, value)| wrote(name, value, &mut told)).collect();
+            let parsed: Vec<Wrote> = entries.iter().filter_map(|(name, value)| wrote(name, value, None, &mut told)).collect();
             let mut names: BTreeSet<String> = written.boxes.iter().map(|b| name_key(&b.name)).collect();
             let mut canonical_names: HashMap<String, String> = written.boxes.iter().map(|b| (name_key(&b.name), b.name.clone())).collect();
             for (name, _) in entries {
@@ -2731,6 +2740,7 @@ mod tests {
                 "prompt": "a fox",
                 "aspect_ratio": "16:9",
             }),
+            None,
             &mut told,
         );
         assert_eq!(told.errors.len(), 1, "expected 1 consolidated error, got {:?}", told.errors);
@@ -2739,7 +2749,7 @@ mod tests {
         assert_eq!(told.errors[0].next, "cozy explain qwen-image-2/image");
 
         let mut told_multi = Told::default();
-        let _ = wrote("y", &json!({ "foo": 1, "bar": 2, "baz": 3 }), &mut told_multi);
+        let _ = wrote("y", &json!({ "foo": 1, "bar": 2, "baz": 3 }), None, &mut told_multi);
         assert_eq!(told_multi.errors.len(), 1, "expected 1 consolidated error, got {:?}", told_multi.errors);
         assert!(told_multi.errors[0].message.contains("foo"));
         assert!(told_multi.errors[0].message.contains("bar"));

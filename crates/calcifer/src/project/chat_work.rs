@@ -120,7 +120,12 @@ impl Work {
 
     fn now(&self, answer: &str) -> WorkNow {
         let asks = self.waits.as_ref().and_then(|waits| match &waits.what {
-            Waited::Yes { wants: Wants { what, takes, .. }, .. } => Some(WorkAsks { call: waits.call.clone(), what: what.clone(), takes: takes.clone() }),
+            Waited::Yes { wants: Wants { what, takes, director_eligible, .. }, .. } => Some(WorkAsks {
+                call: waits.call.clone(),
+                what: what.clone(),
+                takes: takes.clone(),
+                director_eligible: *director_eligible,
+            }),
             Waited::End(_) => None,
         });
         WorkNow {
@@ -278,19 +283,45 @@ pub(super) async fn step(api: &Arc<Api>, project: &Arc<Project>, answer: &str) -
     if let Some(Waits { call, what }) = &now.work.waits {
         let Waited::End(started) = what else { return Ok(false) };
         let Some(did) = functions::over(project, started)? else { return Ok(false) };
+        let metered_usd = started
+            .director_shot
+            .as_ref()
+            .and_then(|info| director::meter_render_shot_usd_micros(api, project, info));
         project.folder.act(|| {
             functions::forgets(&project.folder, started)?;
-            keep(project, answer, call, did)
+            keep(project, answer, call, did)?;
+            if let (Some(info), Some(actual)) = (&started.director_shot, metered_usd) {
+                project.folder.update_walk(|walk| {
+                    if let Some(work) = walk.walk.works.get_mut(answer)
+                        && let Some(budget) = &mut work.director
+                    {
+                        budget.reconcile_spend(info.estimated_usd_micros, actual);
+                    }
+                })?;
+            }
+            Ok::<_, Error>(())
         })?;
-        // Pause-after-current-shot (`WorkSay::Pause`, `cl-1848` §2.2): the in-flight GPU render
-        // completed and saved its take; halt cleanly before watch/revise/next-shot!
-        if now.work.director.as_ref().is_some_and(|b| b.pause_after_current) {
-            return ended(
-                project,
-                answer,
-                "the person paused the director loop after this shot",
-                "Paused after completing the shot.",
-            );
+        // Re-read fresh `work.director` AFTER `folder.act(...)` so any concurrent `WorkSay::Pause`
+        // or cancel arriving while waiting on `Waited::End` is never missed (`cl-1848` §2.2).
+        let fresh_director = project
+            .folder
+            .walk_now()?
+            .walk
+            .works
+            .get(answer)
+            .and_then(|w| w.director.clone());
+        if let Some(budget) = fresh_director {
+            if budget.canceled {
+                return ended(project, answer, STOPPED.0, STOPPED.1);
+            }
+            if budget.pause_after_current {
+                return ended(
+                    project,
+                    answer,
+                    "the person paused the director loop after this shot",
+                    "Paused after completing the shot.",
+                );
+            }
         }
         return Ok(true);
     }
@@ -341,69 +372,82 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         // Opt-in autonomous director loop (`cl-1848` §2.2): if an active user-approved
         // `DirectorBudget` covers `render_shot` or `extract_subject_anchor` (without silently
         // renting a new GPU), enforce hard retry/session/spend limits and auto-execute!
-        let rents_new = now.work.target.on.iter().any(|on| matches!(on, On::New(_)));
         if matches!(call.name.as_str(), "render_shot" | "extract_subject_anchor")
-            && !rents_new
             && let Some(mut budget) = now.work.director.clone()
         {
-            let check = if call.name == "render_shot" {
-                budget.check_render(&doing.director_shots, 0)
+            let render_on = if !budget.render_on.is_empty() {
+                budget.render_on.clone()
             } else {
-                budget.check_extraction(0)
+                now.work.target.on.clone()
             };
-            match check {
-                Err(refusal) => {
-                    let takes = doing
-                        .director_target
-                        .as_ref()
-                        .and_then(|(box_name, shot_id)| {
-                            director::resolve_video_box_name(project, Some(box_name), None)
-                                .ok()
-                                .map(|(_, tl)| director::shot_takes_summary(&tl, shot_id))
-                        })
-                        .unwrap_or_default();
-                    let shot_id = doing.director_target.as_ref().map(|(_, s)| s.as_str());
-                    let output = refusal.to_tool_json(shot_id, takes).to_string();
-                    let said = match refusal.status() {
-                        "paused" => "Director paused",
-                        "canceled" => "Director canceled",
-                        _ => "Director budget exhausted",
-                    };
-                    return keep(project, answer, &call.id, did(Did::failed(output, said))).map(|_| true);
-                }
-                Ok(()) => {
-                    if call.name == "render_shot" {
-                        budget.record_render(&doing.director_shots, 0);
-                    } else {
-                        budget.record_extraction(0);
+            let rents_new = render_on.iter().any(|on| matches!(on, On::New(_)));
+            if !rents_new {
+                let estimated_usd = if call.name == "render_shot" {
+                    director::estimate_render_usd_micros(
+                        api,
+                        project,
+                        &render_on,
+                        None,
+                        doing.director_shots.len(),
+                    )
+                } else {
+                    director::estimate_extraction_usd_micros(api, project, &render_on, None)
+                };
+                let check = if call.name == "render_shot" {
+                    budget.check_render(&doing.director_shots, estimated_usd)
+                } else {
+                    budget.check_extraction(estimated_usd)
+                };
+                match check {
+                    Err(refusal) => {
+                        let takes = doing
+                            .director_target
+                            .as_ref()
+                            .and_then(|(box_name, shot_id)| {
+                                director::resolve_video_box_name(project, Some(box_name), None)
+                                    .ok()
+                                    .map(|(_, tl)| director::shot_takes_summary(&tl, shot_id))
+                            })
+                            .unwrap_or_default();
+                        let shot_id = doing.director_target.as_ref().map(|(_, s)| s.as_str());
+                        let output = refusal.to_tool_json(shot_id, takes).to_string();
+                        let said = match refusal.status() {
+                            "paused" => "Director paused",
+                            "canceled" => "Director canceled",
+                            _ => "Director budget exhausted",
+                        };
+                        return keep(project, answer, &call.id, did(Did::failed(output, said))).map(|_| true);
                     }
-                    let shot_attempt = doing
-                        .director_target
-                        .as_ref()
-                        .map_or(1, |(_, s)| budget.attempts_for(s).max(1));
-                    let director_meta = Some((
-                        shot_attempt,
-                        budget.max_attempts_per_shot(),
-                        budget.total_renders,
-                        budget.max_session_renders,
-                    ));
-                    project.folder.update_walk(|walk| {
-                        if let Some(work) = walk.walk.works.get_mut(answer) {
-                            work.director = Some(budget.clone());
+                    Ok(()) => {
+                        if call.name == "render_shot" {
+                            budget.record_render(&doing.director_shots, estimated_usd);
+                        } else {
+                            budget.record_extraction(estimated_usd);
                         }
-                    })?;
-                    let goes = Goes {
-                        on: now.work.target.on.clone(),
-                        director_meta,
-                        ..Goes::default()
-                    };
-                    match done_auto(api, project, name, answer, call, doing, goes, &did).await {
-                        Err(error) if error.code == GONE => {}
-                        Err(error) if passes(&error) => return Err(error),
-                        Err(error) => return failed(&error),
-                        Ok(()) => {}
+                        let shot_attempt = doing
+                            .director_target
+                            .as_ref()
+                            .map_or(1, |(_, s)| budget.attempts_for(s).max(1));
+                        let director_meta = Some((
+                            shot_attempt,
+                            budget.max_attempts_per_shot(),
+                            budget.total_renders,
+                            budget.max_session_renders,
+                        ));
+                        let goes = Goes {
+                            on: render_on,
+                            director_meta,
+                            estimated_usd_micros: estimated_usd,
+                            ..Goes::default()
+                        };
+                        match done_with_director(api, project, name, answer, call, doing, Some(goes), false, Some(budget), &did).await {
+                            Err(error) if error.code == GONE => {}
+                            Err(error) if passes(&error) => return Err(error),
+                            Err(error) => return failed(&error),
+                            Ok(()) => {}
+                        }
+                        return Ok(true);
                     }
-                    return Ok(true);
                 }
             }
         }
@@ -468,32 +512,58 @@ async fn judged(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now)
 /// `doing` done, for call `call` of answer `answer`, under its chat's name, and what it came to kept with it. `goes`: its person agreed.
 async fn done(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, call: &Called, doing: functions::Doing, goes: Option<Goes>, did: &(dyn Fn(Did) -> Did + Send + Sync)) -> Result<(), Error> {
     let agreed = goes.is_some();
-    let wanted = || if owed(project, answer, call, agreed)? { Ok(()) } else { Err(gone()) };
-    let came = |came: Came| match came {
-        Came::Did(done) => keep(project, answer, &call.id, did(done)).map(drop),
-        Came::Started(started) => waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::End(started) })),
+    done_with_director(api, project, name, answer, call, doing, goes, agreed, None, did).await
+}
+
+/// Shared execution core for normal calls, user-agreed calls (with optional `DirectorBudget`), and
+/// auto-authorized director calls. Persists `next_director` atomically inside `came` so retryable
+/// `CHANGED` / `PLAN_CHANGED` conflicts never mutate budget counters prematurely.
+#[allow(clippy::too_many_arguments)]
+async fn done_with_director(
+    api: &Arc<Api>,
+    project: &Arc<Project>,
+    name: &str,
+    answer: &str,
+    call: &Called,
+    doing: functions::Doing,
+    goes: Option<Goes>,
+    agreed: bool,
+    next_director: Option<DirectorBudget>,
+    did: &(dyn Fn(Did) -> Did + Send + Sync),
+) -> Result<(), Error> {
+    let estimated_usd = goes.as_ref().map_or(0, |g| g.estimated_usd_micros);
+    let metered_usd = std::sync::Mutex::new(None::<u64>);
+    let on_metered = |actual: u64| {
+        *metered_usd.lock().expect("metered_usd lock") = Some(actual);
     };
-    let kept = Kept { wanted: &wanted, came: &came, asked: None };
+    let wanted = || if owed(project, answer, call, agreed)? { Ok(()) } else { Err(gone()) };
+    let came = |came: Came| {
+        match came {
+            Came::Did(done) => {
+                keep(project, answer, &call.id, did(done))?;
+            }
+            Came::Started(started) => {
+                waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::End(started) }))?;
+            }
+        }
+        if let Some(mut director) = next_director.clone() {
+            if let Some(actual) = *metered_usd.lock().expect("metered_usd lock") {
+                director.reconcile_spend(estimated_usd, actual);
+            }
+            project.folder.update_walk(|walk| {
+                if let Some(work) = walk.walk.works.get_mut(answer) {
+                    work.director = Some(director);
+                }
+            })?;
+        }
+        Ok(())
+    };
+    let kept = Kept { wanted: &wanted, came: &came, asked: None, metered_usd: Some(&on_metered) };
     let tag = match doing.edit_tag.clone() {
         Some(tag) => tag,
         None => edit_of(project, name, answer)?,
     };
     history::as_chat(name, tag, doing.done(api, project, goes.unwrap_or_default(), kept)).await
-}
-
-/// Auto-authorized director step executing under an already-granted `DirectorBudget` (not waiting at `Waited::Yes`).
-async fn done_auto(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, call: &Called, doing: functions::Doing, goes: Goes, did: &(dyn Fn(Did) -> Did + Send + Sync)) -> Result<(), Error> {
-    let wanted = || if owed(project, answer, call, false)? { Ok(()) } else { Err(gone()) };
-    let came = |came: Came| match came {
-        Came::Did(done) => keep(project, answer, &call.id, did(done)).map(drop),
-        Came::Started(started) => waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::End(started) })),
-    };
-    let kept = Kept { wanted: &wanted, came: &came, asked: None };
-    let tag = match doing.edit_tag.clone() {
-        Some(tag) => tag,
-        None => edit_of(project, name, answer)?,
-    };
-    history::as_chat(name, tag, doing.done(api, project, goes, kept)).await
 }
 
 /// All that a person's message leads to is one step of the history, named by the answer that message got first: what answer `answer` of chat
@@ -641,6 +711,14 @@ pub(super) fn halted(folder: &Folder, answer: &str, why: &str, said: &str) -> Re
         folder.update_lock(|lock| {
             lock.walk.works.remove(answer);
             let Some(turn) = turn_of(lock, &work.name, answer) else { return };
+            // Persist updated `work.director` onto `turn.director` so `WorkSay::GoOn` (`again()`)
+            // never rewinds `total_renders` / `shot_attempts` / `spent_usd_micros` or drops pause/cancel.
+            if let Some(mut director) = work.director.clone() {
+                if why == STOPPED.0 {
+                    director.cancel();
+                }
+                turn.director = Some(director);
+            }
             if let Some(Waits { call, what: Waited::End(_) }) = &work.waits {
                 turn.did.entry(call.clone()).or_insert_with(|| Did { output: "Still rendering.".into(), said: "Left rendering".into(), ..Did::default() });
             }
@@ -662,7 +740,22 @@ pub(super) fn stopped(folder: &Folder, before: &Lock, wanted: &dyn Fn(&str, &str
     }
     let making = |key: &str, pending: &Pending| pending.version.turn.is_some() && wanted(&pending.asset, pending.job_of(key));
     if walk.pending.iter().any(|(key, pending)| making(key, pending)) {
-        folder.update_walk(|walk| walk.pending.iter_mut().filter(|(key, pending)| making(key, pending)).for_each(|(_, pending)| pending.stopped = true))?;
+        folder.update_walk(|walk| {
+            walk.pending
+                .iter_mut()
+                .filter(|(key, pending)| making(key, pending))
+                .for_each(|(_, pending)| {
+                    pending.stopped = true;
+                    if let Some(director) = pending
+                        .version
+                        .turn
+                        .as_mut()
+                        .and_then(|turn| turn.director.as_mut())
+                    {
+                        director.cancel();
+                    }
+                });
+        })?;
     }
     let asked = before.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| wanted(&take.asset, &take.key)).filter_map(|take| Some((&take.asset, take.chat.as_ref()?.after.as_ref()?)));
     let sent = before.pending.iter().filter(|(key, pending)| making(key, pending)).filter_map(|(_, pending)| Some((&pending.asset, pending.version.turn.as_ref()?.after.as_ref()?)));
@@ -704,7 +797,7 @@ pub(super) async fn say(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
     let since = project.canceled_ids.lock().expect("canceled lock").ever;
     match said {
         WorkSay::Agree { answer, asked, on, gpus, agreed, director } => {
-            agree(&api, &project, &name, &answer, &asked, Goes { on, gpus, agreed, receipt: false, director_meta: None }, director).await.map_err(Refusal)?
+            agree(&api, &project, &name, &answer, &asked, Goes { on, gpus, agreed, receipt: false, director_meta: None, estimated_usd_micros: 0 }, director).await.map_err(Refusal)?
         }
         WorkSay::Refuse { answer, call } => {
             let (_, wants, _) = asking(&project, &name, &answer, &call).map_err(Refusal)?;
@@ -766,8 +859,7 @@ fn asking(project: &Project, name: &str, answer: &str, call: &str) -> Result<(Ca
 /// A person's yes to what a call `asked`, as they were shown it. What it would do by now is worked out again, and if that's anything else
 /// they're asked again: nothing is done that they weren't shown.
 async fn agree(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, asked: &WorkAsks, goes: Goes, grant: Option<DirectorGrant>) -> Result<(), Error> {
-    let mut goes = Some(goes);
-    let mut grant = grant;
+    let mut attempt_count = 0usize;
     loop {
         let (call, was, given) = asking(project, name, answer, &asked.call)?;
         let (known, _) = learned(project, name, answer)?;
@@ -780,39 +872,65 @@ async fn agree(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str,
         };
         let wants = doing.asks.clone().unwrap_or_else(|| Wants { what: functions::meant(&call.name, &given), ..Wants::default() });
         let shown = wants == was && (&wants.what, &wants.takes) == (&asked.what, &asked.takes);
-        let Some(mut goes) = goes.take().filter(|_| shown) else {
+        if !shown || attempt_count >= 4 {
             return project.folder.act(|| {
                 // Renamed since, it's asked again of what it's called by now.
                 let (_, _, given) = asking(project, name, answer, &asked.call)?;
                 waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::Yes { wants, given } }))
             });
-        };
-        if let Some(grant) = grant.take() {
-            let mut budget = DirectorBudget::from_grant(&grant);
+        }
+        attempt_count += 1;
+        let mut attempt_goes = goes.clone();
+        let next_director = if let Some(grant) = &grant {
+            let mut budget = DirectorBudget::from_grant(grant);
+            if !attempt_goes.on.is_empty()
+                && !attempt_goes.on.iter().any(|on| matches!(on, On::New(_)))
+            {
+                budget.render_on = attempt_goes.on.clone();
+            }
             if call.name == "render_shot" {
-                budget.check_render(&doing.director_shots, 0).map_err(|r| Error::new(Kind::Validation, r.reason(), r.message()))?;
-                budget.record_render(&doing.director_shots, 0);
+                let estimated_usd = director::estimate_render_usd_micros(
+                    api,
+                    project,
+                    &attempt_goes.on,
+                    attempt_goes.agreed,
+                    doing.director_shots.len(),
+                );
+                budget
+                    .check_render(&doing.director_shots, estimated_usd)
+                    .map_err(|r| Error::new(Kind::Validation, r.reason(), r.message()))?;
+                budget.record_render(&doing.director_shots, estimated_usd);
                 let attempt = doing
                     .director_target
                     .as_ref()
                     .map_or(1, |(_, s)| budget.attempts_for(s).max(1));
-                goes.director_meta = Some((
+                attempt_goes.director_meta = Some((
                     attempt,
                     budget.max_attempts_per_shot(),
                     budget.total_renders,
                     budget.max_session_renders,
                 ));
+                attempt_goes.estimated_usd_micros = estimated_usd;
             } else if call.name == "extract_subject_anchor" {
-                budget.check_extraction(0).map_err(|r| Error::new(Kind::Validation, r.reason(), r.message()))?;
-                budget.record_extraction(0);
+                let estimated_usd = director::estimate_extraction_usd_micros(
+                    api,
+                    project,
+                    &attempt_goes.on,
+                    attempt_goes.agreed,
+                );
+                budget
+                    .check_extraction(estimated_usd)
+                    .map_err(|r| Error::new(Kind::Validation, r.reason(), r.message()))?;
+                budget.record_extraction(estimated_usd);
+                attempt_goes.estimated_usd_micros = estimated_usd;
             }
-            project.folder.update_walk(|walk| {
-                if let Some(work) = walk.walk.works.get_mut(answer) {
-                    work.director = Some(budget.clone());
-                }
-            })?;
-        }
-        match done(api, project, name, answer, &call, doing, Some(goes), &|did| did).await {
+            Some(budget)
+        } else {
+            None
+        };
+        // Persist `next_director` ONLY inside `done_with_director`'s atomic `came` callback so
+        // retryable `CHANGED` / `PLAN_CHANGED` conflicts never mutate `work.director` prematurely.
+        match done_with_director(api, project, name, answer, &call, doing, Some(attempt_goes), true, next_director, &|did| did).await {
             Err(error) if matches!(&*error.code, functions::CHANGED | super::PLAN_CHANGED) => {}
             done => return done,
         }

@@ -3965,6 +3965,9 @@ struct Terms<'a> {
     says: Option<&'a (dyn Fn(&Asked) + Send + Sync)>,
     /// Active autonomous director budget propagated across continuation turns (`cl-1848`).
     director: Option<&'a director::DirectorBudget>,
+    /// Explicit scoped shot IDs for `render_shot` (`cl-1848`): renders strictly these shots
+    /// without forcing downstream closure or running full composite assembly.
+    scoped_video_shots: Option<&'a [String]>,
 }
 
 async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, how: Terms<'_>) -> Result<Asked, Refusal> {
@@ -4252,7 +4255,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_else(|| default_rewriter.as_str());
         // By themselves too: while one it reads has nothing, `stand` says nothing of the others.
         let files: Vec<_> = doc.upstream[i].iter().map(|&read| (&doc.assets[read].description, &stand[read].files)).collect();
-        let interval = asked.target_video_shot().map(|shot| (shot, &doc.assets[i].video_timeline));
+        let interval = asked.target_video_shot().map(|shot| (shot, how.scoped_video_shots, &doc.assets[i].video_timeline));
         hex::encode(Sha256::digest(json!([doc.key_with_enhanced(i, &stand[i].reads, None), rewriter, files, interval]).to_string()))
     };
     for i in named {
@@ -4310,6 +4313,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             character_look: asked.character_look.clone(),
             video_shot: asked.video_shot.clone(),
             video_span: asked.video_span.clone(),
+            video_shots_scope: how.scoped_video_shots.map(|s| s.to_vec()).unwrap_or_default(),
             seed: asked.seeds.get(idx as usize).copied(),
             rewriter: asked.rewriter.clone(),
             no_enhance: asked.no_enhance
@@ -8563,6 +8567,12 @@ impl Walk {
             .as_ref()
             .and_then(|take| take.target_video_shot())
             .map(str::to_owned);
+        let scoped_shots: Vec<String> = next
+            .take
+            .as_ref()
+            .map(|take| take.video_shots_scope.clone())
+            .unwrap_or_default();
+        let is_scoped_director = !scoped_shots.is_empty();
         let raw_timeline = asset
             .video_timeline
             .as_ref()
@@ -8583,13 +8593,38 @@ impl Walk {
             .compile_assembly(&goes)
             .map_err(|e| cannot(&name, e.to_string()))?;
 
-        let mut forced: BTreeSet<String> = match &target_shot {
-            Some(req_id) => {
+        let required_set: BTreeSet<String> = if is_scoped_director {
+            let mut set = BTreeSet::new();
+            for req_id in &scoped_shots {
                 let resolved = video_timeline::resolve_target_shot(&timeline, req_id)
                     .ok_or_else(|| cannot(&name, format!("Timeline has no shot `{req_id}`.")))?;
-                timeline.downstream_closure(&resolved.id)
+                set.insert(resolved.id.clone());
             }
-            None => BTreeSet::new(),
+            set
+        } else {
+            assembly.required_shots.iter().cloned().collect()
+        };
+
+        let mut forced: BTreeSet<String> = if is_scoped_director {
+            // Scoped director `render_shot`: force ONLY the targeted shot (NEVER downstream closure!),
+            // while any stale upstream shots explicitly listed in `scoped_shots` run because `!fresh`.
+            match &target_shot {
+                Some(req_id) => {
+                    let resolved = video_timeline::resolve_target_shot(&timeline, req_id)
+                        .ok_or_else(|| cannot(&name, format!("Timeline has no shot `{req_id}`.")))?;
+                    BTreeSet::from([resolved.id.clone()])
+                }
+                None => BTreeSet::new(),
+            }
+        } else {
+            match &target_shot {
+                Some(req_id) => {
+                    let resolved = video_timeline::resolve_target_shot(&timeline, req_id)
+                        .ok_or_else(|| cannot(&name, format!("Timeline has no shot `{req_id}`.")))?;
+                    timeline.downstream_closure(&resolved.id)
+                }
+                None => BTreeSet::new(),
+            }
         };
 
         let base_fields = doc.inputs_of(i);
@@ -8606,12 +8641,20 @@ impl Walk {
 
         // Ensure all locally required edit sources and audio tracks are present locally.
         let mut local_needed: BTreeSet<String> = BTreeSet::new();
-        for es in &assembly.edit_sources {
-            local_needed.insert(es.sha256.clone());
-        }
-        for lane in &assembly.audio_lanes {
-            for clip in &lane.clips {
-                local_needed.insert(clip.sha256.clone());
+        if is_scoped_director {
+            for shot_id in &required_set {
+                if let Some(plate) = assembly.edit_plates.get(shot_id) {
+                    local_needed.insert(plate.sha256.clone());
+                }
+            }
+        } else {
+            for es in &assembly.edit_sources {
+                local_needed.insert(es.sha256.clone());
+            }
+            for lane in &assembly.audio_lanes {
+                for clip in &lane.clips {
+                    local_needed.insert(clip.sha256.clone());
+                }
             }
         }
         for clip in timeline.audio_tracks.iter().filter(|a| a.feed_to_model) {
@@ -8638,11 +8681,8 @@ impl Walk {
             }
         }
 
-        let required_set: BTreeSet<String> = assembly.required_shots.iter().cloned().collect();
-
         // Prefetch cached shot videos ONLY for required fresh shots; if a fresh cached shot's video
-        // is unreachable (`Reach::Gone`), force-regenerate it and its downstream closure cleanly
-        // instead of failing the render unnecessarily.
+        // is unreachable (`Reach::Gone`), force-regenerate it (and downstream within `required_set`).
         let mut gone_fresh_shots: Vec<String> = Vec::new();
         for s in &timeline.shots {
             if !required_set.contains(&s.id) || !initial_digests.fresh.contains(&s.id) {
@@ -8669,20 +8709,38 @@ impl Walk {
             }
         }
         for shot_id in gone_fresh_shots {
-            forced.extend(timeline.downstream_closure(&shot_id));
+            if is_scoped_director {
+                forced.extend(
+                    timeline
+                        .downstream_closure(&shot_id)
+                        .into_iter()
+                        .filter(|id| required_set.contains(id)),
+                );
+            } else {
+                forced.extend(timeline.downstream_closure(&shot_id));
+            }
         }
 
-        let prepared_assembly = {
+        let needs_prepared_assembly = !is_scoped_director
+            || required_set
+                .iter()
+                .any(|id| assembly.edit_plates.contains_key(id));
+        let prepared_assembly = if needs_prepared_assembly {
             let access = vault::admit_work(&self.project).await?;
-            tokio::task::block_in_place(|| {
+            Some(tokio::task::block_in_place(|| {
                 let _read = access.here();
                 video_timeline::prepare_assembly(self.folder(), &assembly)
-            })?
+            })?)
+        } else {
+            None
         };
 
         let explicit_seed = next.take.as_ref().and_then(|t| t.seed);
         let priority = next.take.as_ref().map(|t| t.priority()).unwrap_or_default();
-        let mut all_warnings: Vec<String> = prepared_assembly.warnings.clone();
+        let mut all_warnings: Vec<String> = prepared_assembly
+            .as_ref()
+            .map(|p| p.warnings.clone())
+            .unwrap_or_default();
         let home = self.host.home();
 
         for wave in &schedule.waves {
@@ -8728,10 +8786,21 @@ impl Walk {
                     .shot(&shot_id)
                     .cloned()
                     .ok_or_else(|| cannot(&name, format!("Missing shot `{shot_id}`.")))?;
-                let frame_plan = *assembly
-                    .shot_plans
-                    .get(&shot.id)
-                    .ok_or_else(|| cannot(&name, format!("Missing frame plan for `{}`.", shot.id)))?;
+                if shot.prompt.trim().is_empty() {
+                    return Err(cannot(
+                        &name,
+                        format!("Shot `{}` needs a prompt before rendering.", shot.id),
+                    ));
+                }
+                let frame_plan = match assembly.shot_plans.get(&shot.id).copied() {
+                    Some(fp) => fp,
+                    None => strassen_media::timeline::ShotFramePlan::for_shot(
+                        &shot,
+                        &goes,
+                        assembly.edit_plates.contains_key(&shot.id),
+                    )
+                    .map_err(|e| cannot(&name, e.to_string()))?,
+                };
                 let expected_digest = digest_state
                     .digests
                     .get(&shot.id)
@@ -8759,7 +8828,7 @@ impl Walk {
                 let home_clone = home.clone();
                 let base_fields_ref = &base_fields;
                 let assembly_ref = &assembly;
-                let prepared_ref = &prepared_assembly;
+                let prepared_ref = prepared_assembly.as_ref();
                 let ask_id = ask.id.clone();
 
                 wave_futs.push(async move {
@@ -8783,7 +8852,8 @@ impl Walk {
                         None => false,
                     };
 
-                    // Materialize any GPU SubjectCutout / CleanBackground `ShotAnchor`s before CPU shot prep.
+                    // Materialize any GPU SubjectCutout / CleanBackground `ShotAnchor`s AND inline
+                    // `#cutout:` / `auto#cutout:` mentions before CPU shot prep.
                     let mut resolved_anchors: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
                     let host_api = self.host.api();
                     for r in &shot.refs {
@@ -8804,6 +8874,23 @@ impl Walk {
                             .await?;
                             resolved_anchors.insert(anchor.key.clone(), (resolved.sha256, resolved.path));
                         }
+                    }
+                    for (lookup_key, synthetic_anchor) in
+                        video_timeline::inline_cutout_anchors_for_shot(&timeline_snap, &shot)
+                    {
+                        let resolved = anchors::materialize_cutout_anchor(
+                            &host_api,
+                            &self.project,
+                            &home_clone,
+                            &timeline_snap,
+                            &lock_snap,
+                            &synthetic_anchor,
+                            target_clone.on.clone(),
+                            target_clone.hub.clone(),
+                            None,
+                        )
+                        .await?;
+                        resolved_anchors.insert(lookup_key, (resolved.sha256, resolved.path));
                     }
                     let prep = {
                         let access = vault::admit_work(&self.project).await?;
@@ -9163,7 +9250,35 @@ impl Walk {
             }
         }
 
+        // Scoped director `render_shot`: shot takes are already persisted above; skip full-timeline
+        // composite assembly and mark the render action job done cleanly.
+        if is_scoped_director {
+            all_warnings.dedup();
+            for message in &all_warnings {
+                self.say(Told::Warning {
+                    message: message.clone(),
+                    name: None,
+                });
+            }
+            self.folder().update_walk(|walk| settle(&mut walk.walk))?;
+            keep_job(
+                self.folder(),
+                self.project.jobs.ended(Job {
+                    id: key.clone(),
+                    asset: name.clone(),
+                    state: JobState::Done,
+                    noun: "shot".into(),
+                    ..Job::default()
+                }),
+            );
+            crate::events::project_settled(&self.folder().dir);
+            return Ok(());
+        }
+
         // Assemble the final multi-track composite movie on CPU.
+        let prepared_assembly = prepared_assembly.ok_or_else(|| {
+            cannot(&name, "Missing prepared assembly for full timeline render.".into())
+        })?;
         let latest_lock = self.folder().lock()?;
         let mut shot_media = BTreeMap::new();
         for shot_id in &assembly.required_shots {
@@ -9855,6 +9970,16 @@ impl Walk {
         // Every file the run saved, by its output's name (a list's items as `<name>-<n>`).
         let (mut saved, mut stayed, mut coming, mut away) = (Files::new(), Files::new(), false, vec![]);
         let mut metadata = folder::Metadata::new();
+        if pending.interval().is_some() {
+            // A single timeline shot/interval run recovered outside `run_video_timeline` (e.g.
+            // after a restart or unreadable walk entry) must NEVER land directly as the film take.
+            let _ = folder.update_walk(|walk| drop(walk.pending.remove(key)));
+            return Err(Error::new(
+                Kind::Unavailable,
+                "video_shot",
+                "The timeline shot render could not be resumed after restart; render the shot again.",
+            ));
+        }
         for output in &run.output {
             // The first of a list goes by its name, so a reader that takes one takes it.
             let file = match output.index {

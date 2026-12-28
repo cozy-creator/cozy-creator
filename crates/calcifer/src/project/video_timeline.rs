@@ -13,11 +13,11 @@ use api::{
 };
 use serde_json::{Map, Value, json};
 use strassen_media::timeline::{
-    AnchorMode, AssemblyPlan, ContinueFrom, FrameSelector, Goes, H3_DEFAULT_GOES, Prepared,
-    RefMediaKind, Schedule, Shot, ShotEditMode, ShotFramePlan, ShotMedia, ShotRef, ShotTake,
-    TIMELINE_V1, TIMELINE_V2, Timeline, TimelineIssue, VideoTrack, extract_bracketed_mentions,
-    extract_single_frame_png, is_valid_sha256, materialize_audio_slice, name_key,
-    parse_inline_frame_mention, unwrap_single_mention,
+    AnchorAuthor, AnchorMode, AnchorRole, AnchorTime, AssemblyPlan, ContinueFrom, FrameSelector,
+    Goes, H3_DEFAULT_GOES, Prepared, RefMediaKind, Schedule, Shot, ShotAnchor, ShotEditMode,
+    ShotFramePlan, ShotMedia, ShotRef, ShotTake, TIMELINE_V1, TIMELINE_V2, Timeline, TimelineIssue,
+    VideoTrack, extract_bracketed_mentions, extract_single_frame_png, is_valid_sha256,
+    materialize_audio_slice, name_key, parse_inline_frame_mention, unwrap_single_mention,
 };
 
 use super::{
@@ -65,6 +65,135 @@ pub(super) fn validate_issues(value: &Value) -> Vec<TimelineIssue> {
             remedy: Some("Provide a valid `video_timeline` v2 object with `version: 2`, `fps`, `frames`, `shots`, and `clips`.".into()),
         }],
     }
+}
+
+/// If a user/tool edit removed shots that existed in `prior`, call
+/// `ContinuityLedger::prune_deleted_shots` so orphaned `state_log` / provenance entries for
+/// deleted shots are cleaned up cleanly instead of failing with `unknown_continuity_shot`,
+/// while still preserving any genuinely bogus (never-existed) shot IDs for validation to catch.
+pub(super) fn prune_deleted_shots_against_prior(value: &Value, prior: Option<&Value>) -> Value {
+    if value.is_null() || value.get("version").and_then(Value::as_u64) != Some(u64::from(TIMELINE_V2)) {
+        return value.clone();
+    }
+    let Some(prior_val) = prior.filter(|v| !v.is_null()) else {
+        return value.clone();
+    };
+    let (Ok(mut next_tl), Ok(prior_tl)) = (Timeline::from_value(value), Timeline::from_value(prior_val)) else {
+        return value.clone();
+    };
+    if next_tl.continuity.is_none() {
+        return value.clone();
+    }
+    let next_keys: BTreeSet<String> = next_tl.shots.iter().map(|s| name_key(&s.id)).collect();
+    let prior_keys: BTreeSet<String> = prior_tl.shots.iter().map(|s| name_key(&s.id)).collect();
+    let deleted: BTreeSet<String> = prior_keys.difference(&next_keys).cloned().collect();
+    if deleted.is_empty() {
+        return value.clone();
+    }
+    if let Some(ledger) = &mut next_tl.continuity {
+        // Keep current shots PLUS any shot key not in `deleted` (so typos never in `prior` still
+        // trigger `unknown_continuity_shot` in validation).
+        let mut keep_keys = next_keys;
+        for entry in &ledger.state_log {
+            let k = name_key(&entry.shot_id);
+            if !deleted.contains(&k) {
+                keep_keys.insert(k);
+            }
+        }
+        for prop in &ledger.setting.props {
+            if let Some(id) = &prop.last_updated_shot_id {
+                let k = name_key(id);
+                if !deleted.contains(&k) {
+                    keep_keys.insert(k);
+                }
+            }
+        }
+        for entity in &ledger.entities {
+            if let Some(id) = &entity.last_seen_shot_id {
+                let k = name_key(id);
+                if !deleted.contains(&k) {
+                    keep_keys.insert(k);
+                }
+            }
+        }
+        ledger.prune_deleted_shots(&keep_keys);
+    }
+    serde_json::to_value(&next_tl).unwrap_or_else(|_| value.clone())
+}
+
+/// Deterministic lookup key for materialized inline `#cutout:<subject>` / `auto#cutout:<subject>` mentions.
+pub(super) fn inline_cutout_lookup_key(
+    up_shot_id: &str,
+    selector: Option<FrameSelector>,
+    subject: &str,
+) -> String {
+    let sel = selector.map_or_else(|| "auto".to_owned(), |s| s.selector_text());
+    format!(
+        "__inline_cutout__:{}:{}:{}",
+        name_key(up_shot_id),
+        sel,
+        subject.trim().to_ascii_lowercase()
+    )
+}
+
+/// Collect all inline `#cutout:<subject>` (timed or `auto#cutout:<subject>`) mentions in a shot's
+/// `prompt` and `refs` (`ShotRef::Mention`) as synthetic `ShotAnchor`s for `materialize_cutout_anchor`.
+pub(super) fn inline_cutout_anchors_for_shot(
+    timeline: &Timeline,
+    shot: &Shot,
+) -> Vec<(String, ShotAnchor)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_from_inner = |inner: &str| {
+        let Some(parsed) = parse_inline_frame_mention(inner) else { return };
+        let Some(subject) = parsed.cutout_subject else { return };
+        if parsed.selector.is_none() && !parsed.auto_time {
+            return;
+        }
+        let Some(up) = timeline.shot(parsed.name) else { return };
+        let key = inline_cutout_lookup_key(&up.id, parsed.selector, subject);
+        if !seen.insert(key.clone()) {
+            return;
+        }
+        let at = match parsed.selector {
+            Some(FrameSelector::Seconds { at_s }) => AnchorTime::Seconds { at_s },
+            Some(FrameSelector::Frame { frame }) => AnchorTime::Frame { frame },
+            Some(FrameSelector::Last) => AnchorTime::Last,
+            None => AnchorTime::Auto {
+                from_s: None,
+                until_s: None,
+            },
+        };
+        out.push((
+            key.clone(),
+            ShotAnchor {
+                key,
+                from_shot: up.id.clone(),
+                take_id: None,
+                at,
+                mode: AnchorMode::SubjectCutout {
+                    subject: subject.to_owned(),
+                },
+                role: AnchorRole::ReturnsSubject,
+                description: subject.to_owned(),
+                resolved_sha256: None,
+                resolved_from_video_sha256: None,
+                added_by: AnchorAuthor::User,
+            },
+        ));
+    };
+
+    for inner in extract_bracketed_mentions(&shot.prompt) {
+        push_from_inner(inner);
+    }
+    for r in &shot.refs {
+        if let ShotRef::Mention { mention, .. } = r
+            && let Some(inner) = unwrap_single_mention(mention)
+        {
+            push_from_inner(inner);
+        }
+    }
+    out
 }
 
 /// Check whether a raw JSON `video_timeline` is a legacy v1 single-span long shot that routes
@@ -524,6 +653,7 @@ pub(super) fn compute_effective_digests(
     };
 
     let fps_f = timeline.fps.as_f64();
+    let goes = h3_goes();
 
     for shot_id in &schedule.order {
         let Some(shot) = timeline.shot(shot_id) else { continue };
@@ -533,7 +663,11 @@ pub(super) fn compute_effective_digests(
         } else {
             "minimax-h3/generate"
         };
-        let frame_plan = assembly.shot_plans.get(&shot.id);
+        let frame_plan = assembly
+            .shot_plans
+            .get(&shot.id)
+            .copied()
+            .or_else(|| ShotFramePlan::for_shot(shot, &goes, is_edit).ok());
         let resolved_prompt = doc.expand_text_mentions(&shot.prompt, &[]);
 
         // Resolved edit plate
@@ -568,11 +702,13 @@ pub(super) fn compute_effective_digests(
                         .map(|inner| {
                             if let Some(p) = parse_inline_frame_mention(inner)
                                 && let Some(up) = timeline.shot(p.name)
-                                && let Some(sel) = p.selector
+                                && (p.selector.is_some()
+                                    || (p.auto_time && p.cutout_subject.is_some()))
                             {
                                 json!({
                                     "shot_frame": up.id,
-                                    "selector": sel.selector_text(),
+                                    "selector": p.selector.map_or_else(|| "auto".to_owned(), |s| s.selector_text()),
+                                    "cutout_subject": p.cutout_subject,
                                     "upstream_key": upstream_key(&up.id, &digests, &fresh),
                                 })
                             } else {
@@ -607,16 +743,17 @@ pub(super) fn compute_effective_digests(
                 }
             }
         }
-        // Inline prompt mentions (both canvas assets and `<segJ:t>` shot frames)
+        // Inline prompt mentions (canvas assets, `<segJ:t>` shot frames, and `<segJ:t#cutout:...>` / `<segJ:auto#cutout:...>`)
         let mut inline_keys = Vec::new();
         for inner in extract_bracketed_mentions(&resolved_prompt) {
             if let Some(p) = parse_inline_frame_mention(inner)
                 && let Some(up) = timeline.shot(p.name)
-                && let Some(sel) = p.selector
+                && (p.selector.is_some() || (p.auto_time && p.cutout_subject.is_some()))
             {
                 inline_keys.push(json!({
                     "shot_frame": up.id,
-                    "selector": sel.selector_text(),
+                    "selector": p.selector.map_or_else(|| "auto".to_owned(), |s| s.selector_text()),
+                    "cutout_subject": p.cutout_subject,
                     "upstream_key": upstream_key(&up.id, &digests, &fresh),
                 }));
             } else {
@@ -1026,7 +1163,7 @@ pub(super) fn prepare_shot_inputs(
     home: &platform::paths::Home,
     timeline: &Timeline,
     assembly: &AssemblyPlan,
-    prepared_assembly: &Prepared,
+    prepared_assembly: Option<&Prepared>,
     shot: &Shot,
     frame_plan: ShotFramePlan,
     node_fields: &Map<String, Value>,
@@ -1098,10 +1235,11 @@ pub(super) fn prepare_shot_inputs(
         Ok(png_sha)
     };
 
-    // 1. Rewrite inline `<segJ:t>` mentions inside `shot.prompt` to unique `binder::Inline` image keys.
+    // 1. Rewrite inline `<segJ:t>`, `<segJ:t#cutout:...>`, and `<segJ:auto#cutout:...>` mentions
+    //    inside `shot.prompt` to unique `binder::Inline` image keys.
     let mut rewritten_prompt = String::with_capacity(shot.prompt.len());
     let mut rest = shot.prompt.as_str();
-    let mut inline_seen: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut inline_seen: BTreeMap<(String, String, Option<String>), String> = BTreeMap::new();
     while let Some(open) = rest.find('<') {
         let after = &rest[open + 1..];
         let inner = after
@@ -1110,19 +1248,48 @@ pub(super) fn prepare_shot_inputs(
             .map(|end| &after[..end]);
         if let Some(inner) = inner
             && let Some(parsed) = parse_inline_frame_mention(inner)
-            && let Some(sel) = parsed.selector
             && let Some(up) = timeline.shot(parsed.name)
+            && (parsed.selector.is_some() || (parsed.auto_time && parsed.cutout_subject.is_some()))
         {
-            let cache_key = (up.id.clone(), sel.selector_text());
+            let sel_text = parsed
+                .selector
+                .map_or_else(|| "auto".to_owned(), |s| s.selector_text());
+            let subj_norm = parsed
+                .cutout_subject
+                .map(|s| s.trim().to_ascii_lowercase());
+            let cache_key = (up.id.clone(), sel_text, subj_norm);
             let inline_name = if let Some(existing) = inline_seen.get(&cache_key) {
                 existing.clone()
+            } else if let Some(subject) = parsed.cutout_subject {
+                let lookup_key = inline_cutout_lookup_key(&up.id, parsed.selector, subject);
+                let (cutout_sha, cutout_path) =
+                    resolved_anchors.get(&lookup_key).cloned().ok_or_else(|| {
+                        bad(format!(
+                            "Inline cutout mention `<{inner}>` on shot `{}` has not been materialized yet.",
+                            shot.id
+                        ))
+                    })?;
+                extra_clips.push((cutout_sha.clone(), cutout_path));
+                let name = alloc_inline_name("tlcutout");
+                inline.push(super::binder::Inline {
+                    name: name.clone(),
+                    kind: "image".into(),
+                    file: cutout_sha,
+                    description: subject.to_owned(),
+                    asset_type: Some("character".into()),
+                    role: Some("returns".into()),
+                });
+                inline_seen.insert(cache_key, name.clone());
+                name
             } else {
+                let sel = parsed.selector.expect("checked above");
                 let png_sha = extract_upstream_frame(&up.id, sel, &mut extra_clips)?;
                 let name = alloc_inline_name("tlframe");
                 inline.push(super::binder::Inline {
                     name: name.clone(),
                     kind: "image".into(),
                     file: png_sha,
+                    ..Default::default()
                 });
                 inline_seen.insert(cache_key, name.clone());
                 name
@@ -1139,6 +1306,33 @@ pub(super) fn prepare_shot_inputs(
     }
     rewritten_prompt.push_str(rest);
 
+    // Helper: rewrite `<old_inner>` (matching `target_key` via `name_key`) inside `prompt` to `<alias>`.
+    let rewrite_anchor_mention = |prompt: &str, target_key: &str, alias: &str| -> String {
+        let mut out = String::with_capacity(prompt.len());
+        let mut cur = prompt;
+        while let Some(open) = cur.find('<') {
+            let after = &cur[open + 1..];
+            let inner = after
+                .find(['<', '>', '\n'])
+                .filter(|&end| end > 0 && after.as_bytes()[end] == b'>')
+                .map(|end| &after[..end]);
+            if let Some(inner) = inner
+                && name_key(inner) == target_key
+            {
+                out.push_str(&cur[..open]);
+                out.push('<');
+                out.push_str(alias);
+                out.push('>');
+                cur = &after[inner.len() + 1..];
+            } else {
+                out.push_str(&cur[..=open]);
+                cur = after;
+            }
+        }
+        out.push_str(cur);
+        out
+    };
+
     // 2. Process Reference Tray (`shot.refs`) items.
     for r in &shot.refs {
         match r {
@@ -1148,6 +1342,7 @@ pub(super) fn prepare_shot_inputs(
                         .shot(target_id)
                         .map_or_else(|| target_id.clone(), |s| s.id.clone()),
                     selector.selector_text(),
+                    None,
                 );
                 if inline_seen.contains_key(&cache_key) {
                     continue;
@@ -1180,26 +1375,92 @@ pub(super) fn prepare_shot_inputs(
                     )));
                 };
                 extra_clips.push((img_sha.clone(), img_path));
-                extra_prompt_refs.push(anchors::h3_prompt_reference_json(anchor, &img_sha));
+                let anchor_nk = name_key(&anchor.key);
+                let mentioned_in_prompt = extract_bracketed_mentions(&rewritten_prompt)
+                    .iter()
+                    .any(|m| name_key(m) == anchor_nk);
+                if mentioned_in_prompt {
+                    let (asset_type, role, desc) = anchors::h3_anchor_wire_meta(anchor);
+                    if !inline.iter().any(|item| name_key(&item.name) == anchor_nk) {
+                        let direct_ok = doc.find(&anchor.key).is_none()
+                            && super::graph::mention(&anchor.key).is_some_and(|m| {
+                                m.version.is_none() && m.part.is_none() && m.span.is_none()
+                            });
+                        let bind_name = if direct_ok {
+                            anchor.key.clone()
+                        } else {
+                            let alias = alloc_inline_name("tlanchor");
+                            rewritten_prompt = rewrite_anchor_mention(&rewritten_prompt, &anchor_nk, &alias);
+                            alias
+                        };
+                        inline.push(super::binder::Inline {
+                            name: bind_name,
+                            kind: "image".into(),
+                            file: img_sha,
+                            description: desc,
+                            asset_type: Some(asset_type.to_owned()),
+                            role: Some(role.to_owned()),
+                        });
+                    }
+                } else {
+                    extra_prompt_refs.push(anchors::h3_prompt_reference_json(anchor, &img_sha));
+                }
             }
             ShotRef::Mention { mention, voice_owner, .. } => {
                 if let Some(inner) = unwrap_single_mention(mention)
                     && let Some(parsed) = parse_inline_frame_mention(inner)
-                    && let Some(sel) = parsed.selector
                     && let Some(up) = timeline.shot(parsed.name)
+                    && (parsed.selector.is_some()
+                        || (parsed.auto_time && parsed.cutout_subject.is_some()))
                 {
-                    let cache_key = (up.id.clone(), sel.selector_text());
+                    let sel_text = parsed
+                        .selector
+                        .map_or_else(|| "auto".to_owned(), |s| s.selector_text());
+                    let subj_norm = parsed
+                        .cutout_subject
+                        .map(|s| s.trim().to_ascii_lowercase());
+                    let cache_key = (up.id.clone(), sel_text, subj_norm);
                     if let std::collections::btree_map::Entry::Vacant(slot) =
                         inline_seen.entry(cache_key)
                     {
-                        let png_sha = extract_upstream_frame(&up.id, sel, &mut extra_clips)?;
-                        let key = alloc_inline_name("tlref");
-                        extra_prompt_refs.push(json!({
-                            "key": key,
-                            "type": "image",
-                            "file": png_sha,
-                        }));
-                        slot.insert(key);
+                        if let Some(subject) = parsed.cutout_subject {
+                            let lookup_key =
+                                inline_cutout_lookup_key(&up.id, parsed.selector, subject);
+                            let (cutout_sha, cutout_path) =
+                                resolved_anchors.get(&lookup_key).cloned().ok_or_else(|| {
+                                    bad(format!(
+                                        "Inline cutout mention `<{inner}>` on shot `{}` has not been materialized yet.",
+                                        shot.id
+                                    ))
+                                })?;
+                            extra_clips.push((cutout_sha.clone(), cutout_path));
+                            let key = alloc_inline_name("tlcutout");
+                            inline.push(super::binder::Inline {
+                                name: key.clone(),
+                                kind: "image".into(),
+                                file: cutout_sha,
+                                description: subject.to_owned(),
+                                asset_type: Some("character".into()),
+                                role: Some("returns".into()),
+                            });
+                            if !rewritten_prompt.is_empty() {
+                                rewritten_prompt.push(' ');
+                            }
+                            rewritten_prompt.push('<');
+                            rewritten_prompt.push_str(&key);
+                            rewritten_prompt.push('>');
+                            slot.insert(key);
+                        } else {
+                            let sel = parsed.selector.expect("checked above");
+                            let png_sha = extract_upstream_frame(&up.id, sel, &mut extra_clips)?;
+                            let key = alloc_inline_name("tlref");
+                            extra_prompt_refs.push(json!({
+                                "key": key,
+                                "type": "image",
+                                "file": png_sha,
+                            }));
+                            slot.insert(key);
+                        }
                     }
                 } else {
                     if let Some(owner) = voice_owner.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -1325,7 +1586,13 @@ pub(super) fn prepare_shot_inputs(
     let mut plate = None;
     let mut pickup_handoff = None;
     let tool = if is_edit {
-        let p = materialize_edit_plate(folder, prepared_assembly, &shot.id)?;
+        let prepared = prepared_assembly.ok_or_else(|| {
+            bad(format!(
+                "Edit shot `{}` requires prepared edit sources.",
+                shot.id
+            ))
+        })?;
+        let p = materialize_edit_plate(folder, prepared, &shot.id)?;
         fields.insert("plate".into(), json!(p.digest));
         let mode = match shot.edit_mode.unwrap_or(ShotEditMode::VfxEdit) {
             ShotEditMode::CharacterSwap => "character_swap",

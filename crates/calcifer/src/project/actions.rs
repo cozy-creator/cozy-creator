@@ -151,6 +151,7 @@ fn same(a: &Take, b: &Take, own: Option<u64>) -> bool {
         && rewriter(a) == rewriter(b)
         && a.no_enhance == b.no_enhance
         && a.target_video_shot() == b.target_video_shot()
+        && a.video_shots_scope == b.video_shots_scope
         && a.character_look == b.character_look
 }
 

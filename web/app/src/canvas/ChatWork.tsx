@@ -92,7 +92,7 @@ export function Asks({ name, answer, asks, saying, changed }: { name: string; an
     return `${machine === "local" ? "this computer" : held ? called(held) : machine}${price}`
   })
   const homeless = renders.length > 0 && !where.length
-  const canDirect = renders.length > 0 && !homeless && asks.what.startsWith("render shot ")
+  const canDirect = renders.length > 0 && !homeless && Boolean(asks.director_eligible)
   return (
     <div className="chat-asks" role="group" aria-label="It asks you">
       {changed && <p className="warn">The boxes have changed since it asked. This is what it would do now.</p>}

@@ -555,7 +555,7 @@ fn a_chat_never_changes_the_other_box() {
                     }
                     Ok(())
                 };
-                doing.done(&api, &project, functions::Goes::default(), functions::Kept { wanted: &|| Ok(()), came: &came, asked: None }).await?;
+                doing.done(&api, &project, functions::Goes::default(), functions::Kept { wanted: &|| Ok(()), came: &came, asked: None, metered_usd: None }).await?;
                 Ok::<_, api::error::Error>(did.into_inner().unwrap().unwrap())
             };
             let reads = async |known: &mut Known, name: &str| known.learns(&done(calls(known, "read_box", json!({"name": name})).await.unwrap()).await.unwrap());

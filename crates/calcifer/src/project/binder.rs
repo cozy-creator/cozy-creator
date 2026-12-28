@@ -69,13 +69,19 @@ pub(crate) struct Call<'a> {
 
 /// A file a direct run names in its own `references` (`[{name, image|video|audio}]`): `<name>` in its prompts sends it, as a
 /// box's file would go. Without named mentions, the primary prompt receives the files in caller order.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Inline {
     pub name: String,
     /// `image`, `video` or `audio`.
     pub kind: String,
     /// Its digest, `sha256:<hex>`.
     pub file: String,
+    /// Optional visual description propagated into `prompt.references[].description`.
+    pub description: String,
+    /// Optional wire `asset_type` (e.g. `"world_state"`, `"character"`, `"background"`, `"subject"`).
+    pub asset_type: Option<String>,
+    /// Optional wire `role` override (e.g. `"returns"`, `"reference"`).
+    pub role: Option<String>,
 }
 
 /// What a call is.
@@ -114,6 +120,7 @@ struct Named {
     made_by: String,
     own: bool,
     asset_type: Option<String>,
+    role_override: Option<String>,
 }
 
 /// A declared top-level media slot field on the target tool (`Type::Asset`, `Type::Media`, or a list of either).
@@ -810,9 +817,19 @@ impl<'a> Binder<'a> {
         if prompt.get("references").is_some_and(|refs| !refs.as_array().is_some_and(Vec::is_empty)) {
             return Err(refused());
         }
-        let refs = call.inline.iter().map(|file| json!({
-            "key": file.name, "type": file.kind, "file": file.file, "description": "", "role": "reference"
-        })).collect();
+        let refs = call.inline.iter().map(|file| {
+            let mut entry = json!({
+                "key": file.name,
+                "type": file.kind,
+                "file": file.file,
+                "description": file.description,
+                "role": file.role.as_deref().unwrap_or("reference"),
+            });
+            if let Some(asset_type) = &file.asset_type {
+                entry["asset_type"] = json!(asset_type);
+            }
+            entry
+        }).collect();
         prompt.insert("references".into(), Value::Array(refs));
         Ok(())
     }
@@ -1283,6 +1300,7 @@ impl<'a> Binder<'a> {
                         made_by: String::new(),
                         own: false,
                         asset_type: self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.clone()),
+                        role_override: None,
                     };
                     let value = match slot_extras {
                         Some(extras) => self.media(&placeholder, extras),
@@ -1441,12 +1459,17 @@ impl<'a> Binder<'a> {
                 let idx = state.references.len();
                 state.keys.insert(named.key.clone(), idx);
                 state.names.insert(named.key.clone(), mention.name.to_owned());
+                let ref_role = if is_edited {
+                    "edit"
+                } else {
+                    named.role_override.as_deref().unwrap_or(role)
+                };
                 let mut reference = json!({
                     "key": named.key,
                     "type": named.kind,
                     "file": named.file,
                     "description": named.description,
-                    "role": role,
+                    "role": ref_role,
                 });
                 if let Some(asset_type) = &named.asset_type {
                     reference["asset_type"] = json!(asset_type);
@@ -1754,7 +1777,7 @@ impl<'a> Binder<'a> {
         let made_by = version.and_then(|version| version.tool.clone()).unwrap_or_default();
         let metadata = version.map(|version| version.metadata_of(&file)).unwrap_or_default();
         let asset_type = asset.asset_type.clone();
-        Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, description: asset.description.clone(), metadata, made_by, own: Some(j) == self.call.own, asset_type }))
+        Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, description: asset.description.clone(), metadata, made_by, own: Some(j) == self.call.own, asset_type, role_override: None }))
     }
 
     /// The run's own reference `mention` names, whole: no version, part or range of it.
@@ -1764,7 +1787,18 @@ impl<'a> Binder<'a> {
         }
         let own = self.call.inline.iter().find(|inline| name_key(&inline.name) == name_key(mention.name))?;
         let files = Files::from([(own.kind.clone(), own.file.clone())]);
-        Some(Named { key: own.name.clone(), kind: own.kind.clone(), file: own.file.clone(), files, description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None })
+        Some(Named {
+            key: own.name.clone(),
+            kind: own.kind.clone(),
+            file: own.file.clone(),
+            files,
+            description: own.description.clone(),
+            metadata: Map::new(),
+            made_by: String::new(),
+            own: false,
+            asset_type: own.asset_type.clone(),
+            role_override: own.role.clone(),
+        })
     }
 
     /// Frames `from` to `to` of a video, to be cut: past its end, to its end.
@@ -1949,8 +1983,8 @@ impl<'a> Binder<'a> {
                     [file] if kind != "file" && file.media().is_some_and(|media| media != kind) => {
                         self.warn(format!("{}'s {at} takes {}, but {text} is {}, so Cozy left it empty.", self.call.name, a(kind), a(file.media().unwrap_or_default())));
                     }
-                    [file] => found.push(Named { key: String::new(), kind: file.media().unwrap_or(kind).to_owned(), file: file.sha256.clone(), files: Files::new(), description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
-                    _ => found.push(Named { key: String::new(), kind: kind.to_owned(), file: text.to_owned(), files: Files::new(), description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
+                    [file] => found.push(Named { key: String::new(), kind: file.media().unwrap_or(kind).to_owned(), file: file.sha256.clone(), files: Files::new(), description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None, role_override: None }),
+                    _ => found.push(Named { key: String::new(), kind: kind.to_owned(), file: text.to_owned(), files: Files::new(), description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None, role_override: None }),
                 }
                 continue;
             }
@@ -1980,6 +2014,7 @@ impl<'a> Binder<'a> {
                         made_by: String::new(),
                         own: false,
                         asset_type: self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.clone()),
+                        role_override: None,
                     }),
                     None => {
                         let said = self.no_file(at, &mention, "Cozy left it empty");
@@ -2548,6 +2583,7 @@ mod tests {
             made_by: String::new(),
             own: false,
             asset_type: None,
+            role_override: None,
         };
         (Binder::new(call, false), named)
     }

@@ -799,11 +799,18 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
         let mut edited = written.clone();
         let mut warnings = edited.set(&name, &fields)?;
         if let Some(held) = edited.get(&name)
-            && let Some(value) = held.get(format::VIDEO_TIMELINE)
+            && let Some(value) = held.get(format::VIDEO_TIMELINE).cloned()
             && (fields.contains_key(format::VIDEO_TIMELINE) || fields.contains_key(format::NODE_KIND) || asked.tool.is_some())
         {
-            let view = super::nodes::view(held, &folder.lock()?, folder);
-            super::video_timeline::check(folder, Some(&view.kind), value, written.get(&name).and_then(|b| b.get(format::VIDEO_TIMELINE)))?;
+            let prior = written.get(&name).and_then(|b| b.get(format::VIDEO_TIMELINE));
+            let normalized = super::video_timeline::prune_deleted_shots_against_prior(&value, prior);
+            if normalized != value
+                && let Ok(held_mut) = edited.get_mut(&name)
+            {
+                held_mut.set(format::VIDEO_TIMELINE, normalized.clone());
+            }
+            let view = super::nodes::view(edited.get(&name).expect("just edited"), &folder.lock()?, folder);
+            super::video_timeline::check(folder, Some(&view.kind), &normalized, prior)?;
         }
         warnings.extend(said);
         folder.edit(|now| {

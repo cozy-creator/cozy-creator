@@ -670,8 +670,7 @@ impl ContinuityLedger {
             if name_key(&shot.id) == up_key {
                 continue;
             }
-            let is_dependent = closure.contains(&shot.id) || shot.synced_ledger_rev < self.revision;
-            if !is_dependent || shot.synced_ledger_rev >= self.revision {
+            if !closure.contains(&shot.id) || shot.synced_ledger_rev >= self.revision {
                 continue;
             }
             let author = shot.prompt_edited_by.unwrap_or(AuthorKind::User);
@@ -1021,13 +1020,16 @@ pub struct WatchFrameCrop {
 }
 
 impl WatchFrameCrop {
-    /// Validate `0..=1000` coordinates with minimum 50×50 box size.
+    /// Validate `0..=1000` coordinates with minimum 50×50 box size staying strictly inside `0..=1000`.
     pub fn validate(self) -> std::result::Result<(), String> {
         if self.x > 1000 || self.y > 1000 {
             return Err("Crop x/y must be in 0..=1000.".into());
         }
         if !(50..=1000).contains(&self.width) || !(50..=1000).contains(&self.height) {
             return Err("Crop width/height must be in 50..=1000.".into());
+        }
+        if self.x.saturating_add(self.width) > 1000 || self.y.saturating_add(self.height) > 1000 {
+            return Err("Crop box (x + width, y + height) must stay within 0..=1000.".into());
         }
         Ok(())
     }

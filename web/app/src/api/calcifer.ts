@@ -4807,7 +4807,11 @@ what: string,
 /**
  * Of a render, as Render of those boxes would make it: each box it makes new takes of, and how many.
  */
-takes?: { [key in string]: number }, };
+takes?: { [key in string]: number },
+/**
+ * Whether agreeing may optionally grant an autonomous video director budget (`cl-1848`).
+ */
+director_eligible?: boolean, };
 
 /**
  * A chat whose answer called functions (cl-1486): the answer whose calls Calcifer is doing.

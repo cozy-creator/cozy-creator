@@ -59,6 +59,9 @@ pub(super) struct ResolvedAnchor {
     pub path: PathBuf,
     pub from_video_sha256: String,
     pub media_type: String,
+    /// Actual metered micro-USD spent when known (`Some(0)` for CPU frames or cache hits;
+    /// `Some(micros)` when a GPU rental rate & run duration were available; `None` if unpriced).
+    pub actual_usd_micros: Option<u64>,
 }
 
 fn bad(why: impl ToString) -> Error {
@@ -77,14 +80,16 @@ pub(super) fn anchor_cache_dir(
 }
 
 /// Deterministic content-addressed cache key:
-/// `sha256(upstream_video_sha256 || mode || canonical_at || subject || backend_tag)`.
+/// `sha256(upstream_video_sha256 || content_offset_frames || mode || canonical_at || subject || backend_tag)`.
 pub(super) fn anchor_cache_key(
     upstream_video_sha256: &str,
+    content_offset_frames: u32,
     anchor: &ShotAnchor,
     backend: CutoutBackend,
 ) -> String {
     let payload = json!({
         "upstream_video_sha256": upstream_video_sha256,
+        "content_offset_frames": content_offset_frames,
         "at": anchor.at,
         "mode": anchor.mode,
         "backend": backend.tag(),
@@ -178,7 +183,7 @@ pub(super) fn resolve_frame_anchor(
 
     let cache_dir = anchor_cache_dir(folder, home)?;
     std::fs::create_dir_all(&cache_dir).map_err(bad)?;
-    let key = anchor_cache_key(&video_sha256, anchor, CutoutBackend::FindInVideoV1);
+    let key = anchor_cache_key(&video_sha256, content_offset, anchor, CutoutBackend::FindInVideoV1);
     let key_path = cache_dir.join(format!("key-{key}.png"));
     if key_path.is_file() {
         let sha256 = folder::hash(&key_path)?;
@@ -188,6 +193,7 @@ pub(super) fn resolve_frame_anchor(
             path: by_sha,
             from_video_sha256: video_sha256,
             media_type: "image/png".into(),
+            actual_usd_micros: Some(0),
         });
     }
 
@@ -200,25 +206,29 @@ pub(super) fn resolve_frame_anchor(
         path: by_sha,
         from_video_sha256: video_sha256,
         media_type: "image/png".into(),
+        actual_usd_micros: Some(0),
     })
 }
 
 /// Build the exact `_/character/find_in_video` request payload for a `SubjectCutout` or
-/// `CleanBackground` anchor.
+/// `CleanBackground` anchor, shifting editorial timestamps by `content_offset_frames` so
+/// continuation shots (which carry 22 / 39 / 56 prefix frames at the front of the MP4) search
+/// the exact editorial window (`cl-1848`).
 ///
 /// Fast single-timestamp optimization (`cl-1848` §1.3): when `anchor.at` specifies an exact
 /// moment (e.g. `Seconds { at_s: 4.2 }` already spotted by Qwen-4 in `watch_shot`), pass a
-/// narrow `[max(0, at_s - 0.2), min(dur_s, at_s + 0.2)]` window (1–2 frames instead of scanning
-/// 16 frames across the clip).
+/// narrow `[max(0, at_s - 0.2), min(dur_s, at_s + 0.2)]` editorial window shifted by `offset_s`.
 pub(super) fn build_find_in_video_request(
     video_sha256: &str,
     shot_frames: u32,
+    content_offset_frames: u32,
     fps: Rate,
     anchor: &ShotAnchor,
 ) -> Result<Map<String, Value>, Error> {
     let fps_f = fps.as_f64().max(1.0);
+    let offset_s = f64::from(content_offset_frames) / fps_f;
     let dur_s = (f64::from(shot_frames.max(1)) / fps_f).max(0.2);
-    let (from_s, until_s) = match &anchor.at {
+    let (rel_from_s, rel_until_s) = match &anchor.at {
         AnchorTime::Seconds { at_s } => {
             let t = at_s.clamp(0.0, dur_s);
             let lo = (t - 0.2).max(0.0);
@@ -241,6 +251,8 @@ pub(super) fn build_find_in_video_request(
             (lo, hi)
         }
     };
+    let from_s = offset_s + rel_from_s;
+    let until_s = offset_s + rel_until_s;
     let (looks, place) = match &anchor.mode {
         AnchorMode::SubjectCutout { subject } => (subject.trim().to_owned(), false),
         AnchorMode::CleanBackground { description } => (description.trim().to_owned(), true),
@@ -290,14 +302,18 @@ pub(super) async fn materialize_cutout_anchor(
         return resolve_frame_anchor(&project.folder, home, timeline, lock, anchor);
     }
 
-    let (up_frames, _content_offset, video_sha256, _video_path) =
+    let (up_frames, content_offset, video_sha256, _video_path) =
         resolve_upstream_video(&project.folder, timeline, lock, anchor)?;
     let backend = CutoutBackend::FindInVideoV1;
     let cache_dir = anchor_cache_dir(&project.folder, home)?;
-    let key = anchor_cache_key(&video_sha256, anchor, backend);
+    let key = anchor_cache_key(&video_sha256, content_offset, anchor, backend);
 
-    // O(1) cache hit check (both `png` and `webp` outputs from `_/character/find_in_video`).
-    for (ext, media_type) in [("png", "image/png"), ("webp", "image/webp")] {
+    // O(1) cache hit check (`png`, `webp`, and `jpg` outputs from `_/character/find_in_video`).
+    for (ext, media_type) in [
+        ("png", "image/png"),
+        ("webp", "image/webp"),
+        ("jpg", "image/jpeg"),
+    ] {
         let cached = cache_dir.join(format!("key-{key}.{ext}"));
         if cached.is_file() {
             let sha256 = folder::hash(&cached)?;
@@ -307,11 +323,18 @@ pub(super) async fn materialize_cutout_anchor(
                 path: by_sha,
                 from_video_sha256: video_sha256,
                 media_type: media_type.into(),
+                actual_usd_micros: Some(0),
             });
         }
     }
 
-    let input = build_find_in_video_request(&video_sha256, up_frames, timeline.fps, anchor)?;
+    let input = build_find_in_video_request(
+        &video_sha256,
+        up_frames,
+        content_offset,
+        timeline.fps,
+        anchor,
+    )?;
     let place = crate::enhance::Place {
         project: Some(project.id.clone()),
         on,
@@ -325,6 +348,7 @@ pub(super) async fn materialize_cutout_anchor(
         .wait(&ended.id)
         .await
         .unwrap_or(ended);
+    let actual_usd_micros = super::director::metered_run_usd_micros(api, &ended);
     let picture = ended
         .output
         .iter()
@@ -370,12 +394,12 @@ pub(super) async fn materialize_cutout_anchor(
         path: by_sha,
         from_video_sha256: video_sha256,
         media_type: media_type.into(),
+        actual_usd_micros,
     })
 }
 
-/// Map a resolved `ShotAnchor` to the exact MiniMax-H3 `prompt.references` wire JSON object
-/// consumed by `crates/models/minimax-h3/src/plugin_video_req.rs` and `prompt_format.rs`.
-pub(super) fn h3_prompt_reference_json(anchor: &ShotAnchor, resolved_sha256: &str) -> Value {
+/// Canonical MiniMax-H3 wire attributes `(asset_type, role, description)` for a `ShotAnchor`.
+pub(super) fn h3_anchor_wire_meta(anchor: &ShotAnchor) -> (&'static str, &'static str, String) {
     let (asset_type, role) = match anchor.role {
         AnchorRole::WorldState => ("world_state", "reference"),
         AnchorRole::ReturnsSubject => ("character", "returns"),
@@ -391,6 +415,13 @@ pub(super) fn h3_prompt_reference_json(anchor: &ShotAnchor, resolved_sha256: &st
             AnchorMode::Frame => String::new(),
         }
     };
+    (asset_type, role, desc)
+}
+
+/// Map a resolved `ShotAnchor` to the exact MiniMax-H3 `prompt.references` wire JSON object
+/// consumed by `crates/models/minimax-h3/src/plugin_video_req.rs` and `prompt_format.rs`.
+pub(super) fn h3_prompt_reference_json(anchor: &ShotAnchor, resolved_sha256: &str) -> Value {
+    let (asset_type, role, desc) = h3_anchor_wire_meta(anchor);
     json!({
         "key": anchor.key,
         "type": "image",
@@ -451,7 +482,7 @@ mod tests {
     fn find_in_video_request_uses_narrow_window_for_exact_timestamp_and_full_window_for_auto() {
         let fps = Rate { num: 24, den: 1 };
         let exact = cutout_anchor(AnchorTime::Seconds { at_s: 4.2 });
-        let req_exact = build_find_in_video_request(&sha('a'), 192, fps, &exact).unwrap();
+        let req_exact = build_find_in_video_request(&sha('a'), 192, 0, fps, &exact).unwrap();
         let look = &req_exact["look_for"][0];
         assert_eq!(look["place"], false);
         assert!((look["from_s"].as_f64().unwrap() - 4.0).abs() < 1e-6);
@@ -461,7 +492,7 @@ mod tests {
             from_s: Some(1.0),
             until_s: Some(6.0),
         });
-        let req_auto = build_find_in_video_request(&sha('a'), 192, fps, &auto).unwrap();
+        let req_auto = build_find_in_video_request(&sha('a'), 192, 0, fps, &auto).unwrap();
         assert_eq!(req_auto["look_for"][0]["from_s"], json!(1.0));
         assert_eq!(req_auto["look_for"][0]["until_s"], json!(6.0));
 
@@ -479,10 +510,57 @@ mod tests {
             resolved_from_video_sha256: None,
             added_by: AnchorAuthor::User,
         };
-        let req_bg = build_find_in_video_request(&sha('a'), 192, fps, &bg).unwrap();
+        let req_bg = build_find_in_video_request(&sha('a'), 192, 0, fps, &bg).unwrap();
         assert_eq!(req_bg["look_for"][0]["place"], true);
         assert!((req_bg["look_for"][0]["from_s"].as_f64().unwrap() - 7.6).abs() < 1e-6);
         assert!((req_bg["look_for"][0]["until_s"].as_f64().unwrap() - 8.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn find_in_video_request_shifts_window_by_content_offset_frames_for_continuation_shots() {
+        let fps = Rate { num: 24, den: 1 };
+        // 56 carried frames @ 24 fps = 2.333333... s prefix at front of continuation MP4.
+        let offset = 56u32;
+        let offset_s: f64 = 56.0 / 24.0;
+
+        let exact = cutout_anchor(AnchorTime::Seconds { at_s: 4.2 });
+        let req_sec = build_find_in_video_request(&sha('a'), 192, offset, fps, &exact).unwrap();
+        let look_sec = &req_sec["look_for"][0];
+        let expected_lo = ((offset_s + 4.0) * 1000.0).round() / 1000.0;
+        let expected_hi = ((offset_s + 4.4) * 1000.0).round() / 1000.0;
+        assert!((look_sec["from_s"].as_f64().unwrap() - expected_lo).abs() < 1e-6);
+        assert!((look_sec["until_s"].as_f64().unwrap() - expected_hi).abs() < 1e-6);
+
+        let last = cutout_anchor(AnchorTime::Last);
+        let req_last = build_find_in_video_request(&sha('a'), 192, offset, fps, &last).unwrap();
+        let look_last = &req_last["look_for"][0];
+        assert!(
+            (look_last["from_s"].as_f64().unwrap() - (((offset_s + 7.6) * 1000.0).round() / 1000.0))
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (look_last["until_s"].as_f64().unwrap() - (((offset_s + 8.0) * 1000.0).round() / 1000.0))
+                .abs()
+                < 1e-6
+        );
+
+        let auto_full = cutout_anchor(AnchorTime::Auto {
+            from_s: None,
+            until_s: None,
+        });
+        let req_auto = build_find_in_video_request(&sha('a'), 192, offset, fps, &auto_full).unwrap();
+        let look_auto = &req_auto["look_for"][0];
+        assert!(
+            (look_auto["from_s"].as_f64().unwrap() - ((offset_s * 1000.0).round() / 1000.0)).abs()
+                < 1e-6
+        );
+        assert!(
+            (look_auto["until_s"].as_f64().unwrap()
+                - (((offset_s + 8.0) * 1000.0).round() / 1000.0))
+                .abs()
+                < 1e-6
+        );
     }
 
     #[test]
@@ -511,10 +589,12 @@ mod tests {
     }
 
     #[test]
-    fn anchor_cache_key_invalidates_when_upstream_video_digest_changes() {
+    fn anchor_cache_key_invalidates_when_upstream_video_digest_or_offset_changes() {
         let a = cutout_anchor(AnchorTime::Seconds { at_s: 3.0 });
-        let k1 = anchor_cache_key(&sha('a'), &a, CutoutBackend::FindInVideoV1);
-        let k2 = anchor_cache_key(&sha('b'), &a, CutoutBackend::FindInVideoV1);
+        let k1 = anchor_cache_key(&sha('a'), 0, &a, CutoutBackend::FindInVideoV1);
+        let k2 = anchor_cache_key(&sha('b'), 0, &a, CutoutBackend::FindInVideoV1);
+        let k3 = anchor_cache_key(&sha('a'), 56, &a, CutoutBackend::FindInVideoV1);
         assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
     }
 }

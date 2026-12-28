@@ -33,7 +33,7 @@ use super::{
     format::VIDEO_TIMELINE,
     nodes, video_timeline,
 };
-use crate::api::Api;
+use crate::{api::Api, store::RunJournal as _};
 
 /// Default longest-edge resolution (px) for `watch_shot` frames sent to Qwen-4 VLM.
 pub(crate) const WATCH_FRAME_MAX_EDGE: u32 = 768;
@@ -47,6 +47,14 @@ pub(crate) const MAX_GRANT_SESSION_RENDERS: u32 = 30;
 pub(crate) const MAX_GRANT_RETRIES_PER_SHOT: u32 = 10;
 /// Hard ceiling on GPU subject-cutout extractions in any single `DirectorGrant`.
 pub(crate) const MAX_GRANT_EXTRACTIONS: u32 = 24;
+/// Conservative fallback estimated spend per H3 shot render ($0.15) when rental hourly rate is unknown.
+pub(crate) const DEFAULT_SHOT_RENDER_ESTIMATE_USD_MICROS: u64 = 150_000;
+/// Conservative fallback estimated spend per GPU `SubjectExtractor` call ($0.03) when rental hourly rate is unknown.
+pub(crate) const DEFAULT_EXTRACTION_ESTIMATE_USD_MICROS: u64 = 30_000;
+/// Conservative duration estimate (seconds) for converting an hourly rental rate into a per-shot estimate.
+const DEFAULT_SHOT_RENDER_ESTIMATE_SECS: u64 = 90;
+/// Conservative duration estimate (seconds) for converting an hourly rental rate into an extraction estimate.
+const DEFAULT_EXTRACTION_ESTIMATE_SECS: u64 = 18;
 
 /// Concise Qwen-4 director rubric for continuity & render-watch-revise execution (`cl-1848`).
 pub(crate) const DIRECTOR_RUBRIC: &str = "\
@@ -91,6 +99,10 @@ pub(crate) struct DirectorBudget {
     /// Set on instant cancellation: immediately refuses all further renders or extractions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub canceled: bool,
+    /// Explicit render machine(s) agreed when this director grant was approved (`cl-1848`),
+    /// preserved across subsequent auto-directed shots instead of falling back to the chat's machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub render_on: Vec<On>,
 }
 
 /// Deterministic guardrail refusal returned without dispatching any GPU work.
@@ -205,6 +217,7 @@ impl DirectorBudget {
             total_extractions: 0,
             pause_after_current: false,
             canceled: false,
+            render_on: Vec::new(),
         }
     }
 
@@ -316,6 +329,14 @@ impl DirectorBudget {
         self.spent_usd_micros = self.spent_usd_micros.saturating_add(usd_micros);
     }
 
+    /// Reconcile a pre-dispatch estimated spend against the actual metered run cost (or `0` on cache hit).
+    pub(crate) fn reconcile_spend(&mut self, estimated_usd_micros: u64, actual_usd_micros: u64) {
+        self.spent_usd_micros = self
+            .spent_usd_micros
+            .saturating_sub(estimated_usd_micros)
+            .saturating_add(actual_usd_micros);
+    }
+
     pub(crate) fn pause(&mut self) {
         self.pause_after_current = true;
     }
@@ -356,6 +377,160 @@ pub(crate) struct DirectorStartedShot {
     pub max_attempts: u32,
     pub session_renders_used: u32,
     pub session_renders_budget: u32,
+    /// Pre-dispatch micro-USD estimate reserved in `DirectorBudget::spent_usd_micros` for reconciliation.
+    #[serde(default)]
+    pub estimated_usd_micros: u64,
+}
+
+/// Estimate micro-USD cost for `units` GPU operations running on `on` (or the project's default
+/// machines when `on` is empty). Returns `0` only when strictly targeting `"local"`; uses real
+/// rental hourly rates (`api.machines.hourly` / `agreed.usd_micros_per_hour`) when known, else
+/// falls back to conservative per-operation defaults so `SpendCapReached` is always enforceable.
+fn estimate_gpu_op_usd_micros(
+    api: &Api,
+    project: &Project,
+    on: &[On],
+    agreed: Option<api::calcifer::Agreed>,
+    est_secs_per_unit: u64,
+    fallback_per_unit: u64,
+    units: usize,
+) -> u64 {
+    let units = units.max(1) as u64;
+    let effective: Vec<On> = if !on.is_empty() {
+        on.to_vec()
+    } else {
+        project
+            .folder
+            .machines()
+            .unwrap_or_default()
+            .into_iter()
+            .map(On::Machine)
+            .collect()
+    };
+    if !effective.is_empty()
+        && effective
+            .iter()
+            .all(|m| matches!(m, On::Machine(name) if name == "local"))
+    {
+        return 0;
+    }
+    let mut max_hourly: Option<u64> = agreed
+        .and_then(|a| u64::try_from(a.usd_micros_per_hour).ok())
+        .filter(|&r| r > 0);
+    for m in &effective {
+        if let On::Machine(name) = m
+            && name != "local"
+            && let Some(rate) = api.machines.hourly(name).and_then(|r| u64::try_from(r).ok())
+            && rate > 0
+        {
+            max_hourly = Some(max_hourly.map_or(rate, |prev| prev.max(rate)));
+        }
+    }
+    match max_hourly {
+        Some(rate_per_hour) => {
+            let per_unit = ((u128::from(rate_per_hour) * u128::from(est_secs_per_unit)) / 3600)
+                .max(1) as u64;
+            per_unit.saturating_mul(units)
+        }
+        None => fallback_per_unit.saturating_mul(units),
+    }
+}
+
+pub(super) fn estimate_render_usd_micros(
+    api: &Api,
+    project: &Project,
+    on: &[On],
+    agreed: Option<api::calcifer::Agreed>,
+    shot_count: usize,
+) -> u64 {
+    estimate_gpu_op_usd_micros(
+        api,
+        project,
+        on,
+        agreed,
+        DEFAULT_SHOT_RENDER_ESTIMATE_SECS,
+        DEFAULT_SHOT_RENDER_ESTIMATE_USD_MICROS,
+        shot_count,
+    )
+}
+
+pub(super) fn estimate_extraction_usd_micros(
+    api: &Api,
+    project: &Project,
+    on: &[On],
+    agreed: Option<api::calcifer::Agreed>,
+) -> u64 {
+    estimate_gpu_op_usd_micros(
+        api,
+        project,
+        on,
+        agreed,
+        DEFAULT_EXTRACTION_ESTIMATE_SECS,
+        DEFAULT_EXTRACTION_ESTIMATE_USD_MICROS,
+        1,
+    )
+}
+
+/// Compute actual metered micro-USD cost for a settled `Run` when its machine hourly rate and
+/// execution duration are known (`Some(0)` on `"local"`).
+pub(super) fn metered_run_usd_micros(api: &Api, run: &api::calcifer::Run) -> Option<u64> {
+    let machine = run.machine.as_deref()?;
+    if machine == "local" {
+        return Some(0);
+    }
+    let rate_per_hour = api.machines.hourly(machine).and_then(|r| u64::try_from(r).ok())?;
+    if rate_per_hour == 0 {
+        return None;
+    }
+    let started = run.started_at_ms.or(run.accepted_at_ms).unwrap_or(run.created_at_ms);
+    let settled = run.settled_at_ms?;
+    let dur_ms = (settled - started).max(0) as u64;
+    if dur_ms == 0 {
+        return None;
+    }
+    Some(((u128::from(rate_per_hour) * u128::from(dur_ms)) / 3_600_000).max(1) as u64)
+}
+
+/// Compute actual metered micro-USD cost across all shots dispatched by a completed `render_shot`
+/// call using persisted `ShotTake.run_id` records and machine rental hourly rates.
+pub(super) fn meter_render_shot_usd_micros(
+    api: &Api,
+    project: &Project,
+    info: &DirectorStartedShot,
+) -> Option<u64> {
+    let (_, timeline) = resolve_video_box_name(project, Some(&info.box_name), None).ok()?;
+    let store = api.calcifer.project_store(&project.id).ok()?;
+    let mut total: u64 = 0;
+    for shot_id in &info.dispatched_shots {
+        let shot = timeline.shot(shot_id)?;
+        let run_id = shot.take.as_ref()?.run_id.as_deref()?;
+        let row = store.run(run_id).ok()??;
+        let machine = row.machine.as_deref()?;
+        if machine == "local" {
+            continue;
+        }
+        let rate_per_hour = api
+            .machines
+            .hourly(machine)
+            .and_then(|r| u64::try_from(r).ok())
+            .or_else(|| {
+                row.agreed
+                    .and_then(|a| u64::try_from(a.usd_micros_per_hour).ok())
+            })?;
+        if rate_per_hour == 0 {
+            return None;
+        }
+        let started = row.started_at_ms.or(row.accepted_at_ms).unwrap_or(row.created_at_ms);
+        let settled = row.settled_at_ms?;
+        let dur_ms = (settled - started).max(0) as u64;
+        if dur_ms == 0 {
+            return None;
+        }
+        total = total.saturating_add(
+            ((u128::from(rate_per_hour) * u128::from(dur_ms)) / 3_600_000).max(1) as u64,
+        );
+    }
+    Some(total)
 }
 
 // ============================================================================
@@ -581,26 +756,70 @@ pub(super) fn prepare_render_shot(
     })?;
     let shot = video_timeline::resolve_target_shot(&timeline, shot_id)
         .ok_or_else(|| wrong(format!("Timeline on `{box_name}` has no shot `{shot_id}`.")))?;
-    let upstream = timeline.upstream_closure(&shot.id);
-    let missing_upstream: Vec<String> = upstream
-        .into_iter()
-        .filter(|up_id| timeline.shot(up_id).is_some_and(|s| s.take.is_none()))
+    let goes = video_timeline::h3_goes();
+    let assembly = timeline
+        .compile_assembly(&goes)
+        .map_err(|e| wrong(e.to_string()))?;
+    let written = project.folder.written()?;
+    let doc = super::format::Doc::asked(&project.folder, &written)?;
+    let lock = project.folder.lock()?;
+    let stand = doc.stand(&lock);
+    let base_fields = doc
+        .find(&box_name)
+        .map(|idx| doc.inputs_of(idx))
+        .unwrap_or_default();
+    let initial_digests = video_timeline::compute_effective_digests(
+        &timeline,
+        &schedule,
+        &assembly,
+        &doc,
+        &lock,
+        &stand,
+        &base_fields,
+        &BTreeSet::new(),
+    );
+
+    let upstream_set = timeline.upstream_closure(&shot.id);
+    // Preserve strict topological execution order (`schedule.order`) and detect BOTH unrendered
+    // (`take.is_none()`) AND stale (`!fresh`) upstream dependencies!
+    let stale_upstream: Vec<String> = schedule
+        .order
+        .iter()
+        .filter(|up_id| {
+            upstream_set.contains(*up_id)
+                && timeline.shot(up_id).is_some_and(|s| {
+                    s.take.is_none() || !initial_digests.fresh.contains(&s.id)
+                })
+        })
+        .cloned()
         .collect();
 
-    if !missing_upstream.is_empty() && !include_upstream {
+    if !stale_upstream.is_empty() && !include_upstream {
         let diag = json!({
             "error": "upstream_unrendered",
-            "missing_upstream": missing_upstream,
+            "missing_upstream": stale_upstream,
             "topological_order": schedule.order,
         });
         return Err(Error::new(Kind::Validation, "upstream_unrendered", diag.to_string()));
     }
 
-    let mut shots_to_render = missing_upstream;
+    let mut shots_to_render = stale_upstream;
     shots_to_render.push(shot.id.clone());
-    let snap = project.folder.node_snapshot()?;
-    let box_id = snap
-        .written
+
+    // Validate every scoped shot (including draft shots not yet placed in `clips`) before spending budget.
+    for id in &shots_to_render {
+        let s = timeline
+            .shot(id)
+            .ok_or_else(|| wrong(format!("Timeline on `{box_name}` has no shot `{id}`.")))?;
+        if s.prompt.trim().is_empty() {
+            return Err(wrong(format!("Shot `{}` needs a prompt before rendering.", s.id)));
+        }
+        let is_edit = assembly.edit_plates.contains_key(&s.id);
+        strassen_media::timeline::ShotFramePlan::for_shot(s, &goes, is_edit)
+            .map_err(|e| wrong(e.to_string()))?;
+    }
+
+    let box_id = written
         .get(&box_name)
         .map(|b| b.id.clone())
         .unwrap_or_default();
@@ -993,7 +1212,11 @@ pub(super) fn execute_accept_shot(
     // Attach acyclic suggested anchors to downstream shots.
     let mut attached_anchors = 0usize;
     let mut anchor_warnings = merge.warnings;
-    for suggested in params.continuity_updates.suggested_anchors {
+    for mut suggested in params.continuity_updates.suggested_anchors {
+        // Never allow chat/Qwen-4 to forge `added_by: "user"` on model-suggested anchors.
+        if chat_box.is_some() {
+            suggested.anchor.added_by = AnchorAuthor::Qwen4;
+        }
         let Some(target_idx) = timeline
             .shots
             .iter()
@@ -1025,6 +1248,7 @@ pub(super) fn execute_accept_shot(
         attached_anchors += 1;
     }
 
+    timeline.prune_continuity();
     let issues = timeline.validate_detailed();
     if let Some(first) = issues.into_iter().next() {
         return Err(wrong(format!("Continuity update invalid at `{}`: {}", first.path, first.message)));
@@ -1110,7 +1334,7 @@ pub(super) async fn execute_extract_subject_anchor(
     on: Vec<On>,
     hub: String,
     params: ExtractAnchorParams,
-) -> Result<(Did, String), Error> {
+) -> Result<(Did, String, Option<u64>), Error> {
     let (box_name, mut timeline) =
         resolve_video_box_name(project, params.name.as_deref(), chat_box)?;
     let source_shot = video_timeline::resolve_target_shot(&timeline, &params.shot_id)
@@ -1235,6 +1459,7 @@ pub(super) async fn execute_extract_subject_anchor(
             ..Did::default()
         },
         edit_tag,
+        resolved.actual_usd_micros,
     ))
 }
 
@@ -1478,5 +1703,123 @@ mod tests {
         assert_eq!(long.len(), 8);
         assert_eq!(long[0], 0.0);
         assert!((long[7] - 11.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn director_budget_reconciles_spend_and_preserves_render_on_across_restart() {
+        let mut budget = DirectorBudget::from_grant(&DirectorGrant {
+            max_retries_per_shot: 2,
+            max_session_renders: 6,
+            max_anchor_extractions: 4,
+            max_usd_micros: Some(500_000),
+            shot_ids: vec![],
+        });
+        budget.render_on = vec![On::Machine("gpu-pod-1".into())];
+        budget.check_render(&["seg1".into()], 150_000).unwrap();
+        budget.record_render(&["seg1".into()], 150_000);
+        assert_eq!(budget.spent_usd_micros, 150_000);
+        // Metered reconciliation replaces estimate with actual metered cost (e.g. $0.08).
+        budget.reconcile_spend(150_000, 80_000);
+        assert_eq!(budget.spent_usd_micros, 80_000);
+        // Extraction cache hit reconciles $0.03 estimate down to $0.00.
+        budget.check_extraction(30_000).unwrap();
+        budget.record_extraction(30_000);
+        budget.reconcile_spend(30_000, 0);
+        assert_eq!(budget.spent_usd_micros, 80_000);
+        // Round-trip preserves render_on and reconciled spend.
+        let raw = serde_json::to_string(&budget).unwrap();
+        let restored: DirectorBudget = serde_json::from_str(&raw).unwrap();
+        assert_eq!(restored.render_on, vec![On::Machine("gpu-pod-1".into())]);
+        assert_eq!(restored.spent_usd_micros, 80_000);
+    }
+
+    #[test]
+    fn accept_shot_forces_qwen4_author_on_suggested_anchors_from_chat() {
+        super::super::plain_tests::deep(async {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project) = super::super::chat_tests::chat_in(root.path(), json!({})).await;
+            let sha = format!("sha256:{}", "a".repeat(64));
+            let digest = format!("sha256:{}", "b".repeat(64));
+            project
+                .folder
+                .update_lock(|lock| {
+                    lock.away(&sha, "rental", 1024, "seg1.mp4", false);
+                })
+                .unwrap();
+            let tl = json!({
+                "version": 2,
+                "fps": { "num": 24, "den": 1 },
+                "frames": 240,
+                "shots": [
+                    {
+                        "id": "seg1",
+                        "frames": 120,
+                        "prompt": "Master bar shot",
+                        "take": {
+                            "take_id": "tk_1",
+                            "video_sha256": sha,
+                            "model_frames": 120,
+                            "input_digest": digest
+                        }
+                    },
+                    { "id": "seg2", "frames": 120, "prompt": "Close-up inside <bar_layout>" }
+                ],
+                "clips": [
+                    { "id": "c1", "shot_id": "seg1", "track": "V1", "at": 0, "in": 0, "out": 120 },
+                    { "id": "c2", "shot_id": "seg2", "track": "V1", "at": 120, "in": 0, "out": 120 }
+                ]
+            });
+            super::super::chat_tests::make(
+                &api,
+                &project,
+                json!({"name": "Movie", "exact": true, "kind": "video", "fields": {VIDEO_TIMELINE: tl}}),
+            )
+            .await;
+
+            // Qwen-4 attempts to stamp `added_by: User` on a suggested anchor; server MUST force `Qwen4`.
+            let watched = BTreeSet::from([(name_key("seg1"), "tk_1".to_owned())]);
+            let params = AcceptShotParams {
+                name: Some("Movie".into()),
+                shot_id: "seg1".into(),
+                take_id: Some("tk_1".into()),
+                critique_summary: "Sharp lighting and blocking.".into(),
+                continuity_updates: AcceptContinuityUpdates {
+                    patch: ContinuityPatch::default(),
+                    suggested_anchors: vec![SuggestedAnchorInput {
+                        target_shot_id: "seg2".into(),
+                        anchor: ShotAnchor {
+                            key: "bar_layout".into(),
+                            from_shot: "seg1".into(),
+                            take_id: None,
+                            at: AnchorTime::Last,
+                            mode: AnchorMode::Frame,
+                            role: AnchorRole::WorldState,
+                            description: "Bar counter".into(),
+                            resolved_sha256: None,
+                            resolved_from_video_sha256: None,
+                            added_by: AnchorAuthor::User,
+                        },
+                    }],
+                },
+            };
+            execute_accept_shot(&api, &project, Some("chat"), Some(&watched), params).unwrap();
+            let (_, updated) = resolve_video_box_name(&project, Some("Movie"), None).unwrap();
+            let attached = updated
+                .shot("seg2")
+                .unwrap()
+                .refs
+                .iter()
+                .find_map(|r| match r {
+                    ShotRef::ShotAnchor(a) if a.key == "bar_layout" => Some(a),
+                    _ => None,
+                })
+                .expect("suggested anchor attached");
+            assert_eq!(
+                attached.added_by,
+                AnchorAuthor::Qwen4,
+                "chat-suggested anchors must always be stamped added_by = Qwen4"
+            );
+            api.down().await.unwrap();
+        });
     }
 }

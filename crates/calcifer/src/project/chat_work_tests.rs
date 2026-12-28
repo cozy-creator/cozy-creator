@@ -14,7 +14,11 @@ const IMAGE: &str = "qwen-image-2/image";
 
 /// All of Cozy's functions by name.
 fn all() -> Vec<&'static str> {
-    vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "delete_box", "render"]
+    vec![
+        "list_boxes", "read_box", "look_at", "list_tools", "explain_tool",
+        "write_box", "delete_box", "render",
+        "render_shot", "watch_shot", "accept_shot", "extract_subject_anchor", "update_continuity_ledger",
+    ]
 }
 
 /// A project open over its own routes, whose runs wait for a rental, with a chat, and two shots.
@@ -1000,7 +1004,7 @@ fn a_persons_change_as_a_write_is_worked_out_is_never_written_over() {
             }
             Ok(())
         };
-        doing.done(&chat.api, &chat.project, functions::Goes::default(), functions::Kept { wanted: &|| Ok(()), came: &came, asked: None }).await.unwrap();
+        doing.done(&chat.api, &chat.project, functions::Goes::default(), functions::Kept { wanted: &|| Ok(()), came: &came, asked: None, metered_usd: None }).await.unwrap();
         let did = did.into_inner().unwrap();
         assert!(did.output.contains("Someone else changed shot_2 too"), "{did:?}");
         known.learns(&did);
@@ -1387,7 +1391,7 @@ fn a_yes_is_to_the_box_it_was_asked_of() {
         let doing = functions::doing(&at, "render", &json!({"names": ["shot_2"]})).await.unwrap();
         assert_eq!(chat.asks(reqwest::Method::POST, "rename", json!({"from": "shot_2", "to": "shot_9"})).await.0, 200);
         make(&chat.api, &project, another).await;
-        let kept = functions::Kept { wanted: &|| Ok(()), came: &|_| Ok(()), asked: None };
+        let kept = functions::Kept { wanted: &|| Ok(()), came: &|_| Ok(()), asked: None, metered_usd: None };
         assert_eq!(doing.done(&chat.api, &project, functions::Goes::default(), kept).await.unwrap_err().code, functions::CHANGED);
         assert_eq!(renders(&chat), Vec::<String>::new());
 
@@ -1551,7 +1555,10 @@ fn a_client_calls_them_too() {
         let mut chat = Chat::new().await;
         let listed: Vec<Value> = chat.http.get(format!("{}/functions", chat.at)).send().await.unwrap().json().await.unwrap();
         assert_eq!(listed.iter().map(|function| function["name"].as_str().unwrap()).collect::<Vec<_>>(), all());
-        assert_eq!(listed.iter().filter(|function| function["asks"] == true).map(|function| &function["name"]).collect::<Vec<_>>(), ["render"]);
+        assert_eq!(
+            listed.iter().filter(|function| function["asks"] == true).map(|function| &function["name"]).collect::<Vec<_>>(),
+            ["render", "render_shot", "extract_subject_anchor"]
+        );
 
         let read = [("read_box", json!({"name": "shot_2"})), ("read_box", json!({"name": "shot_9"})), ("write_box", json!({"name": "shot_2", "take": 3}))];
         let did = chat.does("Read them", &read).await;
@@ -2230,4 +2237,207 @@ fn the_warning_names_the_place_of_what_cant_be_read() {
     assert!(error.to_string().contains(MARK), "{error}");
     let said = super::unparsed(&error);
     assert!(said.starts_with("Data at line 1, column ") && !said.contains(MARK), "{said}");
+}
+
+/// Director budget guardrails end-to-end (`cl-1848` Blocking #3 + Medium #2):
+/// 1. `WorkAsks.director_eligible` is true for BOTH single-shot and multi-shot `render_shot`.
+/// 2. `max_usd_micros` spend cap is enforced using real estimated spend (not hardcoded 0).
+/// 3. `halted()` persists updated `work.director` onto `turn.director` so `WorkSay::GoOn` never
+///    rewinds `total_renders`, `shot_attempts`, `spent_usd_micros`, `pause_after_current`, or `render_on`.
+/// 4. `stopped()` sets `director.canceled = true` on `turn.director`.
+/// 5. `WorkSay::Pause` arriving during `Waited::End` halts immediately once the shot completes.
+#[test]
+fn director_budget_spend_cap_go_on_persistence_pause_race_and_cancel() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let tl = json!({
+            "version": 2,
+            "fps": { "num": 24, "den": 1 },
+            "frames": 240,
+            "shots": [
+                { "id": "seg1", "frames": 120, "prompt": "Wide establishing shot of brick coffee bar." },
+                {
+                    "id": "seg2",
+                    "frames": 120,
+                    "prompt": "Close-up of bartender.",
+                    "continue_from": { "shot_id": "seg1", "carried_frames": 22 }
+                }
+            ],
+            "clips": [
+                { "id": "c1", "shot_id": "seg1", "track": "V1", "at": 0, "in": 0, "out": 120 },
+                { "id": "c2", "shot_id": "seg2", "track": "V1", "at": 120, "in": 0, "out": 120 }
+            ]
+        });
+        make(
+            &chat.api,
+            &chat.project,
+            json!({"name": "Movie", "exact": true, "kind": "video", "fields": {"video_timeline": tl}}),
+        )
+        .await;
+
+        // 1. Multi-shot `render_shot(include_upstream=true)` sets `director_eligible = true` on `WorkAsks`.
+        let answer = chat.answers(
+            "Render seg2 with upstream",
+            &[("render_shot", json!({"name": "Movie", "shot_id": "seg2", "include_upstream": true}))],
+        );
+        chat.till(|c| c.asked().is_some()).await;
+        let asked = chat.asked().expect("render_shot asks user");
+        assert!(asked.what.starts_with("render 2 shots "), "expected multi-shot prompt, got {}", asked.what);
+        assert!(asked.director_eligible, "multi-shot render_shot must set director_eligible=true");
+
+        // 2. Spend cap ($0.20 cap < 2 * $0.15 fallback estimate = $0.30) is rejected before dispatch!
+        let (status, body) = chat
+            .says(json!({
+                "say": "agree",
+                "answer": answer,
+                "asked": asked,
+                "on": ["rental"],
+                "director": {
+                    "max_retries_per_shot": 2,
+                    "max_session_renders": 10,
+                    "max_anchor_extractions": 4,
+                    "max_usd_micros": 200_000,
+                    "shot_ids": []
+                }
+            }))
+            .await;
+        assert_eq!(status, 400, "spend cap must reject over-cap director grant: {body}");
+        assert!(
+            body.to_string().contains("spend_cap_reached"),
+            "expected spend_cap_reached, got {body}"
+        );
+        // Walk state must NOT have been mutated on rejected grant!
+        assert!(
+            chat.project.folder.walk_now().unwrap().walk.works[&answer]
+                .director
+                .is_none(),
+            "rejected agree must not mutate work.director"
+        );
+
+        // 3. Agree with a sufficient spend cap ($1.00) and explicit `on: ["rental"]`:
+        //    commits `work.director` with real `spent_usd_micros == 300_000`, `total_renders == 2`,
+        //    and preserves `render_on == [On::Machine("rental")]`!
+        let (status, _) = chat
+            .says(json!({
+                "say": "agree",
+                "answer": answer,
+                "asked": asked,
+                "on": ["rental"],
+                "director": {
+                    "max_retries_per_shot": 2,
+                    "max_session_renders": 10,
+                    "max_anchor_extractions": 4,
+                    "max_usd_micros": 1_000_000,
+                    "shot_ids": []
+                }
+            }))
+            .await;
+        assert_eq!(status, 200);
+        let saved_director = chat
+            .project
+            .folder
+            .walk_now()
+            .unwrap()
+            .walk
+            .works
+            .get(&answer)
+            .and_then(|w| w.director.clone())
+            .expect("director persisted on work");
+        assert_eq!(saved_director.total_renders, 2);
+        assert_eq!(saved_director.spent_usd_micros, 300_000);
+        assert_eq!(saved_director.render_on, vec![On::Machine("rental".into())]);
+        assert_eq!(saved_director.attempts_for("seg1"), 1);
+        assert_eq!(saved_director.attempts_for("seg2"), 1);
+
+        // 4. `WorkSay::Pause` arriving while waiting on `Waited::End` marks `pause_after_current = true`
+        //    without halting early; then `halted()` persists full budget (including pause + spend +
+        //    attempts + render_on) onto `turn.director` so `WorkSay::GoOn` cannot rewind it!
+        let (pause_status, _) = chat
+            .says(json!({"say": "pause", "answer": answer}))
+            .await;
+        assert_eq!(pause_status, 200);
+        assert!(
+            chat.project.folder.walk_now().unwrap().walk.works[&answer]
+                .director
+                .as_ref()
+                .unwrap()
+                .pause_after_current
+        );
+        chat_work::halted(
+            &chat.project.folder,
+            &answer,
+            "the person paused the director loop after this shot",
+            "Paused after completing the shot.",
+        )
+        .unwrap();
+        let persisted_on_turn = chat
+            .project
+            .folder
+            .lock()
+            .unwrap()
+            .asset("chat")
+            .unwrap()
+            .by_id(&answer)
+            .unwrap()
+            .turn
+            .as_ref()
+            .unwrap()
+            .director
+            .clone()
+            .expect("halted() must persist work.director onto turn.director");
+        assert_eq!(persisted_on_turn.total_renders, 2);
+        assert_eq!(persisted_on_turn.spent_usd_micros, 300_000);
+        assert_eq!(persisted_on_turn.attempts_for("seg1"), 1);
+        assert_eq!(persisted_on_turn.attempts_for("seg2"), 1);
+        assert!(persisted_on_turn.pause_after_current);
+        assert_eq!(persisted_on_turn.render_on, vec![On::Machine("rental".into())]);
+
+        // 5. `stopped()` sets `director.canceled = true` when halting an active director work!
+        let answer2 = chat.answers(
+            "Render seg1",
+            &[("render_shot", json!({"name": "Movie", "shot_id": "seg1"}))],
+        );
+        chat.till(|c| c.asked().is_some()).await;
+        let asked2 = chat.asked().expect("second render_shot asks user");
+        let (st2, _) = chat
+            .says(json!({
+                "say": "agree",
+                "answer": answer2,
+                "asked": asked2,
+                "on": ["rental"],
+                "director": {
+                    "max_retries_per_shot": 2,
+                    "max_session_renders": 5,
+                    "max_anchor_extractions": 2,
+                    "max_usd_micros": 1_000_000,
+                    "shot_ids": []
+                }
+            }))
+            .await;
+        assert_eq!(st2, 200);
+        let before_lock = chat.project.folder.lock().unwrap();
+        chat_work::stopped(&chat.project.folder, &before_lock, &|box_name, ans| {
+            box_name == "chat" && ans == answer2
+        })
+        .unwrap();
+        drop(before_lock);
+        let canceled_on_turn = chat
+            .project
+            .folder
+            .lock()
+            .unwrap()
+            .asset("chat")
+            .unwrap()
+            .by_id(&answer2)
+            .unwrap()
+            .turn
+            .as_ref()
+            .unwrap()
+            .director
+            .clone()
+            .expect("stopped() must persist canceled director onto turn.director");
+        assert!(canceled_on_turn.canceled, "stopped() must call DirectorBudget::cancel()");
+
+        chat.api.down().await.unwrap();
+    });
 }

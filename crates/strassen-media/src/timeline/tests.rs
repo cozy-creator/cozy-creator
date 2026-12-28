@@ -708,6 +708,7 @@ fn assembly_plan_double_audio_suppression_matches_h3_generate_and_edit_defaults(
             gain_db: 0.0,
             muted: false,
         }],
+        continuity: None,
     };
     let plan = tl.compile_assembly(&H3_DEFAULT_GOES).unwrap();
     let sources: Vec<AudioPieceSource> = plan.bed_audio.iter().map(|p| p.source.clone()).collect();
@@ -893,7 +894,20 @@ fn continuity_ledger_validation_non_clobber_merge_and_propagation() {
     assert_eq!(ledger.entities[1].appearance, "olive apron with espresso stain, short beard");
 
     // Validate inside a full timeline, including downstream sync candidates & shot rename propagation.
+    let mut seg0 = shot("seg0", 120, "Upstream intro");
+    seg0.synced_ledger_rev = 0;
+    let mut seg1 = shot("seg1", 120, "Master bar");
+    seg1.continue_from = Some(ContinueFrom {
+        shot_id: "seg0".into(),
+        carried_frames: 22,
+        out_frame: None,
+    });
     let mut seg2 = shot("seg2", 120, "Close-up of action");
+    seg2.continue_from = Some(ContinueFrom {
+        shot_id: "seg1".into(),
+        carried_frames: 22,
+        out_frame: None,
+    });
     seg2.prompt_edited_by = Some(AuthorKind::Ai);
     seg2.synced_ledger_rev = 1;
     let mut seg3 = shot("seg3", 120, "User hand-crafted finale");
@@ -911,16 +925,20 @@ fn continuity_ledger_validation_non_clobber_merge_and_propagation() {
         resolved_from_video_sha256: None,
         added_by: AnchorAuthor::Qwen4,
     }));
+    let mut seg_unrelated = shot("seg_unrelated", 120, "Unrelated cutaway");
+    seg_unrelated.synced_ledger_rev = 0;
 
     let mut tl = Timeline {
         version: 2,
         fps: fps24(),
-        frames: 360,
-        shots: vec![shot("seg1", 120, "Master bar"), seg2, seg3],
+        frames: 600,
+        shots: vec![seg0, seg1, seg2, seg3, seg_unrelated],
         clips: vec![
-            clip("c1", "seg1", VideoTrack::V1, 0, 0, 120),
-            clip("c2", "seg2", VideoTrack::V1, 120, 0, 120),
-            clip("c3", "seg3", VideoTrack::V1, 240, 0, 120),
+            clip("c0", "seg0", VideoTrack::V1, 0, 0, 120),
+            clip("c1", "seg1", VideoTrack::V1, 120, 0, 120),
+            clip("c2", "seg2", VideoTrack::V1, 240, 0, 120),
+            clip("c3", "seg3", VideoTrack::V1, 360, 0, 120),
+            clip("c4", "seg_unrelated", VideoTrack::V1, 480, 0, 120),
         ],
         edit_sources: vec![],
         audio_tracks: vec![],
@@ -933,9 +951,11 @@ fn continuity_ledger_validation_non_clobber_merge_and_propagation() {
     let decoded = Timeline::from_value(&raw).expect("round-trip deserialize timeline");
     assert_eq!(decoded, tl);
 
-    // Downstream sync candidates distinguish AI-drafted vs user-edited shots.
+    // Downstream sync candidates include ONLY DAG dependents of seg1 (excluding upstream seg0 and unrelated shots)
+    // and distinguish AI-drafted vs user-edited shots.
     let candidates = tl.continuity.as_ref().unwrap().downstream_sync_candidates(&tl, "seg1");
-    assert_eq!(candidates.len(), 2);
+    let cand_ids: Vec<&str> = candidates.iter().map(|c| c.shot_id.as_str()).collect();
+    assert_eq!(cand_ids, vec!["seg2", "seg3"]);
     assert!(!candidates.iter().find(|c| c.shot_id == "seg2").unwrap().requires_user_review);
     assert!(candidates.iter().find(|c| c.shot_id == "seg3").unwrap().requires_user_review);
 
@@ -949,6 +969,16 @@ fn continuity_ledger_validation_non_clobber_merge_and_propagation() {
     assert_eq!(cl.state_log[0].shot_id, "master_bar");
     assert_eq!(cl.setting.props[0].last_updated_shot_id.as_deref(), Some("master_bar"));
     assert!(cl.prompt_context_summary(&["master_bar".into()]).contains("ContinuityLedger v1"));
+
+    // Deleting a shot prunes its state_log and provenance entries so the timeline remains valid.
+    tl.delete_shot("master_bar").expect("delete succeeds");
+    tl.validate().expect("timeline remains valid after deleting shot with state_log");
+    let cl_after = tl.continuity.as_ref().unwrap();
+    assert!(cl_after.state_log.is_empty());
+    assert_eq!(cl_after.setting.props[0].last_updated_shot_id, None);
+    // `paul` was last seen in deleted `master_bar` -> pruned; `bartender` was last seen in surviving `seg2` -> kept.
+    assert_eq!(cl_after.entities[0].last_seen_shot_id, None);
+    assert_eq!(cl_after.entities[1].last_seen_shot_id.as_deref(), Some("seg2"));
 }
 
 #[test]
@@ -1046,4 +1076,92 @@ fn shot_anchor_validation_staleness_inline_cutout_dag_and_audio_diagnostics() {
     assert_eq!(diag.clipping_samples, sr as u64);
     assert!(!diag.silence_spans_s.is_empty());
     assert!(!diag.speech_energy_spans_s.is_empty());
+}
+
+#[test]
+fn inline_auto_cutout_mention_validates_in_shot_ref_and_watch_crop_enforces_bounds() {
+    let mut s2 = shot("seg2", 120, "Follow-up shot");
+    s2.refs.push(ShotRef::Mention {
+        mention: "<seg1:auto#cutout:bartender>".into(),
+        label: None,
+        role: None,
+        voice_owner: None,
+    });
+    let tl = Timeline {
+        version: 2,
+        fps: fps24(),
+        frames: 240,
+        shots: vec![shot("seg1", 120, "Master"), s2],
+        clips: vec![
+            clip("c1", "seg1", VideoTrack::V1, 0, 0, 120),
+            clip("c2", "seg2", VideoTrack::V1, 120, 0, 120),
+        ],
+        edit_sources: vec![],
+        audio_tracks: vec![],
+        continuity: None,
+    };
+    tl.validate()
+        .expect("<seg1:auto#cutout:bartender> in ShotRef::Mention must validate cleanly");
+    let sched = tl.schedule().expect("acyclic schedule");
+    assert_eq!(sched.waves, vec![vec!["seg1".to_owned()], vec!["seg2".to_owned()]]);
+
+    // WatchFrameCrop enforces x + width <= 1000 and y + height <= 1000.
+    assert!(WatchFrameCrop { x: 200, y: 100, width: 800, height: 900 }.validate().is_ok());
+    assert!(WatchFrameCrop { x: 600, y: 0, width: 500, height: 200 }.validate().is_err());
+    assert!(WatchFrameCrop { x: 0, y: 700, width: 200, height: 350 }.validate().is_err());
+}
+
+#[test]
+fn legacy_v1_divided_timeline_with_in_picture_and_place_in_picture_deserializes() {
+    let legacy_v1 = serde_json::json!({
+        "version": 1,
+        "fps": { "num": 24, "den": 1 },
+        "frames": 480,
+        "generate": [{
+            "id": "span_1",
+            "start": 0,
+            "end": 480,
+            "prompt": "Long shot across the rainy coffee bar.",
+            "cut": true,
+            "same": {
+                "look": "35mm film grain",
+                "people": ["bartender"],
+                "place": "brick coffee bar",
+                "light": "warm tungsten",
+                "camera": "slow push-in",
+                "sound": "rain and espresso steam",
+                "music": ""
+            },
+            "segments": [
+                {
+                    "start": 0,
+                    "end": 240,
+                    "prompt": "Opening wide across the bar.",
+                    "ends": "Bartender turns toward the counter.",
+                    "in_picture": ["bartender"],
+                    "place_in_picture": true
+                },
+                {
+                    "start": 240,
+                    "end": 480,
+                    "prompt": "Bartender slides an espresso cup over.",
+                    "ends": "Steam rises in close-up.",
+                    "in_picture": ["bartender", "espresso cup"],
+                    "place_in_picture": false
+                }
+            ]
+        }]
+    });
+    let upgraded = Timeline::from_value(&legacy_v1)
+        .expect("legacy v1 divided timeline with retired in_picture/place_in_picture must deserialize cleanly");
+    assert_eq!(upgraded.version, TIMELINE_V2);
+    assert_eq!(upgraded.shots.len(), 2);
+    upgraded.validate().expect("upgraded legacy v1 timeline validates");
+
+    // Direct `Segment` deserialization (used by `video_timeline::divided`) also succeeds.
+    let segs: Vec<Segment> = serde_json::from_value(legacy_v1["generate"][0]["segments"].clone())
+        .expect("Segment must ignore retired in_picture / place_in_picture fields");
+    assert_eq!(segs.len(), 2);
+    assert_eq!(segs[0].prompt, "Opening wide across the bar.");
+    assert_eq!(segs[1].ends, "Steam rises in close-up.");
 }

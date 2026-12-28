@@ -428,6 +428,19 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
                 "length": src_file.metadata().unwrap().len(),
                 "digest": digest, "media_type": "video/mp4"
             });
+            let dest = super::landing(&project.root).join(format!("{run_num}-video.mp4"));
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::copy(src_file, &dest).unwrap();
+            let landed = Landed {
+                run_id: &run.id,
+                run: run.number,
+                target: &run.target,
+                output: "video",
+                index: 0,
+                digest: &digest,
+                measured: None,
+            };
+            let (kept, ..) = super::landed(&project.root, &landed, &dest).unwrap();
             store.mark_sent(id, "rental").unwrap();
             store
                 .accept(
@@ -443,19 +456,6 @@ fn multi_shot_dag_executes_in_wave_order_and_caches_unchanged_shots_on_single_sh
                     1,
                 )
                 .unwrap();
-            let dest = super::landing(&project.root).join(format!("{run_num}-video.mp4"));
-            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            std::fs::copy(src_file, &dest).unwrap();
-            let landed = Landed {
-                run_id: &run.id,
-                run: run.number,
-                target: &run.target,
-                output: "video",
-                index: 0,
-                digest: &digest,
-                measured: None,
-            };
-            let (kept, ..) = super::landed(&project.root, &landed, &dest).unwrap();
             store.exported(id, "video", 0, 1, &kept.unwrap(), Default::default()).unwrap();
             let ended = api.calcifer.record(&store.run(id).unwrap().unwrap()).unwrap();
             api.calcifer.publish(
@@ -1025,7 +1025,7 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
             api.machines.hubs.home(),
             &tl,
             &assembly,
-            &prepared,
+            Some(&prepared),
             tl.shot("s1").unwrap(),
             frame_plan,
             &serde_json::Map::new(),
@@ -1099,7 +1099,7 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
                 model_frames: 120,
                 content_offset_frames: 0,
                 latents_carry_frames: 0,
-                input_digest: "sha256:0".into(),
+                input_digest: format!("sha256:{}", "0".repeat(64)),
                 seed: None,
                 attempt: None,
                 critique_summary: None,
@@ -1115,7 +1115,7 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
                 api.machines.hubs.home(),
                 &tl_audio,
                 &asm2,
-                &prep2,
+                Some(&prep2),
                 tl_audio.shot("s2").unwrap(),
                 fp2,
                 &serde_json::Map::new(),
@@ -1482,6 +1482,523 @@ fn continue_from_falls_back_to_video_pickup_when_latents_rental_ends() {
         let decoded = strassen_media::Mp4Reader::read_video_frames_rgb8(&v2_path, 0, None).unwrap();
         assert_eq!(decoded.frame_count, 244, "assembled take #2 must be 244 frames");
         drop(lock);
+
+        api.down().await.unwrap();
+    });
+}
+
+/// Blocking #2 + #5: `ShotAnchor` keys (`<bar_layout>`, `<bartender>`) AND inline `#cutout:` /
+/// `auto#cutout:` mentions survive `prepare_shot_inputs` -> `binder::bind` into the MiniMax-H3
+/// `prompt.text` AND `prompt.references` payload with exact `world_state`/`returns` wire attributes
+/// and zero false `"continued without it"` warnings, and invalidate `compute_effective_digests` cleanly.
+#[test]
+fn shot_anchors_and_inline_cutouts_survive_binder_bind_with_h3_wire_attributes() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _vault) = stage(root.path(), 64 << 30);
+
+        let write_dummy_png = |name: &str, byte: u8| -> (String, std::path::PathBuf) {
+            let path = root.path().join(name);
+            std::fs::write(&path, [byte; 64]).unwrap();
+            let sha = super::folder::hash(&path).unwrap();
+            (sha, path)
+        };
+        let (bar_sha, bar_path) = write_dummy_png("bar.png", 0x11);
+        let (bartender_sha, bartender_path) = write_dummy_png("bartender.png", 0x22);
+        let (patron_sha, patron_path) = write_dummy_png("patron.png", 0x33);
+        let (dog_sha, dog_path) = write_dummy_png("dog.png", 0x44);
+        let (seg1_vid_sha, _) = write_dummy_png("seg1.mp4", 0x55);
+        let dummy_digest = format!("sha256:{}", "f".repeat(64));
+
+        project
+            .folder
+            .update_lock(|lock| {
+                lock.away(&seg1_vid_sha, "rental", 1024, "seg1.mp4", false);
+            })
+            .unwrap();
+
+        let tl = super::video_timeline::parse(&json!({
+            "version": 2,
+            "fps": { "num": 24, "den": 1 },
+            "frames": 240,
+            "shots": [
+                {
+                    "id": "seg1",
+                    "frames": 120,
+                    "prompt": "Wide bar establishing shot.",
+                    "take": {
+                        "take_id": "tk_seg1",
+                        "video_sha256": seg1_vid_sha,
+                        "model_frames": 120,
+                        "input_digest": dummy_digest
+                    }
+                },
+                {
+                    "id": "seg2",
+                    "frames": 120,
+                    "prompt": "Inside <bar_layout>, <bartender> greets <seg1:2.0s#cutout:patron> and <seg1:auto#cutout:dog>.",
+                    "refs": [
+                        {
+                            "kind": "shot_anchor",
+                            "key": "bar_layout",
+                            "from_shot": "seg1",
+                            "at": { "kind": "last" },
+                            "mode": { "mode": "frame" },
+                            "role": "world_state",
+                            "description": "brick coffee bar counter",
+                            "added_by": "qwen4"
+                        },
+                        {
+                            "kind": "shot_anchor",
+                            "key": "bartender",
+                            "from_shot": "seg1",
+                            "at": { "kind": "seconds", "at_s": 3.0 },
+                            "mode": { "mode": "subject_cutout", "subject": "bartender in olive apron" },
+                            "role": "returns_subject",
+                            "description": "olive apron, short beard",
+                            "added_by": "qwen4"
+                        }
+                    ]
+                }
+            ],
+            "clips": [
+                { "id": "c1", "shot_id": "seg1", "track": "V1", "at": 0, "in": 0, "out": 120 },
+                { "id": "c2", "shot_id": "seg2", "track": "V1", "at": 120, "in": 0, "out": 120 }
+            ]
+        }))
+        .unwrap()
+        .unwrap();
+
+        // Inline cutouts are discovered by `inline_cutout_anchors_for_shot` for GPU materialization.
+        let inline_cutouts =
+            super::video_timeline::inline_cutout_anchors_for_shot(&tl, tl.shot("seg2").unwrap());
+        assert_eq!(inline_cutouts.len(), 2, "expected timed + auto inline cutouts");
+
+        let mut resolved_anchors = std::collections::BTreeMap::new();
+        resolved_anchors.insert("bar_layout".to_owned(), (bar_sha.clone(), bar_path));
+        resolved_anchors.insert("bartender".to_owned(), (bartender_sha.clone(), bartender_path));
+        resolved_anchors.insert(
+            super::video_timeline::inline_cutout_lookup_key(
+                "seg1",
+                Some(strassen_media::timeline::FrameSelector::Seconds { at_s: 2.0 }),
+                "patron",
+            ),
+            (patron_sha.clone(), patron_path),
+        );
+        resolved_anchors.insert(
+            super::video_timeline::inline_cutout_lookup_key("seg1", None, "dog"),
+            (dog_sha.clone(), dog_path),
+        );
+
+        let goes = super::video_timeline::h3_goes();
+        let assembly = tl.compile_assembly(&goes).unwrap();
+        let asking = super::Asking::of(&api, &project.folder).unwrap();
+        let lock = project.folder.lock().unwrap();
+        let fp = *assembly.shot_plans.get("seg2").unwrap();
+
+        let prep = super::video_timeline::prepare_shot_inputs(
+            &project.folder,
+            api.machines.hubs.home(),
+            &tl,
+            &assembly,
+            None,
+            tl.shot("seg2").unwrap(),
+            fp,
+            &serde_json::Map::new(),
+            &asking.doc,
+            &lock,
+            &asking.stand,
+            None,
+            true,
+            &resolved_anchors,
+        )
+        .unwrap();
+
+        // All 4 anchors (bar_layout, bartender, timed cutout, auto cutout) MUST route through `prep.inline`.
+        assert_eq!(prep.inline.len(), 4, "expected 4 inline entries, got {:?}", prep.inline);
+        assert!(prep.extra_prompt_refs.is_empty());
+
+        let iface = api::builtins::find("minimax-h3").unwrap().interface();
+        let callable = iface.callables.iter().find(|c| c.name == "generate").unwrap();
+        let gone = std::collections::BTreeSet::new();
+        let bound = super::binder::bind(&super::binder::Call {
+            name: "Movie",
+            tool: "_/minimax-h3/generate",
+            package: "_/minimax-h3",
+            title: "MiniMax H3",
+            callable,
+            fields: &prep.fields,
+            reserved: &[],
+            doc: &asking.doc,
+            own: None,
+            lock: &lock,
+            stand: &asking.stand,
+            gone: &gone,
+            pickup: None,
+            inline: &prep.inline,
+            enhanced: None,
+        })
+        .unwrap();
+
+        assert!(
+            bound.warnings.is_empty(),
+            "ShotAnchors & inline cutouts must bind with zero stripped-mention warnings: {:?}",
+            bound.warnings
+        );
+        let prompt_text = bound.payload["prompt"]["text"].as_str().unwrap();
+        // Binder must NOT strip any of the 4 anchors (prompt keeps all 4 bound reference tokens).
+        assert!(
+            !prompt_text.contains("Inside ,") && !prompt_text.contains("greets  and"),
+            "anchor tokens were stripped from prompt text: {prompt_text}"
+        );
+        let refs = bound.payload["prompt"]["references"].as_array().unwrap();
+        assert_eq!(refs.len(), 4, "all 4 refs must survive into prompt.references: {refs:?}");
+        let by_file = |sha: &str| {
+            refs.iter()
+                .find(|r| r["file"].as_str() == Some(sha))
+                .expect("ref present")
+        };
+        assert_eq!(by_file(&bar_sha)["key"], "bar_layout");
+        assert_eq!(by_file(&bar_sha)["asset_type"], "world_state");
+        assert_eq!(by_file(&bar_sha)["role"], "reference");
+        assert_eq!(by_file(&bartender_sha)["key"], "bartender");
+        assert_eq!(by_file(&bartender_sha)["asset_type"], "character");
+        assert_eq!(by_file(&bartender_sha)["role"], "returns");
+        assert_eq!(by_file(&patron_sha)["asset_type"], "character");
+        assert_eq!(by_file(&patron_sha)["role"], "returns");
+        assert_eq!(by_file(&patron_sha)["description"], "patron");
+        assert_eq!(by_file(&dog_sha)["asset_type"], "character");
+        assert_eq!(by_file(&dog_sha)["role"], "returns");
+        assert_eq!(by_file(&dog_sha)["description"], "dog");
+
+        // Verify `compute_effective_digests` captures `#cutout:` subject & `auto#cutout:` upstream deps!
+        let sched = tl.schedule().unwrap();
+        let initial_digests = super::video_timeline::compute_effective_digests(
+            &tl,
+            &sched,
+            &assembly,
+            &asking.doc,
+            &lock,
+            &asking.stand,
+            &serde_json::Map::new(),
+            &std::collections::BTreeSet::new(),
+        );
+        // Mark `seg1`'s existing take as fresh so we can assert forcing `seg1` invalidates `seg2`.
+        let mut tl_fresh = tl.clone();
+        tl_fresh.shot_mut("seg1").unwrap().take.as_mut().unwrap().input_digest =
+            initial_digests.digests["seg1"].clone();
+        let d1 = super::video_timeline::compute_effective_digests(
+            &tl_fresh,
+            &sched,
+            &assembly,
+            &asking.doc,
+            &lock,
+            &asking.stand,
+            &serde_json::Map::new(),
+            &std::collections::BTreeSet::new(),
+        );
+        assert!(d1.fresh.contains("seg1"), "seg1 should be fresh with matching input_digest");
+        let mut tl_renamed_subj = tl_fresh.clone();
+        tl_renamed_subj.shot_mut("seg2").unwrap().prompt =
+            "Inside <bar_layout>, <bartender> greets <seg1:2.0s#cutout:patron> and <seg1:auto#cutout:cat>."
+                .into();
+        let d2 = super::video_timeline::compute_effective_digests(
+            &tl_renamed_subj,
+            &sched,
+            &assembly,
+            &asking.doc,
+            &lock,
+            &asking.stand,
+            &serde_json::Map::new(),
+            &std::collections::BTreeSet::new(),
+        );
+        assert_ne!(
+            d1.digests["seg2"], d2.digests["seg2"],
+            "changing auto#cutout subject must invalidate downstream digest"
+        );
+        let d3 = super::video_timeline::compute_effective_digests(
+            &tl_fresh,
+            &sched,
+            &assembly,
+            &asking.doc,
+            &lock,
+            &asking.stand,
+            &serde_json::Map::new(),
+            &std::collections::BTreeSet::from(["seg1".to_owned()]),
+        );
+        assert_ne!(
+            d1.digests["seg2"], d3.digests["seg2"],
+            "forcing upstream seg1 must invalidate downstream auto#cutout digest"
+        );
+        drop(lock);
+        api.down().await.unwrap();
+    });
+}
+
+/// Blocking #1 + Medium #1: `render_shot` renders strictly the targeted shot (NOT downstream shots
+/// and NOT unrequested shots on a 5-shot timeline, and WITHOUT running full-timeline assembly),
+/// supports draft shots not placed in `clips`, and deleting a shot via `apply` prunes its
+/// `ContinuityLedger::state_log` cleanly.
+#[test]
+fn scoped_render_shot_renders_only_target_and_draft_and_prunes_deleted_continuity() {
+    if !strassen_media::ffmpeg_available() || !strassen_media::ffprobe_available() {
+        eprintln!("Skipping scoped render_shot test, requires ffmpeg and ffprobe.");
+        return;
+    }
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _vault) = stage(root.path(), 64 << 30);
+
+        let seg1_mp4 = root.path().join("seg1.mp4");
+        let draft_mp4 = root.path().join("draft.mp4");
+        filmed(&seg1_mp4, "color=c=red:", 5);
+        filmed(&draft_mp4, "color=c=green:", 5);
+
+        let timeline = json!({
+            "version": 2,
+            "fps": { "num": 24, "den": 1 },
+            "frames": 600,
+            "shots": [
+                { "id": "seg1", "frames": 120, "prompt": "Shot 1 wide coffee bar" },
+                { "id": "seg2", "frames": 120, "prompt": "Shot 2 continuation", "continue_from": { "shot_id": "seg1", "carried_frames": 22 } },
+                { "id": "seg3", "frames": 120, "prompt": "Shot 3 independent street" },
+                { "id": "seg4", "frames": 120, "prompt": "Shot 4 independent rain" },
+                { "id": "seg5", "frames": 120, "prompt": "Shot 5 finale" },
+                { "id": "seg_draft", "frames": 120, "prompt": "Unplaced draft insert shot" }
+            ],
+            "clips": [
+                { "id": "c1", "shot_id": "seg1", "track": "V1", "at": 0,   "in": 0, "out": 120 },
+                { "id": "c2", "shot_id": "seg2", "track": "V1", "at": 120, "in": 0, "out": 120 },
+                { "id": "c3", "shot_id": "seg3", "track": "V1", "at": 240, "in": 0, "out": 120 },
+                { "id": "c4", "shot_id": "seg4", "track": "V1", "at": 360, "in": 0, "out": 120 },
+                { "id": "c5", "shot_id": "seg5", "track": "V1", "at": 480, "in": 0, "out": 120 }
+            ],
+            "continuity": {
+                "version": 1,
+                "revision": 1,
+                "state_log": [{
+                    "shot_id": "seg5",
+                    "take_id": "tk_old",
+                    "observed_at_ms": 1000,
+                    "summary": "Finale shot logged",
+                    "source": "vlm_observed"
+                }]
+            }
+        });
+        let nodes = json!({"nodes": {"Movie": {"kind": "video", "video_timeline": timeline}}});
+        let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(nodes.to_string())))
+            .await
+            .unwrap()
+            .0;
+        assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let complete_run = |run_num: u64, src_file: &std::path::Path| {
+            let run = store.run_by_number(run_num).unwrap().unwrap();
+            let id = run.id.as_str();
+            let digest = super::folder::hash(src_file).unwrap();
+            let product = json!({
+                "output": "video", "index": 0, "rev": 1,
+                "length": src_file.metadata().unwrap().len(),
+                "digest": digest, "media_type": "video/mp4"
+            });
+            let dest = super::landing(&project.root).join(format!("{run_num}-video.mp4"));
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::copy(src_file, &dest).unwrap();
+            let landed = Landed {
+                run_id: &run.id,
+                run: run.number,
+                target: &run.target,
+                output: "video",
+                index: 0,
+                digest: &digest,
+                measured: None,
+            };
+            let (kept, ..) = super::landed(&project.root, &landed, &dest).unwrap();
+            store.mark_sent(id, "rental").unwrap();
+            store
+                .accept(
+                    id,
+                    "rental",
+                    &serde_json::from_value(json!({"id": id, "number": run_num, "state": "running"})).unwrap(),
+                )
+                .unwrap();
+            store
+                .settle(
+                    id,
+                    &serde_json::from_value(json!({"status": "succeeded", "outputs": [product]})).unwrap(),
+                    1,
+                )
+                .unwrap();
+            store.exported(id, "video", 0, 1, &kept.unwrap(), Default::default()).unwrap();
+            let ended = api.calcifer.record(&store.run(id).unwrap().unwrap()).unwrap();
+            api.calcifer.publish(
+                &run.id,
+                vec![api::calcifer::Event::Completed { sequence_number: 1, run: ended }],
+            );
+        };
+
+        let dispatch_render_shot = |shot_id: &str| {
+            let api = api.clone();
+            let project = project.clone();
+            let shot_id = shot_id.to_owned();
+            async move {
+                let at = super::functions::At {
+                    api: &api,
+                    project: &project,
+                    by: super::functions::By::Client(None),
+                };
+                let doing = super::functions::doing(
+                    &at,
+                    "render_shot",
+                    &json!({"name": "Movie", "shot_id": shot_id, "include_upstream": false}),
+                )
+                .await
+                .unwrap();
+                let started = std::sync::Mutex::new(None);
+                let came = |c: super::functions::Came| {
+                    if let super::functions::Came::Started(s) = c {
+                        *started.lock().unwrap() = Some(s);
+                    }
+                    Ok(())
+                };
+                doing
+                    .done(
+                        &api,
+                        &project,
+                        super::functions::Goes {
+                            on: vec![api::calcifer::On::Machine("rental".into())],
+                            ..Default::default()
+                        },
+                        super::functions::Kept {
+                            wanted: &|| Ok(()),
+                            came: &came,
+                            asked: None,
+                            metered_usd: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                started.into_inner().unwrap().expect("Started returned")
+            }
+        };
+
+        // 1. `render_shot("seg1")` on a fresh 5-shot timeline MUST dispatch ONLY 1 GPU run (`seg1`),
+        //    never rendering seg2..seg5 and never failing on missing shots during assembly!
+        let started1 = dispatch_render_shot("seg1").await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len() < 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        complete_run(1, &seg1_mp4);
+        let did1 = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(did) = super::functions::over(&project, &started1).unwrap() {
+                    break did;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!did1.failed, "render_shot(seg1) failed: {}", did1.output);
+        assert_eq!(
+            store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len(),
+            1,
+            "scoped render_shot(seg1) must execute strictly 1 GPU run (never seg2..seg5)"
+        );
+        assert_eq!(
+            project.folder.lock().unwrap().asset("Movie").map_or(0, |a| a.versions.len()),
+            0,
+            "scoped render_shot must NOT run full-timeline composite assembly"
+        );
+
+        // 2. `render_shot("seg_draft")` renders a draft shot NOT placed in `clips`!
+        let started_draft = dispatch_render_shot("seg_draft").await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        complete_run(2, &draft_mp4);
+        let did_draft = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(did) = super::functions::over(&project, &started_draft).unwrap() {
+                    break did;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!did_draft.failed, "render_shot(seg_draft) failed: {}", did_draft.output);
+        assert_eq!(
+            store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len(),
+            2
+        );
+        let saved_tl = super::video_timeline::parse(
+            project
+                .folder
+                .written()
+                .unwrap()
+                .get("Movie")
+                .unwrap()
+                .get(super::format::VIDEO_TIMELINE)
+                .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(saved_tl.shot("seg1").unwrap().take.is_some());
+        assert!(saved_tl.shot("seg_draft").unwrap().take.is_some());
+        assert!(saved_tl.shot("seg2").unwrap().take.is_none());
+        assert!(saved_tl.shot("seg3").unwrap().take.is_none());
+
+        // 3. Deleting `seg5` (which had a `state_log` entry) via `apply::apply` automatically
+        //    prunes `seg5` from `continuity.state_log` instead of failing with `unknown_continuity_shot`!
+        let movie_rev = project.folder.written().unwrap().get("Movie").unwrap().etag();
+        let mut edited_tl = saved_tl.clone();
+        edited_tl.shots.retain(|s| s.id != "seg5");
+        edited_tl.clips.retain(|c| c.shot_id != "seg5");
+        let del_req = json!({
+            "nodes": {
+                "Movie": {
+                    "rev": movie_rev,
+                    "video_timeline": serde_json::to_value(&edited_tl).unwrap()
+                }
+            }
+        });
+        let del_res = apply::apply(
+            State(api.clone()),
+            Path(project.id.clone()),
+            Ok(Bytes::from(del_req.to_string())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(
+            del_res.errors.is_empty() && del_res.conflicts.is_empty(),
+            "deleting shot with continuity state_log must prune cleanly: {del_res:?}"
+        );
+        let after_del = super::video_timeline::parse(
+            project
+                .folder
+                .written()
+                .unwrap()
+                .get("Movie")
+                .unwrap()
+                .get(super::format::VIDEO_TIMELINE)
+                .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(after_del.continuity.unwrap().state_log.is_empty());
 
         api.down().await.unwrap();
     });

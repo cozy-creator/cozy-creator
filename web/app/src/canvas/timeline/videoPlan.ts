@@ -251,9 +251,12 @@ export interface SourceTake {
 
 const SHA256_RE = /^sha256:[a-f0-9]{64}$/
 const SHOT_ID_RE = /^[A-Za-z0-9_-]+$/
+const CONTINUITY_SLUG_RE = /^[a-z0-9_-]{1,48}$/
 const VALID_CARRIED = new Set([22, 39, 56])
 const VALID_ANCHOR_ROLES = new Set<AnchorRole>(["world_state", "returns_subject", "returns_setting", "reference"])
 const VALID_ANCHOR_AUTHORS = new Set<AnchorAuthor>(["user", "qwen4"])
+const VALID_ENTITY_KINDS = new Set(["character", "animal", "prop"])
+const VALID_ENTRY_SOURCES = new Set(["vlm_observed", "user_edited"])
 const frame = (n: number) => Number.isInteger(n) && n >= 0 && n <= 2_147_483_647
 const nameKey = (s: string) => s.replace(/[_-]/g, " ").trim().split(/\s+/).join(" ").toLowerCase()
 const isValidShotIdString = (id: string): boolean =>
@@ -263,7 +266,9 @@ const validShotId = (id: unknown): id is string => typeof id === "string" && isV
 function validShotAnchor(a: unknown, shotsByKey: Map<string, Shot>): a is ShotAnchor {
   if (!a || typeof a !== "object") return false
   const anchor = a as ShotAnchor
-  if (typeof anchor.key !== "string" || !anchor.key.trim() || anchor.key.length > 64) return false
+  if (typeof anchor.key !== "string") return false
+  const keyTrimmed = anchor.key.trim()
+  if (!keyTrimmed || keyTrimmed.length > 64 || /[<>\n]/.test(keyTrimmed)) return false
   if (typeof anchor.from_shot !== "string" || !shotsByKey.has(nameKey(anchor.from_shot))) return false
   if (!VALID_ANCHOR_ROLES.has(anchor.role) || !VALID_ANCHOR_AUTHORS.has(anchor.added_by)) return false
   if (!anchor.mode || typeof anchor.mode !== "object") return false
@@ -281,12 +286,25 @@ function validShotAnchor(a: unknown, shotsByKey: Map<string, Shot>): a is ShotAn
     if (typeof anchor.at.at_s !== "number" || !Number.isFinite(anchor.at.at_s) || anchor.at.at_s < 0) return false
   } else if (anchor.at.kind === "auto") {
     if (anchor.mode.mode === "frame") return false
+    const { from_s, until_s } = anchor.at
+    if (from_s != null && (typeof from_s !== "number" || !Number.isFinite(from_s) || from_s < 0)) return false
+    if (until_s != null && (typeof until_s !== "number" || !Number.isFinite(until_s) || until_s <= 0)) return false
+    if (from_s != null && until_s != null && from_s >= until_s) return false
   } else if (anchor.at.kind !== "last") {
     return false
   }
   if (anchor.resolved_sha256 != null && !SHA256_RE.test(anchor.resolved_sha256)) return false
   if (anchor.resolved_from_video_sha256 != null && !SHA256_RE.test(anchor.resolved_from_video_sha256)) return false
   return true
+}
+
+function validEntityOrigin(origin: unknown): boolean {
+  if (!origin || typeof origin !== "object") return false
+  const o = origin as Record<string, unknown>
+  if (o.kind === "planned") return true
+  if (o.kind === "user_referenced") return typeof o.mention === "string"
+  if (o.kind === "invented_in_shot") return typeof o.shot_id === "string" && typeof o.take_id === "string"
+  return false
 }
 
 function validContinuityLedger(ledger: unknown, shotsByKey: Map<string, Shot>): ledger is ContinuityLedger {
@@ -297,24 +315,44 @@ function validContinuityLedger(ledger: unknown, shotsByKey: Map<string, Shot>): 
     if (!Array.isArray(c.entities) || c.entities.length > 32) return false
     const entityIds = new Set<string>()
     for (const e of c.entities) {
-      if (!e || typeof e.id !== "string" || !e.id.trim() || entityIds.has(nameKey(e.id))) return false
-      if (typeof e.name !== "string" || !e.name.trim()) return false
-      entityIds.add(nameKey(e.id))
+      if (!e || typeof e.id !== "string" || !CONTINUITY_SLUG_RE.test(e.id) || entityIds.has(e.id)) return false
+      if (typeof e.name !== "string") return false
+      if (!VALID_ENTITY_KINDS.has(e.kind)) return false
+      if (!validEntityOrigin(e.origin)) return false
+      entityIds.add(e.id)
     }
   }
   if (c.setting?.props != null) {
     if (!Array.isArray(c.setting.props) || c.setting.props.length > 32) return false
     const propIds = new Set<string>()
     for (const p of c.setting.props) {
-      if (!p || typeof p.id !== "string" || !p.id.trim() || propIds.has(nameKey(p.id))) return false
-      if (typeof p.name !== "string" || !p.name.trim()) return false
-      propIds.add(nameKey(p.id))
+      if (!p || typeof p.id !== "string" || !CONTINUITY_SLUG_RE.test(p.id) || propIds.has(p.id)) return false
+      if (typeof p.name !== "string") return false
+      if (typeof p.position !== "string" || typeof p.state !== "string") return false
+      propIds.add(p.id)
     }
   }
   if (c.state_log != null) {
     if (!Array.isArray(c.state_log) || c.state_log.length > 128) return false
     for (const entry of c.state_log) {
-      if (!entry || typeof entry.shot_id !== "string" || !shotsByKey.has(nameKey(entry.shot_id)) || typeof entry.summary !== "string") return false
+      if (
+        !entry ||
+        typeof entry.shot_id !== "string" ||
+        !shotsByKey.has(nameKey(entry.shot_id)) ||
+        typeof entry.take_id !== "string" ||
+        typeof entry.observed_at_ms !== "number" ||
+        !Number.isInteger(entry.observed_at_ms) ||
+        entry.observed_at_ms < 0 ||
+        typeof entry.summary !== "string" ||
+        !VALID_ENTRY_SOURCES.has(entry.source)
+      ) {
+        return false
+      }
+      if (entry.deltas != null) {
+        if (!Array.isArray(entry.deltas) || entry.deltas.length > 12 || !entry.deltas.every((d) => typeof d === "string")) {
+          return false
+        }
+      }
     }
   }
   return true

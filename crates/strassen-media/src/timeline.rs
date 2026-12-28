@@ -531,8 +531,9 @@ pub struct Same {
 }
 
 /// Legacy v1 divided segment (kept until `divide.rs` is retired in `cl-1846`).
+/// Intentionally omits `deny_unknown_fields` so pre-`cl-1848` v1 timelines holding retired
+/// `in_picture` / `place_in_picture` fields still deserialize and upgrade cleanly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Segment {
     pub start: u32,
     pub end: u32,
@@ -1750,6 +1751,7 @@ impl Timeline {
                                         ));
                                     }
                                 }
+                                None if parsed.auto_time && parsed.cutout_subject.is_some() => {}
                                 None => {
                                     issues.push(TimelineIssue::new(
                                         format!("shots[{si}].refs[{ri}].mention"),
@@ -2032,6 +2034,50 @@ impl Timeline {
         if let Some(ledger) = &mut self.continuity {
             ledger.rename_shot(&old_key, new_id);
         }
+        Ok(())
+    }
+
+    /// Prune orphaned `ContinuityLedger` entries (`state_log`, `last_updated_shot_id`,
+    /// `last_seen_shot_id`) pointing to shots no longer present in `self.shots`.
+    pub fn prune_continuity(&mut self) {
+        if let Some(ledger) = &mut self.continuity {
+            let valid: BTreeSet<String> = self.shots.iter().map(|s| name_key(&s.id)).collect();
+            ledger.prune_deleted_shots(&valid);
+        }
+    }
+
+    /// Delete a shot from `self.shots`, removing its clips, dangling intra-timeline references,
+    /// and pruning its `ContinuityLedger` state_log / provenance entries.
+    pub fn delete_shot(&mut self, shot_id: &str) -> Result<()> {
+        let key = name_key(shot_id);
+        let Some(idx) = self.shots.iter().position(|s| name_key(&s.id) == key) else {
+            return Err(MediaError::Config(format!("No shot called `{shot_id}`.")));
+        };
+        self.shots.remove(idx);
+        self.clips.retain(|c| name_key(&c.shot_id) != key);
+        for shot in &mut self.shots {
+            if shot
+                .continue_from
+                .as_ref()
+                .is_some_and(|cf| name_key(&cf.shot_id) == key)
+            {
+                shot.continue_from = None;
+            }
+            shot.refs.retain(|r| match r {
+                ShotRef::ShotFrame { shot_id, .. } => name_key(shot_id) != key,
+                ShotRef::ShotAnchor(anchor) => name_key(&anchor.from_shot) != key,
+                ShotRef::Mention { mention, .. } => unwrap_single_mention(mention)
+                    .and_then(parse_inline_frame_mention)
+                    .is_none_or(|p| name_key(p.name) != key),
+                ShotRef::Digest { .. } => true,
+            });
+            shot.keyframes.retain(|kf| {
+                unwrap_single_mention(&kf.image)
+                    .and_then(parse_inline_frame_mention)
+                    .is_none_or(|p| name_key(p.name) != key)
+            });
+        }
+        self.prune_continuity();
         Ok(())
     }
 }

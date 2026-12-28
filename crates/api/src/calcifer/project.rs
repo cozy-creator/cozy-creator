@@ -538,6 +538,9 @@ pub struct WorkAsks {
     /// Of a render, as Render of those boxes would make it: each box it makes new takes of, and how many.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub takes: BTreeMap<String, u32>,
+    /// Whether agreeing may optionally grant an autonomous video director budget (`cl-1848`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub director_eligible: bool,
 }
 
 /// `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as its calls are done, answered with what it's doing

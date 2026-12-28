@@ -322,15 +322,21 @@ fn split_shot_v2_cutaway_and_double_audio_suppression_real_ffmpeg() -> Result<()
         ),
     ]);
 
-    // 1) Suppressed (`generate_audio: false`): master's loud 1.0 sine is suppressed; only `song.wav` (amp 0.25 -> RMS ~0.177) plays!
+    // Measure the actual RMS of `song.wav` (FFmpeg `lavfi` `sine` emits -18 dBFS peak 0.125,
+    // scaled by `volume=0.25` and `-ac 2` downmix to RMS ~0.0156, 4x quieter than `master.mp4`).
+    let (song_l, _) = decode_audio_file_stereo_f32(&song_wav, 48000)?;
+    let rms_song = rms_window(&song_l, 1.0, 5.0, 48000);
+    assert!(rms_song > 0.01, "expected audible song.wav, got RMS {rms_song}");
+
+    // 1) Suppressed (`generate_audio: false`): master's 4x louder sine is suppressed; only `song.wav` plays!
     let plan = tl.compile_assembly(&H3_DEFAULT_GOES)?;
     let prep = plan.prepare(&BTreeMap::new(), &audio_paths)?;
     prep.assemble_with(&shots, &out_suppressed, true)?;
     let (left_sup, _) = decode_audio_file_stereo_f32(&out_suppressed, 48000)?;
     let rms_sup = rms_window(&left_sup, 1.0, 5.0, 48000);
     assert!(
-        (rms_sup - 0.177).abs() < 0.05,
-        "expected suppressed single song RMS ~0.177, got {rms_sup}"
+        (rms_sup - rms_song).abs() < 0.005,
+        "expected suppressed single song RMS ~{rms_song:.4}, got {rms_sup:.4}"
     );
 
     // 2) Non-suppressed (`generate_audio: true`): both master's loud audio AND song mix (RMS >> 0.4).
