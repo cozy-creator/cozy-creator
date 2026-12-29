@@ -162,7 +162,7 @@ fn walk() -> WalkFile {
 fn full(dir: &Path) {
     let asset = Asset {
         id: "box-1".into(), name: BOX.into(), kind: "image".into(), versions: vec![version(1)], numbered: 3, discarded: vec![version(2)], films: vec![film(), upscale()], tried: Some(Tried { inputs: "00".into(), seed: 9 }),
-        failed: Some(Failed { inputs: Some("00".into()), error: refusal(), run: Some(4) }), deleted_ms: None, held: Some(sha('4')), held_media: BTreeSet::from([sha('5')]), unread: vec![],
+        failed: Some(Failed { inputs: Some("00".into()), error: refusal(), run: Some(4) }), upscales_failed: BTreeMap::from([("take-1".into(), api::calcifer::project::UpscaleFailed { id: "take-9".into(), error: refusal(), run: Some(5) })]), deleted_ms: None, held: Some(sha('4')), held_media: BTreeSet::from([sha('5')]), unread: vec![],
     };
     let file = |digit| (sha(digit), File { ext: ".png".into(), machine: "harbour".into(), length: 5, parts: vec![tensorfs::format::ObjectRef { sha256: "6".repeat(64), length: 5 }], row: true, ..File::default() });
     let lock = Lock {

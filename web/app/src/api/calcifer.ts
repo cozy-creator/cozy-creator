@@ -4928,6 +4928,12 @@ picked?: boolean,
  */
 with?: string | null, seed?: number | null, created_at_ms?: number | null, execution_ms?: number | null, run?: number | null, main?: MainFile | null, };
 
+export type UpscaleFailed = {
+/**
+ * The upscale's, from the render that asked for it.
+ */
+id: string, error: ErrorBody, run?: number | null, };
+
 /**
  * POST /v1/projects/{id}/vault. Credentials are deliberately not Debug; neither the request nor its response is cached in history.
  */
@@ -5174,6 +5180,10 @@ upscales?: Array<Upscale>,
  * Those on their way, which are among no box's `takes`.
  */
 upscaling?: Array<TakeNow>,
+/**
+ * Why its last upscale failed, until it's upscaled again: nothing else of the take or its box did.
+ */
+upscale_failed?: UpscaleFailed | null,
 /**
  * What its run said of it, a line each.
  */
