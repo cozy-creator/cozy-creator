@@ -154,6 +154,8 @@ async fn sent(case: String, mut ask: Value, back: bool) -> Value {
                 "target": row.target, "kind": row.kind, "machine": row.machine, "pinned": row.pinned, "spec": row.spec, "staged": row.inputs.iter().map(|(digest, _)| digest).collect::<Vec<_>>(),
                 "warnings": row.warnings, "asked": prompt.asked, "later parts": prompt.goes.map(|goes| later_parts(*goes)),
             });
+            // Cozy's own note that a run is a shot's: no machine is told it, and a render of a box had no such run.
+            said["asked"].as_object_mut().unwrap().remove("shot");
             if row.target.contains(ENHANCER) {
                 super::rewrite_tests::rewrite_ends(&api, &api.projects.store(&api, &project.id).await.unwrap(), &row, Ok(answer(&row.target, &said["spec"]["payload"])));
             }

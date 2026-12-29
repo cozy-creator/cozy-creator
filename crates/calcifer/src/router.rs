@@ -1443,7 +1443,7 @@ pub(crate) async fn scoped_candidates_with_api(
 ) -> Result<Vec<CatalogTool>, Error> {
     let resolved_hub = crate::runs::hub(api, hub);
     let full_tools = runnable_tools(api, project_id, &resolved_hub).await?;
-    let entries = api.model_tags.entries_for_hub(&resolved_hub);
+    let entries = api.machines.hubs.model_tags.entries_for_hub(&resolved_hub);
     let catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(node_kind));
     Ok(filter_candidate_tools(&catalog, node_kind, original_prompt, mentions))
 }
@@ -1471,13 +1471,15 @@ pub(crate) async fn prepare_route_with_api(
     let resolved_hub = crate::runs::hub(api, hub);
     let _ = (capability, style, max_vram_gb);
 
-    // At most one Hub call (when stale) — zero prompt text sent to TensorHub (`th-447`).
-    if let Ok(origin) = Origin::parse(&resolved_hub) {
+    // It chooses by what the Hub last said, and asks only if that's nothing, or the person wants it read again (cr-798). Zero prompt text
+    // is sent to it (`th-447`).
+    let unread = || api.machines.hubs.model_tags.entries_for_hub(&resolved_hub).is_empty();
+    if let Some(origin) = Origin::parse(&resolved_hub).ok().filter(|_| refresh_catalog || unread()) {
         let _ = crate::hub::models::sync_expert_catalog(api, &origin, refresh_catalog).await;
     }
 
     let full_tools = runnable_tools(api, project_id, &resolved_hub).await?;
-    let entries = api.model_tags.entries_for_hub(&resolved_hub);
+    let entries = api.machines.hubs.model_tags.entries_for_hub(&resolved_hub);
     let catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(&input.node_kind));
 
     let candidates = filter_candidate_tools(

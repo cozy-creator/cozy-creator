@@ -194,7 +194,7 @@ async fn list_catalog(
         },
     )
     .await?;
-    let entries = api.model_tags.entries_for_hub(&hub);
+    let entries = api.machines.hubs.model_tags.entries_for_hub(&hub);
     Ok(Json(build_tool_catalog(&tools, &entries, kind.as_deref())))
 }
 
