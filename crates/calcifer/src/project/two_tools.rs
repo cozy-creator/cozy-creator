@@ -335,7 +335,7 @@ impl Document {
 /// A tool without its release, and a model for each function its words lead to; none counts as one.
 fn name_of(tool: Option<&Value>) -> &str {
     let named = tool.and_then(Value::as_str).unwrap_or_default();
-    super::migrate::request_vocab::model_of(named).unwrap_or_else(|| plain(named))
+    crate::project::migrate::request_vocab::model_of(named).unwrap_or_else(|| plain(named))
 }
 
 fn said_in(doc: &AutoCommit, parent: &ObjId, key: &str, heads: &[ChangeHash]) -> Option<Value> {
