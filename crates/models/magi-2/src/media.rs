@@ -114,12 +114,9 @@ pub fn write_wav_pcm16_stereo(
 }
 
 /// Discover a working `libx264`-capable `ffmpeg` binary via `platform::tools::ffmpeg`
-/// (probing system folders and `PATH`).
+/// (probing standard system folders without touching process environment variables).
 pub fn resolve_ffmpeg_bin() -> Option<PathBuf> {
-    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|raw| std::env::split_paths(&raw).collect())
-        .unwrap_or_default();
-    platform::tools::ffmpeg(Path::new(""), &path_dirs).map(|(found, _ffprobe)| found.path)
+    platform::tools::ffmpeg(Path::new(""), &[]).map(|(found, _ffprobe)| found.path)
 }
 
 /// Convert a positive floating-point frame rate (e.g. `12.5`, `25.0`, `24.0`, `29.97`) into an
