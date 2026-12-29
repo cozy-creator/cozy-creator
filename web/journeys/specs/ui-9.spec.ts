@@ -1,5 +1,5 @@
 import { type Browser, expect, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, IMAGE_TOOL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, waitForCanvasReady } from "../harness"
+import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, waitForCanvasReady } from "../harness"
 
 const names = (page: Page) => readInspection(page, (insp) => insp.names())
 const point = async (page: Page, part: "body" | "more") => {
@@ -16,7 +16,7 @@ const said = (scratch: ScratchProjectHandle, name: string) => {
 }
 
 async function opens(page: Page, scratch: ScratchProjectHandle) {
-  const lamp = filed(scratch, "lamp", "image", "testsrc2=size=512x384").replace("  takes:", `  ${IMAGE_TOOL}:\n    prompt: "A brass lamp"\n  takes:`)
+  const lamp = filed(scratch, "lamp", "image", "testsrc2=size=512x384").replace("  takes:", `  ${IMAGE_MODEL}:\n    prompt: "A brass lamp"\n  takes:`)
   runCozy(["apply", "-f", "-"], scratch.projectDir, lamp + filed(scratch, "harbour", "video", "testsrc2=size=640x360:rate=24"))
   await page.goto(scratch.url)
   await waitForCanvasReady(page)
@@ -45,7 +45,7 @@ test("UI-9: the menu shows kinds of boxes, and a finished take has its own butto
     await page.mouse.click(more.x, more.y)
     await expect(menu(page).getByRole("menuitem").first()).toBeFocused()
     const items = await menu(page).getByRole("menuitem").allTextContents()
-    expect(items.slice(0, 2)).toEqual(["Remove background", "Orbit"])
+    expect(items.slice(0, 3)).toEqual(["Remove background", "Caption", "Orbit"])
     expect(items).not.toContain("Upscale")
     await shots.snap(page, "the_menu")
     await page.keyboard.press("Escape")
@@ -154,6 +154,7 @@ test("UI-9: a finger gets the same menu by selecting the box", async ({ browser,
     const more = await point(page, "more")
     await page.touchscreen.tap(more.x, more.y)
     await expect(menu(page)).toBeVisible()
+    await page.waitForTimeout(400)
     await shots.snap(page, "touch")
   } finally {
     await context.close()

@@ -45,3 +45,15 @@
 .take-action .mention-text {
   min-height: 4.5em;
 }
+/* The part's times stand under the clip, clear of its handles. */
+.take-action > .clip-range {
+  flex: none;
+  overflow: visible;
+  margin-bottom: 22px;
+}
+.take-action .clip-tc {
+  right: 0;
+  bottom: -24px;
+  padding: 0;
+  background: none;
+}

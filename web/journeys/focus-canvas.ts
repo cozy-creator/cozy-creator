@@ -1,10 +1,10 @@
 import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, IMAGE_TOOL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, waitForCanvasReady } from "./harness"
+import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, waitForCanvasReady } from "./harness"
 import { AS_WRITTEN } from "./video-verify"
 
-const OTHER_IMAGE_TOOL = "qwen-image-2/image"
+const OTHER_IMAGE_MODEL = "qwen-image-2"
 const WORDS = "A red lighthouse on black rock."
-const box = (name: string, prompt = WORDS) => `${name}:\n  kind: image\n  ${IMAGE_TOOL}:\n    prompt: ${JSON.stringify(prompt)}\n${AS_WRITTEN}`
+const box = (name: string, prompt = WORDS) => `${name}:\n  kind: image\n  ${IMAGE_MODEL}:\n    prompt: ${JSON.stringify(prompt)}\n${AS_WRITTEN}`
 
 const said = (scratch: ScratchProjectHandle, name: string) => runCozy(["get", name], scratch.projectDir)
 const at = (page: Page, name: string) => page.evaluate((name) => {
@@ -82,16 +82,16 @@ test("Undo in Focus takes back the box's own edits, its model too, and on the ca
     await expect.poll(() => said(scratch, "shore")).toContain("Waves break below.")
     const model = (await shore.model.getAttribute("aria-label"))!
     await shore.model.click()
-    await shore.focus.locator(`[data-tool-option="${OTHER_IMAGE_TOOL}"]`).click()
+    await shore.focus.locator(`[data-tool-option="${OTHER_IMAGE_MODEL}"]`).click()
     await expect(shore.model).not.toHaveAttribute("aria-label", model)
-    await expect.poll(() => said(scratch, "shore")).toContain(`${OTHER_IMAGE_TOOL}:`)
+    await expect.poll(() => said(scratch, "shore")).toContain(`${OTHER_IMAGE_MODEL}:`)
     await expect(shore.prompt).toHaveText(`${WORDS} Waves break below.`)
     await shots.snap(page, "another_model")
 
     await shore.leave()
     await page.keyboard.press("ControlOrMeta+z")
     await expect(shore.model).toHaveAttribute("aria-label", model)
-    await expect.poll(() => said(scratch, "shore")).toContain(`${IMAGE_TOOL}:`)
+    await expect.poll(() => said(scratch, "shore")).toContain(`${IMAGE_MODEL}:`)
     await expect(shore.prompt).toHaveText(`${WORDS} Waves break below.`)
     await undo(page).click()
     await expect(shore.prompt).toHaveText(WORDS)
@@ -113,7 +113,7 @@ test("Undo in Focus takes back the box's own edits, its model too, and on the ca
     await expect.poll(async () => near(await at(page, "shore"), from)).toBe(true)
     await shots.snap(page, "move_undone")
     expect(said(scratch, "shore")).toContain("Waves break below.")
-    expect(said(scratch, "shore")).toContain(`${OTHER_IMAGE_TOOL}:`)
+    expect(said(scratch, "shore")).toContain(`${OTHER_IMAGE_MODEL}:`)
     await page.keyboard.press("ControlOrMeta+Shift+z")
     await expect.poll(async () => near(await at(page, "shore"), moved)).toBe(true)
 

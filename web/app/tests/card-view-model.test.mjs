@@ -24,6 +24,7 @@ registerHooks({
     return nextResolve(specifier, context)
   },
   load(url, context, nextLoad) {
+    if (url.endsWith(".css")) return { format: "module", source: "export default {}", shortCircuit: true }
     if (url.endsWith(".json")) {
       const source = `export default ${readFileSync(fileURLToPath(url), "utf8")};`
       return { format: "module", source, shortCircuit: true }
