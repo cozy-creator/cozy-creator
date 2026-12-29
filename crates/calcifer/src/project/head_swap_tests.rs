@@ -110,7 +110,14 @@ fn what_was_saved_with_the_head_swap_opens_and_never_becomes_another_edit_by_its
             assert!(words.contains("his clothes stay") && !words.contains("head swap"), "{name}: the rewrite for a head swap was sent: {words}");
             assert_eq!(payload(&run)["edit"], "character_swap", "{name}");
             // Kept with the take, for whoever wasn't watching.
-            let told = project.folder.walk_now().unwrap().pending.values().find(|sent| sent.run == run.number).unwrap().version.warnings.join("\n");
+            let noted = async {
+                loop {
+                    // The take has its run's number a moment after the run is there.
+                    if let Some(sent) = project.folder.walk_now().unwrap().pending.values().find(|sent| sent.run == run.number) { return sent.version.warnings.join("\n") }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let told = tokio::time::timeout(Duration::from_secs(60), noted).await.expect("its take has the run's number");
             let says = told.contains(&format!("{name}'s Edit was Head swap, which MiniMax H3 no longer has. The prompt rewriter chose Character swap."));
             assert_eq!(says, name == "Rewritten", "{name}: {told}");
         }
