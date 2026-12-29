@@ -338,6 +338,55 @@ fn a_set_seed_isnt_paid_twice_for_the_same_film() {
     });
 }
 
+/// With the same seed and words, a shorter shot is another film: it's made.
+#[test]
+fn a_shortened_shot_is_another_film_with_a_set_seed_too() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let long = root.path().join("long.mp4");
+        filmed(&long, "testsrc2=", 7);
+        film.changes(|plan| {
+            (plan["shots"][1]["seed"], plan["shots"][1]["frames"]) = (json!(41), json!(168));
+            (plan["clips"][1]["out"], plan["frames"]) = (json!(168), json!(288));
+        }).await;
+        proposes(&film, &["s2"]).await;
+        let shorter = calls("edit_video_timeline", json!({"summary": "Shorter.", "ops": [{"op": "upsert_shot", "id": "s2", "duration_s": 5.0}]}));
+        let qwen4 = Qwen4::says(&film, [render("s2"), watch("s2"), shorter, render("s2"), watch("s2"), accept("s2")]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes_a(1, &long).await;
+        film.makes(2).await;
+        let done = ends(&film, end).await;
+        assert!(!qwen4.was_told("the very same film would come out"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await, done.renders_used), (DirectorLoopStatus::Completed, 2, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// This computer's machine couldn't start: the proposal says why instead of that it's starting, and nothing else it says is written over.
+#[test]
+fn a_machine_that_didnt_start_is_told_of() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let (id, _, _) = director_chat::resolve_video_box(&film.project, "Movie").unwrap();
+        let says = |words: &str| {
+            let mut state = director_loop::load_and_reconcile(&film.api, &film.project, &id).unwrap().unwrap();
+            state.status_message = words.to_owned();
+            director_loop::save_state(&film.project, &state).unwrap();
+        };
+        let said = || director_loop::load_and_reconcile(&film.api, &film.project, &id).unwrap().unwrap();
+        says(director_loop::IS_STARTING);
+        director_loop::didnt_start(&film.project, &id, "the disk is full").await.unwrap();
+        assert_eq!((said().status, said().status_message.as_str()), (DirectorLoopStatus::Proposed, "This computer's machine couldn't start: the disk is full"));
+        says("Something else.");
+        director_loop::didnt_start(&film.project, &id, "the disk is full").await.unwrap();
+        assert_eq!(said().status_message, "Something else.");
+        film.api.down().await.unwrap();
+    });
+}
+
 /// Qwen4 changes a shot's words without having looked at its film: another isn't paid before it has. Then the first film has what was wrong with it beside it.
 #[test]
 fn changed_words_dont_save_the_look_at_a_film() {
