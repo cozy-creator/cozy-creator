@@ -1040,8 +1040,8 @@ pub(crate) trait RunJournal {
     }
 
     /// Asks a failed ask again.
-    /// Notes why a pending ask is not done yet, without settling it: `reason` while it stays pending, `None` once that's over.
-    fn note_ask(&self, key: &str, reason: Option<&str>) -> Result<()> {
+    /// Notes why a pending ask is not done yet, without settling it: `reason` while it stays pending.
+    fn note_ask(&self, key: &str, reason: &str) -> Result<()> {
         self.journal_write(|tx| {
             tx.execute("UPDATE asks SET reason = ?2 WHERE key = ?1 AND state = 'pending'", params![key, reason])?;
             Ok(())
