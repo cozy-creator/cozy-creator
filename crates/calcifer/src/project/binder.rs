@@ -2028,7 +2028,7 @@ impl<'a> Binder<'a> {
                     self.video_plate().is_some(),
                 ) {
                     state.said.push(
-                        "The rewrite lost a Character grouping. Using the original prompt.".into(),
+                        character::WHO_IS_WHO.into(),
                     );
                     labels::promote_edit(spec, &mut state.references);
                     let fallback_labels = labels::labels(
@@ -3361,7 +3361,7 @@ mod tests {
             let wire = &bound.payload["prompt"];
             let files = wire["references"].as_array().unwrap().iter().map(|r| r["file"].clone()).collect::<Vec<_>>();
             assert_eq!(files, ['e','a','b','c','d'].map(|c| json!(hash(c))), "{rewrite}");
-            (wire["text"].as_str().unwrap().to_owned(), bound.warnings.iter().any(|w| w.contains("The rewrite lost a Character grouping")))
+            (wire["text"].as_str().unwrap().to_owned(), bound.warnings.iter().any(|w| w == character::WHO_IS_WHO))
         };
         let sheets = |n: usize, face: usize| format!("<Subject {n}> is one person. Use the facial features from <Picture {face}> and the build and clothing from <Picture {}>. Show the person once, without the sheet layout. distinct coat", face + 1);
         let scene = "summary:\n[reference generation] <Subject 1> greets <Subject 2> in <Plate>.\n\nretention_analysis:\n<Subject 1>: partially_preserved - the smile is new.\n\ndetailed_description:\n[Shot 1] <Subject 1> smiles at <Subject 2>.";
@@ -3584,7 +3584,7 @@ mod tests {
             h3_dropped
                 .warnings
                 .iter()
-                .any(|w| w.contains("The rewrite lost a Character grouping")),
+                .any(|w| w == character::WHO_IS_WHO),
             "dropping <Picture 3> must warn and fall back, got: {:?}",
             h3_dropped.warnings
         );
@@ -3627,7 +3627,7 @@ mod tests {
             qwen_dropped
                 .warnings
                 .iter()
-                .any(|w| w.contains("The rewrite lost a Character grouping")),
+                .any(|w| w == character::WHO_IS_WHO),
             "dropping <image2> in non-selecting rewrite must warn and fall back, got: {:?}",
             qwen_dropped.warnings
         );
@@ -3729,7 +3729,7 @@ mod tests {
             klein_spoof
                 .warnings
                 .iter()
-                .any(|w| w.contains("The rewrite lost a Character grouping")),
+                .any(|w| w == character::WHO_IS_WHO),
             "image 20 must not satisfy image 2 label check: {:?}",
             klein_spoof.warnings
         );
@@ -3745,7 +3745,7 @@ mod tests {
             bare_beach
                 .warnings
                 .iter()
-                .any(|w| w.contains("The rewrite lost a Character grouping")),
+                .any(|w| w == character::WHO_IS_WHO),
             "label-less non-selecting rewrite must fall back: {:?}",
             bare_beach.warnings
         );
@@ -7412,7 +7412,7 @@ mod tests {
             !defs_section.contains("The person in") && !defs_section.contains("<Subject 2> uses"),
             "model-written mixed subject lines must be stripped completely: {defs_section}"
         );
-        assert!(grounded.warnings.iter().any(|w| w.contains("The rewrite lost a Character grouping")), "{:?}", grounded.warnings);
+        assert!(grounded.warnings.iter().any(|w| w == character::WHO_IS_WHO), "{:?}", grounded.warnings);
         assert!(!text.contains("crimson wool cloak"), "face-only Subject 1 must never leak wardrobe: {text}");
         assert!(text.contains("<Subject 1>: partially_preserved - keep the facial identity only."), "{text}");
 

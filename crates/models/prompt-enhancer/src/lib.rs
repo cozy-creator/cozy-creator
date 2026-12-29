@@ -658,6 +658,22 @@ fn whole(answer: &ChildCallResponse) -> std::result::Result<&str, Unused> {
     Ok(raw)
 }
 
+/// Whether each chosen Character has a line and a number of its own, as Cozy needs it to say to H3 who is who: it would send the prompt as
+/// typed otherwise (`ground_six_section_rewrite`).
+fn tells_people_apart(prompt: &PromptBody, chosen: &[&AvailableAsset]) -> bool {
+    let mut people: Vec<(&str, Vec<String>)> = Vec::new();
+    for asset in chosen.iter().filter(|asset| matches!(asset.role, AssetRole::CharacterBody | AssetRole::CharacterFace)) {
+        let group = asset.group.as_deref().unwrap_or(&asset.id);
+        let at = people.iter().position(|(name, _)| *name == group).unwrap_or_else(|| {
+            people.push((group, vec![format!("<{group}>")]));
+            people.len() - 1
+        });
+        people[at].1.push(format!("<{}>", asset.id));
+    }
+    let people: Vec<Vec<String>> = people.into_iter().map(|(_, tags)| tags).collect();
+    people.is_empty() || cozy_model_catalog::models::minimax_h3::subjects::numbers(&prompt.to_rendered_string(), &people).is_some()
+}
+
 /// Parse and validate Qwen-4's `InvocationPlan` JSON (`{ references, params, prompt }`) against
 /// `bundle` and `form`. Accepts BOTH native nested JSON objects and strings for `prompt`.
 ///
@@ -806,6 +822,9 @@ fn read_qwen4_plan(
             &bundle.human_prompt,
             &bundle.available_assets,
         )?;
+        if form == PromptForm::H3Sections && !tells_people_apart(&validated_body, &selected_assets) {
+            return Err(Unused::from("it isn't clear who is who: `subject_definitions` needs one entry for each person, which begins with their own <Subject N> and names all their pictures and nobody else's"));
+        }
     }
 
     let final_refs: Vec<SelectedRef> = resolved
@@ -2931,6 +2950,27 @@ N/A";
         }
         let (made, calls) = ask("ltx-2.5/generate", &json!({"prompt": words, "params": {"duration_s": 8}}).to_string());
         assert!(calls == 3 && made.as_ref().is_err_and(|why| why.contains("it's an object")), "{made:?}");
+    }
+
+    /// Two people in one line can't be told apart, and their film would be made from the words as typed: Qwen4 is asked again, and told why.
+    #[test]
+    fn two_people_in_one_entry_are_asked_for_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sheet = |id: &str, group: &str, role: &str| json!({"id": id, "group": group, "kind": "image", "role": role, "asset": "sha256:1111"});
+        let request = json!({
+            "prompt": "<ilse> gives <dario> a letter.", "target_model": "minimax-h3/generate", "prompt_form": "h3_sections",
+            "available_assets": [sheet("ilse.face", "ilse", "character_face"), sheet("ilse.body", "ilse", "character_body"), sheet("dario.body", "dario", "character_body")],
+        });
+        let (ilse, dario) = ("<Subject 1> is the woman in <ilse.face> and <ilse.body>.", "<Subject 2> is the man in <dario.body>.");
+        let answer = |people: Value| json!({"references": ["ilse.face", "ilse.body", "dario.body"], "params": {}, "prompt": {
+            "subject_definitions": people, "summary": "[reference generation] A letter.", "retention_analysis": ["<Subject 1>: fully_preserved", "<Subject 2>: fully_preserved"],
+            "detailed_description": "[Shot 1] <Subject 1> gives <Subject 2> a letter.", "overall_soundscape": "Paper.", "non_diegetic_music": "N/A",
+        }}).to_string();
+        let answers = json!({"texts": [answer(json!([format!("{ilse} {dario}")]))], "finish_reason": "stop", "again": {"texts": [answer(json!([ilse, dario]))], "finish_reason": "stop"}});
+        let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), answers);
+        assert!(made.unwrap()["prompt"].as_str().unwrap().starts_with(&format!("subject_definitions:\n{ilse}\n{dario}\n\nsummary:")));
+        assert!(calls.len() == 2 && calls[1].payload["payload"]["system"].as_str().unwrap().contains("it isn't clear who is who"));
+        assert_eq!(calls[0].payload["payload"]["schema"]["properties"]["prompt"]["anyOf"][0]["properties"]["subject_definitions"]["type"], "array");
     }
 
     /// The settings are asked for by themselves; the plan is then asked for with them given (cl-1844).

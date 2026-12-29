@@ -13,7 +13,7 @@ use api::{
     invocation_plan::{PromptBody, PromptBundle},
     param_inference::InferableParamSpec,
 };
-use cozy_plugin_spec::{PromptForm, h3_sections::{BASE_SECTIONS, REF2VA_SECTIONS}};
+use cozy_plugin_spec::{PromptForm, h3_sections::{BASE_SECTIONS, LISTED_SECTIONS, REF2VA_SECTIONS}};
 use serde_json::{Map, Value, json};
 
 pub const MAX_PROMPT_TEXT_LEN: u32 = 6000;
@@ -370,10 +370,15 @@ fn prompt_text() -> Value {
     json!({ "type": "string", "minLength": 1, "maxLength": MAX_PROMPT_TEXT_LEN })
 }
 
-/// Each of H3's sections by its own name. Written as one text, Qwen4 left the main one out of an edit now and then (cl-1851).
+/// Each of H3's sections by its own name, and a line for each person where it tells of them. Written as one text, Qwen4 left the main one out
+/// of an edit now and then; as one line, two people ran into each other (cl-1851).
 fn sections(names: &[&str]) -> Value {
-    let each: Map<String, Value> = names.iter().map(|name| ((*name).to_owned(), prompt_text())).collect();
+    let each: Map<String, Value> = names.iter().map(|name| ((*name).to_owned(), if LISTED_SECTIONS.contains(name) { lines() } else { prompt_text() })).collect();
     json!({ "type": "object", "required": names, "additionalProperties": false, "properties": each })
+}
+
+fn lines() -> Value {
+    json!({ "type": "array", "minItems": 1, "maxItems": 24, "items": prompt_text() })
 }
 
 fn needs_reference(bundle: &PromptBundle) -> bool {

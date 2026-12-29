@@ -16,6 +16,9 @@ pub(super) struct Subject {
     description: String,
 }
 
+/// Said where a rewrite can't be used because its people can't be told apart.
+pub(super) const WHO_IS_WHO: &str = "Your prompt went out as you wrote it: Qwen4's rewrite didn't say clearly which Character is who. \"Refresh\" at the enhanced prompt asks for a new one.";
+
 impl Subject {
     fn token(&self) -> String {
         // Cannot collide with an authored reference (project names exclude '@').
@@ -299,7 +302,7 @@ impl PromptBindState {
         }
         let people = chosen.iter().map(|(_, (face, body))| face.iter().chain(body).cloned().collect()).collect::<Vec<Vec<_>>>();
         let Some(numbers) = six_section::numbers(&text, &people) else {
-            return Ok(Err("The rewrite lost a Character grouping. Using the original prompt."));
+            return Ok(Err(WHO_IS_WHO));
         };
         let mut definitions = Vec::new();
         let mut faces = Vec::new();
