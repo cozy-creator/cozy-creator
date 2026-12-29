@@ -128,6 +128,14 @@ pub(super) fn is_plain(held: Option<&Value>) -> bool {
     held.is_some_and(|value| plain_shot(value).is_some())
 }
 
+/// An old plan that edits a source was never what Render made: a section of it is made when it's asked for by its name, and the whole when its asker
+/// was shown what that makes (`Runs::video_makes`).
+fn old_over_a_source(value: &Value) -> bool {
+    value.get("version").and_then(Value::as_u64) == Some(u64::from(TIMELINE_V1))
+        && value.get("source").is_some_and(|source| !source.is_null())
+        && value.get("generate").and_then(Value::as_array).is_some_and(|spans| !spans.is_empty())
+}
+
 /// Whether a render of this box makes the shots of its timeline one by one.
 pub(super) fn uses_timeline_executor(value: Option<&Value>, target_shot: Option<&str>) -> bool {
     let Some(value) = value.filter(|v| !v.is_null()) else {
@@ -140,9 +148,8 @@ pub(super) fn uses_timeline_executor(value: Option<&Value>, target_shot: Option<
     if target_shot.is_some() {
         return true;
     }
-    // An old plan over a source was never what Render made: until somebody changes it, the box goes by its own fields, and a section is made when
-    // it's asked for by its name.
-    if old && value.get("source").is_some_and(|source| !source.is_null()) {
+    // Until somebody changes it, or asks for what it shows, the box goes by its own fields.
+    if old_over_a_source(value) {
         return false;
     }
     match Timeline::from_value(value) {
@@ -410,7 +417,10 @@ pub(super) fn prepare_snapshot(
         let draft = parse(&value)?.ok_or_else(|| bad("Choose a saved video timeline."))?;
         check_media(lock, &draft)?;
         let resolved = resolve_target_shot(&draft, shot_id)
-            .ok_or_else(|| bad(format!("Timeline has no shot `{shot_id}`.")))?;
+            .ok_or_else(|| match value["generate"].as_array().is_some_and(|spans| spans.iter().any(|span| span["id"] == shot_id)) {
+                true => bad("Split the Generate span at the source boundary."),
+                false => bad(format!("Timeline has no shot `{shot_id}`.")),
+            })?;
         let assembly = draft.compile_shots(&h3_goes(), &BTreeSet::from([resolved.id.clone()])).map_err(bad)?;
         if assembly.edit_plates.contains_key(&resolved.id)
             && !(1..=strassen_media::timeline::MAX_SHOT_FRAMES_H3).contains(&resolved.frames)
@@ -425,9 +435,13 @@ pub(super) fn prepare_snapshot(
 
     for name in &asked.names {
         let Ok(held) = written.get_mut(name) else { continue };
-        let Some(value) = held.get(VIDEO_TIMELINE).filter(|v| !v.is_null()).cloned() else {
+        let Some(mut value) = held.get(VIDEO_TIMELINE).filter(|v| !v.is_null()).cloned() else {
             continue;
         };
+        if asked.video_makes.is_some() && old_over_a_source(&value) {
+            value = served(&value);
+            held.set(VIDEO_TIMELINE, value.clone());
+        }
         if !uses_timeline_executor(Some(&value), None) {
             continue;
         }
@@ -658,7 +672,7 @@ pub(super) fn called(doc: &Doc, i: usize, shots: &[String]) -> Vec<String> {
 /// What a render of asset `i`'s timeline makes as it stands, and of each of its shots alone. None: it isn't made shot by shot.
 pub(super) fn will_make(doc: &Doc, lock: &Lock, stand: &[format::Standing], i: usize) -> Option<api::calcifer::project::WillMake> {
     use api::calcifer::project::{ToMake, WillMake};
-    let value = doc.assets[i].video_timeline.as_ref().filter(|value| uses_timeline_executor(Some(value), None))?;
+    let value = doc.assets[i].video_timeline.as_ref().filter(|value| old_over_a_source(value) || uses_timeline_executor(Some(value), None))?;
     let refused = |why: String| ToMake { shots: vec![], refused: Some(why) };
     let plan = match Timeline::from_value(value) { Ok(plan) => plan, Err(why) => return Some(WillMake { video: refused(why.to_string()), ..WillMake::default() }) };
     let whole = |why: String| Some(WillMake { shots: plan.shots.iter().map(|shot| (shot.id.clone(), refused(why.clone()))).collect(), video: refused(why) });
