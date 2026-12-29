@@ -631,9 +631,11 @@ pub fn segment_call(
                 .unwrap_or(owner.as_str());
             format!("the voice-timbre reference for <{canonical_owner}>{spk}")
         });
-        let mut def = if of_text.is_some() {
-            let whose = voice_of.map_or_else(String::new, |voice_of| format!(", {voice_of}"));
-            format!("<{}> is {} in {slot}{whose}.", r.name, if r.kind == K::Audio { "heard" } else { "shown" })
+        let mut def = if let Some(line) = of_text {
+            // By the name as the text writes it, and with whose voice it is where the text names nobody.
+            let name = leading_mention(line).map_or(r.name.as_str(), |(name, _)| name);
+            let whose = voice_of.filter(|_| find_mentions(line).len() < 2).map_or_else(String::new, |of| format!(", {of}"));
+            format!("<{name}> is {} in {slot}{whose}.", if r.kind == K::Audio { "heard" } else { "shown" })
         } else if let Some(voice_of) = voice_of {
             format!("{slot} is {voice_of}.")
         } else {

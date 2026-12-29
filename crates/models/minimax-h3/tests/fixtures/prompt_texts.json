@@ -1131,7 +1131,7 @@
       "<Subject 1> is the man in <hero>.",
       "<hero_voice> is the voice of <Subject 1> (S1).",
       "<hero> is the subject shown in <Picture 1>.",
-      "<hero_voice> is heard in <Audio 1>, the voice-timbre reference for <hero>.",
+      "<hero_voice> is heard in <Audio 1>.",
       "",
       "summary:",
       "[reference generation] <Subject 1> (S1) sings.",
@@ -1216,6 +1216,66 @@
       "",
       "detailed_description:",
       "[Shot 1] <hero> (S1) sings.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "two voices whose names the text writes in small letters",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<Subject 1> is the woman shown in <Mbali.face>.\n<voice_mbali> is the voice-timbre reference for <Subject 1> (S1).\n<Subject 2> is the man shown in <Dario.face>.\n<voice_dario> is the voice-timbre reference for <Subject 2> (S2).\n\nsummary:\n[reference generation + audio reference] <Subject 1> asks and <Subject 2> answers.\n\nretention_analysis:\n<Subject 1>: fully_preserved - face and hair.\n<voice_mbali>: reference - its vocal timbre guides the dialogue delivery of <Subject 1> without copying the original signal.\n<Subject 2>: fully_preserved - face and hair.\n<voice_dario>: reference - its vocal timbre guides the dialogue delivery of <Subject 2> without copying the original signal.\n\ndetailed_description:\n[Shot 1] <Subject 1> (S1) asks: <d>[English] Is it open?</d> <Subject 2> (S2) answers: <d>[English] Only on Sundays.</d>\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "Mbali.face",
+            "type": "image",
+            "file": "a"
+          },
+          {
+            "key": "Voice_Mbali",
+            "type": "audio",
+            "file": "b",
+            "voice_owner": "Mbali"
+          },
+          {
+            "key": "Dario.face",
+            "type": "image",
+            "file": "c"
+          },
+          {
+            "key": "Voice_Dario",
+            "type": "audio",
+            "file": "d",
+            "voice_owner": "Dario"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<Subject 1> is the woman shown in <Mbali.face>.",
+      "<voice_mbali> is the voice-timbre reference for <Subject 1> (S1).",
+      "<Subject 2> is the man shown in <Dario.face>.",
+      "<voice_dario> is the voice-timbre reference for <Subject 2> (S2).",
+      "<Mbali.face> is the subject shown in <Picture 1>.",
+      "<voice_mbali> is heard in <Audio 1>.",
+      "<Dario.face> is the subject shown in <Picture 2>.",
+      "<voice_dario> is heard in <Audio 2>.",
+      "",
+      "summary:",
+      "[reference generation + audio reference] <Subject 1> asks and <Subject 2> answers.",
+      "",
+      "retention_analysis:",
+      "<Subject 1>: fully_preserved - face and hair.",
+      "<voice_mbali>: reference - its vocal timbre guides the dialogue delivery of <Subject 1> without copying the original signal.",
+      "<Subject 2>: fully_preserved - face and hair.",
+      "<voice_dario>: reference - its vocal timbre guides the dialogue delivery of <Subject 2> without copying the original signal.",
+      "<Mbali.face>: fully_preserved - keep the look shown in the reference.",
+      "<Dario.face>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "[Shot 1] <Subject 1> (S1) asks: <d>[English] Is it open?</d> <Subject 2> (S2) answers: <d>[English] Only on Sundays.</d>",
       "",
       "non_diegetic_music:",
       "N/A"
