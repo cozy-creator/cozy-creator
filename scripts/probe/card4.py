@@ -3,7 +3,7 @@ A. The same renders by both, the same seeds: the same time, the same picture? Wi
 B. With the change: models fill the budget and the one unused longest is still loaded. Does it go by itself, on the disk too, and does the render that needed the room come? Then the other way round."""
 import glob, hashlib, json, os, re, signal, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
-out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True); T0 = time.time(); END = float(os.environ.get("END", T0 + 600)); env = {**os.environ, "NO_COLOR": "1"}; fill = Path("/srv/way/fill/filler"); TOOL, ASK = "flux.3-klein/image", "qwen3.5/ask"
+out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True); T0 = time.time(); END = float(os.environ.get("END", T0 + 600)); env = {**os.environ, "NO_COLOR": "1"}; fill = Path("/srv/way/fill/filler"); TOOL, ASK = "flux.3-klein/image", "qwen3.5/write"
 def say(*a): print(f"{time.time() - T0:7.1f}", *a, flush=True)
 def left(): return END - time.time()
 def run(*args, cwd="", stdin=None):
@@ -46,7 +46,7 @@ def card(): return subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--f
 def command(name, seed):
     """A question has no seed: it's another one each time, or a kept answer would pass for speed."""
     if name == "sea": return [cozy, "render", "sea", "--seed", str(seed), "--on", "local"]
-    run("apply", "-f", "-", stdin=json.dumps({"ask": {"kind": "text", "rewriter": "off", ASK: {"prompt": f"Tell in three sentences how a boat of {seed} m leaves a harbour at dawn."}}})); return [cozy, "render", "ask", "--on", "local"]
+    run("apply", "-f", "-", stdin=json.dumps({"ask": {"kind": "text", ASK: {"prompt": f"Tell in three sentences how a boat of {seed} m leaves a harbour at dawn."}}})); return [cozy, "render", "ask", "--on", "local"]
 def render(name, seed):
     line = command(name, seed); t = time.time(); p = subprocess.Popen(line, cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
     try: got = p.communicate(timeout=max(20, min(400, left() - 20)))
