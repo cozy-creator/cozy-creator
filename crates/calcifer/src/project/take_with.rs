@@ -2,10 +2,10 @@
 //! model and settings, as all of it stands only in the render's own copy of the project.
 use std::sync::Arc;
 
-use api::{calcifer::project::{Runs, With}, error::{Error, Kind}};
+use api::{calcifer::{AskedWith, project::{Runs, With}}, error::{Error, Kind}};
 use serde_json::json;
 
-use super::{Doc, assets, find, folder::{Folder, Take}, format, written::{TOOL, Written}};
+use super::{Doc, assets, find, folder::{Folder, Take}, format::{self, EnhancedPrompt}, written::{TOOL, Written}};
 use crate::api::Api;
 
 /// What stays of the box in that copy: what it is, and whether its words are rewritten.
@@ -43,7 +43,11 @@ pub(super) fn alone(asked: &Runs) -> Result<(), Error> {
     }
 }
 
-/// `take` as its run keeps it, to be asked again from there: a canceled one leaves nothing else.
-pub(super) fn kept(doc: &Doc, i: usize, take: Option<&Take>) -> Option<api::calcifer::AskedWith> {
-    Some(api::calcifer::AskedWith { box_id: doc.assets[i].id.clone(), with: take?.with.clone()? })
+/// `take` as its run keeps it, to be asked again from there with the same rewrite: a canceled one leaves nothing else.
+pub(super) fn kept(doc: &Doc, i: usize, take: Option<&Take>, model: &str, rewrite: Option<&EnhancedPrompt>) -> Option<AskedWith> {
+    let mut with = take?.with.clone()?;
+    if let Some(rewrite) = rewrite {
+        with.fields.insert(format::ENHANCED.into(), json!({ model: rewrite.to_value() }));
+    }
+    Some(AskedWith { box_id: doc.assets[i].id.clone(), with })
 }

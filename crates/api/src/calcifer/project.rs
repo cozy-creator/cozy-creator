@@ -1865,7 +1865,7 @@ pub struct Runs {
 }
 
 /// What one take of a box is made with in place of the box's own tool and fields (cl-1912).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct With {
     pub tool: String,

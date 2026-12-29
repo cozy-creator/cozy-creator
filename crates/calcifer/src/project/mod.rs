@@ -87,6 +87,8 @@ mod character;
 mod video_timeline;
 mod take_with;
 #[cfg(test)]
+mod take_with_tests;
+#[cfg(test)]
 mod character_tests;
 mod view;
 pub(crate) mod model;
@@ -8873,7 +8875,7 @@ impl Walk {
                 selected_references: selected_references.clone(),
                 omitted_references: omitted_references.clone(),
                 shot: None,
-                with: take_with::kept(doc, i, next.take.as_ref()),
+                with: take_with::kept(doc, i, next.take.as_ref(), &model_key, active_enhanced.as_ref()),
             };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
