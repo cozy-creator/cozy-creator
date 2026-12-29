@@ -3451,6 +3451,8 @@ impl Pool {
             if let (Some(plan), Some(fetch), true) = (&member.plan, &member.fetch, member.level >= Level::Downloaded) {
                 if let Err(error) = fetch.keep(&plan.read()) {
                     tracing::warn!("warm set: downloading {}: {error}", plan.construction);
+                    *member.held_back.lock().unwrap() = "its weights aren't available now (the machine's log says why)";
+                    continue;
                 }
             }
             let held_back = match (&member.plan, member.level) {
@@ -6984,7 +6986,10 @@ impl Pool {
                     if !active() {
                         return;
                     }
-                    let _ = fetch.keep(&plan.read());
+                    if let Err(error) = fetch.keep(&plan.read()) {
+                        tracing::warn!("prefetch: downloading {}: {error}", plan.construction);
+                        return;
+                    }
                     if !active() || gpu_request_queued(&engine, Some(&root)) {
                         return;
                     }
@@ -13294,6 +13299,237 @@ mod option_b_pool_tests {
         assert!(!recovered.out_of_service, "GPU must recover after signal death respawn: {recovered:?}");
         assert!(spawns.load(Ordering::Acquire) >= 2, "expected retry spawn after SIGKILL");
         pool.stop().expect("stop pool");
+    }
+
+    /// A warm set with a linked model (whose shared `machine.base_store` folder hangs) and another
+    /// model that is completely local: `Fetch::keep` checks `answers` before `want` so the linked
+    /// model fails cleanly without stalling `Pool::keeping`, and the local model (plus other
+    /// actors' local warm sets) keeps warm while the folder is still hanging.
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_shared_folder_does_not_stall_a_local_model_in_the_warm_set() {
+        use crate::origin::{priority, Machine, Remote};
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, ObjectRef, Tensor, Tree};
+
+        struct Nowhere;
+        impl tensorfs::fetch::Origin for Nowhere {
+            fn locate<'a>(&'a self, _: &'a [ObjectRef]) -> tensorfs::fetch::Boxed<'a, tensorfs::err::Result<Vec<tensorfs::fetch::Location>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+        }
+        let header_of = |chunk: ObjectRef| {
+            let component = Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0", "Model"),
+                config: Config::new(),
+                assets: BTreeMap::new(),
+                config_file: None,
+                tensors: vec![Tensor {
+                    key: "weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 8],
+                    body: Body::Data(Location { chunk: 0, offset: 0, length: 64 }),
+                }],
+            };
+            Header::new(vec![chunk], None, vec![component], BTreeMap::new()).unwrap().to_cbor().unwrap()
+        };
+
+        let gpu = OneGpu::new();
+        let pool = gpu.service.pool().unwrap();
+        let store = pool.store.clone();
+        let engine = gpu.service.engine.clone();
+        let held = gpu.service.catalog.resolve(OneGpu::GENERATION).unwrap();
+
+        let base = gpu.dir.path().join("base");
+        let theirs = crate::storage::Store::shared(&base).unwrap();
+        let shared_bytes = vec![0x42u8; tensorfs::fetch::LINKED as usize + 1];
+        let shared_weights = theirs.put_bytes(&shared_bytes).unwrap();
+        let shared_header = theirs.put_bytes(&header_of(shared_weights.clone())).unwrap();
+        let shared_tree = theirs
+            .put_tree(&Tree::of("bf16", shared_header.clone(), &BTreeMap::new()).unwrap())
+            .unwrap();
+        let shared_pulled = crate::held_models::Pulled {
+            model: "org/shared".into(),
+            release: "1".into(),
+            lane: "bf16".into(),
+            tree: shared_tree,
+        };
+        shared_pulled.record(&theirs, "https://hub.example", true).unwrap();
+        drop(theirs);
+
+        let mut layout = crate::machine::grant::Layout::new(gpu.dir.path(), Some(store.root().to_path_buf()));
+        layout.base_store = Some(base.clone());
+        let machine = Machine::of_layout(store.clone(), &layout, false).unwrap();
+        let since = Instant::now();
+        while !shared_pulled.taken(&store) {
+            assert!(since.elapsed().as_secs() < 30, "shared model was not named in store");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let remote = Remote { origin: Arc::new(Nowhere), trust: None };
+        machine
+            .weights(&remote, std::slice::from_ref(&shared_weights), priority::EMERGENCY, &Default::default())
+            .unwrap();
+        assert!(store.is_link(&shared_weights.sha256));
+        assert_eq!(
+            crate::storage::chunks(&crate::storage::checkpoint(&store, &shared_header.id()).unwrap(), &[]),
+            vec![shared_weights.clone()],
+            "shared checkpoint must resolve its linked weight chunk"
+        );
+
+        // A completely local model (own file in `store`, never linked to `base`).
+        let local_weights = store.put_bytes(&[0x11u8; 64]).unwrap();
+        let local_header = store.put_bytes(&header_of(local_weights.clone())).unwrap();
+        let local_tree = store
+            .put_tree(&Tree::of("bf16", local_header.clone(), &BTreeMap::new()).unwrap())
+            .unwrap();
+        crate::held_models::Pulled {
+            model: "org/local".into(),
+            release: "1".into(),
+            lane: "bf16".into(),
+            tree: local_tree,
+        }
+        .record(&store, "https://hub.example", true)
+        .unwrap();
+        assert!(store.owns(&local_weights) && !store.is_link(&local_weights.sha256));
+
+        let plan_for = |construction: &str, header: &ObjectRef| Plan {
+            id: format!("plan-{construction}"),
+            construction: construction.into(),
+            executor: environment(OneGpu::GENERATION, "demo:app", 1).unwrap(),
+            executor_binary: None,
+            installation: "demo".into(),
+            generation: OneGpu::GENERATION.into(),
+            entrypoint: "generate".into(),
+            slots: vec![PlanSlot {
+                binding: Binding {
+                    application: "demo:app".into(),
+                    snapshot: header.id(),
+                    ..Binding::default()
+                },
+                lane: "bf16".into(),
+                precision: "bf16".into(),
+                selected_encoded_bytes: 1024,
+                on_demand: false,
+                adapted: None,
+                view: None,
+            }],
+            sources: vec![],
+            unbound: BTreeMap::new(),
+            degree: 1,
+        };
+        let linked_plan = plan_for("warm-linked", &shared_header);
+        let local_plan = plan_for("warm-local", &local_header);
+        let other_local_plan = plan_for("warm-other-local", &local_header);
+        let hub = Some(crate::hub::Source {
+            origin: "https://hub.example".into(),
+            ca_der: None,
+            capability: None,
+            local: crate::hub::Local::Asked,
+            known_as: String::new(),
+        });
+
+        let linked_member = Member::new(
+            held.clone(),
+            Some(linked_plan.clone()),
+            Level::Gpu,
+            Some(crate::access::Fetch::new(machine.clone(), hub.clone(), u64::MAX)),
+            None,
+        );
+        let local_member = Member::new(
+            held.clone(),
+            Some(local_plan.clone()),
+            Level::Gpu,
+            Some(crate::access::Fetch::new(machine.clone(), hub.clone(), u64::MAX)),
+            None,
+        );
+        let other_local_member = Member::new(
+            held,
+            Some(other_local_plan.clone()),
+            Level::Gpu,
+            Some(crate::access::Fetch::new(machine.clone(), hub, u64::MAX)),
+            None,
+        );
+        pool.set_members("u", vec![linked_member, local_member]);
+        pool.set_members("v", vec![other_local_member]);
+
+        // Hang the shared folder: whoever opens `base/format` blocks until a writer writes it.
+        let format = base.join("format");
+        let kept_format = fs::read(&format).unwrap();
+        fs::remove_file(&format).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&format).status().unwrap().success());
+
+        std::thread::scope(|scope| {
+            let keep_u = scope.spawn(|| pool.keep(&engine, "u"));
+            // `answers` gives up on the hanging folder; only AFTER `pool.keep` has returned and
+            // warmed the local model do we unblock the FIFO!
+            while !keep_u.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            keep_u.join().unwrap();
+
+            let members_u = pool.members("u");
+            assert_eq!(members_u.len(), 2);
+            assert!(
+                members_u[0].0 < Level::Gpu && !members_u[0].1.is_empty(),
+                "linked model must be held back while base_store hangs: {members_u:?}"
+            );
+            assert_eq!(
+                pool.level(&linked_plan.construction),
+                None,
+                "linked model must not be loaded while base_store hangs"
+            );
+            assert_eq!(
+                (members_u[1].0, members_u[1].1, pool.level(&local_plan.construction)),
+                (Level::Gpu, "", Some(Level::Gpu)),
+                "completely local model in the same warm set must keep warm: {members_u:?}"
+            );
+
+            // Wait for the previous prewarm grant's async scheduler release before warming actor "v".
+            let wait_idle = || {
+                let deadline = Instant::now() + std::time::Duration::from_secs(5);
+                while pool.scheduler().gpu_occupancy().iter().all(|o| o.busy) && Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            wait_idle();
+
+            // Another actor's warm request for a local model does NOT stall while the folder is still hanging.
+            let t0 = Instant::now();
+            pool.keep(&engine, "v");
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(2),
+                "other local warm set stalled on hanging base_store ({:?})",
+                t0.elapsed()
+            );
+            assert_eq!(pool.members("v"), vec![(Level::Gpu, "")]);
+            assert_eq!(pool.level(&other_local_plan.construction), Some(Level::Gpu));
+
+            // Re-running actor "u"'s keep while the folder is still known to be hanging returns immediately too.
+            let t1 = Instant::now();
+            pool.keep(&engine, "u");
+            assert!(
+                t1.elapsed() < std::time::Duration::from_secs(2),
+                "subsequent keep stalled on already-hanging base_store ({:?})",
+                t1.elapsed()
+            );
+
+            // Unblock the abandoned blocking read on `base/format`.
+            assert!(!machine.shared().unwrap().answering(), "expected abandoned look on hanging base/format");
+            fs::write(&format, &kept_format).unwrap();
+        });
+
+        // Once the shared folder answers again, the linked model warms cleanly too.
+        fs::remove_file(&format).unwrap();
+        fs::write(&format, &kept_format).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while (!machine.shared().unwrap().answering() || pool.scheduler().gpu_occupancy().iter().all(|o| o.busy))
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        pool.keep(&engine, "u");
+        assert_eq!(pool.members("u"), vec![(Level::Gpu, ""), (Level::Gpu, "")]);
+        assert_eq!(pool.level(&linked_plan.construction), Some(Level::Gpu));
     }
 
 }

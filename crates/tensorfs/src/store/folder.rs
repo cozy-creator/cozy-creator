@@ -18,6 +18,11 @@ impl Store {
         self.put_bytes(&tree.to_json()?)
     }
 
+    /// Puts the tree document and atomically pins it under `gc_read` (zero GC window before rooting).
+    pub fn put_tree_pinned(&self, tree: &Tree) -> Result<(ObjectRef, super::StorePin)> {
+        self.put_bytes_pinned(&tree.to_json()?)
+    }
+
     /// Admits the plain folder `dir` as a commit in lane `lane`: every object its header cites
     /// that `chunks/` has, then the header and repo files, then the tree. Every byte is hashed
     /// once, here. Returns the tree and the cited objects in neither the folder nor this store (a

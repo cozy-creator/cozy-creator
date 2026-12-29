@@ -623,4 +623,136 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
         assert!(!store.is_link(&weights.sha256) && store.read(&weights).unwrap() == large(1));
     }
+
+    /// `set_local` / `set_local_with_room`:
+    /// - Asks `room` for the exact linked bytes before copying, and refuses when model headroom is breached.
+    /// - Keeps in-flight copied blobs and the commit tree pinned against concurrent GC until `update_ref`.
+    /// - Reverts partial copies immediately when a multi-blob `set_local` fails halfway.
+    #[test]
+    #[cfg(unix)]
+    fn set_local_checks_model_room_pins_against_gc_and_cleans_up_halfway_failure() {
+        use crate::origin::{priority, Remote};
+        struct Nowhere;
+        impl tensorfs::fetch::Origin for Nowhere {
+            fn locate<'a>(&'a self, _: &'a [ObjectRef]) -> tensorfs::fetch::Boxed<'a, tensorfs::err::Result<Vec<tensorfs::fetch::Location>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+        }
+        let large = |seed: u8| vec![seed; tensorfs::fetch::LINKED as usize + 1];
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let theirs = Store::shared(&base).unwrap();
+        let mut weights = [
+            (theirs.put_bytes(&large(31)).unwrap(), large(31)),
+            (theirs.put_bytes(&large(32)).unwrap(), large(32)),
+        ];
+        weights.sort_by(|a, b| a.0.cmp(&b.0));
+        let [(first, first_bytes), (second, second_bytes)] = weights;
+        let store = Arc::new(Store::shared(dir.path().join("store")).unwrap());
+        let header = store
+            .put_bytes(&Header::new(vec![first.clone(), second.clone()], None, vec![], Default::default()).unwrap().to_cbor().unwrap())
+            .unwrap();
+        let mut layout = crate::machine::grant::Layout::new(dir.path(), Some(store.root().to_path_buf()));
+        layout.base_store = Some(base.clone());
+        let machine = Machine::of_layout(store.clone(), &layout, false).unwrap();
+        let remote = Remote { origin: Arc::new(Nowhere), trust: None };
+        machine.weights(&remote, &[first.clone(), second.clone()], priority::EMERGENCY, &Default::default()).unwrap();
+        assert!(store.is_link(&first.sha256) && store.is_link(&second.sha256));
+
+        // 1. `room` callback is asked for exact total linked bytes and refuses before copying.
+        let asked = std::sync::atomic::AtomicU64::new(0);
+        let refuse_room = |bytes: u64| -> Result<(), String> {
+            asked.store(bytes, Ordering::Relaxed);
+            Err("machine_disk_full: no model room".into())
+        };
+        let err = storage::set_local_with_room(&store, "denied", &header, &Default::default(), "bf16", Some(&refuse_room)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(asked.load(Ordering::Relaxed), first.length + second.length);
+        assert!(store.is_link(&first.sha256) && store.is_link(&second.sha256));
+        assert!(storage::local(&store, "local/denied").unwrap().is_none());
+
+        // 2. Halfway failure: second blob changed in base_store -> first blob is reverted immediately.
+        let second_path = theirs.path(&second).unwrap();
+        let backup = second_path.with_extension("orig");
+        std::fs::copy(&second_path, &backup).unwrap();
+        let broken = second_path.with_extension("broken");
+        std::fs::write(&broken, b"changed").unwrap();
+        std::fs::rename(&broken, &second_path).unwrap();
+        assert!(storage::set_local(&store, "halfway", &header, &Default::default(), "bf16").is_err());
+        assert!(storage::local(&store, "local/halfway").unwrap().is_none());
+        assert!(!store.owns(&first) && store.is_link(&first.sha256), "first copied blob must be reverted on halfway failure");
+
+        // Restore second blob in base_store and re-link it cleanly for the GC concurrency test.
+        std::fs::rename(&backup, &second_path).unwrap();
+        machine.weights(&remote, std::slice::from_ref(&second), priority::EMERGENCY, &Default::default()).unwrap();
+        assert!(store.is_link(&second.sha256));
+
+        // 3. Concurrent GC hammering while `set_local` copies both linked blobs and commits `update_ref`.
+        // Started inside the `room` callback (once `set_local_with_room` has already acquired its
+        // in-flight `Hold`), with a drop guard so even an assertion failure never deadlocks the scope.
+        let start_gc = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let stop_gc = std::sync::atomic::AtomicBool::new(false);
+        let gc_runs = std::sync::atomic::AtomicUsize::new(0);
+        struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool, &'a (std::sync::Mutex<bool>, std::sync::Condvar));
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                *self.1.0.lock().unwrap() = true;
+                self.1.1.notify_all();
+            }
+        }
+        std::thread::scope(|scope| {
+            let (gc_store, start, stop, runs) = (store.clone(), start_gc.clone(), &stop_gc, &gc_runs);
+            scope.spawn(move || {
+                let mut ready = start.0.lock().unwrap();
+                while !*ready {
+                    ready = start.1.wait(ready).unwrap();
+                }
+                drop(ready);
+                while !stop.load(Ordering::Acquire) {
+                    let _ = gc_store.collect_garbage(u64::MAX, std::time::Duration::ZERO);
+                    runs.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let _stop = StopOnDrop(&stop_gc, &start_gc);
+            let trigger_gc = |_linked: u64| -> Result<(), String> {
+                // Synchronous GC inside `room` proves the closure is already pinned before copying begins.
+                let _ = store.collect_garbage(u64::MAX, std::time::Duration::ZERO);
+                gc_runs.fetch_add(1, Ordering::Relaxed);
+                *start_gc.0.lock().unwrap() = true;
+                start_gc.1.notify_all();
+                Ok(())
+            };
+            storage::set_local_with_room(&store, "survives-gc", &header, &Default::default(), "bf16", Some(&trigger_gc)).unwrap();
+        });
+        assert!(gc_runs.load(Ordering::Acquire) > 0, "expected concurrent GC passes during set_local");
+        drop(theirs);
+        drop(machine);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(!store.is_link(&first.sha256) && store.owns(&first));
+        assert!(!store.is_link(&second.sha256) && store.owns(&second));
+        assert!(storage::local(&store, "local/survives-gc").unwrap().is_some());
+        assert!(store.read(&first).unwrap() == first_bytes && store.read(&second).unwrap() == second_bytes);
+
+        // 4. `share_disk` model free-space floor refuses `set_local` directly even without `room` callback.
+        let dir2 = tempfile::tempdir().unwrap();
+        let base2 = dir2.path().join("base");
+        let theirs2 = Store::shared(&base2).unwrap();
+        let w = theirs2.put_bytes(&large(33)).unwrap();
+        let store2 = Arc::new(Store::shared(dir2.path().join("store")).unwrap());
+        let h = store2
+            .put_bytes(&Header::new(vec![w.clone()], None, vec![], Default::default()).unwrap().to_cbor().unwrap())
+            .unwrap();
+        let mut layout2 = crate::machine::grant::Layout::new(dir2.path(), Some(store2.root().to_path_buf()));
+        layout2.base_store = Some(base2);
+        let machine2 = Machine::of_layout(store2.clone(), &layout2, false).unwrap();
+        machine2.weights(&remote, std::slice::from_ref(&w), priority::EMERGENCY, &Default::default()).unwrap();
+        let free = platform::durable::space(store2.root()).unwrap().free;
+        store2.share_disk(free, std::time::Duration::MAX, |_| true);
+        let err = storage::set_local(&store2, "no-room", &h, &Default::default(), "bf16").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert!(store2.is_link(&w.sha256) && !store2.owns(&w));
+        assert!(storage::local(&store2, "local/no-room").unwrap().is_none());
+        drop(machine2);
+    }
 }

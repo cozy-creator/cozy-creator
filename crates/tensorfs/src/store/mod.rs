@@ -213,6 +213,9 @@ pub(crate) struct ActiveOps {
     /// Each partial that's open, and the length its room was taken for (0: not yet).
     pub(crate) partials: BTreeMap<String, u64>,
     pub(crate) claims: HashMap<String, Arc<(Mutex<bool>, Condvar)>>,
+    /// Digests currently being materialized as own files (`Store::own_objects_with`), so a
+    /// failing sibling copy never reverts a blob another in-flight `own` depends on.
+    pub(crate) owning: HashMap<String, usize>,
 }
 
 /// How this store's models come in (cl-1762).
@@ -925,8 +928,46 @@ impl Store {
         }
     }
 
-    fn admit_stream(&self, mut src: impl Read, expect: Option<&ObjectRef>) -> Result<Admission> {
-        let mut admission = self.admit(expect)?;
+    fn admit_of_model(&self, expect: &ObjectRef) -> Result<Admission> {
+        self.path(expect)?;
+        let incoming = expect.length;
+        let leaves = self.models_leave();
+        let door = (leaves > 0).then(|| self.models.door.lock().unwrap_or_else(PoisonError::into_inner));
+        let (temp, file) = self.temp("put")?;
+        let taken = self.leaves(incoming, leaves)
+            .and_then(|()| self.take_room(&file, &temp, incoming, incoming, true));
+        if let Err(error) = taken {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            self.untrack_temp(&temp);
+            return Err(error);
+        }
+        drop(door);
+        Ok(Admission {
+            store: self.clone(),
+            expect: Some(expect.clone()),
+            temp,
+            file: Some(file),
+            hash: Sha256::new(),
+            length: 0,
+            over: false,
+            synced: false,
+            paced: durable::Paced::default(),
+        })
+    }
+
+    fn check_model_room(&self, incoming: u64) -> Result<()> {
+        if incoming == 0 || !self.cache {
+            return Ok(());
+        }
+        self.leaves(incoming, self.models_leave())?;
+        if !self.keeps_free(incoming, true)? {
+            return Err(self.short(incoming, true));
+        }
+        Ok(())
+    }
+
+    fn stream_into(&self, mut admission: Admission, mut src: impl Read) -> Result<Admission> {
         let mut buffer = vec![0; 1 << 20];
         loop {
             let n = match src.read(&mut buffer) {
@@ -940,6 +981,10 @@ impl Store {
             }
         }
         Ok(admission)
+    }
+
+    fn admit_stream(&self, src: impl Read, expect: Option<&ObjectRef>) -> Result<Admission> {
+        self.stream_into(self.admit(expect)?, src)
     }
 
     /// Admits everything `src` yields. With `expect`, an object already here is reused without
@@ -1023,15 +1068,174 @@ impl Store {
         stat_blob(&path).map(drop).map_err(fail("look at", &path))
     }
 
-    /// Where `object`'s bytes are as a file of this store's own: what's a link here (`link`) is copied in first. For what a person
-    /// keeps, or is handed as a file.
+    /// Where `object`'s bytes are as a file of this store's own: what's a link here (`link`) is
+    /// copied in first, respecting what models leave free on the disk. For what a person keeps, or
+    /// is handed as a file.
     pub fn own(&self, object: &ObjectRef) -> Result<PathBuf> {
-        let path = self.path(object)?;
-        if self.is_link(&object.sha256) {
-            let kept_by_others = |_| invalid(&path, "its file is in the folder of shared models (machine.base_store), which isn't there now or changed");
-            self.put(self.file(object).map_err(kept_by_others)?, Some(object))?;
-        }
+        let (path, _pin, _replaced) = self.own_replacing(object)?;
         Ok(path)
+    }
+
+    /// Materializes every linked object in `objects` as this store's own file while holding all of
+    /// `objects` against GC until [`Owned::commit`] is called. Checks total model headroom before
+    /// copying any bytes; if any copy fails or the returned [`Owned`] drops uncommitted, every
+    /// newly copied blob is immediately reverted to its prior link (or removed).
+    pub fn own_objects(&self, objects: &[ObjectRef]) -> Result<Owned> {
+        self.own_objects_with(objects, |_| Ok(()), |error| error)
+    }
+
+    /// Like [`Store::own_objects`], invoking `room(linked_bytes)` while `objects` are held against
+    /// eviction (before copying any bytes) so callers can make or verify model disk room via
+    /// higher-level policy (e.g. `Service::room_for`).
+    pub fn own_objects_with<E>(
+        &self,
+        objects: &[ObjectRef],
+        room: impl FnOnce(u64) -> std::result::Result<(), E>,
+        map_err: impl Fn(Error) -> E,
+    ) -> std::result::Result<Owned, E> {
+        let mut unique: Vec<ObjectRef> = objects.to_vec();
+        unique.sort();
+        unique.dedup();
+        let (mut owned, linked) = {
+            // Acquire `gc_read` across pinning, `active.owning` registration, and the `is_link`
+            // snapshot (strict `gc_lock -> active` order) so a concurrent `revert_owned` under
+            // `gc_write` either runs completely before us (making us see the restored link) or
+            // sees our `active.owning` mark and skips reverting our blobs.
+            let _gc = self.gc_read();
+            let hold = retention::Hold::new_locked(self, unique.iter().map(|object| object.sha256.clone()));
+            let owning: Vec<String> = unique.iter().map(|object| object.sha256.clone()).collect();
+            {
+                let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+                for sha in &owning {
+                    *active.owning.entry(sha.clone()).or_default() += 1;
+                }
+            }
+            let owned = Owned {
+                store: self.clone(),
+                hold: Some(hold),
+                owning,
+                replaced: Vec::new(),
+                committed: false,
+            };
+            let linked: Vec<ObjectRef> = unique.into_iter().filter(|object| self.is_link(&object.sha256)).collect();
+            (owned, linked)
+        };
+        let linked_bytes: u64 = linked.iter().map(|object| object.length).sum();
+        if linked_bytes > 0 {
+            room(linked_bytes)?;
+            self.check_model_room(linked_bytes).map_err(&map_err)?;
+        }
+        for object in &linked {
+            let (_, _pin, replaced) = self.own_replacing(object).map_err(&map_err)?;
+            if let Some(prior) = replaced {
+                owned.replaced.push((object.clone(), prior));
+            }
+        }
+        Ok(owned)
+    }
+
+    fn own_replacing(&self, object: &ObjectRef) -> Result<(PathBuf, Option<StorePin>, Option<PriorLink>)> {
+        let path = self.path(object)?;
+        if !self.is_link(&object.sha256) {
+            return Ok((path, None, None));
+        }
+        let prior = link_state(&path);
+        let kept_by_others = |_| invalid(&path, "its file is in the folder of shared models (machine.base_store), which isn't there now or changed");
+        let src = self.file(object).map_err(kept_by_others)?;
+        let mut admission = self.stream_into(self.admit_of_model(object)?, src)?;
+        let (got, blob) = admission.prepare_install()?;
+        let _gc = self.gc_read();
+        let was_link = self.is_link(&got.sha256);
+        self.install(&admission.temp, &blob, &got)?;
+        let pin = StorePin::new_locked(self, [got.sha256]);
+        Ok((path, Some(pin), was_link.then_some(prior)))
+    }
+
+    fn revert_owned(&self, reverted: &[(ObjectRef, PriorLink)]) {
+        let _gc = self.gc_write();
+        // Fail closed if refs or any `local/` closure cannot be read so we never revert a blob
+        // owned by a `local/` ref.
+        let Ok(models) = self.refs() else {
+            return;
+        };
+        let mut local_owned = BTreeSet::new();
+        for model in models
+            .iter()
+            .filter(|model| model.name.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("local/")))
+        {
+            for tree in model.roots() {
+                let Ok(closure) = self.closure(tree) else {
+                    return;
+                };
+                local_owned.extend(closure.into_iter().map(|object| object.sha256));
+            }
+        }
+        let still_owning: BTreeSet<String> = self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .owning
+            .keys()
+            .cloned()
+            .collect();
+        let mut pinned: Option<BTreeSet<String>> = None;
+        let mut changed = false;
+        for (object, prior) in reverted {
+            if local_owned.contains(&object.sha256) || still_owning.contains(&object.sha256) {
+                continue;
+            }
+            if !self.owns(object) {
+                continue;
+            }
+            let Ok(blob) = self.path(object) else { continue };
+            let restored = prior
+                .as_ref()
+                .is_some_and(|(target, modified)| self.restore_link(&blob, target, *modified));
+            if restored {
+                changed = true;
+                continue;
+            }
+            // Before falling back to unlinking the own file, fail closed and never delete a blob
+            // pinned by any active `Hold`, `StorePin`, durable `Lease`, or `FileRoot`.
+            if pinned.is_none() {
+                let Ok(holders) = self.holders_except(None, false) else {
+                    break;
+                };
+                let mut keep: BTreeSet<String> = holders.into_keys().collect();
+                keep.extend(self.leased_digests());
+                pinned = Some(keep);
+            }
+            if !pinned.as_ref().unwrap().contains(&object.sha256)
+                && self.discard(&object.sha256).ok().flatten().is_some()
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.stamp_eviction();
+        }
+    }
+
+    fn restore_link(&self, blob: &Path, target: &Path, modified: std::time::SystemTime) -> bool {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let temp = self
+            .root
+            .join("tmp")
+            .join(format!("revert-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        if durable::symlink_dated(target, &temp, modified).is_err() {
+            let _ = fs::remove_file(&temp);
+            return false;
+        }
+        if fs::rename(&temp, blob).is_err() {
+            let _ = fs::remove_file(&temp);
+            return false;
+        }
+        if self.flushes() {
+            if let Some(shard) = blob.parent() {
+                let _ = sync_dir(shard);
+            }
+        }
+        true
     }
 
     /// True when `object` is here whole. The one presence check (offline reads, the Fetcher,
@@ -1216,6 +1420,63 @@ impl Store {
             sync_dir(path.parent().expect("a record has a directory"))?;
         }
         Ok(true)
+    }
+}
+
+type PriorLink = Option<(PathBuf, std::time::SystemTime)>;
+
+#[cfg(unix)]
+fn link_state(path: &Path) -> PriorLink {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_symlink() {
+        return None;
+    }
+    Some((fs::read_link(path).ok()?, meta.modified().ok()?))
+}
+
+#[cfg(not(unix))]
+fn link_state(_path: &Path) -> PriorLink {
+    None
+}
+
+/// Linked model objects materialized as this store's own files (`Store::own_objects`), held
+/// against GC until [`Owned::commit`] is called (after `update_ref`). Dropped uncommitted on any
+/// error halfway, every blob this call copied is immediately reverted to its prior link or
+/// removed so no orphaned copies stay on disk.
+#[must_use = "dropping Owned before commit() reverts every newly copied file"]
+pub struct Owned {
+    store: Store,
+    hold: Option<Arc<retention::Hold>>,
+    owning: Vec<String>,
+    replaced: Vec<(ObjectRef, PriorLink)>,
+    committed: bool,
+}
+
+impl Owned {
+    /// Marks the materialized files as rooted by their caller (e.g. after `update_ref`),
+    /// releasing the in-flight GC hold without reverting them.
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        self.hold.take();
+        {
+            let mut active = self.store.active.lock().unwrap_or_else(PoisonError::into_inner);
+            for sha in &self.owning {
+                if let Some(count) = active.owning.get_mut(sha) {
+                    *count -= 1;
+                    if *count == 0 {
+                        active.owning.remove(sha);
+                    }
+                }
+            }
+        }
+        if !self.committed && !self.replaced.is_empty() {
+            self.store.revert_owned(&self.replaced);
+        }
     }
 }
 

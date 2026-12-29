@@ -653,7 +653,7 @@ impl Fetch {
         state.failure = Some(match full && self.store().models_leave() > 0 {
             true => {
                 let mut seen = HashSet::new();
-                let absent = state.wants.iter().flat_map(|want| &want.objects).filter(|object| !self.store().holds(object) && seen.insert(&object.sha256));
+                let absent = state.wants.iter().flat_map(|want| &want.objects).filter(|object| !self.store().placed(object) && seen.insert(&object.sha256));
                 state.short = absent.map(|object| object.length).sum();
                 format!("machine_disk_full: {}", crate::reclaim::no_room(self.store(), state.short))
             }
@@ -747,20 +747,35 @@ impl Fetch {
     pub(crate) fn keep(&self, selected: &[(String, Vec<String>)]) -> io::Result<()> {
         let mut kept = self.kept.lock().unwrap();
         if !kept.is_empty() {
+            if self.machine.shared().is_some() {
+                for (header, components) in selected {
+                    let checkpoint = checkpoint(self.store(), header)?;
+                    let resolved = storage::chunks_for_checkpoint(self.store(), &checkpoint, components);
+                    self.machine.answers(&resolved.objects).map_err(failed)?;
+                }
+            }
             return Ok(());
         }
+        let mut ready = Vec::with_capacity(selected.len());
         for (header, components) in selected {
             let checkpoint = checkpoint(self.store(), header)?;
             let resolved = storage::chunks_for_checkpoint(self.store(), &checkpoint, components);
+            // A link is looked at where its file is: not in a folder that doesn't answer.
+            self.machine.answers(&resolved.objects).map_err(failed)?;
             let grant_components: &[String] = if resolved.uses_side_file_tables {
                 &[]
             } else {
                 components
             };
-            if let Some(remote) = self.source(checkpoint.id(), grant_components)? {
-                kept.push(self.machine.want(&remote, resolved.objects, priority::BEHIND).map_err(failed)?);
+            let remote = self.source(checkpoint.id(), grant_components)?;
+            ready.push((checkpoint, resolved.objects, remote));
+        }
+        let mut held = self.held.lock().unwrap();
+        for (checkpoint, objects, remote) in ready {
+            if let Some(remote) = remote {
+                kept.push(self.machine.want(&remote, objects, priority::BEHIND).map_err(failed)?);
             }
-            self.held.lock().unwrap().push(checkpoint);
+            held.push(checkpoint);
         }
         Ok(())
     }
@@ -1372,6 +1387,39 @@ mod tests {
         drop(state);
         let Ready::Failed(why, 3_000_000_000) = fetch.ready() else { panic!("{:?}", fetch.ready()) };
         assert!(why.starts_with("machine_disk_full: This needs 3 GB of models, and this computer has no more room."), "{why}");
+    }
+
+    /// `Fetch::missed` checks `placed` (local store records only), never dereferencing a link into `base_store`.
+    #[cfg(unix)]
+    #[test]
+    fn missed_counts_linked_blobs_by_local_place_without_touching_base_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::shared(tmp.path().join("store")).unwrap());
+        store.share_disk(1 << 60, Duration::MAX, |_| true);
+        let linked = ObjectRef { length: 2_000_000_000, ..ObjectRef::of(b"linked-in-gone-base") };
+        let missing = ObjectRef { length: 1_000_000_000, ..ObjectRef::of(b"still-missing") };
+        // Dangling symlink simulating an unreachable/gone shared folder: `holds()` would follow it
+        // and say absent, whereas `placed()` inspects only local store metadata.
+        let link_path = store.path(&linked).unwrap();
+        std::fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("nonexistent-base/blob"), &link_path).unwrap();
+        assert!(store.placed(&linked) && !store.holds(&linked));
+
+        let machine = Machine::new(store, None).unwrap();
+        let fetch = Fetch::new(machine, None, 101);
+        let mut state = fetch.required.lock().unwrap();
+        state.pending = 1;
+        state.wants = vec![RequiredWant {
+            label: "transformer".into(),
+            remote: Remote { origin: Arc::new(DummyOrigin), trust: None },
+            objects: vec![linked, missing],
+            rank: 0,
+            settled: false,
+        }];
+        fetch.missed(&mut state, 0, &Refusal { code: Code::CAPACITY_EXHAUSTED, detail: "admit".into() });
+        drop(state);
+        let Ready::Failed(why, 1_000_000_000) = fetch.ready() else { panic!("{:?}", fetch.ready()) };
+        assert!(why.starts_with("machine_disk_full: This needs 1 GB of models"), "{why}");
     }
 
     #[test]

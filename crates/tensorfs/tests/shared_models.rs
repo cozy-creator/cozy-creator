@@ -286,3 +286,128 @@ fn no_state_of_the_shared_folder_stops_a_deletion_here() {
         assert_eq!((!gone).then(|| all(&stage.base())), before, "nothing of the shared folder goes");
     }
 }
+
+/// Materializing linked files into this store's own files (`Store::own` / `Store::own_objects`):
+/// 1. Refuses cleanly when copying linked blobs would breach the model free-space floor (`share_disk`).
+/// 2. Holds in-flight copied blobs against concurrent GC until `Owned::commit()` (after `update_ref`).
+/// 3. Immediately reverts any blobs already copied when a multi-blob copy fails halfway.
+#[test]
+#[cfg(unix)]
+fn owning_linked_blobs_respects_model_headroom_pins_against_gc_and_cleans_up_on_halfway_failure() {
+    // 1. Model headroom refusal: `own` and `own_objects` must respect `models_leave()`.
+    {
+        let stage = Stage::new();
+        let (a, b) = (stage.give(&large(21)), stage.give(&large(22)));
+        stage.fetch(&[&a, &b]).unwrap();
+        assert!(stage.store.is_link(&a.sha256) && stage.store.is_link(&b.sha256));
+
+        let free = platform::durable::space(stage.store.root()).unwrap().free;
+        // Leave enough free room for one linked blob, NOT for both together.
+        let one_and_a_half = a.length + b.length / 2;
+        stage.store.share_disk(free.saturating_sub(one_and_a_half), Duration::MAX, |_| true);
+        let refused = stage.store.own_objects(&[a.clone(), b.clone()]);
+        assert!(matches!(refused, Err(tensorfs::store::Error::Low { .. })), "expected Low for combined linked size");
+        // Neither blob was copied before the refusal.
+        assert!(stage.store.is_link(&a.sha256) && !stage.store.owns(&a));
+        assert!(stage.store.is_link(&b.sha256) && !stage.store.owns(&b));
+
+        // Direct `Store::own` also refuses when a single blob breaches `models_leave()`.
+        let tighter = Stage::new();
+        let single = tighter.give(&large(23));
+        tighter.fetch(&[&single]).unwrap();
+        let free = platform::durable::space(tighter.store.root()).unwrap().free;
+        tighter.store.share_disk(free, Duration::MAX, |_| true);
+        assert!(matches!(tighter.store.own(&single), Err(tensorfs::store::Error::Low { .. })));
+        assert!(tighter.store.is_link(&single.sha256) && !tighter.store.owns(&single));
+    }
+
+    // 2. Concurrent GC protection: copied blobs stay pinned until `Owned::commit` (after `update_ref`).
+    {
+        let stage = Stage::new();
+        let (a, b) = (stage.give(&large(24)), stage.give(&large(25)));
+        let header = stage
+            .store
+            .put_bytes(&Header::new(vec![a.clone(), b.clone()], None, vec![], BTreeMap::new()).unwrap().to_cbor().unwrap())
+            .unwrap();
+        stage.fetch(&[&a, &b]).unwrap();
+        assert!(stage.store.is_link(&a.sha256) && stage.store.is_link(&b.sha256));
+
+        // Nothing references `header`, `a`, or `b` in any ref or use yet.
+        let owned = stage.store.own_objects(&[header.clone(), a.clone(), b.clone()]).unwrap();
+        assert!(stage.store.owns(&a) && stage.store.owns(&b) && stage.store.owns(&header));
+
+        // Aggressive GC right before `update_ref` must NOT delete in-flight copied blobs or header.
+        stage.store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert!(stage.store.owns(&a) && stage.store.owns(&b) && stage.store.owns(&header));
+
+        let (tree, tree_pin) = stage
+            .store
+            .put_tree_pinned(&Tree::of("bf16", header.clone(), &BTreeMap::new()).unwrap())
+            .unwrap();
+        stage.store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert!(stage.store.owns(&tree));
+
+        stage
+            .store
+            .update_ref("local/pinned", |_| {
+                let mut m = Model::new("local/pinned");
+                m.add_checkpoint(tree.clone());
+                Some(m)
+            })
+            .unwrap();
+        owned.commit();
+        drop(tree_pin);
+
+        fs::remove_dir_all(stage.base()).unwrap();
+        stage.store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert!(stage.store.read(&a).unwrap() == large(24) && stage.store.read(&b).unwrap() == large(25));
+    }
+
+    // 3. Halfway failure cleanup: blobs copied before a later blob fails are reverted immediately.
+    {
+        let stage = Stage::new();
+        let mut blobs = [stage.give(&large(26)), stage.give(&large(27))];
+        blobs.sort();
+        let [first, second] = blobs;
+        stage.fetch(&[&first, &second]).unwrap();
+        assert!(stage.store.is_link(&first.sha256) && stage.store.is_link(&second.sha256));
+
+        // Corrupt `second` in the shared folder so `first` copies fine and `second` fails halfway.
+        damage(&Store::shared(stage.base()).unwrap().path(&second).unwrap());
+        assert!(stage.store.own_objects(&[first.clone(), second.clone()]).is_err());
+        assert!(!stage.store.owns(&first), "first blob must not remain as an orphaned own file");
+        assert!(stage.store.is_link(&first.sha256), "first blob is reverted back to its 0-byte link");
+        assert!(!stage.store.owns(&second));
+
+        // Dropping an uncommitted `Owned` guard after copying also reverts every newly copied file.
+        let stage = Stage::new();
+        let only = stage.give(&large(28));
+        stage.fetch(&[&only]).unwrap();
+        let owned = stage.store.own_objects(std::slice::from_ref(&only)).unwrap();
+        assert!(stage.store.owns(&only));
+        drop(owned);
+        assert!(!stage.store.owns(&only) && stage.store.is_link(&only.sha256));
+
+        // When `restore_link` cannot restore the symlink, fallback `discard` must respect active
+        // `Hold`s / `StorePin`s / leases and only discard unheld blobs.
+        let stage = Stage::new();
+        let (held_blob, unheld_blob) = (stage.give(&large(29)), stage.give(&large(30)));
+        stage.fetch(&[&held_blob, &unheld_blob]).unwrap();
+        let owned = stage.store.own_objects(&[held_blob.clone(), unheld_blob.clone()]).unwrap();
+        let external_hold = stage.store.hold(std::slice::from_ref(&held_blob)).unwrap();
+        let tmp = stage.store.root().join("tmp");
+        let tmp_aside = stage.store.root().join("tmp-aside");
+        fs::rename(&tmp, &tmp_aside).unwrap();
+        drop(owned);
+        fs::rename(&tmp_aside, &tmp).unwrap();
+        assert!(
+            stage.store.owns(&held_blob) && stage.store.read(&held_blob).unwrap() == large(29),
+            "active Hold must protect blob when restore_link fails and discard fallback runs"
+        );
+        assert!(
+            !stage.store.owns(&unheld_blob) && !stage.store.holds(&unheld_blob),
+            "unheld blob must still be discarded when restore_link fails"
+        );
+        drop(external_hold);
+    }
+}

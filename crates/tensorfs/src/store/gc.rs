@@ -612,7 +612,7 @@ impl Store {
 
     /// Directly unlinks `sha256` unless an open `Store::file()` reader still holds its shared lock. Of a link (`Store::link`) only the
     /// link goes, which frees nothing.
-    fn discard(&self, sha256: &str) -> Result<Option<u64>> {
+    pub(super) fn discard(&self, sha256: &str) -> Result<Option<u64>> {
         let blob = self.blob(sha256)?;
         if self.is_link(sha256) {
             fs::remove_file(&blob).map_err(fail("remove", &blob))?;

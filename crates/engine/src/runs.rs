@@ -1560,8 +1560,13 @@ impl Runs {
             let files = repo_files(upload_store, tree.as_ref())?;
             if let Some(name) = destination.strip_prefix("local/") {
                 // A local alias (`cozy model install … local/name`): the model, held by name.
-                crate::storage::set_local(publisher.store(), name, &header, &files, &spec.lane)
-                    .map_err(|e| refused("local_alias_refused", e.to_string()))?;
+                // Ask `room_for` for what's linked before copying it in, as a download does.
+                let room = |linked: u64| self.service.room_for(id, linked, 0);
+                crate::storage::set_local_with_room(publisher.store(), name, &header, &files, &spec.lane, Some(&room))
+                    .map_err(|e| match e.kind() {
+                        io::ErrorKind::StorageFull => refused("machine_disk_full", e.to_string().trim_start_matches("machine_disk_full: ")),
+                        _ => refused("local_alias_refused", e.to_string()),
+                    })?;
                 row["published"] = json!({"destination": destination, "checkpoint": header.id(), "converged": false});
             } else if let Some(options) = endpoint {
                 let stage = format!("uploading to {destination}");
